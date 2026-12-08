@@ -41,6 +41,7 @@ import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
+import { readQueuedRunCapacityHold } from "../queued-run-dispatch-liveness.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "../interruption-block-release.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomaticAttempts } from "./task-automatic-attempts.js";
@@ -187,6 +188,16 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const repairTimes: number[] = [];
   const reportedStalledRuns = new Set<string>();
   const sweepTreeControl = issueTreeControlService(db);
+
+  async function queuedRunWaitingForCapacity(reader: Pick<Db, "select"> = db): Promise<boolean> {
+    return (await readQueuedRunCapacityHold(db, { reader, now: () => now().getTime() })) !== null;
+  }
+
+  function leaveCapacityHeldRun(runId: string): AssignedWorkCheck {
+    // Don't persist a sweep deferral for the refill window. The dispatch
+    // worker already owns the queued receipt and its redrive deadline.
+    return { verdict: { kind: "ok", clause: "live_run", runId }, outcome: "ok", retryAt: null };
+  }
 
   async function runOwner(run: RunRow, at: Date, proveOwners = true): Promise<RunOwnerVerdict> {
     if (run.status !== "running") return "alive";
@@ -720,6 +731,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       return { verdict, outcome: "settled_lost_run", retryAt: new Date(at.getTime() + 90_000) };
     }
     if (verdict.reason === "queued_run_stalled") {
+      // Later same-agent starts are evidence of churn, not of a free server
+      // slot now. Leave the original receipt in place while it is held.
+      if (await queuedRunWaitingForCapacity()) return leaveCapacityHeldRun(verdict.runId!);
       const stall = facts.activeRuns.find(run => run.id === verdict.runId)?.queuedStall ?? null;
       if (!stall || stall.personWork || stall.replacement || !deps.cancelStalledQueuedRun) {
         reportStalledRun(issue, verdict.runId!, stall, at);
@@ -743,10 +757,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
     if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
     const claimed = await claimContinuation(issue, at);
+    if (claimed.kind === "capacity_wait") return leaveCapacityHeldRun(claimed.runId);
     if (claimed.kind !== "claimed") return { verdict, outcome: claimed.kind === "capped" ? "deferred_cap" : claimed.kind === "changed" ? "changed" : "deferred_rate_limit",
       retryAt: claimed.kind === "changed" ? null : claimed.retryAt };
     repairTimes.push(at.getTime());
-    if (claimed.reason === "queued_run_stalled") return replaceStalledRun(issue, claimed, claimed.verdict.runId!, refusal);
+    if (claimed.reason === "queued_run_stalled") return replaceStalledRun(issue, claimed, claimed.verdict.runId!, refusal, at);
     // A block that interrupted a review goes back to review; the review's own
     // recovery wakes its participant. No agent work starts from here.
     if (claimed.restoredTo === "in_review") {
@@ -842,12 +857,28 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     "queued run its agent keeps passing over was left in place");
   }
 
-  async function replaceStalledRun(issue: IssueRow, claimed: Claimed, runId: string, refusal: Record<string, string>): Promise<AssignedWorkCheck> {
+  async function replaceStalledRun(issue: IssueRow, claimed: Claimed, runId: string, refusal: Record<string, string>, at: Date): Promise<AssignedWorkCheck> {
     const slot = await reserveAutomaticRunCreation(db, issue.companyId, { issueId: issue.id, sourceRunId: runId });
     if (slot.heldUntil) {
       await settleContinuationActivity(claimed, claimed.reason, "not_started",
         { waitingUntil: slot.heldUntil.toISOString(), [PAUSED_FOR_AUTOMATIC_WORK]: "true" });
       return { verdict: claimed.verdict, outcome: "deferred_rate_limit", retryAt: slot.heldUntil };
+    }
+    const relinquishClaim = async () => {
+      await slot.release();
+      await db.delete(activityLog).where(eq(activityLog.id, claimed.activityId));
+    };
+    // This runs outside the issue-lock transaction. Recheck after reserving
+    // the probe; other agents may have taken the last slot since the claim.
+    const held = await queuedRunWaitingForCapacity().catch(async error => {
+      await relinquishClaim();
+      throw error;
+    });
+    if (held) {
+      await relinquishClaim();
+      const stamp = repairTimes.lastIndexOf(at.getTime());
+      if (stamp !== -1) repairTimes.splice(stamp, 1);
+      return leaveCapacityHeldRun(runId);
     }
     const cancelled = !claimed.stalledFence ? false : await deps.cancelStalledQueuedRun!({ companyId: issue.companyId, runId,
       ...claimed.stalledFence }).catch(error => {
@@ -855,8 +886,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       return false;
     });
     if (!cancelled) {
-      await slot.release();
-      await db.delete(activityLog).where(eq(activityLog.id, claimed.activityId));
+      await relinquishClaim();
       return { verdict: claimed.verdict, outcome: "changed", retryAt: null };
     }
     const run = await deps.enqueueWakeup(issue.assigneeAgentId!, {
@@ -914,7 +944,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * produces one continuation.
    */
   async function claimContinuation(issue: IssueRow, at: Date):
-    Promise<Claimed | { kind: "capped" | "spaced"; retryAt: Date } | { kind: "changed" }> {
+    Promise<Claimed | { kind: "capped" | "spaced"; retryAt: Date } | { kind: "changed" } | { kind: "capacity_wait"; runId: string }> {
     const publications: ActivityPublication[] = [];
     return db.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
@@ -936,6 +966,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         const stall = fresh.activeRuns.find(run => run.id === verdict.runId)?.queuedStall;
         const fence = fences.find(row => row.id === verdict.runId);
         if (!stall || stall.personWork || stall.replacement || !deps.cancelStalledQueuedRun || !fence) return { kind: "changed" as const };
+        if (await queuedRunWaitingForCapacity(tx)) return { kind: "capacity_wait" as const, runId: fence.id };
         stalledFence = { version: fence.version, attachedWakes: Number(fence.attachedWakes) };
       }
       const attempts = await taskAutomaticAttempts(tx as unknown as Db, issue.companyId, issue.id, at);
@@ -1059,11 +1090,16 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       violationCountIsLowerBound: truncated, ok: {} as Record<string, number>,
       violations: {} as Record<string, number>, violationCount: 0, heldByRecoveryOwner: 0, staleBlocked: 0, settling: 0,
       sample: [] as Array<{ identifier: string | null; status: string; reason: string }> };
+    let capacityHeld: boolean | undefined;
     for (let index = 0; index < rows.length; index += 200) {
       const batch = rows.slice(index, index + 200);
       const facts = await loadFacts(companyId, batch);
       for (const issue of batch) {
-        const verdict = evaluateAssignedWork(facts.get(issue.id)!, at);
+        let verdict = evaluateAssignedWork(facts.get(issue.id)!, at);
+        if (verdict.kind === "violation" && verdict.reason === "queued_run_stalled") {
+          capacityHeld ??= await queuedRunWaitingForCapacity();
+          if (capacityHeld) verdict = leaveCapacityHeldRun(verdict.runId!).verdict;
+        }
         if (verdict.kind === "ok") {
           const key = verdict.clause === "live_run" ? "live_run" : verdict.clause === "pending_intent" ? `pending:${verdict.intent}` : `waiting:${verdict.reason}`;
           summary.ok[key] = (summary.ok[key] ?? 0) + 1;

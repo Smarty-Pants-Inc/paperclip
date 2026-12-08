@@ -22,6 +22,7 @@ import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
+import { serverRunLimit } from "./heartbeat/run-slot-admission.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
@@ -4661,7 +4662,7 @@ export function heartbeatService(
             });
         }
         await startNextQueuedRunForAgent(run.agentId);
-        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
+        if (serverRunLimit() === null && latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await notifyOtherAgentsQueuedOnSettledIssue(db, latestRun).catch(err => {
             logger.warn({ err, runId: run.id }, "failed to wake the task's next owner after execution cleanup");
           });
@@ -5022,6 +5023,10 @@ export function heartbeatService(
         promoteDueScheduledRetries: promoteConfigurationAwareScheduledRetries,
         nextScheduledRetryAt,
         resumeQueuedRunsAfterDrain,
+        dispatchServerQueuedRunBatch: (signal, canRun, refresh) => {
+          for (const pending of nativeRecoveryDeadlines.values()) pending.rearm();
+          return heartbeatQueue.dispatchServerQueuedRunBatch(signal, canRun, refresh);
+        },
         listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
           { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,

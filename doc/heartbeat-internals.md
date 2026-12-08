@@ -112,6 +112,42 @@ queued task's parent chain by the `(company_id, id)` unique index and stopping
 at the first person-created task (at most 32 levels). It runs only when the
 agent has more than one queued run.
 
+## Server-wide queued run admission limit
+
+`PAPERCLIP_SERVER_MAX_RUNNING_RUNS` is off by default. Leave it unset to keep
+existing per-agent admission. To enable it, set a positive safe integer in decimal
+notation; an empty or invalid value fails startup. This setting requires the
+existing heartbeat scheduler and queued-run dispatcher. Startup rejects it with
+`HEARTBEAT_SCHEDULER_ENABLED=false`. This does not require enabling any agent's
+timer heartbeat.
+
+Use the same limit on every server that can admit runs into the same database.
+Enable it only once every such server runs a build that enforces the limit; do
+not admit from servers with mixed values or with the limit unset.
+
+The per-agent guard still applies first. Queued-to-running claims then take a
+PostgreSQL advisory lock that is held through the claim transaction. Keep claim
+transactions at PostgreSQL's default READ COMMITTED isolation so the separate
+count statement sees claims that committed while the transaction waited. Every
+row with status `running` counts, across all companies and agents, including
+predecessors. If that count is at or above the limit, the claim leaves the run
+queued. Lowering the limit does not evict existing runs.
+
+The existing queued-run dispatcher refills released capacity from one offer line
+across agents and companies. It uses persisted request provenance to offer
+runnable person-requested work before agent-started work. A run that cannot
+claim for another reason does not block the rest of the line. The local agent
+policy and claim-time checks still apply. While server capacity is full, a
+readable run held for this reason shows **Waiting for server capacity** and
+its position in the current offer snapshot, not an ETA or a reservation. The
+ordinal reveals no other runs' details.
+
+Native recovery is not gated: it can reopen a terminal run directly into
+`running`, even when the limit has already been reached. These rows count on
+subsequent queued claims, so the observed number of running rows may temporarily
+exceed the limit. This is a ceiling on queued admission, not on all running rows
+or provider turns.
+
 ## Run history authorization reads
 
 Run history reuses the authorization service's batch read API for distinct task

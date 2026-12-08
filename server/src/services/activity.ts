@@ -4,7 +4,8 @@ import { issueStatusProjectionFields } from "./issue-display-status.js";
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
-import { executionProjectionsForRuns } from "./execution-projection.js";
+import { executionProjectionsForRuns, type ServerQueueProjectionReader } from "./execution-projection.js";
+import { serverRunLimit } from "../server-run-capacity-config.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -544,13 +545,16 @@ export function activityService(db: Db) {
       // Read-only callers (the chat bootstrap) skip the background liveness
       // backfill: it writes to runs and outlives the request's own limits.
       // The task page's own `/runs` read still schedules it.
-      options: { skipLivenessBackfill?: boolean } = {},
+      options: { skipLivenessBackfill?: boolean; serverQueue?: ServerQueueProjectionReader } = {},
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
+      const rankEnabled = serverRunLimit() !== null;
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
+          // An activity link alone does not authorize reading another task's run.
+          ...(rankEnabled ? { rankIssueMatch: sql<boolean>`coalesce(${heartbeatRuns.issueId} = ${issueId}, false)` } : {}),
           runtimeMode: heartbeatRuns.runtimeMode,
           wakeupRequestId: heartbeatRuns.wakeupRequestId,
           status: heartbeatRuns.status,
@@ -693,7 +697,13 @@ export function activityService(db: Db) {
       const [exhaustionRows, leaseRows, executionByRunId, [savedPlan], retryWakes] = await Promise.all([
         exhaustionRowsQuery,
         leaseRowsQuery,
-        executionProjectionsForRuns(db, companyId, runIds, new Date(), { retryDatabaseReads: true }),
+        executionProjectionsForRuns(db, companyId, runIds, new Date(), {
+          retryDatabaseReads: true,
+          ...(rankEnabled ? { serverQueue: {
+            readableRunIds: new Set(runs.filter((run) => run.rankIssueMatch).map((run) => run.runId)),
+            reader: options.serverQueue,
+          } } : {}),
+        }),
         savedPlanQuery,
         retryWakesQuery,
       ]);
@@ -724,7 +734,7 @@ export function activityService(db: Db) {
         }
       }
 
-      return runs.map((run) => {
+      return runs.map(({ rankIssueMatch: _rankIssueMatch, ...run }) => {
         const leaseRow = leaseByRunId.get(run.runId);
         const leaseMetadata = leaseRow?.lease.metadata ?? null;
         const workspacePath =

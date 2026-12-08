@@ -11,6 +11,7 @@ import { config as loadDotenv } from "dotenv";
 import { resolvePaperclipEnvPath } from "./paths.js";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles } from "./worktree-config.js";
 import { shouldLoadWorkingDirectoryEnv } from "./env-file-policy.js";
+import { serverRunLimit } from "./server-run-capacity-config.js";
 import { applyEmptyWorktreeSigningSecrets } from "./dev-runner-worktree.js";
 import {
   AUTH_BASE_URL_MODES,
@@ -151,7 +152,16 @@ function runTailscaleAddressCommand(): string | undefined {
   }
 }
 
+function loadHeartbeatSchedulerEnabled(): boolean {
+  const enabled = process.env.HEARTBEAT_SCHEDULER_ENABLED !== "false";
+  if (serverRunLimit() !== null && !enabled) {
+    throw new Error("PAPERCLIP_SERVER_MAX_RUNNING_RUNS requires the heartbeat scheduler; remove HEARTBEAT_SCHEDULER_ENABLED=false or unset the run limit");
+  }
+  return enabled;
+}
+
 export function loadConfig(override?: PaperclipConfig | null): Config {
+  const heartbeatSchedulerEnabled = loadHeartbeatSchedulerEnabled();
   const configFile = override === undefined ? readConfigFile({ includeProvenance: true })
     : override ? { config: override, explicitStorageS3Bucket: true } : null;
   const fileConfig = configFile?.config ?? null;
@@ -439,7 +449,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     ...storage,
     feedbackExportBackendUrl,
     feedbackExportBackendToken,
-    heartbeatSchedulerEnabled: process.env.HEARTBEAT_SCHEDULER_ENABLED !== "false",
+    heartbeatSchedulerEnabled,
     heartbeatSchedulerIntervalMs: Math.max(10000, Number(process.env.HEARTBEAT_SCHEDULER_INTERVAL_MS) || 30000),
     companyDeletionEnabled,
     telemetryEnabled: fileConfig?.telemetry?.enabled ?? true,
@@ -456,6 +466,7 @@ export type CloudBootstrapConfig = {
 
 export function loadCloudBootstrapConfig(): CloudBootstrapConfig {
   if (!isCloudManagedInstance()) throw new Error("Cloud bootstrap configuration requires a managed instance");
+  loadHeartbeatSchedulerEnabled();
   const url = process.env.DATABASE_URL?.trim();
   if (!url) throw new StartupRefusalError("database-contract-unmet", "Cloud bootstrap requires DATABASE_URL from the environment");
   const migrationUrl = process.env.DATABASE_MIGRATION_URL?.trim() || undefined;

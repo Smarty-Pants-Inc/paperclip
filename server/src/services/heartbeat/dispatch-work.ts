@@ -5,6 +5,13 @@ import { registerDeadlineWork } from "../deadline-work.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { createQueuedRunRedriveSchedule, type QueuedRunRedrivePlan, type UndispatchedQueuedRun } from "../queued-run-dispatch-liveness.js";
 import { nextAutomaticRunWakeAt, takeDueAutomaticRunWakes } from "../recovery/automatic-run-brake.js";
+import { serverRunLimit } from "./run-slot-admission.js";
+
+/** Resume a bounded refill, refreshing its offer line when a real hint arrived. */
+export type ServerQueuedDispatchBatch = (signal: AbortSignal, canRun: () => boolean, refresh: boolean) => Promise<{
+  more: boolean;
+  resume: ServerQueuedDispatchBatch;
+} | null>;
 
 export function registerRunDispatchWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -12,11 +19,16 @@ export function registerRunDispatchWork(
     promoteDueScheduledRetries(): Promise<unknown>;
     nextScheduledRetryAt(): Promise<number | null>;
     resumeQueuedRunsAfterDrain(scope?: RunDispatchScope): Promise<unknown>;
+    dispatchServerQueuedRunBatch?: ServerQueuedDispatchBatch;
     listUndispatchedQueuedRuns?(scope?: RunDispatchScope): Promise<UndispatchedQueuedRun[]>;
     schedulingSuppressed(): Promise<boolean>;
   },
   canRun: () => boolean,
 ) {
+  const serverOrdered = serverRunLimit() !== null;
+  const dispatchServerBatch = owner.dispatchServerQueuedRunBatch;
+  if (serverOrdered && !dispatchServerBatch) throw new Error("Server run admission requires an ordered queue dispatch owner");
+  let continuation: ServerQueuedDispatchBatch | null = null;
   let suppressed = false;
   const retries = registerDeadlineWork(coordinator, DELIVERY_QUEUES.scheduledRetryDispatch, {
     retryMs: 30_000,
@@ -36,13 +48,31 @@ export function registerRunDispatchWork(
   const queue = registerDeadlineWork(coordinator, DELIVERY_QUEUES.queuedRunDispatch, {
     retryMs: 30_000,
     notificationCoalesceMs: 1_000,
+    ...(serverOrdered ? { continuationMs: 1_000 } : {}),
     canRun,
-    onSettled: hints => { for (const hint of hints ?? ["*"]) scopes.add(hint); },
-    onStop: () => { unsubscribeRefresh?.(); unsubscribeRefresh = undefined; },
+    onSettled: hints => { for (const hint of (serverOrdered ? ["*"] : hints ?? ["*"])) scopes.add(hint); },
+    onStop: () => { continuation = null; unsubscribeRefresh?.(); unsubscribeRefresh = undefined; },
     run: async signal => {
       const dueWakes = takeDueAutomaticRunWakes();
-      if (dueWakes.all) scopes.add("*");
-      for (const companyId of dueWakes.companyIds) scopes.add(JSON.stringify({ companyId }));
+      if (dueWakes.all || (serverOrdered && dueWakes.companyIds.length > 0)) scopes.add("*");
+      if (!serverOrdered) for (const companyId of dueWakes.companyIds) scopes.add(JSON.stringify({ companyId }));
+      if (serverOrdered && dispatchServerBatch) {
+        if (signal.aborted || !canRun() || (!continuation && !scopes.size)) return;
+        const batch = continuation ?? dispatchServerBatch;
+        const refresh = scopes.size > 0;
+        scopes.clear();
+        try {
+          const next = await batch(signal, canRun, refresh);
+          if (!signal.aborted && !canRun()) scopes.add("*");
+          continuation = !signal.aborted && next && (next.more || scopes.size > 0) ? next.resume : null;
+          if (!continuation) dispatched = "all";
+        } catch (error) {
+          continuation = null;
+          scopes.add("*");
+          throw error;
+        }
+        return;
+      }
       const requested = scopes.has("*") ? ["*"] : [...scopes];
       if (requested[0] === "*") scopes.clear();
       else for (const hint of requested) scopes.delete(hint);
@@ -63,7 +93,8 @@ export function registerRunDispatchWork(
       }
     },
     next: async () => {
-      if (!owner.listUndispatchedQueuedRuns) return null;
+      if (continuation) return Date.now();
+      if (!owner.listUndispatchedQueuedRuns) return serverOrdered && scopes.size ? Date.now() : null;
       const list = owner.listUndispatchedQueuedRuns;
       const refreshed = dispatched;
       dispatched = new Set();
@@ -81,7 +112,11 @@ export function registerRunDispatchWork(
         keep();
         throw error;
       }
-      for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
+      if (serverOrdered && plan.companyIds.length > 0) scopes.add("*");
+      else for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
+      // A due redrive already carries its own delay. A real hint that arrived
+      // during a snapshot still needs a fresh pass after that snapshot ends.
+      if (serverOrdered && scopes.size && plan.companyIds.length === 0) return Date.now();
       const wakeAt = nextAutomaticRunWakeAt();
       return plan.nextAt === null ? wakeAt : wakeAt === null ? plan.nextAt : Math.min(plan.nextAt, wakeAt);
     },

@@ -1,7 +1,8 @@
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
-import { executionProjectionsForRuns, executionProjectionForRun } from "./execution-projection.js";
+import { executionProjectionsForRuns, executionProjectionForRun, type ServerQueueProjectionReader } from "./execution-projection.js";
+import { serverRunLimit } from "../server-run-capacity-config.js";
 import {
   buildPreloadedExecutionProjectionRun,
   executionProjectionExtraScalarColumns,
@@ -48,7 +49,7 @@ export function issueRunPresenceService(
 ) {
   const { heartbeat } = deps;
 
-  async function liveRuns(issue: IssueRunPresenceIssue, timing?: IssueLiveRunsReadTiming) {
+  async function liveRuns(issue: IssueRunPresenceIssue, timing?: IssueLiveRunsReadTiming, serverQueue?: ServerQueueProjectionReader) {
     const time = <T>(phase: Parameters<IssueLiveRunsReadTiming["time"]>[0], work: () => Promise<T>) =>
       timing ? timing.time(phase, work) : work();
 
@@ -114,7 +115,9 @@ export function issueRunPresenceService(
         issue.companyId,
         rows.map((run) => run.id),
         new Date(),
-        { preloadedRuns },
+        serverRunLimit() !== null
+          ? { preloadedRuns, serverQueue: { readableRunIds: "all", reader: serverQueue } }
+          : { preloadedRuns },
       )),
       time("output_silence", () => heartbeat.buildRunOutputSilences
         ? heartbeat.buildRunOutputSilences(silenceInputs)
@@ -129,7 +132,7 @@ export function issueRunPresenceService(
     }));
   }
 
-  async function activeRun(issue: IssueRunPresenceIssue) {
+  async function activeRun(issue: IssueRunPresenceIssue, serverQueue?: ServerQueueProjectionReader) {
     let run = issue.executionRunId ? await heartbeat.getRunIssueSummary(issue.executionRunId) : null;
     if (
       run &&
@@ -155,7 +158,9 @@ export function issueRunPresenceService(
 
     const decoratedRun = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
     const [execution, outputSilence] = await Promise.all([
-      executionProjectionForRun(db, issue.companyId, run.id),
+      serverRunLimit() !== null
+        ? executionProjectionForRun(db, issue.companyId, run.id, undefined, { serverQueue: { readableRunIds: "all", reader: serverQueue } })
+        : executionProjectionForRun(db, issue.companyId, run.id),
       heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
     ]);
     return {

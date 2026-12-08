@@ -72,6 +72,7 @@ import { applyMcpReasoningEffort } from "../services/public-mcp/agent-config.js"
 import { executionProjectionForRun, executionProjectionsForRuns } from "../services/execution-projection.js";
 import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
+import { serverRunLimit } from "../server-run-capacity-config.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { runModelColumn } from "../services/heartbeat/run-model.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
@@ -160,6 +161,7 @@ import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } f
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { getReadableIssue } from "./readable-issue.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -7620,10 +7622,19 @@ export function agentRoutes(
     await timing.run(async () => {
       if (!(await timing.time("access", () => assertRunTelemetryReadAllowed(req, res, companyId)))) return;
       const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
+      const rankEnabled = serverRunLimit() !== null;
+      // listCompanyLiveRuns applies per-run readability and omits all execution
+      // details from locked rows before serializing the response.
+      const projectRuns: typeof executionProjectionsForRuns = rankEnabled
+        ? (database, company, ids, now, options) => executionProjectionsForRuns(database, company, ids, now, {
+          ...options, serverQueue: { readableRunIds: "all" },
+        })
+        : executionProjectionsForRuns;
       const body = await listCompanyLiveRuns(
-        { db, access, heartbeat, runRedactions, executionProjectionsForRuns },
+        { db, access, heartbeat, runRedactions, executionProjectionsForRuns: projectRuns },
         { companyId, actor: req.actor, viewerUserId, limit, targetRunCount, distinctTasks, timing },
       );
+      if (rankEnabled) res.set("Cache-Control", "private, no-store");
       res.setHeader("Server-Timing", timing.header());
       res.json(body);
     });
@@ -7646,11 +7657,16 @@ export function agentRoutes(
     if (!(await assertRunReadAllowed(req, res, run))) return;
     const retryExhaustedReason = await heartbeat.getRetryExhaustedReason(runId);
     const decoratedRun = heartbeat.decorateActiveRunStatus(run);
+    const rankEnabled = serverRunLimit() !== null;
+    if (rankEnabled) res.set("Cache-Control", "private, no-store");
+    const execution = rankEnabled
+      ? await executionProjectionForRun(db, run.companyId, run.id, undefined, { serverQueue: { readableRunIds: "all" } })
+      : await executionProjectionForRun(db, run.companyId, run.id);
     res.json(await runRedactions.redactForRun(
       run.companyId,
       run.id,
       redactCurrentUserValue(
-        { ...decoratedRun, execution: await executionProjectionForRun(db, run.companyId, run.id), identityHistory: await listRunIdentityContexts(db, run.companyId, run.id), retryExhaustedReason, outputSilence: await heartbeat.buildRunOutputSilence(run) },
+        { ...decoratedRun, execution, identityHistory: await listRunIdentityContexts(db, run.companyId, run.id), retryExhaustedReason, outputSilence: await heartbeat.buildRunOutputSilence(run) },
         await getCurrentUserRedactionOptions(),
       ),
       req.actor.type === "board" ? getActorInfo(req).actorId : null,
@@ -8334,17 +8350,27 @@ export function agentRoutes(
     res.json(result);
   });
 
+  async function readIssueForRunProjection(
+    req: Request,
+    res: Response,
+    lookup: ReturnType<ReturnType<typeof issueService>["getById"]>,
+    rankEnabled = serverRunLimit() !== null,
+  ) {
+    if (!rankEnabled) return getAccessibleResource(req, res, lookup, "Issue not found");
+    // Company access alone does not authorize a private task's position.
+    const issue = await getReadableIssue(access, req, res, lookup, "Issue not found");
+    if (issue) res.set("Cache-Control", "private, no-store");
+    return issue;
+  }
+
   router.get("/issues/:issueId/live-runs", async (req, res) => {
     const rawId = req.params.issueId as string;
     const issueSvc = issueService(db);
     const identifier = normalizeIssueIdentifier(rawId);
     const timing = createIssueLiveRunsReadTiming();
     await timing.run(async () => {
-      const issue = await timing.time("issue_lookup", () => getAccessibleResource(
-        req,
-        res,
-        identifier ? issueSvc.getByIdentifier(identifier) : issueSvc.getById(rawId),
-        "Issue not found",
+      const issue = await timing.time("issue_lookup", () => readIssueForRunProjection(
+        req, res, identifier ? issueSvc.getByIdentifier(identifier) : issueSvc.getById(rawId),
       ));
       if (!issue) return;
       const runs = await issueRunPresence.liveRuns(issue, timing);
@@ -8355,25 +8381,28 @@ export function agentRoutes(
   });
 
   router.get("/issues/:issueId/execution", async (req, res) => {
-    const issue = await getAccessibleResource(req, res, issueService(db).getById(req.params.issueId as string), "Issue not found");
+    const rankEnabled = serverRunLimit() !== null;
+    const issue = await readIssueForRunProjection(req, res, issueService(db).getById(req.params.issueId as string), rankEnabled);
     if (!issue) return;
-    const [run] = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
+    const [run] = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId,
+      ...(rankEnabled ? { issueId: heartbeatRuns.issueId } : {}),
+    }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, issue.companyId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
     )).orderBy(sql`case when ${heartbeatRuns.id} = ${issue.executionRunId} then 0 when ${heartbeatRuns.status} = 'running' then 1 else 2 end`, desc(heartbeatRuns.createdAt)).limit(1);
-    res.json(run ? { runId: run.id, agentId: run.agentId, recoveryAction: await issueRecoveryActionService(db).getActiveForIssue(issue.companyId, issue.id), execution: await executionProjectionForRun(db, issue.companyId, run.id) } : null);
+    if (!run) { res.json(null); return; }
+    const recoveryAction = await issueRecoveryActionService(db).getActiveForIssue(issue.companyId, issue.id);
+    const execution = rankEnabled && run.issueId === issue.id
+      ? await executionProjectionForRun(db, issue.companyId, run.id, undefined, { serverQueue: { readableRunIds: "all" } })
+      : await executionProjectionForRun(db, issue.companyId, run.id);
+    res.json({ runId: run.id, agentId: run.agentId, recoveryAction, execution });
   });
 
   router.get("/issues/:issueId/active-run", async (req, res) => {
     const rawId = req.params.issueId as string;
     const issueSvc = issueService(db);
     const identifier = normalizeIssueIdentifier(rawId);
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      identifier ? issueSvc.getByIdentifier(identifier) : issueSvc.getById(rawId),
-      "Issue not found",
-    );
+    const issue = await readIssueForRunProjection(req, res, identifier ? issueSvc.getByIdentifier(identifier) : issueSvc.getById(rawId));
     if (!issue) return;
     res.json(await issueRunPresence.activeRun(issue));
   });

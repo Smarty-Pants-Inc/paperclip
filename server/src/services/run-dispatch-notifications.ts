@@ -1,3 +1,4 @@
+import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
 import { notifyAgentRecovery, notifyCompanyRecovery, notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
@@ -7,6 +8,11 @@ export type RunDispatchScope = { companyId: string; issueId?: string | null; run
 export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDispatchScope) {
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch,
     scope ? JSON.stringify({ companyId: scope.companyId }) : "*");
+}
+
+/** Ask the local owner to look at already-persisted work, without opening an empty transaction. */
+export function requestQueuedRunDispatch(owner: object) {
+  publishDatabaseWorkSettled(owner, DELIVERY_QUEUES.queuedRunDispatch, "*");
 }
 
 export async function notifyRunDispatch(transaction: object, scope?: RunDispatchScope) {

@@ -2,6 +2,7 @@ import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
+import { countServerRunningRuns, serverRunLimit } from "./heartbeat/run-slot-admission.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
 export const QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS = 15 * 60_000;
@@ -10,6 +11,38 @@ export const QUEUED_RUN_NOT_DISPATCHED = "queued_run_not_dispatched";
 
 const NOT_READY_AGENT_STATUSES = ["paused", "terminated", "pending_approval"];
 const UNDISPATCHED_PAGE_SIZE = 500;
+// Give the existing 1s-coalesced dispatch worker a chance to refill a slot.
+const QUEUED_RUN_REFILL_GRACE_MS = 2_000;
+const capacityObservations = new WeakMap<Db, { limit: number; refillUntil: number | null }>();
+
+/** For watchdog decisions only. Fullness is never cached; a process that saw
+ * a full server gives the first available slot a short refill window. No
+ * deadline is needed while full: release hints and the existing queue redrive
+ * own progress. The separate reader permits a recheck inside the repair's tx. */
+export async function readQueuedRunCapacityHold(db: Db, options: { reader?: Pick<Db, "select">; now?: () => number } = {}):
+  Promise<{ retryAt: Date | null } | null> {
+  const limit = serverRunLimit();
+  if (limit === null) {
+    capacityObservations.delete(db);
+    return null;
+  }
+  const running = await countServerRunningRuns(options.reader ?? db);
+  if (running >= limit) {
+    capacityObservations.set(db, { limit, refillUntil: null });
+    return { retryAt: null };
+  }
+  const previous = capacityObservations.get(db);
+  if (previous?.limit === limit) {
+    const at = (options.now ?? Date.now)();
+    const refillUntil = previous.refillUntil ?? at + QUEUED_RUN_REFILL_GRACE_MS;
+    if (refillUntil > at) {
+      capacityObservations.set(db, { limit, refillUntil });
+      return { retryAt: new Date(refillUntil) };
+    }
+  }
+  capacityObservations.delete(db);
+  return null;
+}
 
 export type UndispatchedQueuedRun = {
   runId: string;

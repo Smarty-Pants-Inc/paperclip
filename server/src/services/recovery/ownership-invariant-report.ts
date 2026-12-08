@@ -15,7 +15,7 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { logger } from "../../middleware/logger.js";
 import { getServerProcessStartedAt } from "../../server-info.js";
 import { persistActivity } from "../activity-log.js";
-import { QUEUED_RUN_NOT_DISPATCHED, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
+import { QUEUED_RUN_NOT_DISPATCHED, readQueuedRunCapacityHold, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
@@ -648,10 +648,9 @@ async function checkVisibleNextAction(db: Db, now: Date, limit: number): Promise
   return { violations, nextDueAt };
 }
 
-/** A queued run counts as an issue's next action only while dispatch can still
- * start it. One that stays queued past the grace window while its ready agent
- * runs nothing has lost its dispatch signal (invariant 7). */
-async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, now: Date, limit: number):
+/** A queued run past its dispatch grace is suspicious only if capacity is
+ * available. The deadline worker still redrives runs held at capacity. */
+async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, now: Date, limit: number, capacityClock = Date.now):
   Promise<{ violations: InvariantViolation[]; nextDueAt: Date | null }> {
   const window = await readQueuedRunExecutionWindow(db);
   if (!window.dispatches) {
@@ -661,21 +660,29 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   if (state.queuedRunDueAt && state.queuedRunDueAt <= now) { state.queuedRunCursor = null; state.queuedRunDueAt = null; }
   const { runs, next } = await readUndispatchedQueuedRuns(db, { pageSize: limit, createdAfter: window.createdAfter,
     after: state.queuedRunCursor, maxRuns: MAX_RECORDS_PER_KIND });
-  state.queuedRunCursor = next;
+  const capacityHold = runs.length ? await readQueuedRunCapacityHold(db, { now: capacityClock }) : null;
+  // All pages share this capacity hold. Start from the head next pass so
+  // older runs are rechecked when dispatch has had a chance to refill.
+  state.queuedRunCursor = capacityHold ? null : next;
   const carried = state.queuedRunDueAt;
   const cutoff = now.getTime() - QUEUED_RUN_DISPATCH_GRACE_MS;
   const violations: InvariantViolation[] = [];
   let nextDueAt: Date | null = null;
   for (const run of runs) {
     if (run.createdAt.getTime() < cutoff) {
+      if (capacityHold) continue;
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {
       nextDueAt ??= new Date(run.createdAt.getTime() + QUEUED_RUN_DISPATCH_GRACE_MS);
     }
   }
+  const refillDueAt = capacityHold?.retryAt;
+  // The reader is ordered oldest first. Recheck overdue runs after refill,
+  // even if no subsequent dispatch hint arrives.
+  if (refillDueAt && runs[0]!.createdAt.getTime() < cutoff && (!nextDueAt || refillDueAt < nextDueAt)) nextDueAt = refillDueAt;
   if (carried && (!nextDueAt || carried < nextDueAt)) nextDueAt = carried;
-  state.queuedRunDueAt = next ? nextDueAt : null;
+  state.queuedRunDueAt = state.queuedRunCursor ? nextDueAt : null;
   return { violations, nextDueAt };
 }
 
@@ -794,7 +801,7 @@ export async function runOwnershipReconciliationPass(db: Db, options: {
       return result.violations;
     },
     async () => {
-      const result = await checkQueuedRunsDispatched(db, state, now, limit);
+      const result = await checkQueuedRunsDispatched(db, state, now, limit, options.now ? () => now.getTime() : undefined);
       if (result.nextDueAt && (!nextDueAt || result.nextDueAt < nextDueAt)) nextDueAt = result.nextDueAt;
       return result.violations;
     },

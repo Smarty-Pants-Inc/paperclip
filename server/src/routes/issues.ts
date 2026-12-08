@@ -22,6 +22,7 @@ import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/nat
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import { readIssueChatBootstrapItems } from "../services/issue-chat-bootstrap.js";
+import { createServerQueueProjectionReader, type ServerQueueProjectionReader } from "../services/execution-projection.js";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
@@ -8791,12 +8792,14 @@ export function issueRoutes(
       res.status(400).json({ error: "ids must be the only query parameter and contain one to ten comma-separated task UUIDs or identifiers" });
       return;
     }
+    // One lazy occupancy/offer snapshot for history, live and active runs of every readable task.
+    const serverQueue = createServerQueueProjectionReader(db, { retryDatabaseReads: true });
     const items = await readIssueChatBootstrapItems({
       companyId,
       refs: parsed.data.ids,
       resolve: (ref) => (isUuidLike(ref) ? svc.getById(ref) : svc.getByIdentifier(ref)),
       filterReadable: (rows) => filterIssuesForActor(req, rows),
-      read: (issue) => readChatBootstrapPayload(req, issue),
+      read: (issue) => readChatBootstrapPayload(req, issue, serverQueue),
     });
     res.setHeader("Cache-Control", "private, no-store");
     res.json({ items });
@@ -8820,7 +8823,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(req, res, getIssueById(req, ref), "Issue not found", issueNotFoundBody(req));
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue, { finalForAgents: true }))) return;
-    const payload = await readChatBootstrapPayload(req, issue);
+    const payload = await readChatBootstrapPayload(req, issue, createServerQueueProjectionReader(db, { retryDatabaseReads: true }));
     res.setHeader("Cache-Control", "private, no-store");
     res.json({ ref, ...payload });
   });
@@ -8830,7 +8833,11 @@ export function issueRoutes(
    * routes. Each field is the payload of the named single endpoint; the caller
    * has already resolved the task and authorized the read.
    */
-  async function readChatBootstrapPayload(req: Request, issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>) {
+  async function readChatBootstrapPayload(
+    req: Request,
+    issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
+    serverQueue: ServerQueueProjectionReader | undefined,
+  ) {
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
     const [issueCore, recentCommentsAndFacts, recentActivity, recentRuns, interactions, attachments, liveRuns, activeRun] = await Promise.all([
       readIssueCore(req, issue),
@@ -8844,11 +8851,13 @@ export function issueRoutes(
         ),
       })),
       activitySvc.forIssue(issue.id, 50, issue.companyId).then(rows => activitySvc.withActorNames(rows)),
-      activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true }),
+      activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, serverQueue
+        ? { skipLivenessBackfill: true, serverQueue }
+        : { skipLivenessBackfill: true }),
       issueThreadInteractionService(db).listForIssue(issue.id),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
-      issueRunPresence.liveRuns(issue),
-      issueRunPresence.activeRun(issue),
+      serverQueue ? issueRunPresence.liveRuns(issue, undefined, serverQueue) : issueRunPresence.liveRuns(issue),
+      serverQueue ? issueRunPresence.activeRun(issue, serverQueue) : issueRunPresence.activeRun(issue),
     ]);
     return {
       issue: issueCore,

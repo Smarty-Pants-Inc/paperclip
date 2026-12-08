@@ -12,7 +12,7 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
-import type { ExecutionProjection } from "@paperclipai/shared";
+import { isAgentStatusInvokable, type ExecutionProjection } from "@paperclipai/shared";
 import { EXECUTION_CONTROL_DEADLINE_MS } from "./execution-control-deadline.js";
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -22,7 +22,11 @@ import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../sta
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
-import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
+import { queuedRunDispatchLine } from "./heartbeat/queued-run-dispatch-order.js";
+import { agentQueueLinesForRuns, worktreeExecutionCutoff } from "./heartbeat/queued-run-line.js";
+import { countServerRunningRuns, serverRunLimit } from "./heartbeat/run-slot-admission.js";
+import { readServerQueuedRunDispatch } from "./heartbeat/server-queued-run-line.js";
+import { parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
   executionRunColumns,
@@ -30,6 +34,8 @@ import {
 } from "./live-run-projection-columns.js";
 export type { ExecutionProjectionRunInput } from "./live-run-projection-columns.js";
 const MAX_PREDECESSOR_CLEANUP_CHECKS = 16;
+const QUEUED_LABEL = "Queued";
+const SERVER_CAPACITY_LABEL = "Waiting for server capacity";
 const ANOTHER_ROUTINE_TASK = "another task in this routine";
 const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const text = (v: unknown) => (typeof v === "string" ? v : null);
@@ -50,6 +56,40 @@ type SetupExecutionProjection = ExecutionProjection & {
   setupFailure?: Pick<ReturnType<typeof lifecycleSetupFailure>, "code" | "title">;
 };
 
+/** One lazy snapshot per batch or bootstrap response, never a shared cache. */
+export function createServerQueueProjectionReader(db: Db, options: { retryDatabaseReads?: boolean; now?: Date } = {}) {
+  // The offer snapshot needs a root Db; a Drizzle transaction would open a
+  // savepoint and silently inherit the caller's isolation and uncommitted rows.
+  const limit = serverRunLimit();
+  if (limit === null || "rollback" in db) return undefined;
+
+  const read = <T>(query: () => Promise<T>) => options.retryDatabaseReads
+    ? retryIdempotentDatabaseOperation(query)
+    : query();
+  let full: Promise<boolean> | undefined;
+  let positions: Promise<Map<string, number>> | undefined;
+  return {
+    isFull: () => full ??= read(() => countServerRunningRuns(db)).then((running) => running >= limit),
+    async positionOf(runId: string) {
+      positions ??= read(async () => {
+        const cutoff = await worktreeExecutionCutoff(db);
+        const { facts, dispatchInput } = await readServerQueuedRunDispatch(db, { cutoff, now: options.now });
+        const line = queuedRunDispatchLine(facts, dispatchInput);
+        return new Map(line.map((entry, index) => [entry.id, index + 1]));
+      });
+      return (await positions).get(runId);
+    },
+  };
+}
+
+export type ServerQueueProjectionReader = NonNullable<ReturnType<typeof createServerQueueProjectionReader>>;
+
+type ServerQueueProjectionOptions = {
+  /** Only use "all" when every returned projection passes the caller's run read boundary. */
+  readableRunIds: ReadonlySet<string> | "all";
+  reader?: ServerQueueProjectionReader;
+};
+
 /** Batched reads; list consumers do not perform per-task polling. */
 export async function executionProjectionsForRuns(
   db: Db,
@@ -59,13 +99,14 @@ export async function executionProjectionsForRuns(
   options: {
     retryDatabaseReads?: boolean;
     preloadedRuns?: ReadonlyArray<ExecutionProjectionRunInput>;
+    serverQueue?: ServerQueueProjectionOptions;
     timePhase?: <T>(phase: ExecutionProjectionPhase, work: () => Promise<T>) => Promise<T>;
   } = {},
 ) {
   const projections = new Map<string, SetupExecutionProjection>();
   if (!runIds.length) return projections;
-  // Opt in only with a pooled Db outside a transaction. Issue enrichment also
-  // calls this helper with a transaction, whose failed reads must not replay.
+  // Opt in only with a pooled Db outside a transaction. Failed transactional
+  // reads must not replay, and a savepoint cannot take an independent snapshot.
   const read = <T>(query: () => Promise<T>) => options.retryDatabaseReads
     ? retryIdempotentDatabaseOperation(query)
     : query();
@@ -117,7 +158,11 @@ export async function executionProjectionsForRuns(
   const dotRunIds = externalRunIds("openai_dot_mcp");
   const queuedRuns = runs.filter((run) => run.status === "queued");
   const unstartedQueuedRuns = queuedRuns.filter((run) => !run.startedAt);
-  const unstartedAgentIds = [...new Set(unstartedQueuedRuns.map((run) => run.agentId))];
+  const serverQueue = queuedRuns.length && !("rollback" in db)
+    ? options.serverQueue?.reader ?? createServerQueueProjectionReader(db, { retryDatabaseReads: options.retryDatabaseReads, now })
+    : undefined;
+  // Re-queued runs that previously started also consume a new server admission.
+  const queuedLookupAgentIds = [...new Set((serverQueue ? queuedRuns : unstartedQueuedRuns).map((run) => run.agentId))];
   const unstartedIssueIds = [...new Set(unstartedQueuedRuns.map(issueIdOf).filter((id): id is string => !!id))];
   const queuedIssueIds = [...new Set(queuedRuns.map(issueIdOf).filter((id): id is string => !!id))];
   const queuedAgentIds = [...new Set(queuedRuns.map((run) => run.agentId))];
@@ -134,7 +179,7 @@ export async function executionProjectionsForRuns(
     recovery,
     museOffered,
     dotOffered,
-    unstartedAgentRows,
+    queuedAgentRows,
     runningAgentRows,
     routineHolders,
     owners,
@@ -226,19 +271,19 @@ export async function executionProjectionsForRuns(
           isNull(dotRunnerAssignments.acceptedAt),
         )))
       : Promise.resolve([]),
-    unstartedAgentIds.length
+    queuedLookupAgentIds.length
       ? read(async () => db
         .select()
         .from(agents)
-        .where(and(eq(agents.companyId, companyId), inArray(agents.id, unstartedAgentIds))))
+        .where(and(eq(agents.companyId, companyId), inArray(agents.id, queuedLookupAgentIds))))
       : Promise.resolve([]),
-    unstartedAgentIds.length
+    queuedLookupAgentIds.length
       ? read(async () => db
         .select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
         .from(heartbeatRuns)
         .where(and(
           eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.agentId, unstartedAgentIds),
+          inArray(heartbeatRuns.agentId, queuedLookupAgentIds),
           eq(heartbeatRuns.status, "running"),
         ))
         .groupBy(heartbeatRuns.agentId))
@@ -319,7 +364,7 @@ export async function executionProjectionsForRuns(
   for (const row of museOffered) waitingByRun.set(row.runId, "muse");
   for (const row of dotOffered) waitingByRun.set(row.runId, "openai_dot");
 
-  const setupByAgent = new Map(unstartedAgentRows.map((agent) => {
+  const setupByAgent = new Map(queuedAgentRows.map((agent) => {
     const op = agent.lifecycleOperation && typeof agent.lifecycleOperation === "object" && !Array.isArray(agent.lifecycleOperation)
       ? agent.lifecycleOperation as unknown as Record<string, unknown>
       : null;
@@ -356,7 +401,7 @@ export async function executionProjectionsForRuns(
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
-          agentRows: unstartedAgentRows,
+          agentRows: queuedAgentRows,
           runningByAgent,
         })))
       : Promise.resolve(new Map<string, NonNullable<ExecutionProjection["agentQueue"]>>()),
@@ -405,6 +450,34 @@ export async function executionProjectionsForRuns(
       ),
     );
   }
+  // Report the server limit only after existing setup, drain, restart,
+  // predecessor, routine and agent waits got to name their own reason.
+  if (serverQueue && !readTaskDrain(now)) {
+    const agentCanTakeOffer = new Set(queuedAgentRows.filter((agent) =>
+      agent.lifecycleState === "ready" && !isAgentAwaitingSetup(agent) && isAgentStatusInvokable(agent.status)
+      && (runningByAgent.get(agent.id) ?? 0) < parseHeartbeatPolicy(agent).maxConcurrentRuns,
+    ).map((agent) => agent.id));
+    const candidates = queuedRuns.filter((run) => {
+      const projection = projections.get(run.id);
+      return projection?.phase === "queued" && projection.label === QUEUED_LABEL && !projection.cause
+        && agentCanTakeOffer.has(run.agentId);
+    });
+    if (candidates.length && await serverQueue.isFull()) {
+      // An issue-list execution lock can point to another task's run. Without
+      // a run read boundary, only project the generic wait.
+      const readableRunIds = options.serverQueue?.readableRunIds;
+      await Promise.all(candidates.map(async (run) => {
+        const position = readableRunIds === "all" || readableRunIds?.has(run.id)
+          ? await serverQueue.positionOf(run.id)
+          : undefined;
+        Object.assign(projections.get(run.id)!, {
+          cause: "server_at_capacity",
+          label: position === undefined ? SERVER_CAPACITY_LABEL : `${SERVER_CAPACITY_LABEL} · #${position} in line`,
+          nextAction: position === undefined ? null : "This is the current offer order. It can change when new work arrives or an offer is refused, and does not predict when this run will start.",
+        });
+      }));
+    }
+  }
   return projections;
 }
 export async function executionProjectionForRun(
@@ -412,9 +485,10 @@ export async function executionProjectionForRun(
   companyId: string,
   runId: string,
   now = new Date(),
+  options?: { serverQueue?: ServerQueueProjectionOptions },
 ): Promise<SetupExecutionProjection | null> {
   return (
-    (await executionProjectionsForRuns(db, companyId, [runId], now)).get(
+    (await executionProjectionsForRuns(db, companyId, [runId], now, options)).get(
       runId,
     ) ?? null
   );
@@ -443,7 +517,7 @@ export function projectExecution(
       && coordinator?.runId === run.id && coordinator.issueId === run.nativeIssueId && coordinator.resultId === null
       && coordinator.phase === "retryable_failure"),
     phase: "queued",
-    label: "Queued",
+    label: QUEUED_LABEL,
     cause: run.errorCode ?? coordinator?.failureCode ?? null,
     lastConfirmedActivityAt:
       (

@@ -11,6 +11,7 @@ import {
   queuedRunDispatchLine,
   type QueuedRunDispatchFacts,
   type QueuedRunDispatchInput,
+  type QueuedRunStart,
 } from "./queued-run-dispatch-order.js";
 import { parseHeartbeatPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS, cleanContinuationSourceRunId, listCleanContinuationSourceRunIds } from "./queued-run-provenance.js";
@@ -113,43 +114,59 @@ export async function listPersonTreeIssueIds(db: Db, companyId: string, issueIds
   return new Set([...result].map(row => String(row.issue_id)));
 }
 
+/** Add durable person provenance to recent starts without changing their order. */
+export async function queuedRunStartsWithProvenance<T extends QueuedRunStart & { id: string; issueId: string | null }>(
+  db: Db, companyId: string, startRows: readonly T[],
+) {
+  const personStarts = new Set(startRows.length
+    ? await listPersonOriginSourceRunIds(db, companyId, startRows.map(row => row.id)) : []);
+  const personTaskIds = await listPersonTreeIssueIds(db, companyId, startRows.flatMap(row => row.issueId ? [row.issueId] : []));
+  return startRows.map(row => ({ ...row, personOrigin: personStarts.has(row.id),
+    personWaiting: personStarts.has(row.id) || Boolean(row.issueId && personTaskIds.has(row.issueId)) }));
+}
+
 /**
- * The facts and share counters the queued-run dispatcher orders an agent's
- * queued runs by. The dispatch path and the "position in line" a waiting task
- * shows both read this one builder, so the line the board sees is the order
- * the server starts runs in.
+ * Build the facts shared by the dispatcher and the current offer line. A
+ * server-wide reader batches by company and supplies its own start history;
+ * even a company's only candidate can compete with runs outside it.
  */
 export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
   db: Db,
   input: {
-    agent: Pick<Agent, "id" | "companyId">;
     queuedRuns: R[];
     dependencyReadiness: Map<string, { isDependencyReady: boolean }>;
     issueById: Map<string, { status: string; priority: string | null; createdByUserId?: string | null }>;
     shareDeferred?: (runId: string) => boolean;
     now: Date;
-  },
+  } & ({ agent: Pick<Agent, "id" | "companyId"> } | { companyId: string; forcePersonOrigin: true }),
 ): Promise<{ facts: Array<QueuedRunDispatchFacts & { run: R }>; dispatchInput: QueuedRunDispatchInput; personOriginChecked: boolean }> {
-  const { agent, queuedRuns, dependencyReadiness, issueById, now } = input;
+  const { queuedRuns, dependencyReadiness, issueById, now } = input;
+  const agent = "agent" in input ? input.agent : null;
+  const companyId = "agent" in input ? input.agent.companyId : input.companyId;
   const wakeReasonOf = (run: R) => readNonEmptyString(parseObject(run.contextSnapshot).wakeReason);
-  const personOriginChecked = queuedRuns.length > 1;
-  const requestIds = [...new Set(queuedRuns.flatMap(run => run.wakeupRequestId ? [run.wakeupRequestId] : []))];
-  const userRequests = personOriginChecked && requestIds.length
+  const personOriginChecked = "forcePersonOrigin" in input || queuedRuns.length > 1;
+  const requestIds = agent && personOriginChecked
+    ? [...new Set(queuedRuns.flatMap(run => run.wakeupRequestId ? [run.wakeupRequestId] : []))] : [];
+  const userRequests = requestIds.length
     ? await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, agent.companyId), inArray(agentWakeupRequests.id, requestIds),
+      eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, requestIds),
       eq(agentWakeupRequests.requestedByActorType, "user")))
     : [];
   const userRequestIds = new Set(userRequests.map(row => row.id));
-  const joinedUserRequests = personOriginChecked
+  const joinedUserRequests = agent && personOriginChecked
     ? await db.select({ runId: agentWakeupRequests.runId }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, agent.companyId), inArray(agentWakeupRequests.runId, queuedRuns.map(run => run.id)),
+      eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.runId, queuedRuns.map(run => run.id)),
       eq(agentWakeupRequests.agentId, agent.id), eq(agentWakeupRequests.requestedByActorType, "user")))
     : [];
   const userRunIds = new Set(joinedUserRequests.flatMap(row => row.runId ? [row.runId] : []));
   const joinedByUser = (run: R) =>
     userRunIds.has(run.id) || Boolean(run.wakeupRequestId && userRequestIds.has(run.wakeupRequestId));
-  const sourceRunIdOf = (run: R) =>
-    readNonEmptyString(parseObject(run.contextSnapshot).previousRunId) ?? run.retryOfRunId ?? null;
+  const sourceRunIdOf = (run: R) => {
+    const previousRunId = readNonEmptyString(parseObject(run.contextSnapshot).previousRunId);
+    if (agent) return previousRunId ?? run.retryOfRunId ?? null;
+    // Follow the same valid-UUID precedence as the durable source walk.
+    return previousRunId && RUN_ID_PATTERN.test(previousRunId) ? previousRunId.toLowerCase() : run.retryOfRunId;
+  };
   const sourceRunIds = personOriginChecked
     ? [...new Set(queuedRuns.flatMap(run => {
       const sourceRunId = joinedByUser(run) ? null : sourceRunIdOf(run);
@@ -158,25 +175,32 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     : [];
   const sourceRows = sourceRunIds.length
     ? await db.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, agent.companyId), inArray(heartbeatRuns.id, sourceRunIds)))
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, sourceRunIds)))
     : [];
   const sourceEndedAt = new Map(sourceRows.map(row => [row.id, row.finishedAt]));
-  const personSourceRunIds = new Set(sourceRows.length
-    ? await listPersonOriginSourceRunIds(db, agent.companyId, sourceRows.map(row => row.id))
+  // For a company batch, start at each candidate itself: the same durable
+  // rule reads direct wake/retry evidence and the source chain in one query.
+  const originRoots = (agent ? sourceRows : queuedRuns).map(row => row.id);
+  const personOriginRunIds = new Set(originRoots.length
+    ? await listPersonOriginSourceRunIds(db, companyId, originRoots)
     : []);
   const requestedByUser = (run: R) => {
+    if (!agent) return personOriginRunIds.has(run.id);
     if (joinedByUser(run)) return true;
     const sourceRunId = sourceRunIdOf(run);
-    return Boolean(sourceRunId && personSourceRunIds.has(sourceRunId));
+    return Boolean(sourceRunId && personOriginRunIds.has(sourceRunId));
   };
-  const issueIdOf = (run: R) => readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+  const issueIdOf = (run: R) => {
+    const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+    return agent ? issueId : issueId?.toLowerCase() ?? null;
+  };
   const personTreeIssueIds = personOriginChecked
-    ? await listPersonTreeIssueIds(db, agent.companyId, queuedRuns.flatMap(run => {
+    ? await listPersonTreeIssueIds(db, companyId, queuedRuns.flatMap(run => {
       const issueId = issueIdOf(run);
       return issueId && issueById.has(issueId) && !issueById.get(issueId)?.createdByUserId ? [issueId] : [];
     }))
     : new Set<string>();
-  const cleanSources = await listCleanContinuationSourceRunIds(db, agent.companyId,
+  const cleanSources = await listCleanContinuationSourceRunIds(db, companyId,
     [...new Set(queuedRuns.flatMap(run => cleanContinuationSourceRunId(run) ?? []))]);
   const facts = queuedRuns.map(run => {
     const issueId = issueIdOf(run);
@@ -198,6 +222,7 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
       cleanContinuation: Boolean(cleanSourceRunId && cleanSources.has(cleanSourceRunId)),
     };
   });
+  if (!agent) return { facts, dispatchInput: { now, startsSinceRecovery: 0, startsSinceOldest: 0 }, personOriginChecked };
   const since = dispatchHistoryStart(facts, now);
   const startRows = since ? await db.select({ id: heartbeatRuns.id, wakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'wakeReason'`,
     startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt,
@@ -209,12 +234,7 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     .limit(Math.max(RECOVERY_DISPATCH_SHARE, OLDEST_DISPATCH_SHARE)) : [];
   // A person's recovery restart is person work, so it does not use up system recovery's share;
   // only a start people wait on uses up their oldest-run turn.
-  const personStarts = new Set(startRows.length
-    ? await listPersonOriginSourceRunIds(db, agent.companyId, startRows.map(row => row.id)) : []);
-  const startedTaskIds = [...new Set(startRows.flatMap(row => row.issueId && RUN_ID_PATTERN.test(row.issueId) ? [row.issueId] : []))];
-  const personTaskIds = await listPersonTreeIssueIds(db, agent.companyId, startedTaskIds);
-  const recentStarts = startRows.map(row => ({ ...row, personOrigin: personStarts.has(row.id),
-    personWaiting: personStarts.has(row.id) || Boolean(row.issueId && personTaskIds.has(row.issueId)) }));
+  const recentStarts = await queuedRunStartsWithProvenance(db, agent.companyId, startRows);
   const { startsSinceRecovery, startsSinceOldest } = dispatchCountersFromStarts(facts, recentStarts, now);
   return { facts, dispatchInput: { now, startsSinceRecovery, startsSinceOldest }, personOriginChecked };
 }

@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { activityService, normalizeActivityLimit } from "../services/activity.js";
+import { serverRunLimit } from "../server-run-capacity-config.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { accessService, heartbeatService, issueService } from "../services/index.js";
 import { sanitizeRecord } from "../redaction.js";
@@ -387,6 +388,7 @@ export function activityRoutes(db: Db) {
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
+    if (serverRunLimit() !== null) res.set("Cache-Control", "private, no-store");
     if (req.query.runIds !== undefined) {
       const parsed = z.array(z.string().uuid()).min(1).max(100).safeParse(
         typeof req.query.runIds === "string" ? req.query.runIds.split(",") : null,
