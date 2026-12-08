@@ -51,7 +51,8 @@ const { WebSocket, WebSocketServer } = require("ws") as {
   WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
 };
 
-import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { authorizationService, issuePrivacyMode, type AuthorizationActor } from "../services/authorization.js";
+import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { canActorReadCase } from "../services/case-access.js";
 
@@ -287,7 +288,16 @@ export function setupLiveEventsWebSocketServer(
     }
 
     const access = authorizationService(db);
-    async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
+    const canReadCompany = async (companyId: string) => (await access.decide({
+      actor: context.actor, action: "company_scope:read", resource: { type: "company", companyId },
+    })).allowed;
+    function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
+      const useSessionReads = context!.actor.source === "session" && issuePrivacyMode() !== "shadow";
+      return useSessionReads
+        ? withFreshAuthorizationReads(() => authorizeVisibleEvent(event, reads, useSessionReads))
+        : authorizeVisibleEvent(event, reads, useSessionReads);
+    }
+    async function authorizeVisibleEvent(event: LiveEvent, reads: LiveDeliveryReads, useSessionReads: boolean): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
       if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
@@ -322,6 +332,7 @@ export function setupLiveEventsWebSocketServer(
         return event;
       }
       const principalActive = await sharedDeliveryRead(reads, "principal", async () => {
+        if (useSessionReads) return canReadCompany(event.companyId);
         if (context!.apiKeyId) {
           const active = await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
             .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
@@ -340,10 +351,8 @@ export function setupLiveEventsWebSocketServer(
         : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
       const runId = typeof payload.runId === "string" ? payload.runId
         : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
-      if (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress") {
-        const allowed = await sharedDeliveryRead(reads, "transcript-scope", async () => (await access.decide({
-          actor: context!.actor, action: "company_scope:read",
-          resource: { type: "company", companyId: event.companyId } })).allowed);
+      if (!useSessionReads && (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress")) {
+        const allowed = await sharedDeliveryRead(reads, "transcript-scope", () => canReadCompany(event.companyId));
         if (!allowed) return null;
       }
       const readBindings: Parameters<typeof getHeartbeatRunReadDecisions>[3][number][] = [];
@@ -365,7 +374,8 @@ export function setupLiveEventsWebSocketServer(
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
       if (!(await sharedDeliveryRead(reads, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
-        (await getHeartbeatRunReadDecisions(db, access, context!.actor, readBindings)).every(Boolean)))) return null;
+        (await getHeartbeatRunReadDecisions(db, access, context!.actor, readBindings,
+          useSessionReads ? { verifiedCompanyScopeReadId: event.companyId } : undefined)).every(Boolean)))) return null;
       if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
         try {
           const skills = skillAccessService(db, context!.actor);

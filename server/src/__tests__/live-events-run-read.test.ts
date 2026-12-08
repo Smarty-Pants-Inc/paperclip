@@ -16,17 +16,67 @@ import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { WebSocket } from "ws";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
-  agentApiKeys, agents, authUsers, companies, companyMemberships, createDb,
-  heartbeatRuns, issueAccessGrants, issueComments, issues, type Db,
+  agentApiKeys, agents, authUsers, companies, companyMemberships, createDb, databaseStatementCount,
+  heartbeatRuns, instanceUserRoles, issueAccessGrants, issueComments, issues, projects, type Db,
 } from "@paperclipai/db";
+import type { LiveEvent } from "@paperclipai/shared";
 import * as schema from "@paperclipai/db/schema/index";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
+import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
+import { idleWorkSnapshot, subscribeIdleWorkSettled } from "../services/task-admission.js";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+
+type RunReadClient = { socket: WebSocket; events: LiveEvent[] };
+
+async function publishThroughSockets(clients: RunReadClient[], publish: () => LiveEvent[]) {
+  const events = publish();
+  if (idleWorkSnapshot().active) {
+    await new Promise<void>(resolve => {
+      const unsubscribe = subscribeIdleWorkSettled(() => { unsubscribe(); resolve(); });
+    });
+  }
+  await Promise.all(clients.map(async ({ socket }) => {
+    const pong = once(socket, "pong");
+    socket.ping();
+    await pong;
+  }));
+  return events;
+}
+
+function receivedFrom(client: RunReadClient, published: LiveEvent[]) {
+  const ids = new Set(published.map(event => event.id));
+  return client.events.filter(event => ids.has(event.id));
+}
+
+async function setRunInterests(client: RunReadClient, runIds: string[], revision = 1) {
+  const message = once(client.socket, "message");
+  client.socket.send(JSON.stringify({ type: "live.interests", version: 1, revision, runIds }));
+  const [bytes] = await message;
+  expect(JSON.parse(bytes.toString())).toMatchObject({ type: "live.subscribed", revision });
+}
+
+const runFrames = [
+  "heartbeat.run.status", "heartbeat.run.event", "heartbeat.run.status", "heartbeat.run.log",
+  "heartbeat.run.status", "heartbeat.run.tool_progress", "heartbeat.run.progress", "heartbeat.run.queued",
+  "heartbeat.run.startup_stage",
+] as const;
+
+function expectedRunFrames(published: LiveEvent[], interested: boolean) {
+  return published.map(event => {
+    if (!interested && (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress")) {
+      return { ...event, type: "heartbeat.run.activity", payload: {
+        runId: event.payload.runId, agentId: event.payload.agentId, lastOutputAt: event.createdAt,
+      } };
+    }
+    return event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress"
+      ? event : { ...event, toastEligible: false };
+  });
+}
 
 describe("live-event run read boundaries", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
@@ -48,6 +98,205 @@ describe("live-event run read boundaries", () => {
     else process.env.PAPERCLIP_SECRETS_MASTER_KEY = previousMasterKey;
     await temporary?.cleanup();
   });
+
+  async function sessionRunFixture(options: { member?: boolean; admin?: boolean; grant?: boolean; secondReason?: boolean } = {}) {
+    const companyId = randomUUID(), viewer = randomUUID(), control = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Session live reads", issuePrefix: `SL${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values([viewer, control].map(id => ({
+      id, name: "Fixture viewer", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date(),
+    })));
+    await db.insert(companyMemberships).values((options.member === false ? [control] : [viewer, control]).map(principalId => ({
+      companyId, principalType: "user", principalId, membershipRole: "viewer", status: "active",
+    })));
+    if (options.admin) await db.insert(instanceUserRoles).values({ userId: viewer, role: "instance_admin" });
+    const [project] = await db.insert(projects).values({ companyId, name: "Live project" }).returning({ id: projects.id });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Fixture agent", adapterType: "process" }).returning({ id: agents.id });
+    async function createRun(values: Partial<typeof issues.$inferInsert> = {}) {
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId, companyId, title: "Live task", projectId: project.id, responsibleUserId: control, ...values,
+      });
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId, agentId: agent.id, issueId, scopeKind: "issue", status: "running",
+      }).returning({ id: heartbeatRuns.id });
+      return { runId: run.id, issueId };
+    }
+    const target = await createRun({
+      ...(options.grant ? { visibility: "private" } : {}),
+      ...(options.secondReason ? { assigneeUserId: viewer } : {}),
+    });
+    const grantId = randomUUID();
+    if (options.grant) await db.insert(issueAccessGrants).values({
+      id: grantId, issueId: target.issueId, subjectType: "user", subjectId: viewer, source: "explicit",
+    });
+
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, {
+      deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async headers => {
+        const userId = headers.get("x-fixture-session");
+        return userId === viewer || userId === control ? { user: { id: userId }, session: { id: randomUUID(), userId } } : null;
+      },
+      resolveCloudActor: async req => req.headers["x-fixture-cloud"] === viewer ? { userId: viewer, companyIds: [companyId] } : null,
+    });
+    onTestFinished(async () => {
+      await Promise.all([...wss.clients].map(client => {
+        const closed = new Promise<void>(resolve => client.on("close", resolve));
+        client.terminate();
+        return closed;
+      }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void })
+        .close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    async function connect(headers: Record<string, string> = { "x-fixture-session": viewer }): Promise<RunReadClient> {
+      const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`, { headers });
+      const events: LiveEvent[] = [];
+      socket.on("message", bytes => events.push(JSON.parse(bytes.toString())));
+      await once(socket, "open");
+      return { socket, events };
+    }
+    async function connectViewers() {
+      const [interested, uninterested, legacy, unaffected] = await Promise.all([
+        connect(), connect(), connect(), connect({ "x-fixture-session": control }),
+      ]);
+      await Promise.all([setRunInterests(interested, [target.runId]), setRunInterests(uninterested, [])]);
+      return [interested, uninterested, legacy, unaffected];
+    }
+    const setMembership = (status: "suspended" | "archived") => db.update(companyMemberships).set({ status })
+      .where(eq(companyMemberships.principalId, viewer));
+    const demote = () => db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, viewer));
+    const revokeGrant = () => db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grantId));
+    const publish = (type: LiveEvent["type"], runId = target.runId, issueId?: string) => publishLiveEvent({
+      companyId, type, payload: {
+        runId, agentId: agent.id, ...(issueId ? { issueId } : {}),
+        ...(type === "heartbeat.run.status" ? { status: "running" } : {}),
+        ...(type === "heartbeat.run.log" ? { chunk: "fixture transcript" } : {}),
+      },
+    });
+    const publishRun = () => runFrames.map(type => publish(type));
+    return { companyId, viewer, project, agent, target, createRun, connect, connectViewers,
+      setMembership, demote, revokeGrant, publish, publishRun };
+  }
+
+  function expectRunProjections([interested, uninterested, legacy, control]: RunReadClient[],
+    published: LiveEvent[], viewerAllowed: boolean, controlAllowed = true) {
+    for (const [name, client] of Object.entries({ interested, uninterested, legacy })) {
+      expect.soft(receivedFrom(client, published), name).toEqual(viewerAllowed ? expectedRunFrames(published, name !== "uninterested") : []);
+    }
+    expect.soft(receivedFrom(control, published), "unaffected viewer").toEqual(controlAllowed ? expectedRunFrames(published, true) : []);
+  }
+
+  it.each([
+    { change: "suspension", remainAllowed: false },
+    { change: "archiving", remainAllowed: false },
+    { change: "demotion without membership", remainAllowed: false },
+    { change: "last task grant revocation", remainAllowed: false },
+    { change: "suspension with instance admin", remainAllowed: true },
+    { change: "task grant revocation with another reason", remainAllowed: true },
+  ])("checks live session sockets after $change", async ({ change, remainAllowed }) => {
+    const demotion = change === "demotion without membership";
+    const f = await sessionRunFixture({ member: !demotion, admin: demotion || change === "suspension with instance admin",
+      grant: true, secondReason: change === "task grant revocation with another reason" });
+    const sockets = await f.connectViewers();
+    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), true);
+    if (change.startsWith("suspension")) await f.setMembership("suspended");
+    else if (change === "archiving") await f.setMembership("archived");
+    else if (demotion) await f.demote();
+    else await f.revokeGrant();
+    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), remainAllowed);
+  });
+
+  it.each(["task deletion", "project made private"] as const)("checks live session sockets after %s", async change => {
+    const f = await sessionRunFixture();
+    const sockets = await f.connectViewers();
+    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), true);
+    if (change === "task deletion") {
+      const other = await f.createRun();
+      await db.delete(issues).where(eq(issues.id, f.target.issueId));
+      expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), false, false);
+      const published = await publishThroughSockets(sockets, () => [f.publish("heartbeat.run.progress", other.runId)]);
+      expectRunProjections(sockets, published, true);
+    } else {
+      const other = await f.createRun({ projectId: null });
+      await db.update(projects).set({ visibility: "private" }).where(eq(projects.id, f.project.id));
+      expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), false);
+      const mismatchedBindings = await publishThroughSockets(sockets, () => [
+        f.publish("heartbeat.run.progress", other.runId, f.target.issueId),
+        f.publish("heartbeat.run.progress", f.target.runId, other.issueId),
+      ]);
+      expectRunProjections(sockets, mismatchedBindings, false);
+    }
+  });
+
+  it("ignores an older open authorization scope when checking a live session event", async () => {
+    const f = await sessionRunFixture();
+    const sockets = await f.connectViewers();
+    const access = authorizationService(db);
+    const canReadCompany = async () => (await access.decide({
+      actor: { type: "board", userId: f.viewer, source: "session" }, action: "company_scope:read",
+      resource: { type: "company", companyId: f.companyId },
+    })).allowed;
+    const publishProgress = () => [f.publish("heartbeat.run.progress")];
+    expectRunProjections(sockets, await publishThroughSockets(sockets, publishProgress), true);
+    await withFreshAuthorizationReads(async () => {
+      expect(await canReadCompany()).toBe(true);
+      await f.setMembership("suspended");
+      expect(await withFreshAuthorizationReads(canReadCompany)).toBe(false);
+      expect(await canReadCompany()).toBe(true);
+      expectRunProjections(sockets, await publishThroughSockets(sockets, publishProgress), false);
+    });
+    expectRunProjections(sockets, await publishThroughSockets(sockets, publishProgress), false);
+  });
+
+  it.each([
+    { actor: "session member", statements: [4, 4, 4], privateStatements: 4 },
+    { actor: "session admin", statements: [3, 3, 3], privateStatements: null },
+    { actor: "cloud", statements: [7, 6, 6], privateStatements: 7 },
+    { actor: "agent key", statements: [7, 6, 6], privateStatements: 7 },
+    { actor: "delegated agent key", statements: [13, 9, 9], privateStatements: 11 },
+    { actor: "shadow session", statements: [10, 8, 8], privateStatements: 10 },
+  ])("counts authorization statements for an isolated frame ($actor)", async ({ actor, statements, privateStatements }) => {
+      const f = await sessionRunFixture({ member: actor !== "session admin", admin: actor === "session admin" });
+      if (actor === "shadow session") {
+        process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "shadow";
+        onTestFinished(() => { process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce"; });
+      }
+      let headers: Record<string, string> | undefined;
+      if (actor === "cloud") headers = { "x-fixture-cloud": f.viewer };
+      if (actor === "agent key" || actor === "delegated agent key") {
+        const token = randomBytes(32).toString("hex");
+        await db.insert(agentApiKeys).values({ companyId: f.companyId, agentId: f.agent.id, name: "Fixture key",
+          responsibleUserId: actor === "delegated agent key" ? f.viewer : null,
+          keyHash: createHash("sha256").update(token).digest("hex") });
+        headers = { authorization: `Bearer ${token}` };
+      }
+      const client = await f.connect(headers);
+      const deliver = async (type: LiveEvent["type"]) => {
+        const before = databaseStatementCount();
+        const published = await publishThroughSockets([client], () => [f.publish(type)]);
+        return { published, received: receivedFrom(client, published), statements: databaseStatementCount() - before };
+      };
+      await setRunInterests(client, [f.target.runId]);
+      const transcript = await deliver("heartbeat.run.log");
+      const progress = await deliver("heartbeat.run.progress");
+      await setRunInterests(client, [], 2);
+      const activity = await deliver("heartbeat.run.event");
+      expect(transcript.received).toEqual(transcript.published);
+      expect(progress.received).toEqual(expectedRunFrames(progress.published, true));
+      expect(activity.received).toEqual(expectedRunFrames(activity.published, false));
+      expect.soft([transcript.statements, progress.statements, activity.statements]).toEqual(statements);
+      if (privateStatements !== null) {
+        await db.update(projects).set({ visibility: "private" }).where(eq(projects.id, f.project.id));
+        await setRunInterests(client, [f.target.runId], 3);
+        const privateTranscript = await deliver("heartbeat.run.log");
+        expect(privateTranscript.received).toEqual(actor === "shadow session" ? privateTranscript.published : []);
+        expect(privateTranscript.statements).toBe(privateStatements);
+      }
+    },
+  );
 
   it.each(["ready", "disabled", "error", "upgrade_pending"] as const)("restores a structured activation for an installed %s plugin", async status => {
     const companyId = randomUUID(), pluginKey = `example.recovered-${status}`;
