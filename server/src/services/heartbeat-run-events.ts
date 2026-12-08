@@ -9,7 +9,8 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { and, asc, eq, getTableColumns, is, sql } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId, recordRawDatabaseStatement,
+  statementSourceEventContext } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -125,13 +126,17 @@ function runEventWakes(input: AppendHeartbeatRunEventInput): RunEventWakes {
   };
 }
 
-export async function appendHeartbeatRunEvent(
+async function appendHeartbeatRunEventMeasuredPath(
   db: Db,
   input: AppendHeartbeatRunEventInput,
 ): Promise<AppendHeartbeatRunEventResult> {
   return trackRunIntake(input.runId, "write", input.eventType,
     () => retryRunEventAppend(db, () => appendRunEvent(db, input)));
 }
+
+export const appendHeartbeatRunEvent: typeof appendHeartbeatRunEventMeasuredPath = statementSourceEventContext
+  ? (db, input) => statementSourceEventContext!.run(input.eventType === "item.delta" ? "delta" : "other", appendHeartbeatRunEventMeasuredPath, db, input)
+  : appendHeartbeatRunEventMeasuredPath;
 
 function isRetryableRunEventError(error: unknown): boolean {
   const seen = new Set<object>();
@@ -213,7 +218,7 @@ async function appendRunEvent(
  * run without a cursor, or a run another writer changed meanwhile) appends its
  * events one by one in one transaction, with the checks of a single append.
  */
-export async function appendHeartbeatRunEventBatch(
+async function appendHeartbeatRunEventBatchMeasuredPath(
   db: Db,
   inputs: readonly AppendHeartbeatRunEventInput[],
   assertWritable?: () => void,
@@ -223,6 +228,11 @@ export async function appendHeartbeatRunEventBatch(
   return trackRunIntake(first.runId, "write", `${first.eventType} x${inputs.length}`,
     () => retryRunEventAppend(db, () => appendRunEventBatch(db, inputs, assertWritable)));
 }
+
+export const appendHeartbeatRunEventBatch: typeof appendHeartbeatRunEventBatchMeasuredPath = statementSourceEventContext
+  ? (db, inputs, assertWritable) => statementSourceEventContext!.run(inputs.every(input => input.eventType === "item.delta")
+    ? "delta" : inputs.some(input => input.eventType === "item.delta") ? "mixed" : "other", appendHeartbeatRunEventBatchMeasuredPath, db, inputs, assertWritable)
+  : appendHeartbeatRunEventBatchMeasuredPath;
 
 async function appendRunEventBatch(
   db: Db,
@@ -440,10 +450,10 @@ async function appendNewNativeSourceEvents(
     new Date().toISOString(), eventIds, rows];
   let inserted: Record<string, unknown>[];
   try {
-    inserted = progressWake
-      ? await db.$client.unsafe<Record<string, unknown>[]>(APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters,
-        chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL])
-      : await db.$client.unsafe<Record<string, unknown>[]>(APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, parameters);
+    const query = progressWake ? APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL : APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL;
+    const args = progressWake ? [...parameters, chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL] : parameters;
+    recordRawDatabaseStatement(query);
+    inserted = await db.$client.unsafe<Record<string, unknown>[]>(query, args);
   } catch (error) {
     if (isUniqueViolation(error)) return null;
     throw error;
