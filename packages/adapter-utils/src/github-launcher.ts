@@ -396,11 +396,6 @@ ${options.brokerFile ? String.raw`
     process.exitCode = 1;
     return;
   }
-  // Keep paths in Git's credential protocol even when a connection supplies config.
-  const configCount = Number(env.GIT_CONFIG_COUNT || 0);
-  env['GIT_CONFIG_KEY_' + configCount] = 'credential.useHttpPath';
-  env['GIT_CONFIG_VALUE_' + configCount] = 'true';
-  env.GIT_CONFIG_COUNT = String(configCount + 1);
   // Only this invocation and its children inherit the captured credential.
   // A local operation holds none, so only its askpass prompts may run the launcher again.
   env.PAPERCLIP_GITHUB_OPERATION_ACTIVE = localOperation ? 'local' : '1';
