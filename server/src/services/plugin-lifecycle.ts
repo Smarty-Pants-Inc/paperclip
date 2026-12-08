@@ -43,6 +43,7 @@ import type {
   PaperclipPluginManifestV1,
 } from "@paperclipai/shared";
 import { pluginRegistryService } from "./plugin-registry.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { pluginLoader, type PluginLoader } from "./plugin-loader.js";
 import type { PluginWorkerManager, WorkerStartOptions } from "./plugin-worker-manager.js";
 import { badRequest, notFound } from "../errors.js";
@@ -528,9 +529,10 @@ export function pluginLifecycleManager(
         );
       }
 
-      await deactivatePluginRuntime(pluginId, plugin.pluginKey);
-
+      const synchronizeWorkers = crossProcessWorkEnabled();
+      if (!synchronizeWorkers) await deactivatePluginRuntime(pluginId, plugin.pluginKey);
       const result = await transition(pluginId, "disabled", reason ?? null, plugin);
+      if (synchronizeWorkers) await deactivatePluginRuntime(pluginId, plugin.pluginKey);
       emitDomain("plugin.disabled", {
         pluginId,
         pluginKey: result.pluginKey,
