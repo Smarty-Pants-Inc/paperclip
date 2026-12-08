@@ -1326,9 +1326,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   const commentItems = useMemo(
     () =>
-      commentsToTaskChatItems(projectedComments.map(comment =>
-        comment.authorType === "user" && comment.conversationSessionGeneration != null
-          ? { ...comment, conversationSessionGeneration: null } : comment), {
+      commentsToTaskChatItems(projectedComments, {
         agentMap,
         userLabelMap,
         userProfileMap,
@@ -2090,7 +2088,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const pinned = new Set<string>();
     let olderUnheard = false;
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
-      if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
+      if (comment.deletedAt || comment.authorType !== "user" || comment.conversationSessionGeneration != null || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
       const runId = comment.steeredIntoRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id);
       // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
@@ -2470,13 +2468,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         id: comment.clientId ?? item.id,
         item,
       });
-      // /new remains the person's message. Its receipt adds a divider below;
-      // it must not replace an already-drawn bubble with a different row kind.
-      if (comment.authorType === "user" && comment.conversationSessionGeneration != null) {
-        const marker = commentsToTaskChatItems([comment])[0];
-        if (marker) entries.push({ ms: toMs(comment.createdAt), order: 1.5,
-          id: `${comment.id}:session-start`, item: { ...marker, id: `${comment.id}:session-start` } });
-      }
     });
     for (const interaction of interactions ?? []) {
       // Withdrawn/superseded confirmations are retracted calls to action — drop
