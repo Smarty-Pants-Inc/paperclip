@@ -1222,33 +1222,8 @@ async function retryQuarantinedSessionCleanups(
     );
   }
 }
-// A preview-only final from an older runner still fences held-input replay.
-function isProviderOutput(event: PrpEvent): boolean {
-  const payload = event.payload;
-  // Canonical tool rows can be the only evidence of an executed command or
-  // file edit. Even an empty output is not an effect-free turn to replay.
-  return event.eventType === "tool.execution.completed"
-    || event.eventType === "tool.execution.progressed"
-    || (event.eventType === "item.completed" && payload.kind === "fileChange")
-    || (event.eventType === "item.delta" && typeof payload.text === "string" && payload.text.length > 0)
-    || (event.eventType === "item.completed" && !["usage", "thread_lineage", "model", "goal", "goal_cleared", "interrupt_acknowledgement"].includes(String(payload.kind))
-      && (payload.truncated === true || payload.transcriptOverflow === true
-        || typeof payload.text === "string" && payload.text.length > 0));
-}
-
 function providerOutputWithoutResult(): Error {
   return new Error("native_provider_output_without_result: The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent.");
-}
-
-async function replayHasProviderOutput(controlPlane: ControlPlanePort, runId: string, sourceInstanceId: string): Promise<boolean> {
-  let afterSourceSeq = 0;
-  while (true) {
-    const page = await controlPlane.replayEvents({ runId, sourceInstanceId, afterSourceSeq, limit: 1_000 });
-    if (page.events.some(isProviderOutput)) return true;
-    const next = page.events.at(-1)?.sourceSeq;
-    if (next === undefined || next <= afterSourceSeq) return false;
-    afterSourceSeq = next;
-  }
 }
 
 async function consumeTurn(
@@ -3466,15 +3441,6 @@ export async function executeNativeSession(
           (persistedSession?.terminalTurns?.length ?? 0) > 0 &&
           !recoveredActiveTurnId,
         );
-        // Every continuous Pi run can re-submit the original input after a
-        // crash without a checkpointed terminal, including task chats. Omitted
-        // continuity is continuous; paperclip-policy Pi and non-Pi providers
-        // retain stock recovery. Durable same-run finals above still settle.
-        if (input.provider.kind === "pi_rpc" && input.provider.sessionContinuity !== "paperclip"
-          && recovered && shouldStartFreshTurn && !options.sessionCompaction && !dispositionOnlyRecovery
-          && await replayHasProviderOutput(options.controlPlane, input.binding.runId, options.runnerInstanceId)) {
-          throw providerOutputWithoutResult();
-        }
         if (options.sessionCompaction) {
           // Compaction summarizes existing provider context. A new session or
           // one that is still running a turn has nothing safe to compact.
@@ -3567,10 +3533,6 @@ export async function executeNativeSession(
           if (recovered) await checkpoint();
           const startedTaskTurn = await session.startTurn({
             message: { role: "user", text: JSON.stringify(modelEnvelope) },
-            // Prepared sessions stay reusable. Bind the durable one-shot marker
-            // to this recovery submission, not to recovery of the session itself.
-            ...(dispositionOnlyRecovery && !effectFreeInitialAcpxTurn && input.provider.kind === "pi_rpc"
-              && input.provider.sessionContinuity !== "paperclip" ? { dispositionOnlyRecovery: true as const } : {}),
             ...(recovered && modelEnvelope.schema === "paperclip.native-continuation.v1"
               ? { continuation: true as const } : {}),
             requestedCollaborationMode:

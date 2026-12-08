@@ -2,7 +2,6 @@ import { isNativeInputSizeRefusal, nativeInputRefusalEvidence } from "../native-
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
-import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { NativeProviderStateIncompatibleError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -1482,10 +1481,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     });
 
     const stoppedDuringFailure = signal.aborted;
-    const config = parseObject(agent.adapterConfig);
-    const continuousPi = run.runtimeMode === "native" && config.provider === "pi_rpc" &&
-      resolveSessionContinuity("pi_rpc", config.sessionContinuity) === "continuous";
-    const stopSnapshot = stoppedDuringFailure || continuousPi ? await getRun(run.id) : null;
+    const stopSnapshot = stoppedDuringFailure ? await getRun(run.id) : null;
     const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
     const pluginTaskError = !stoppedDuringFailure ? readPluginTaskError(err) : null;
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null

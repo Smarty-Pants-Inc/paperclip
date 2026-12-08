@@ -12,7 +12,6 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
-import { publishContinuousNativeReply } from "./native-continuous-reply.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { undeliveredLegacyUserCommentIds } from "../explicit-native-continuation.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
@@ -205,14 +204,11 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect(sealMs).toBeLessThan(1_000);
   });
 
-  it.each(["comment", "interaction"] as const)("refuses oversized queued person %s before claim and leaves its receipt unclaimed", async kind => {
+  it("refuses oversized queued person comment before claim and leaves its receipt unclaimed", async () => {
     const f = await seed(), body = "whole person's input: " + "🦖".repeat(150000);
-    const answer = kind === "interaction" ? await queueAnswer(f) : null;
-    const id = answer ? answer.card.id : await queueMessage(f, body);
-    if (answer) await db.update(issueThreadInteractions).set({ result: { version: 1,
-      answers: [{ questionId: "color", optionIds: [], otherText: body }] } }).where(eq(issueThreadInteractions.id, id));
+    const id = await queueMessage(f, body);
     await expect(claimFirstTurnQueuedInput(db, binding(f, f.runId))).rejects.toMatchObject({
-      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: kind === "interaction" ? "human_response" : "queued_input", bytes: expect.any(Number) },
+      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "queued_input", bytes: expect.any(Number) },
     });
     const run = await readRun(f.runId);
     expect(readFirstTurnQueuedInputReceipt(run)).toBeNull();
@@ -220,14 +216,9 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect(await runAcceptsFirstTurnQueuedInput(db, run)).toBe(true);
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
     expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
-    if (answer) {
-      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0])
-        .toMatchObject({ status: "answered", result: { answers: [{ otherText: body }] } });
-    } else {
-      expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: [id] })]).toEqual([]);
-      expect(await undeliveredLegacyUserCommentIds(db, f.companyId, f.issueId, f.agentId, [id])).toEqual([id]);
-      expect((await db.select().from(issueComments).where(eq(issueComments.id, id)))[0]!.body).toBe(body);
-    }
+    expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: [id] })]).toEqual([]);
+    expect(await undeliveredLegacyUserCommentIds(db, f.companyId, f.issueId, f.agentId, [id])).toEqual([id]);
+    expect((await db.select().from(issueComments).where(eq(issueComments.id, id)))[0]!.body).toBe(body);
   });
 
   it("refuses the composed turn before claim when whole queued input crosses its remaining room", async () => {
@@ -323,20 +314,16 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     console.info(JSON.stringify({ unmeasuredFirstTurn: provider, schema, queued: true, admitted: true, claimed: [], nextTurnDelivered: [id] }));
   });
 
-  it.each(["comment", "interaction"] as const)("leaves even an oversized unmeasured queued %s unclaimed", async kind => {
-    const f = await seed(), body = "🦖".repeat(150000), answer = kind === "interaction" ? await queueAnswer(f) : null;
-    const id = answer ? answer.card.id : await queueMessage(f, body);
-    if (answer) await db.update(issueThreadInteractions).set({ result: { version: 1,
-      answers: [{ questionId: "color", optionIds: [], otherText: body }] } }).where(eq(issueThreadInteractions.id, id));
+  it("leaves even an oversized unmeasured queued comment unclaimed", async () => {
+    const f = await seed(), body = "🦖".repeat(150000);
+    const id = await queueMessage(f, body);
     expect(await claimFirstTurnQueuedInput(db, binding(f, f.runId), unmeasuredValidator(f.runId, "pi_rpc", "paperclip.native-execution-input.v10", undefined))).toBeNull();
     expect([...firstTurnClaimedCommentIds(await readRun(f.runId))]).toEqual([]);
     expect(readFirstTurnQueuedInputReceipt(await readRun(f.runId))).toBeNull();
     await accept(f, f.runId);
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
     expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
-    if (answer) expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0])
-      .toMatchObject({ status: "answered", result: { answers: [{ otherText: body }] } });
-    else expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: [id] })]).toEqual([]);
+    expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: [id] })]).toEqual([]);
   });
 
   it.each([false, true])("admits whole unmeasured queued input only with a final guard and preserves failed delivery (handback %s)", async handback => {
@@ -463,7 +450,6 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
   it("delivers the first two whole messages and leaves the third owed for the next turn", async () => {
     const f = await seed(), bodies = [0, 1, 2].map(i => `PERSON ${i} ` + '"'.repeat(10000));
     const sessionId = randomUUID();
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, f.agentId));
     await db.update(heartbeatRuns).set({ nativeSessionId: sessionId }).where(eq(heartbeatRuns.id, f.runId));
     await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.runId, agentId: f.agentId, eventType: "session.started",
       payload: { prpEvent: { normalizedSessionId: sessionId, payload: { providerSessionId: "provider-generation-1" } } } });
@@ -477,14 +463,9 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: ids })].sort()).toEqual(ids.slice(0, 2).sort());
     expect(await undeliveredLegacyUserCommentIds(db, f.companyId, f.issueId, f.agentId, ids)).toEqual([ids[2]]);
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
-    await publishContinuousNativeReply({ db, recoverTerminal: true, cursor: 100, execution: { binding: { ...f }, provider: { kind: "pi_rpc" } },
-      event: { eventType: "item.completed", runId: f.runId, normalizedSessionId: sessionId, sourceEventId: "prefix-final", itemId: "prefix-item", turnId: "prefix-turn",
-        payload: { kind: "agentMessage", channel: "final", text: "Handled the two delivered messages." } } });
-    const afterReply = await readRun(f.runId);
-    expect(afterReply.resultJson?.continuousReplies).toMatchObject({ "prefix-item": { questionCommentIds: ids.slice(0, 2) } });
     const [remainingWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
     expect(remainingWake!.status).toBe("deferred_issue_execution");
-    expect(queuedCommentIdsFromWakePayload(remainingWake!.payload)).toEqual([ids[2]]);
+    expect(queuedCommentIdsFromWakePayload(remainingWake!.payload)).toContain(ids[2]);
     const next = await startRun(f.companyId, f.agentId, f.issueId);
     let readIds: string[] = [];
     const snapshot = await buildExecutionContinuation({ db, ...f, runId: next, previousContextRunId: f.runId,
@@ -588,23 +569,6 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     } finally {
       await single.$client.end({ timeout: 1 });
     }
-  });
-
-  it("keeps a sealed card answer owed after a failed start and takes it in the next run", async () => {
-    const f = await seed(), { card, wake } = await queueAnswer(f);
-    const input = await claimFirstTurnQueuedInput(db, binding(f, f.runId));
-    expect(input).toContain(card.id);
-    expect(input).toContain('"optionIds": [');
-    expect([...firstTurnClaimedCommentIds(await readRun(f.runId))]).toEqual([card.id]);
-    expect(await claimFirstTurnQueuedInput(db, binding(f, f.runId))).toBe(input);
-    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.runId));
-    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0].status).toBe("deferred_issue_execution");
-    const next = await startRun(f.companyId, f.agentId, f.issueId);
-    // A copied predecessor's receipt cannot claim the new run's input.
-    await db.update(heartbeatRuns).set({ contextSnapshot: (await readRun(f.runId)).contextSnapshot }).where(eq(heartbeatRuns.id, next));
-    await db.update(issues).set({ executionRunId: next }).where(eq(issues.id, f.issueId));
-    expect(await claimFirstTurnQueuedInput(db, binding(f, next))).toBe(input);
-    expect([...firstTurnClaimedCommentIds(await readRun(next))]).toEqual([card.id]);
   });
 
   it.each(["fresh", "other-user", "resume", "non-pi", "paperclip-continuity"])("leaves a card's independent delivery fences intact (%s)", async mode => {

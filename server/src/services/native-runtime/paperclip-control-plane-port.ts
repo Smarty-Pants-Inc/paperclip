@@ -37,7 +37,6 @@ import {
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeartbeatRunEventInput,
   type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
-import { logger } from "../../middleware/logger.js";
 import { createFreshSessionStartNotice } from "./fresh-session-start.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -692,21 +691,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       const [run] = await this.#db.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, this.#binding.companyId), eq(heartbeatRuns.id, this.#binding.runId)));
       if (run && ids.length) await settleProviderReturnedStopInput(this.#db, run, ids);
-    }
-    if (event.eventType === "turn.started" || event.eventType === "turn.accepted") {
-      // Persistence and its observers have finished: no issue lock is held.
-      // The first steerable turn need not have published a reply yet. Replays
-      // use the same drain and durable queue ACKs as final publication.
-      // Runtime intake awaits appendEvent serially. Never make later events
-      // wait for provider steering round-trips; the drain owns idempotence.
-      void (async () => {
-        try {
-          const { drainContinuousPersonMessages } = await import("./native-continuous-drain.js");
-          await drainContinuousPersonMessages(this.#db, this.#binding, { beforeFirstReply: true });
-        } catch (error) {
-          logger.warn({ error, ...this.#binding }, "turn-start person-message drain deferred");
-        }
-      })();
     }
   }
 
