@@ -8,6 +8,36 @@ import { PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRun
 
 export const PI_MODEL_PROVIDER_REQUIRED = "pi_model_provider_required";
 
+export function piHireChoiceError(fields: string[], reason = "") {
+  return unprocessable(
+    `Pi requires an explicit provider/model and reasoning level (off, minimal, low, medium, high, xhigh, max).${reason} Board: see Company settings → Connections (/company/settings/connections) or GET /api/companies/{companyId}/ai-connections. Agents: read the company skill hiring-models. If unavailable, use GET /api/agents/{id} to copy the choices from a working Pi agent you can read, or ask your manager.`,
+    { code: "agent_runner_config_incompatible", fields },
+  );
+}
+
+export function normalizePiHireConfig(adapterConfig: Record<string, unknown>, config = adapterConfig, setupOnly = false) {
+  const model = typeof config.model === "string" ? config.model.trim() : "";
+  const fields = !(setupOnly && !model) && !/^[^/\s]+\/\S+$/.test(model) ? ["model"] : [];
+  const level = ["piRpcThinkingLevel", "piThinkingLevel", "thinking", "modelReasoningEffort", "reasoningEffort", "effort"]
+    .map(key => config[key]).find(value => value != null && (typeof value !== "string" || (value.trim() && value !== "auto")));
+  const hasLevel = level !== undefined && level !== "auto";
+  let resolved: ReturnType<typeof piRpcThinking> | undefined;
+  let reason = "";
+  try {
+    for (const key of ["piThinkingLevel", "thinking"]) piRpcThinking({ ...config, piRpcThinkingLevel: config[key] });
+    piRpcThinking(config);
+    if (hasLevel) resolved = piRpcThinking({ ...config, piRpcThinkingLevel: level });
+    else if (!setupOnly) fields.push("piRpcThinkingLevel");
+  } catch (error) {
+    if (!(error instanceof PaperclipRunnerProviderProfileError)) throw error;
+    fields.push("piRpcThinkingLevel");
+    reason = ` ${error.message}.`;
+  }
+  if (fields.length) throw piHireChoiceError(fields, reason);
+  const { piThinkingLevel, thinking, ...nativeConfig } = adapterConfig;
+  return { ...nativeConfig, piRpcThinkingLevel: resolved };
+}
+
 /** Validate the same effective reasoning selection that the Pi runtime consumes. */
 export function validatePiReasoningSelection(
   agent: { adapterType: string; adapterConfig: unknown },
