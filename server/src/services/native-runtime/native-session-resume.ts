@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
+import { readNativeStartupCleanup } from "./native-startup-cleanup.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
@@ -348,7 +349,6 @@ async function isUnstartedInheritedFollowUp(
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
       record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
-      identity.companyId !== input.companyId || identity.agentId !== input.agentId || identity.issueId !== input.issueId ||
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
   return nativeRunHasNoProviderWork(db, input, run.id, { allowDispatchHandoff: true, allowProcessStartup: true });
@@ -367,6 +367,11 @@ export async function nativeRunHasNoProviderWork(db: Db,
     dispatchHandedOffAt: sql<unknown>`${heartbeatRuns.usageJson}#>'{budgetDispatch,handedOffAt}'`,
     executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
     startupCleanup: sql<unknown>`${heartbeatRuns.resultJson}->'nativeStartupCleanup'`,
+    ...(options.allowProcessStartup && {
+      status: heartbeatRuns.status,
+      personStop: sql<boolean | null>`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user' or
+        (${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'operator' and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'user')`,
+    }),
     phase: nativeRunFinalizations.phase,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
@@ -391,6 +396,23 @@ export async function nativeRunHasNoProviderWork(db: Db,
   // record at all. Absence of actual work, not the failure label, is the proof.
   const recovery = record(evidence?.executionRecovery);
   const checkpoint = record(evidence?.profile?.sessionCheckpoint);
+  if (options.allowProcessStartup && evidence) {
+    const identity = record(checkpoint.identity);
+    const hasCleanup = evidence.startupCleanup != null;
+    const startup = readNativeStartupCleanup({ id: runId, companyId: input.companyId, agentId: input.agentId,
+      resultJson: { nativeStartupCleanup: evidence.startupCleanup } });
+    if (hasCleanup && (startup?.state !== "complete" || evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null)) return false;
+
+    // Why a run ended is not read. With no startup-cleanup record, the full checkpoint binding and the shared
+    // no-work proof decide. With one, its receipt decides, unless a person's Stop is recorded on the run.
+    const ordinary = !hasCleanup || (evidence.status === "cancelled" && evidence.personStop === true);
+    if (!(["companyId", "agentId", "issueId"] as const).every(key =>
+      identity[key] === input[key] || (!ordinary && identity[key] === undefined))) return false;
+    // Only a settled timeout can use a checkpoint bound by run and session alone.
+    if (!ordinary && (evidence.status !== "cancelled" || startup?.beforeProviderWork !== true ||
+        identity.runId !== runId || checkpoint.cursor !== null || evidence.profile?.nativeControllerRecovery != null ||
+        evidence.processPid !== null || evidence.processGroupId !== null || evidence.processStartedAt !== null)) return false;
+  }
   return Boolean(evidence && (options.allowProcessStartup || (evidence.processPid === null && evidence.processGroupId === null &&
     evidence.processStartedAt === null && evidence.leaseOwner === null && evidence.controllerPid === null && !evidence.processStart)) &&
     (options.allowDispatchHandoff || evidence.dispatchHandedOffAt == null) &&
