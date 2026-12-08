@@ -349,7 +349,6 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(await state.getRunCleanupState(run.id)).toEqual({
       id: run.id, companyId, agentId: agent.id, runtimeMode: run.runtimeMode,
       status: run.status, errorCode: run.errorCode, nativePhase: run.nativePhase,
-      nativeLifecycleMode: null, nativeResourceDisposition: "keep_running",
     });
     expect(await state.getRunWorkspaceSettlement(run.id)).toEqual({
       id: run.id, status: run.status, error: run.error,
@@ -365,15 +364,6 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(JSON.stringify(events)).not.toContain("cleanup-saved-input-sentinel");
     expect(await state.getRunCleanupState(randomUUID())).toBeNull();
     expect(await state.getRunWorkspaceSettlement(randomUUID())).toBeNull();
-    // The lifecycle runtime selection saved on the row, for per-turn keep-up on
-    // a release road that is not the run's own teardown.
-    const [perTurn] = await db.insert(heartbeatRuns).values({
-      companyId, agentId: agent.id, issueId: issue.id, runtimeMode: "native", status: "succeeded",
-      runnerProfileJson: { nativeResourceDisposition: "stop_and_retain", savedInput: bulk,
-        nativeExecutionInput: { session: { lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } }, savedInput: bulk } },
-    }).returning();
-    expect(await state.getRunCleanupState(perTurn.id)).toMatchObject({ status: "succeeded",
-      nativeLifecycleMode: "per_turn", nativeResourceDisposition: "stop_and_retain" });
   });
 
   it("preserves JSON types in workspace settlement decisions", async () => {

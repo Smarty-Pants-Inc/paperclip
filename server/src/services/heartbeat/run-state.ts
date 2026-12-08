@@ -1201,10 +1201,6 @@ export function createHeartbeatRunState(db: Db) {
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode, nativePhase: heartbeatRuns.nativePhase,
-      // The lifecycle the run selected, as saved on its row at runtime selection.
-      // Per-turn keep-up reads it on a release road that is not the run's own teardown.
-      nativeLifecycleMode: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,session,lifecyclePolicy,mode}'`,
-      nativeResourceDisposition: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'nativeResourceDisposition'`,
     }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0] ?? null);
   }
 
