@@ -7793,7 +7793,8 @@ export function agentRoutes(
       },
     });
 
-    if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation)) {
+    if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation ||
+        (!requestId && existing.status === "failed" && run.status === "failed"))) {
       await logActivity(db, {
         companyId: run.companyId,
         actorType: "user",
