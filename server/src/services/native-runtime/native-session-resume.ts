@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
+import { readNativeStartupCleanup } from "./native-startup-cleanup.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
@@ -399,10 +400,10 @@ export async function nativeRunHasNoProviderWork(db: Db,
   const checkpoint = record(evidence?.profile?.sessionCheckpoint);
   if (options.allowProcessStartup && evidence) {
     const identity = record(checkpoint.identity);
-    const startup = record(evidence.startupCleanup);
     const hasCleanup = evidence.startupCleanup != null;
-    if (hasCleanup && (startup.schema !== "paperclip.native-startup-cleanup.v1" || startup.runId !== runId ||
-        startup.state !== "complete" || evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null)) return false;
+    const startup = readNativeStartupCleanup({ id: runId, companyId: input.companyId, agentId: input.agentId,
+      resultJson: { nativeStartupCleanup: evidence.startupCleanup } });
+    if (hasCleanup && (startup?.state !== "complete" || evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null)) return false;
 
     // A person's Stop or an ordinary failed startup has no timeout proof. Keep its full checkpoint binding.
     const ordinary = (evidence.status === "cancelled" && evidence.personStop === true) || (!hasCleanup && (
@@ -411,7 +412,7 @@ export async function nativeRunHasNoProviderWork(db: Db,
     if (!(["companyId", "agentId", "issueId"] as const).every(key =>
       identity[key] === input[key] || (!ordinary && identity[key] === undefined))) return false;
     // Only a settled timeout can use a checkpoint bound by run and session alone.
-    if (!ordinary && (evidence.status !== "cancelled" || !hasCleanup || startup.beforeProviderWork !== true ||
+    if (!ordinary && (evidence.status !== "cancelled" || startup?.beforeProviderWork !== true ||
         identity.runId !== runId || checkpoint.cursor !== null || evidence.profile?.nativeControllerRecovery != null ||
         evidence.processPid !== null || evidence.processGroupId !== null || evidence.processStartedAt !== null)) return false;
   }
