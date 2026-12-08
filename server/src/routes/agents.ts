@@ -133,7 +133,7 @@ import {
 import { trackAgentCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { registerAgentProjectAccessRoutes } from "./agent-project-access.js";
-import { inheritNativeRunnerAdapterConfig } from "../services/native-runtime/native-agent-runtime-inheritance.js";
+import { inheritNativeRunnerAdapterConfig, nativeRunnerHireProvider } from "../services/native-runtime/native-agent-runtime-inheritance.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
@@ -333,7 +333,6 @@ import {
 } from "../services/heartbeat-run-privacy.js";
 import {
   PaperclipRunnerProviderProfileError,
-  piRpcThinking,
   resolvePaperclipRunnerNativeProviderInput,
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
@@ -341,7 +340,7 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
-import { validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
+import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -2547,31 +2546,6 @@ export function agentRoutes(
     };
   }
 
-  function resolvePiHireLevel(config: Record<string, unknown>, setupOnly = false, inherit = false) {
-    const model = asNonEmptyString(config.model) ?? "";
-    const fields = !(setupOnly && !model) && !/^[^/\s]+\/\S+$/.test(model) ? ["model"] : [];
-    const level = ["piRpcThinkingLevel", "piThinkingLevel", "thinking", "modelReasoningEffort", "reasoningEffort", "effort"]
-      .map(key => config[key]).find(value => value != null && (typeof value !== "string" || (value.trim() && (inherit || value !== "auto"))));
-    const hasLevel = level !== undefined && level !== "auto";
-    let resolved: ReturnType<typeof piRpcThinking> | undefined;
-    let reason = "";
-    try {
-      for (const key of ["piThinkingLevel", "thinking"]) piRpcThinking({ ...config, piRpcThinkingLevel: config[key] });
-      piRpcThinking(config);
-      if (hasLevel) resolved = piRpcThinking({ ...config, piRpcThinkingLevel: level });
-      else if (!setupOnly) fields.push("piRpcThinkingLevel");
-    } catch (error) {
-      if (!(error instanceof PaperclipRunnerProviderProfileError)) throw error;
-      fields.push("piRpcThinkingLevel");
-      reason = ` ${error.message}.`;
-    }
-    if (fields.length) throw unprocessable(
-      `Pi requires an explicit provider/model and reasoning level (off, minimal, low, medium, high, xhigh, max).${reason} Board: see Company settings → Connections (/company/settings/connections) or GET /api/companies/{companyId}/ai-connections. Agents: read the company skill hiring-models. If unavailable, use GET /api/agents/{id} to copy the choices from a working Pi agent you can read, or ask your manager.`,
-      { code: "agent_runner_config_incompatible", fields },
-    );
-    return resolved;
-  }
-
   function applyReasoningCreateDefaults(
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown> = {},
@@ -2580,9 +2554,7 @@ export function agentRoutes(
   ): Record<string, unknown> {
     const native = adapterType === "paperclip_runner";
     if (native && adapterConfig.provider === "pi_rpc") {
-      const piRpcThinkingLevel = resolvePiHireLevel(requestedConfig, setupOnly);
-      const { piThinkingLevel, thinking, ...nativeConfig } = adapterConfig;
-      return { ...nativeConfig, piRpcThinkingLevel };
+      return normalizePiHireConfig(adapterConfig, requestedConfig, setupOnly);
     }
     const codex = native ? adapterConfig.provider === "codex" : adapterType === "codex_local";
     const claude = native
@@ -4873,11 +4845,6 @@ export function agentRoutes(
       if (hireInput.adapterType !== "paperclip_runner") {
         throw unprocessable("inheritRuntimeFrom=caller requires adapterType=paperclip_runner");
       }
-      const requestedConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
-      const requestedRuntime = (hireInput.runtimeConfig ?? {}) as Record<string, unknown>;
-      if (Object.keys(requestedConfig).length > 0 || Object.keys(requestedRuntime).length > 0 || hireInput.defaultEnvironmentId !== undefined) {
-        throw unprocessable("inheritRuntimeFrom=caller cannot be combined with adapterConfig, runtimeConfig, or defaultEnvironmentId");
-      }
       const caller = await svc.getById(req.actor.agentId);
       if (!caller || caller.companyId !== companyId) {
         throw forbidden("The caller agent is not in this company");
@@ -4885,9 +4852,11 @@ export function agentRoutes(
       if (caller.adapterType !== "paperclip_runner") {
         throw unprocessable("The caller must use the paperclip_runner adapter");
       }
-      const inheritedConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
-      if (inheritedConfig.provider === "pi_rpc") resolvePiHireLevel(inheritedConfig, false, true);
-      hireInput.adapterConfig = inheritedConfig;
+      if (nativeRunnerHireProvider(caller.adapterConfig) === "pi_rpc") throw piHireChoiceError(["model", "piRpcThinkingLevel"]);
+      if (Object.keys(requestedHireConfig).length || Object.keys(hireInput.runtimeConfig ?? {}).length || hireInput.defaultEnvironmentId !== undefined) {
+        throw unprocessable("inheritRuntimeFrom=caller cannot be combined with adapterConfig, runtimeConfig, or defaultEnvironmentId");
+      }
+      hireInput.adapterConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
     } else {
       await inheritCallerEnvironment(req, companyId, hireInput);
