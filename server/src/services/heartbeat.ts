@@ -1395,6 +1395,7 @@ export function heartbeatService(
     isHeartbeatRunTerminalStatus,
     liveRunExecutions,
     getSchedulingSuppression,
+    localDispatch,
     // A newer server that already starts runs takes new run starts during a deploy overlap.
     isRunAdmissionClosed: () => shutdownInProgress || isProcessRunAdmissionClosed()
       || (options.runStartHandover ? options.runStartHandover.isYielding() : isYieldingRunStarts()),
@@ -1994,19 +1995,16 @@ export function heartbeatService(
       onNativeExecutionLeaseAcquired?: () => Promise<void>;
     } = {},
   ) {
-    try {
-      await withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
-        activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
-        try { await executeRunAttempt(runId, runOptions); }
-        finally {
-          const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
-          if (remaining) activeRunEntryScopes.set(runId, remaining);
-          else activeRunEntryScopes.delete(runId);
-        }
-      }));
-    } finally {
-      localDispatch.settled();
-    }
+    const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
+      activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
+      try { await executeRunAttempt(runId, runOptions); }
+      finally {
+        const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
+        if (remaining) activeRunEntryScopes.set(runId, remaining);
+        else activeRunEntryScopes.delete(runId);
+      }
+    }));
+    return localDispatch ? execution.finally(localDispatch.settled) : execution;
   }
 
   const { deferRunForProviderLimit } = createProviderLimitWait(db, {

@@ -8,8 +8,8 @@ import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattach
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
-import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
-import { processRunDispatch } from "./process-run-dispatch.js";
+import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
+import type { processRunDispatch } from "./process-run-dispatch.js";
 import type { RunDispatchScope } from "../run-dispatch-notifications.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
@@ -269,6 +269,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   filterZombieCoalesceTarget: <T extends { id: string; status: string }>(run: T | null, live: { has(id: string): boolean }) => T | null;
   getSchedulingSuppression: () => Promise<{ suppressed: boolean; reason: "worktree_instance" | "database_restore_in_progress" | "task_drain" | null }>;
   isRunAdmissionClosed?: () => boolean;
+  localDispatch?: ReturnType<typeof processRunDispatch>;
   isReattachPhaseActive?: () => boolean;
   /** Before a dispatch pass, refresh admission inputs that have gone stale; null when current. */
   refreshRunAdmission?: () => Promise<void> | null;
@@ -492,6 +493,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     liveRunExecutions,
     getSchedulingSuppression,
     isRunAdmissionClosed: isStartAdmissionClosed = isProcessRunAdmissionClosed,
+    localDispatch,
     isReattachPhaseActive = isProcessReattachPhaseActive,
     refreshRunAdmission = refreshRunStartYieldIfStale,
     resumeExecutionWaitComments,
@@ -519,7 +521,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     filterZombieCoalesceTarget,
   } = dependencies;
 
-  const isRunAdmissionClosed = () => isStartAdmissionClosed() || isReattachPhaseActive();
+  const isRunAdmissionClosed = () => isStartAdmissionClosed() || isReattachPhaseActive()
+    || (localDispatch !== undefined && !isRunControllerReady());
 
   const { parseHeartbeatPolicy, getHeartbeatDailyCapBlock, hasActionableTimerWork, nextTimerHeartbeatAt } = createHeartbeatTimerPolicy(db);
 
@@ -925,6 +928,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // for the serving server.
   function confirmRunAdmissionStillOpen(claimedRun: unknown) {
     if (claimedRun && isRunAdmissionClosed()) throw new RunAdmissionClosedDuringClaim();
+  }
+
+  async function confirmSharedAdmission(tx: Pick<Db, "execute">) {
+    if (!isRunControllerReady() || !(await lockRunControllerReadiness(tx))) {
+      throw new RunAdmissionClosedDuringClaim();
+    }
   }
 
   const CLOSED_TASK_CONTINUATION = { error: "The task was closed before this continuation started.",
@@ -1720,6 +1729,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   )
                   .returning();
                 await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
+                if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
                 confirmRunAdmissionStillOpen(claimedRun);
                 return claimedRun
                   ? { kind: "claimed" as const, run: claimedRun }
@@ -1830,6 +1840,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 )
                 .returning();
               await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
+              if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
               confirmRunAdmissionStillOpen(claimedRun);
               return claimedRun
                 ? { kind: "claimed" as const, run: claimedRun }
@@ -1900,6 +1911,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 run, claimedAt, claimValues,
                 agentNameKey: normalizeAgentNameKey(agent.name),
               });
+              if (localDispatch && reviewClaim) await confirmSharedAdmission(reviewTx);
               confirmRunAdmissionStillOpen(reviewClaim);
               return reviewClaim;
             });
@@ -1923,6 +1935,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
             )).returning().then((rows) => rows[0] ?? null);
             await bindClaimedIssueExecution(claimTx as unknown as Db, issueClaim.ownsIssue, claimedRun);
+            if (localDispatch && claimedRun) await confirmSharedAdmission(claimTx);
             confirmRunAdmissionStillOpen(claimedRun);
             return claimedRun;
           });
@@ -2511,8 +2524,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           eq(heartbeatRuns.status, "queued"),
           serverFull ? ownerChatRunSql() : undefined,
           scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
-          scope?.agentId ? eq(heartbeatRuns.agentId, scope.agentId) : undefined,
-          scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
+          localDispatch && scope?.agentId ? eq(heartbeatRuns.agentId, scope.agentId) : undefined,
+          localDispatch && scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
           eq(companies.status, "active"),
           cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
         ),
@@ -2814,18 +2827,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         let claimed: typeof heartbeatRuns.$inferSelect | null;
         try {
-          const local = processRunDispatch(db);
-          if (await local.deferToWarmOwner(queuedRun, agent.adapterType)) {
-            await start.release();
-            continue;
+          if (!localDispatch) {
+            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots);
+          } else {
+            if (await localDispatch.deferToWarmOwner(queuedRun, agent.adapterType)) {
+              await start.release();
+              continue;
+            }
+            const admission = await localDispatch.claim(queuedRun, () => !isRunAdmissionClosed() && !signal.aborted,
+              () => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots));
+            if (admission.full) {
+              await start.release();
+              break;
+            }
+            claimed = admission.result;
           }
-          const admission = await local.claim(queuedRun, () => !isRunAdmissionClosed() && !signal.aborted,
-            () => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots));
-          if (admission.full) {
-            await start.release();
-            break;
-          }
-          claimed = admission.result;
         } catch (err) {
           await start.release();
           if (isPermanentClaimRejection(err)) {

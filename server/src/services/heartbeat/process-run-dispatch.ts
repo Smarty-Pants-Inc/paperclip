@@ -26,6 +26,7 @@ function maxOwnedRunningRuns(): number | null {
 const dispatchers = new WeakMap<Db, ReturnType<typeof createProcessRunDispatch>>();
 
 export function processRunDispatch(db: Db) {
+  if (!crossProcessWorkEnabled()) return undefined;
   let dispatcher = dispatchers.get(db);
   if (!dispatcher) {
     dispatcher = createProcessRunDispatch(db);
@@ -62,7 +63,7 @@ function createProcessRunDispatch(db: Db) {
 
   return {
     async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
-      if (cap === null) return { full: false as const, result: await attempt() };
+      if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
       const next = claims.then(async () => {
         if (!canClaim()) return { full: false as const, result: null };
         const generation = settlements;
@@ -88,7 +89,7 @@ function createProcessRunDispatch(db: Db) {
       for (const hint of scopes) wakeScope(hint);
     },
     async deferToWarmOwner(run: Run, adapterType: string) {
-      if (!crossProcessWorkEnabled() || run.startedAt ||
+      if (deadlineListeners.size === 0 || run.startedAt ||
         shouldResetTaskSessionForWake(run.contextSnapshot)) return false;
       const taskKey = deriveTaskKey(run.contextSnapshot, null);
       if (!taskKey) return false;
@@ -107,7 +108,7 @@ function createProcessRunDispatch(db: Db) {
           sql`${controllerInstances.dispatchLeaseExpiresAt} > now()`,
           isNull(controllerInstances.stoppedAt), isNull(controllerInstances.fencedAt)))
         .limit(1);
-      if (!prior?.finishedAt) return false;
+      if (!prior?.finishedAt || deadlineListeners.size === 0) return false;
       const at = Math.max(run.createdAt.getTime(), prior.finishedAt.getTime()) + WARM_RUN_DISPATCH_AFFINITY_MS;
       if (at <= Date.now()) return false;
       if (!affinityDeadlines.has(run.id)) {
@@ -118,7 +119,10 @@ function createProcessRunDispatch(db: Db) {
     },
     subscribeAffinityDeadlines(listener: () => void) {
       deadlineListeners.add(listener);
-      return () => { deadlineListeners.delete(listener); };
+      return () => {
+        deadlineListeners.delete(listener);
+        if (deadlineListeners.size === 0) affinityDeadlines.clear();
+      };
     },
     takeDueAffinityHints() {
       const now = Date.now();

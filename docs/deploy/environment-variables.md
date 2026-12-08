@@ -11,8 +11,8 @@ All environment variables that Paperclip uses for server configuration.
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
 | `PAPERCLIP_SERVER_ROLE` | (unset) | Only read when cross-process work is enabled. `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. When cross-process work is enabled, other values fail startup. See [Split server processes](#split-server-processes). |
-| `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes announce readiness and can claim queued runs without yielding to the newest process. For a persistent instance directory, this also enables PostgreSQL work notifications. |
-| `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. |
+| `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes need a current dispatch lease to claim queued runs. They do not yield to the newest process. For a persistent instance directory, this also enables PostgreSQL work notifications. |
+| `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Ignored unless `PAPERCLIP_CROSS_PROCESS_WORK=true`. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
 | `HOST` | `127.0.0.1` | Legacy host override; prefer `PAPERCLIP_BIND` for new setups |
@@ -51,7 +51,9 @@ instance directory, set `PAPERCLIP_CROSS_PROCESS_WORK=true` on both, and give
 each its own `PORT`. Send public HTTP and WebSocket traffic
 to the `api` process. Keep the `controller` port private (for example, bind it
 with `PAPERCLIP_BIND=loopback`); the controller still serves local Runner
-callbacks on that port. Keep the heartbeat scheduler enabled on controllers.
+callbacks on that port. Keep the heartbeat scheduler enabled on controllers. A
+controller does not defer a queued run to a warm peer until its dispatch worker
+can wake it again at the end of the preference window.
 The role does not override bind settings or Cloud HTTP and WebSocket admission.
 Without `PAPERCLIP_CROSS_PROCESS_WORK=true`, the role setting is ignored.
 

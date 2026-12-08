@@ -97,8 +97,10 @@ export function createRunStartHandover(input: {
   let stopped = false;
   const shared = input.crossProcessWork === true;
   let readiness = noReadiness;
-  const readinessListeners = new Set<() => void>();
+  let firstLeaseAttemptFinished = false;
+  const readinessListeners = shared ? new Set<() => void>() : undefined;
   function notifyReadiness() {
+    if (!readinessListeners) return;
     for (const listener of readinessListeners) {
       try { listener(); } catch (err) { logger.warn({ err }, "run controller readiness listener failed"); }
     }
@@ -109,6 +111,8 @@ export function createRunStartHandover(input: {
     readiness = next;
     if (changed) notifyReadiness();
   }
+  const isReady = () => !released && readiness.self !== null
+    && readiness.self.expiresAt.getTime() > Date.now() && input.canDispatch();
   const listeners = new Set<() => void>();
   const changed = () => { for (const listener of listeners) { try { listener(); } catch { /* never blocks */ } } };
 
@@ -221,10 +225,14 @@ export function createRunStartHandover(input: {
       }
       const regained = row !== null && !leaseHeld;
       leaseHeld = row !== null;
-      if (shared && !released) updateReadiness({
-        self: row && input.canDispatch() ? readyController(row) : null,
-        peers: row?.peers?.map(readyController) ?? [],
-      });
+      if (shared && !released) {
+        const wasReady = isReady();
+        updateReadiness({
+          self: row && input.canDispatch() ? readyController(row) : null,
+          peers: row?.peers?.map(readyController) ?? [],
+        });
+        if (firstLeaseAttemptFinished && !wasReady && isReady()) input.onResume?.();
+      }
       // No older server left to hand over from: the lease lapses without further writes.
       olderMayServe = row?.olderMayServe ?? false;
       if (regained) {
@@ -349,6 +357,7 @@ export function createRunStartHandover(input: {
       if (stopped || released || intendedAt !== null) return;
       intendedAt = Date.now();
       await maintainLease();
+      if (shared) firstLeaseAttemptFinished = true;
       worker.wake();
     },
     /** Replacement side, final (shutdown): stop claiming run starts. Older boots resume at once. */
@@ -385,17 +394,19 @@ export function createRunStartHandover(input: {
       return Promise.race([read, waited]).finally(() => clearTimeout(timer));
     },
     refresh: () => shared ? Promise.resolve() : refresh(),
+    isReady,
     readReadiness(): RunControllerReadiness {
+      if (!shared) return noReadiness;
       const now = Date.now();
       return {
-        self: !released && input.canDispatch() && readiness.self && readiness.self.expiresAt.getTime() > now ? readiness.self : null,
+        self: isReady() ? readiness.self : null,
         peers: readiness.peers.filter(peer => peer.expiresAt.getTime() > now),
       };
     },
-    subscribeReadiness(listener: () => void) {
+    subscribeReadiness: readinessListeners && ((listener: () => void) => {
       readinessListeners.add(listener);
       return () => { readinessListeners.delete(listener); };
-    },
+    }),
     /** This server holds a hand-over an older server may be reading. */
     isHandingOver: () => handingOver(),
     isLeavingRunStarts: () => yieldingTo !== null,
@@ -431,6 +442,18 @@ export function registerRunStartHandover(handover: RunStartHandover | null): voi
   current = handover;
   unsubscribeCurrent = handover?.subscribe(() => { for (const listener of processListeners) listener(); });
   unsubscribeReadiness = handover?.subscribeReadiness?.(() => { for (const listener of processReadinessListeners) listener(); });
+}
+
+export function isRunControllerReady(): boolean {
+  return current?.isReady() ?? false;
+}
+
+export async function lockRunControllerReadiness(tx: Pick<Db, "execute">): Promise<boolean> {
+  const rows = await tx.execute(sql`
+    select 1 from controller_instances where boot_id = ${currentControllerBootId()}
+      and dispatching_at is not null and dispatch_lease_expires_at > clock_timestamp()
+      and stopped_at is null and fenced_at is null for share`);
+  return rows.length > 0;
 }
 
 export function readRunControllerReadiness(): RunControllerReadiness {

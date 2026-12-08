@@ -1393,7 +1393,8 @@ async function startServerWithDatabaseTeardown(
       onResume: () => {
         if (heartbeatSchedulerStopped) return;
         trackHeartbeatSchedulerWork(accountingHeartbeat.resumeQueuedRunsAfterDrain().catch(err => {
-          logger.error({ err }, "failed to resume queued runs after the newer server stopped starting them");
+          logger.error({ err }, crossProcessRunStarts ? "failed to resume queued runs after controller readiness returned"
+            : "failed to resume queued runs after the newer server stopped starting them");
         }));
       },
     }) : null;

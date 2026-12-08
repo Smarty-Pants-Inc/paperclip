@@ -42,7 +42,9 @@ export function registerRunDispatchWork(
     onSettled: hints => { for (const hint of hints ?? ["*"]) scopes.add(hint); },
     onStop: () => { unsubscribeRefresh?.(); unsubscribeRefresh = undefined; },
     run: async signal => {
-      for (const hint of owner.localDispatch?.takeDueAffinityHints() ?? []) scopes.add(hint);
+      if (owner.localDispatch) {
+        for (const hint of owner.localDispatch.takeDueAffinityHints()) scopes.add(hint);
+      }
       const dueWakes = takeDueAutomaticRunWakes();
       if (dueWakes.all) scopes.add("*");
       for (const companyId of dueWakes.companyIds) scopes.add(JSON.stringify({ companyId }));
@@ -66,15 +68,7 @@ export function registerRunDispatchWork(
       }
     },
     next: async () => {
-      const affinityAt = () => {
-        const next = owner.localDispatch?.nextAffinityAt() ?? null;
-        if (next !== null && next <= Date.now()) {
-          queue.wake();
-          return null;
-        }
-        return next;
-      };
-      if (!owner.listUndispatchedQueuedRuns) return affinityAt();
+      if (!owner.listUndispatchedQueuedRuns) return owner.localDispatch ? nextAffinityAt() : null;
       const list = owner.listUndispatchedQueuedRuns;
       const refreshed = dispatched;
       dispatched = new Set();
@@ -93,10 +87,21 @@ export function registerRunDispatchWork(
         throw error;
       }
       for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
-      const deadlines = [plan.nextAt, nextAutomaticRunWakeAt(), affinityAt()].filter(at => at !== null);
-      return deadlines.length > 0 ? Math.min(...deadlines) : null;
+      const wakeAt = nextAutomaticRunWakeAt();
+      const nextAt = plan.nextAt === null ? wakeAt : wakeAt === null ? plan.nextAt : Math.min(plan.nextAt, wakeAt);
+      if (!owner.localDispatch) return nextAt;
+      const affinityAt = nextAffinityAt();
+      return nextAt === null ? affinityAt : affinityAt === null ? nextAt : Math.min(nextAt, affinityAt);
     },
   });
+  function nextAffinityAt() {
+    const next = owner.localDispatch?.nextAffinityAt() ?? null;
+    if (next !== null && next <= Date.now()) {
+      queue.wake();
+      return null;
+    }
+    return next;
+  }
   const refresh = () => {
     if (canRun() && !queue.reconciliationSnapshot().reconciled) queue.wake();
   };
