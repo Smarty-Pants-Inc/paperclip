@@ -15263,7 +15263,10 @@ async function executePaperclipNativeSessionAttempt(
     }
   } finally {
     clearNativeFreshFallback(input.execution.binding.runId);
-    releaseHeldConfigurationObserver?.();
+    // A kept session never reports null to onSession, so its goal controller
+    // stayed registered after the turn and held the session. The broker is used
+    // only while a run is active: release it here, with the held observer.
+    releaseRegisteredGoalController();
     // The provider turn is over, whether it succeeded or threw: what follows is
     // release and hand-back, which a follow-up's admission may wait for
     // (`warmSessionReleaseWait`). The outer execution's finally clears it.
