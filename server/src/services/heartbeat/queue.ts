@@ -6065,8 +6065,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
 
       if (turn && ["queued", "running"].includes(turn.run.status)) {
-        const checkpoint = candidate.createdAt.getTime() + 1_000;
-        if (checkpoint > Date.now()) input.onDeferredDeadline?.(checkpoint);
         deferred++; continue;
       }
       if (failedTurn) {

@@ -1336,19 +1336,21 @@ export function issueTreeControlService(db: Db) {
     if (issueIds.length === 0) return [];
     const now = new Date();
     return db.transaction(async tx => {
-      const scope = and(
-        eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
-        isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
-      );
       const retry = reason === "Cancelled because an active subtree pause hold was created"
         ? and(eq(agentWakeupRequests.status, "queued"), isNotNull(failedTurnSourceIdSql())) : undefined;
       if (retry) {
-        const preserved = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(scope, retry));
+        const preserved = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId), isNull(agentWakeupRequests.runId),
+          inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds), retry,
+        ));
         for (const wake of preserved) await notifyNativeStatusWakeWork(tx, { companyId, requestId: wake.id });
       }
-      const cancellable = and(scope, retry && not(retry));
-      const affected = await tx.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
-        .where(cancellable).for("update");
+      const excludePreserved = retry && not(retry);
+      const affected = await tx.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+        isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
+        excludePreserved,
+      )).for("update");
       for (const agentId of new Set(affected.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId });
       return tx
@@ -1359,7 +1361,15 @@ export function issueTreeControlService(db: Db) {
           error: reason,
           updatedAt: now,
         })
-        .where(cancellable)
+        .where(
+          and(
+            eq(agentWakeupRequests.companyId, companyId),
+            inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+            isNull(agentWakeupRequests.runId),
+            inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
+            excludePreserved,
+          ),
+        )
         .returning({
           id: agentWakeupRequests.id,
           agentId: agentWakeupRequests.agentId,
