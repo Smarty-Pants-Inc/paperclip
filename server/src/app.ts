@@ -16,6 +16,8 @@ import { chatEndpoints, dedicatedDbConnectionStats } from "@paperclipai/db";
 import { fastResponseRoutes } from "./routes/fast-responses.js";
 import { fastResponseService } from "./services/fast-responses.js";
 import { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
+import { processMayOwnRuns } from "./services/server-process-role.js";
+import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "./services/cross-process-work.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { createLifecycleDriver } from "./services/agent-lifecycle-driver.js";
 import { startAgentLifecycle } from "./services/agent-lifecycle.js";
@@ -545,6 +547,9 @@ export async function createApp(
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
+  const mayOwnRuns = processMayOwnRuns();
+  const canReconcileControllerWork = () => mayOwnRuns && !isWarmStandby();
+  const canRunControllerWork = () => canReconcileControllerWork() && !isIdleTaskDrainActive();
   const health = healthRoutes(db, {
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
@@ -647,7 +652,7 @@ export async function createApp(
   app.use(runnerAttachmentDownloadRoutes(db, opts.storageService));
   const hostServicesDisposers = new Map<string, () => void>();
   let lifecyclePluginsReady = false;
-  const agentLifecycle = startAgentLifecycle(db, createLifecycleDriver(db, workerManager), () => lifecyclePluginsReady && !isWarmStandby() && !isIdleTaskDrainActive());
+  const agentLifecycle = startAgentLifecycle(db, createLifecycleDriver(db, workerManager), () => lifecyclePluginsReady && canRunControllerWork());
   const connectionIntentHeartbeat = heartbeatService(db, {
     pluginWorkerManager: workerManager,
   });
@@ -708,8 +713,8 @@ export async function createApp(
   // mutation guard. The Chat SDK adapter verifies the provider signature
   // before Paperclip persists or acts on any event.
   const emailChannels = emailChannelService(db, {
-    isReconciliationEnabled: () => !isWarmStandby(),
-    isBackgroundWorkEnabled: () => !isWarmStandby() && !isIdleTaskDrainActive(),
+    isReconciliationEnabled: canReconcileControllerWork,
+    isBackgroundWorkEnabled: canRunControllerWork,
     heartbeat: connectionIntentHeartbeat,
     storage: opts.storageService,
     publicBaseUrl: opts.chatWebhookPublicBaseUrl ?? opts.authPublicBaseUrl,
@@ -978,7 +983,7 @@ export async function createApp(
   api.use(workspacePreferenceRoutes(db));
   api.use(inboxDismissalRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
-    input => resourceLifecycleDelivery.prepareForIdleSleep(input)));
+    async input => await resourceLifecycleDelivery?.prepareForIdleSleep(input) ?? "none"));
   api.use(ephemeralEnrollmentRoutes(db));
   if (opts.databaseBackupService) {
     api.use(instanceDatabaseBackupRoutes(opts.databaseBackupService));
@@ -995,7 +1000,7 @@ export async function createApp(
   void loadPluginAppCatalog(db)
     .catch((error) => logger.warn({ err: error }, "Could not load plugin connector catalog"));
   const scheduler = createPluginJobScheduler({
-    isBackgroundWorkEnabled: () => !isWarmStandby() && !isIdleTaskDrainActive(),
+    isBackgroundWorkEnabled: canRunControllerWork,
     db,
     jobStore,
     workerManager,
@@ -1163,19 +1168,19 @@ export async function createApp(
     }),
   );
   let publicMcpEvents: PublicMcpEvents | null = null;
-  const grokDispatcher = createGrokRoutineDispatcher(db, () => !isWarmStandby() && !isIdleTaskDrainActive());
+  const grokDispatcher = createGrokRoutineDispatcher(db, canRunControllerWork);
   let dotMcpEvents: PublicMcpEvents | null = null;
   if (publicMcpOAuth) {
     const dispatch = createMcpApiDispatch(api, app.locals);
     publicMcpEvents = createPublicMcpEvents(db, publicMcpOAuth, dispatch, {
-      isBackgroundWorkEnabled: () => !isWarmStandby() && !isIdleTaskDrainActive(),
+      isBackgroundWorkEnabled: canRunControllerWork,
     });
     const transfers = createPublicMcpTransfers(db, publicMcpOAuth, dispatch, opts.storageService);
     publicMcpIngress.use(transfers.router);
     publicMcpIngress.use(publicMcpIngressRoutes(publicMcpOAuth, createPublicMcpExecutor(db, publicMcpOAuth, dispatch, transfers), publicMcpEvents));
     const dotOAuth = createPublicMcpOAuth(db, { ...publicMcpOAuth.config, resource: publicMcpOAuth.config.origin + "/mcp/runner" });
     dotPrincipalOAuth = dotOAuth;
-    dotMcpEvents = createPublicMcpEvents(db, dotOAuth, dispatch, { enableDotRunner: true, isBackgroundWorkEnabled: () => !isWarmStandby() && !isIdleTaskDrainActive() });
+    dotMcpEvents = createPublicMcpEvents(db, dotOAuth, dispatch, { enableDotRunner: true, isBackgroundWorkEnabled: canRunControllerWork });
     const grokTransfers = createPublicMcpTransfers(db, dotOAuth, dispatch, opts.storageService, { pathPrefix: "/mcp/runner/files",
       agentSession: { authorize: (principal, sessionId, taskId, write, database) => dotRunnerBroker(database ?? db).authorizeFileSession(principal, sessionId, taskId, write) } });
     publicMcpIngress.use(grokTransfers.router);
@@ -1372,15 +1377,18 @@ export async function createApp(
   const retainedUiAssetsPublication = await (app.locals.retainedUiAssetsPublication as Promise<{ error: unknown } | null> | undefined);
   if (retainedUiAssetsPublication) throw retainedUiAssetsPublication.error;
 
-  jobCoordinator.start();
+  if (mayOwnRuns) jobCoordinator.start();
   const deliveryWork = createDeliveryWorkCoordinator({
     owner: db,
-    canRun: () => !isWarmStandby() && !isIdleTaskDrainActive(),
-    canReconcile: () => !isWarmStandby(),
+    enabled: mayOwnRuns,
+    canRun: canRunControllerWork,
+    canReconcile: canReconcileControllerWork,
     onError: (err, queue) => logger.error({ err, queue }, "Delivery reconciliation failed"),
   });
   app.locals.deliveryWork = deliveryWork;
-  await scheduler.start(deliveryWork);
+  if (mayOwnRuns) await scheduler.start(deliveryWork);
+  const unregisterAgentLifecycleTopic = crossProcessWorkEnabled()
+    ? registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.agentLifecycle, { roles: ["controller"] }) : undefined;
   const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, {
     retryMs: 1_000,
     run: () => agentLifecycle.sweep(),
@@ -1399,8 +1407,9 @@ export async function createApp(
     const state = await connectionIntentHeartbeat.resolveSchedulingSuppression(true);
     return !state.suppressed || state.reason === "task_drain";
   });
-  const resourceLifecycleDelivery = registerPluginLifecycleDelivery(deliveryWork, db, workerManager, lifecycle);
-  await resourceLifecycleDelivery.ready;
+  const resourceLifecycleDelivery = mayOwnRuns
+    ? registerPluginLifecycleDelivery(deliveryWork, db, workerManager, lifecycle) : null;
+  await resourceLifecycleDelivery?.ready;
   if (opts.feedbackExportService) {
     deliveryWork.register(DELIVERY_QUEUES.feedback, {
       retryMs: FEEDBACK_EXPORT_FLUSH_INTERVAL_MS,
@@ -1431,7 +1440,7 @@ export async function createApp(
   chatRunMilestoneWork(db, opts.authPublicBaseUrl).register(
     deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive(),
   );
-  emailChannels.start();
+  if (mayOwnRuns) emailChannels.start();
   chatChannels.registerGitHubWebhookRecoveryWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   const importSpoolCleanup = registerImportSpoolCleanupWork(db, deliveryWork,
     resolveDefaultImportTransferSpoolRoot(), () => !isWarmStandby() && !isIdleTaskDrainActive());
@@ -1444,7 +1453,7 @@ export async function createApp(
   );
 
 
-  void companyTransferRunService
+  if (mayOwnRuns) void companyTransferRunService
     .recoverStrandedApplyingRuns(db)
     .then((recovered) => {
       if (recovered.length > 0) {
@@ -1526,7 +1535,7 @@ export async function createApp(
   // Manifest ids the managed auto-install list resolves to; the managed
   // environments bootstrap checks plugin entries against them.
   app.locals.managedBundledPluginKeys = managedBundledPluginKeys;
-  void bundledPluginsStartup.then(() => { lifecyclePluginsReady = true; resourceLifecycleDelivery.wake(); agentLifecycleDelivery.wake(); }).catch(() => logger.warn("Agent lifecycle recovery failed; retrying."));
+  void bundledPluginsStartup.then(() => { lifecyclePluginsReady = true; resourceLifecycleDelivery?.wake(); agentLifecycleDelivery.wake(); }).catch(() => logger.warn("Agent lifecycle recovery failed; retrying."));
   // Carry over legacy plugin tool access once plugin workers have started,
   // since a plugin connection is healthy only while its worker runs.
   void bundledPluginsStartup.then(() => completeLegacyPluginToolAccess(db))
@@ -1540,11 +1549,12 @@ export async function createApp(
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
       await loader.stopActivationTimeoutRecovery();
       await agentLifecycle.stop();
+      unregisterAgentLifecycleTopic?.();
       unregisterMcpOwners();
       await publicMcpEvents?.stop();
       await dotMcpEvents?.stop();
       jobCoordinator.stop();
-      await finishServiceShutdown(() => resourceLifecycleDelivery.dispose(), async () => {
+      await finishServiceShutdown(async () => { await resourceLifecycleDelivery?.dispose(); }, async () => {
         importSpoolCleanup.unsubscribe();
         await deliveryWork.stop();
         devWatcher?.close();

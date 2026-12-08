@@ -6,6 +6,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 
 export function createDeliveryWorkCoordinator(input: {
   owner: object;
+  enabled?: boolean;
   canRun: () => boolean;
   // Idle drain may reconcile admitted writes without dispatching new work.
   // Warm standby can disable both operations.
@@ -44,6 +45,11 @@ export function createDeliveryWorkCoordinator(input: {
     }) {
       if (stopped) throw new Error("Delivery coordinator is stopped");
       if (workers.has(queue)) throw new Error(`Delivery worker already registered: ${queue}`);
+      if (input.enabled === false) {
+        const worker = { wake() {}, async stop() { task.onStop?.(); } };
+        workers.set(queue, worker);
+        return { ready: Promise.resolve(), ...worker };
+      }
       let dirty = false;
       let scheduledAt: number | null = null;
       let running: Promise<void> | null = null;
