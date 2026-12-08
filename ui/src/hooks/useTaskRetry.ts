@@ -14,6 +14,10 @@ export const STALE_TASK_RETRY_MESSAGE = "This attempt was already replaced, so R
 
 export const ALREADY_MOVED_ON_MESSAGE = "The task already moved on, so nothing new was started. It now shows its current state.";
 
+export function ordinaryTaskRetryRunId(interruption: Issue["interruption"]): string | null {
+  return interruption?.canRetry && interruption.retryAction !== "move_forward" ? interruption.observedRunId : null;
+}
+
 export function taskRetryNotStartedReason(result: RetryResult): string | null {
   if (!result.accepted && result.refused) return result.refused.message;
   if (!result.accepted && result.alreadyMovedOn) return ALREADY_MOVED_ON_MESSAGE;
