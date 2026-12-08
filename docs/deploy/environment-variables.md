@@ -59,7 +59,7 @@ of a pending run. Once a controller claims it, loss of that controller marks
 the run failed with an interrupted-outcome message. It does not replay the
 invocation. A new manual request or a future scheduled occurrence can run.
 
-Import applies execute on the process that accepted the upload. Restarting a
+Import applies execute on the process that accepted the apply request. Restarting a
 peer does not release a live claim. After proven owner loss, verify whether
 the import had effects before retrying. Both import and plugin recovery check
 the recorded boot, OS process identity and PID namespace. An unprovable or

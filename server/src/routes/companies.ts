@@ -49,6 +49,7 @@ import {
   resolveDefaultImportTransferSpoolRoot,
   writeImportTransferPart,
 } from "../services/company-import-transfers.js";
+import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { companyTransferRunService } from "../services/company-transfer-runs.js";
 import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
 import { resolvePortableExportAgentSelection } from "../services/company-portability-agent-selection.js";
@@ -797,13 +798,30 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const idempotencyKey = createHash("sha256")
       .update(JSON.stringify([declared.zipSha256, declared.parts.map((part) => part.sha256)]))
       .digest("hex");
-    const { run, alreadyCompleted } = await companyTransferRunService.resumeOrCreate(db, {
+    const declaration = await companyTransferRunService.resumeOrCreate(db, {
       direction: "import",
       actorKey: importJobActorKey(req),
       idempotencyKey,
       containerRef: { kind: "chunked_zip_upload" },
     });
-    if (alreadyCompleted) {
+    let { run } = declaration;
+    const refresh = declaration.resumed && crossProcessWorkEnabled();
+    if (!declaration.alreadyCompleted) {
+      if (run.manifest === null || run.manifest === undefined) {
+        const manifestSha256 = createHash("sha256").update(JSON.stringify(declared)).digest("hex");
+        await companyTransferRunService.recordManifest(db, run.id, declared, manifestSha256, {
+          chunkCount: declared.parts.length,
+          blobCount: 0,
+        });
+      }
+      await companyTransferRunService.start(db, run.id);
+      if (refresh) {
+        const current = await companyTransferRunService.getRunForActor(db, run.id, importJobActorKey(req));
+        if (!current) throw notFound("Import transfer not found");
+        run = current;
+      }
+    }
+    if (declaration.alreadyCompleted || (refresh && run.status === "completed")) {
       // Tell the caller WHERE the prior apply landed. companyId on the run is
       // written best-effort after apply and the company may have been deleted
       // since, so this lookup is null-safe and the field stays optional. The
@@ -826,17 +844,9 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       } satisfies CompanyImportTransferCreated);
       return;
     }
-    if (run.manifest === null || run.manifest === undefined) {
-      const manifestSha256 = createHash("sha256").update(JSON.stringify(declared)).digest("hex");
-      await companyTransferRunService.recordManifest(db, run.id, declared, manifestSha256, {
-        chunkCount: declared.parts.length,
-        blobCount: 0,
-      });
-    }
-    await companyTransferRunService.start(db, run.id);
     res.json({
       transferId: run.id,
-      status: "running",
+      status: refresh ? run.status : "running",
       alreadyCompleted: false,
       totalParts: declared.parts.length,
       missingParts: await importTransferMissingParts(run, declared),

@@ -177,7 +177,10 @@ export const companyTransferRunService = {
   async getRunForActor(db: Db, runId: string, actorKey: string): Promise<CompanyTransferRunRow | null> {
     const run = await getRun(db, runId);
     if (!run || run.actorKey !== actorKey) return null;
-    if (run.status === "applying" && crossProcessWorkEnabled() && (await recoverOwnedApplies(db, runId)).length) return getRun(db, runId);
+    if (run.status === "applying" && crossProcessWorkEnabled()) {
+      await recoverOwnedApplies(db, runId);
+      return getRun(db, runId);
+    }
     return run;
   },
 
