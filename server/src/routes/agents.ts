@@ -158,7 +158,9 @@ import {
 } from "../services/index.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
+import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
@@ -381,6 +383,7 @@ function withoutRunLogBookkeeping<T extends object>(run: T) {
   return response;
 }
 const RUN_LOG_MAX_LIMIT_BYTES = 1024 * 1024;
+const RUN_LOG_EXCERPT_READ_TIMEOUT_MS = 6_000;
 
 type RunReadBinding = {
   companyId: string;
@@ -7637,7 +7640,27 @@ export function agentRoutes(
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAllowed(req, res, run))) return;
     const retryExhaustedReason = await heartbeat.getRetryExhaustedReason(runId);
-    const decoratedRun = heartbeat.decorateActiveRunStatus(run);
+    const { logExcerptRef, ...responseRun } = run;
+    let excerpts: { stdoutExcerpt: string | null; stderrExcerpt: string | null } | null = null;
+    if (logExcerptRef != null) {
+      const controller = new AbortController();
+      const cancelRead = () => controller.abort();
+      res.once("close", cancelRead);
+      if (res.destroyed) cancelRead();
+      try {
+        const contentDeleted = () => runContentDeleted(db, run.companyId, runId);
+        if (await contentDeleted()) {
+          excerpts = { stdoutExcerpt: null, stderrExcerpt: null };
+        } else {
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(RUN_LOG_EXCERPT_READ_TIMEOUT_MS)]);
+          excerpts = await readArchivedRunLogExcerpts(run, { signal });
+          if (excerpts && await contentDeleted()) excerpts = { stdoutExcerpt: null, stderrExcerpt: null };
+        }
+      } finally {
+        res.off("close", cancelRead);
+      }
+    }
+    const decoratedRun = heartbeat.decorateActiveRunStatus({ ...responseRun, ...excerpts });
     res.json(await runRedactions.redactForRun(
       run.companyId,
       run.id,

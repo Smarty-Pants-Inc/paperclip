@@ -28,6 +28,15 @@ backend. Spans are separate diagnostic records, not stdout/stderr or OpenTelemet
 exports. The option does not change existing log handling, run lifecycle, or
 retention.
 
+`PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3=true` opts in to serving the two run output
+excerpts from the sealed `s3_segments` log of a successful run. Finalization
+compares the existing sanitized excerpts with the result of replaying a
+record-aligned tail of at most 256 KiB for the finishing attempt. Only an exact
+match replaces the database copies with a reference. Local logs, failed runs,
+and runs without a matching sealed tail keep their database excerpts. Turning
+this setting off stops new references; it does not disable reads of existing
+ones or change deletion or retention.
+
 The instance's existing S3 prefix is preserved. The folders underneath it are:
 
 ```text
@@ -135,7 +144,10 @@ concurrent runs, and control/API latency to size a deployment. The local S3
 qualification is a synthetic workload, not a production cost forecast.
 
 Finalization streams the committed bytes once to compute the existing complete
-file SHA-256. It does not re-upload the entire log. Range indexes avoid loading
+file SHA-256. It does not re-upload the entire log or make an extra request to
+compare excerpts. An excerpt read verifies the saved range against a seal and
+digest. If the archived excerpts are unavailable, the run detail returns a
+retryable error rather than displaying them as empty. Range indexes avoid loading
 all segment descriptors to read a tail. Historical consumers, UTF-8/NDJSON record
 alignment, issue previews, feedback, and customer-success inspection dispatch
 through the persisted backend. Logical reads retain the existing authorization.
