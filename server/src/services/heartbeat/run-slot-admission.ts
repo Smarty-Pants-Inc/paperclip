@@ -42,21 +42,30 @@ export async function serverRunAtCapacity(db: Pick<Db, "execute">): Promise<bool
 }
 
 /** The queued-run watchdog's view of the limit, read in one statement: full as
- * admission counts it, and whether a run left `running` after `since` (it
- * finished, or it had started and is queued or in retry again). With room now
- * and no slot freed since, there was room the whole time. A release that
- * stamps neither `finished_at` nor `updated_at` is not seen. */
+ * admission counts it, and `contended`: at some moment since `since` at least
+ * `limit` runs were running at once. Each run counts from its start to its
+ * finish (or to its return to queued or retry); a run that ends as another
+ * starts does not overlap it. Not contended means there was room the whole
+ * time. A release that stamps neither time, or clears `started_at`, is not seen. */
 export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
   const limit = serverRunLimit();
   if (limit === null) return null;
   const r = heartbeatRuns, at = sql`${since.toISOString()}::timestamptz`;
-  const [row] = await db.execute<{ at_capacity: boolean; freed: boolean }>(sql`select not ${serverRunHasRoomSql(limit)} as at_capacity,
-    (exists (select 1 from ${companies} cross join lateral (select 1 from ${r}
-      where ${r.companyId} = ${companies.id} and ${r.finishedAt} > ${at} limit 1) as finished)
-    or exists (select 1 from ${companies} cross join lateral (select 1 from ${r}
-      where ${r.companyId} = ${companies.id} and ${r.status} in ('queued', 'scheduled_retry')
-        and ${r.startedAt} is not null and ${r.updatedAt} > ${at} limit 1) as requeued)) as freed`);
-  return { atCapacity: row.at_capacity, freed: row.freed };
+  const [row] = await db.execute<{ at_capacity: boolean; contended: boolean }>(sql`
+    with recent as (select spans.* from ${companies} cross join lateral (
+      (select ${r.startedAt} as began, null::timestamptz as ended from ${r}
+        where ${r.companyId} = ${companies.id} and ${r.status} = 'running')
+      union all (select ${r.startedAt}, ${r.finishedAt} from ${r} where ${r.companyId} = ${companies.id}
+        and ${r.finishedAt} > ${at} and ${r.startedAt} is not null and ${r.status} <> 'running')
+      union all (select ${r.startedAt}, ${r.updatedAt} from ${r} where ${r.companyId} = ${companies.id}
+        and ${r.status} in ('queued', 'scheduled_retry') and ${r.startedAt} is not null
+        and ${r.finishedAt} is null and ${r.updatedAt} > ${at})) as spans)
+    select not ${serverRunHasRoomSql(limit)} as at_capacity,
+      (select coalesce(max(sweep.running), 0) >= ${limit}::bigint from (
+        select sum(edge.delta) over (order by edge.moment, edge.delta) as running from (
+          select greatest(began, ${at}) as moment, 1 as delta from recent
+          union all select ended, -1 from recent where ended is not null) as edge) as sweep) as contended`);
+  return { atCapacity: row.at_capacity, contended: row.contended };
 }
 
 // Correlated to heartbeatRuns. A saved owner message must be proven by this run's own primary receipt.

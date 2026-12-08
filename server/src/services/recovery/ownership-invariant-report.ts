@@ -134,12 +134,15 @@ export type OwnershipReportState = {
   queuedRunCursor: UndispatchedQueuedRunCursor | null;
   /** Earliest grace deadline seen in the earlier slices of the current queued-run scan. */
   queuedRunDueAt: Date | null;
+  /** Earliest re-read the earlier slices asked for after a contended sample. It
+   * wakes the next pass and, unlike `queuedRunDueAt`, never restarts the scan. */
+  queuedRunSettleDueAt: Date | null;
 };
 
 export function createOwnershipReportState(): OwnershipReportState {
   return { goneLastPass: new Set(), reported: new Set(), intentCursor: null, unwritten: new Map(), intentBacklog: false,
     admissionWakeCursor: null, admissionRunCursor: null, admissionBacklog: false, queuedRunCursor: null,
-    queuedRunDueAt: null };
+    queuedRunDueAt: null, queuedRunSettleDueAt: null };
 }
 
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
@@ -656,7 +659,7 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   Promise<{ violations: InvariantViolation[]; nextDueAt: Date | null }> {
   const window = await readQueuedRunExecutionWindow(db);
   if (!window.dispatches) {
-    state.queuedRunCursor = null; state.queuedRunDueAt = null;
+    state.queuedRunCursor = null; state.queuedRunDueAt = null; state.queuedRunSettleDueAt = null;
     return { violations: [], nextDueAt: null };
   }
   if (state.queuedRunDueAt && state.queuedRunDueAt <= now) { state.queuedRunCursor = null; state.queuedRunDueAt = null; }
@@ -664,15 +667,18 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
     after: state.queuedRunCursor, maxRuns: MAX_RECORDS_PER_KIND });
   const cutoff = now.getTime() - QUEUED_RUN_DISPATCH_GRACE_MS;
   const aged = runs.filter(run => run.createdAt.getTime() < cutoff);
-  // Under the server limit an ordinary waiter is lost only once a slot has stayed
-  // free for the re-drive interval: a slot freed later may not be refilled yet.
-  const settleMs = QUEUED_RUN_REDRIVE_AFTER_MS;
+  // Under the server limit an ordinary waiter is lost only when the server had room
+  // for the whole re-drive interval: it was never full in it, whatever the turnover.
+  // A finish is stamped shortly before it commits; the margin keeps such a run in the window.
+  const settleMs = QUEUED_RUN_REDRIVE_AFTER_MS + 5_000;
   const slots = aged.length > 0 ? await readServerRunSlots(db, new Date(now.getTime() - settleMs)) : null;
-  const waiting = slots !== null && (slots.atCapacity || slots.freed);
+  const waiting = slots !== null && (slots.atCapacity || slots.contended);
   const ownerChatRunIds = waiting ? await readOwnerChatRunIds(db, aged.map(run => run.runId)) : null;
-  // Read a freed slot again once dispatch has had the interval to fill it.
-  const settleDueAt = slots && !slots.atCapacity && slots.freed && aged.some(run => !ownerChatRunIds?.has(run.runId))
+  // With room now, read again once dispatch has had the interval to use it.
+  let settleDueAt = slots && !slots.atCapacity && slots.contended && aged.some(run => !ownerChatRunIds?.has(run.runId))
     ? new Date(now.getTime() + settleMs) : null;
+  if (state.queuedRunSettleDueAt && (!settleDueAt || state.queuedRunSettleDueAt < settleDueAt)) settleDueAt = state.queuedRunSettleDueAt;
+  state.queuedRunSettleDueAt = next ? settleDueAt : null;
   state.queuedRunCursor = next;
   const carried = state.queuedRunDueAt;
   const violations: InvariantViolation[] = [];
@@ -686,8 +692,9 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
       nextDueAt ??= new Date(run.createdAt.getTime() + QUEUED_RUN_DISPATCH_GRACE_MS);
     }
   }
-  for (const due of [carried, settleDueAt]) if (due && (!nextDueAt || due < nextDueAt)) nextDueAt = due;
+  if (carried && (!nextDueAt || carried < nextDueAt)) nextDueAt = carried;
   state.queuedRunDueAt = next ? nextDueAt : null;
+  if (settleDueAt && (!nextDueAt || settleDueAt < nextDueAt)) nextDueAt = settleDueAt;
   return { violations, nextDueAt };
 }
 

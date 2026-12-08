@@ -44,11 +44,12 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
     const locked = await claimNativeReviewExecutionLock(tx as unknown as Db, {
       companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
       contextSnapshot: context, agentNameKey: input.agentNameKey, claimedAt: input.claimedAt,
+      // Server lock after the review's reads and before its issue write, the order of an
+      // ordinary claim. A refusal throws and unwinds the whole claim.
+      beforeIssueWrite: claimTx => assertServerRunSlotFree(claimTx, run),
     });
     if (!locked) return null;
     await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
-    // A server refusal must unwind the review lock and notices with this claim.
-    await assertServerRunSlotFree(tx, run);
     const [claimed] = await tx.update(heartbeatRuns).set({
       ...input.claimValues, status: "running", startedAt: run.startedAt ?? input.claimedAt,
       updatedAt: input.claimedAt,
