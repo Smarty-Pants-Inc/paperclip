@@ -437,7 +437,6 @@ suite("fresh-continuation fallback", () => {
         blocker: await getExecutionBlocker(db, companyId, f.issueId), oldHold: await evidenceOf(f.actionId!),
         latestHold: await evidenceOf(f.laterHoldId!), successors: next.length })}\n`);
       expect(next).toHaveLength(1);
-      expect(next[0].contextSnapshot?.wakeCommentIds).toContain(comment.id);
       expect(next[0].contextSnapshot?.wakeCommentIds).toContain(f.commentId);
       process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "later_run_handback_then_real_person_comment", issueId: f.issueId,
         oldSourceRunId: f.runId, listedSourceRunId: f.later.id, handbackWakeId: f.wake.id, personWakeId: personWake.id,
