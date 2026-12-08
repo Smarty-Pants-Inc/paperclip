@@ -10,7 +10,7 @@ type CompanyPublicationListener = (event: LiveEvent, source?: LiveEventSource) =
 const emitter = new EventEmitter();
 emitter.setMaxListeners(0);
 const allCompanyEvents = Symbol("all-company-live-events");
-const companyPublications = Symbol("company-live-publications");
+let publicationEmitter: EventEmitter | undefined;
 
 let nextEventId = 0;
 
@@ -37,8 +37,8 @@ export function publishLiveEvent(input: {
   const event = toLiveEvent(input);
   emitter.emit(input.companyId, event);
   emitter.emit(allCompanyEvents, event);
-  if (emitter.listenerCount(companyPublications) > 0) {
-    afterTransactionCommit(() => emitter.emit(companyPublications, event, source));
+  if (publicationEmitter) {
+    afterTransactionCommit(() => publicationEmitter?.emit("publication", event, source));
   }
   return event;
 }
@@ -73,6 +73,10 @@ export function subscribeAllCompanyLiveEvents(listener: LiveEventListener) {
 }
 
 export function subscribeCompanyLivePublications(listener: CompanyPublicationListener) {
-  emitter.on(companyPublications, listener);
-  return () => emitter.off(companyPublications, listener);
+  const publications = publicationEmitter ??= new EventEmitter().setMaxListeners(0);
+  publications.on("publication", listener);
+  return () => {
+    publications.off("publication", listener);
+    if (publicationEmitter === publications && !publications.listenerCount("publication")) publicationEmitter = undefined;
+  };
 }

@@ -12,6 +12,7 @@ import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@pa
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { publishLiveEvent } from "./live-events.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { redactCurrentUserValue } from "../log-redaction.js";
 import { sanitizeRecord } from "../redaction.js";
 import { logger } from "../middleware/logger.js";
@@ -181,7 +182,7 @@ export function publishActivity(publication: ActivityPublication) {
       companyId: publication.companyId,
       type: "activity.logged",
       payload: publication.payload,
-    }, publication.activityId ? { activityId: publication.activityId } : undefined);
+    }, crossProcessWorkEnabled() && publication.activityId ? { activityId: publication.activityId } : undefined);
     if (publication.pluginEvent) publishPluginDomainEvent(publication.pluginEvent);
   } finally { finish(); }
 }
@@ -257,12 +258,9 @@ function buildActivityPublication(
         },
       }
     : null;
-  return {
-    companyId: input.companyId,
-    ...(activityId ? { activityId } : {}),
-    payload,
-    pluginEvent,
-  };
+  const publication: ActivityPublication = { companyId: input.companyId, payload, pluginEvent };
+  if (activityId) publication.activityId = activityId;
+  return publication;
 }
 
 function buildActivityLogRow(
@@ -318,7 +316,7 @@ export async function persistActivity(
       input,
       prepared.redactedDetails,
       prepared.responsibleUserId,
-      activity?.id,
+      crossProcessWorkEnabled() ? activity?.id : undefined,
     ),
   };
 }
@@ -355,14 +353,16 @@ export async function logActivitiesBatch(
     inputs.map((input) => prepareActivityRow(db, input, redactor)),
   );
 
-  const activityIds = preparedRows.map(() => randomUUID());
+  const activityIds = crossProcessWorkEnabled() ? preparedRows.map(() => randomUUID()) : undefined;
   const insertBatch = async (runner: Db) => {
     for (const { input } of preparedRows) {
       await notifyIssueActivitySideEffects(runner, input);
     }
     return runner
       .insert(activityLog)
-      .values(preparedRows.map((prepared, index) => buildActivityLogRow(prepared, { id: activityIds[index]! })))
+      .values(activityIds
+        ? preparedRows.map((prepared, index) => buildActivityLogRow(prepared, { id: activityIds[index]! }))
+        : preparedRows.map(prepared => buildActivityLogRow(prepared)))
       .returning({ id: activityLog.id });
   };
 
@@ -372,12 +372,13 @@ export async function logActivitiesBatch(
       ? await db.transaction(async (tx) => insertBatch(tx as unknown as Db))
       : await insertBatch(db);
 
-  for (const [index, { input, redactedDetails, responsibleUserId }] of preparedRows.entries()) {
+  let index = 0;
+  for (const { input, redactedDetails, responsibleUserId } of preparedRows) {
     const publication = buildActivityPublication(
       input,
       redactedDetails,
       responsibleUserId,
-      activityIds[index],
+      activityIds?.[index++],
     );
     if (postCommitPublications) {
       postCommitPublications.push(publication);
