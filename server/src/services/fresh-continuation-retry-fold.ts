@@ -22,7 +22,7 @@ export async function isChatTask(tx: Pick<Db, "select">, companyId: string, issu
 
 /** A Retry is not a new question. Carry each message the source was handed and left unanswered, in the order handed, so the
  * final-reply publisher writes its exact questionCommentIds receipt. A person's Retry of a source whose wake lost its IDs also gets
- * the newest owed question that predates it. A Retry the server requests takes only `held`: Agent Chat outbox receipts bound to a source whose Runner is proven gone before it connected.
+ * the newest owed question that predates it. A Retry the server requests takes only `held`: Agent Chat outbox receipts bound to a source whose Runner is proven gone before it connected; the newest owed one needs no copy in the source's batch, since admission can bind a receipt and filter its ID.
  * So does a saved message that continues that source in the Retry's place (`unstopped`), only when the source failed with no person's Stop on it. Never one still in the outbox, or another task's, person's or generation's. */
 export async function personRetryOwedQuestionIds(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean }): Promise<string[]> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
@@ -42,7 +42,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: { companyId: str
   const ids = new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? [])]);
   const owedOf = async (only?: string) => (await (await import("./conversation-owed-input.js")).conversationOwedInputs(tx, input.companyId, [input.issueId], only)).get(input.issueId);
-  const newest = input.automatic ? undefined : await owedOf(); if (newest && newest.createdAt <= source.createdAt) ids.add(newest.commentId);
+  const newest = await owedOf(); if (newest && (input.automatic ? source.held.includes(`conversation-comment:${newest.commentId}`) : newest.createdAt <= source.createdAt)) ids.add(newest.commentId);
   for (const id of ids) if ((input.automatic && !source.held.includes(`conversation-comment:${id}`)) || (await owedOf(id))?.awaitingFirstWake !== false) ids.delete(id);
   return [...ids];
 }
