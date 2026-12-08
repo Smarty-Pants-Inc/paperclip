@@ -214,7 +214,6 @@ const UUID = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
 const WORKSPACE_ALLOCATION = new RegExp(`^(${UUID})(?:-[1-9][0-9]*-${UUID})?$`);
 
 /** TEST build only (smarty-dev#4605): say in a log line which condition refused the binding.
- * The thrown text stays exact, because continued-session.ts compares it whole with ===.
  * Ids, counts and enum words only: no metadata and no path. Logging never changes the refusal. */
 function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
   owner: { recoveryState: string | null; leaseOwner: string | null; phase: string } | undefined,
