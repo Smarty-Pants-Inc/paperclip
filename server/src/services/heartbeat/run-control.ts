@@ -3,6 +3,9 @@ import { requeueNativePreDispatchInput } from "../native-runtime/native-predispa
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
+import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
+import { failedTurnSourceIdSql } from "../../modules/wake-queue/adapters/failed-turn-handoff.js";
+import { AGENT_LIFECYCLE_STOP_REASON } from "../governance-pause-stop.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
@@ -100,9 +103,11 @@ import {
   lt,
   lte,
   ne,
+  not,
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1166,6 +1171,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     companyId: string,
     projectId: string,
     database: Db = db,
+    retryFence?: SQL,
   ) {
     const wakeIssueId = sql<
       string | null
@@ -1195,10 +1201,20 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           ]),
           sql`${agentWakeupRequests.runId} is null`,
           sql`${effectiveProjectId} = ${projectId}`,
+          retryFence,
         ),
       );
 
     return rows.map((row) => row.id);
+  }
+
+  async function excludeAndHintFailedTurnRetries(tx: Pick<Db, "select">, scope: SQL, createdBefore?: Date) {
+    const retry = and(eq(agentWakeupRequests.status, "queued"), isNull(agentWakeupRequests.runId), isNotNull(failedTurnSourceIdSql()),
+      createdBefore ? lt(agentWakeupRequests.createdAt, createdBefore) : undefined)!;
+    const preserved = await tx.select({ companyId: agentWakeupRequests.companyId, requestId: agentWakeupRequests.id })
+      .from(agentWakeupRequests).where(and(scope, retry));
+    for (const wake of preserved) await notifyNativeStatusWakeWork(tx, wake);
+    return not(retry);
   }
 
   async function cancelPendingWakeupsForBudgetScope(
@@ -1206,6 +1222,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     tx: Db,
   ) {
     const now = new Date();
+    const wakeProject = sql<string>`${agentWakeupRequests.payload}->>'projectId'`;
+    const projectIssues = tx.select({ id: sql<string>`${issues.id}::text` }).from(issues)
+      .where(and(eq(issues.companyId, scope.companyId), eq(issues.projectId, scope.scopeId)));
+    const target = and(eq(agentWakeupRequests.companyId, scope.companyId),
+      scope.scopeType === "agent" ? eq(agentWakeupRequests.agentId, scope.scopeId) : undefined,
+      scope.scopeType === "project" ? or(eq(wakeProject, scope.scopeId), and(isNull(wakeProject),
+        inArray(sql<string>`${agentWakeupRequests.payload}->>'issueId'`, projectIssues))) : undefined,
+    )!;
+    const retryFence = await excludeAndHintFailedTurnRetries(tx, target, scope.createdBefore);
     let wakeupIds: string[] = [];
 
     if (scope.scopeType === "company") {
@@ -1220,6 +1245,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               "deferred_issue_execution",
             ]),
             sql`${agentWakeupRequests.runId} is null`,
+            retryFence,
           ),
         )
         .then((rows) => rows.map((row) => row.id));
@@ -1236,6 +1262,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               "deferred_issue_execution",
             ]),
             sql`${agentWakeupRequests.runId} is null`,
+            retryFence,
           ),
         )
         .then((rows) => rows.map((row) => row.id));
@@ -1244,6 +1271,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.companyId,
         scope.scopeId,
         tx,
+        retryFence,
       );
     }
 
@@ -1260,6 +1288,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       })
       .where(and(
         inArray(agentWakeupRequests.id, wakeupIds),
+        target, retryFence,
         inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId),
         scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
@@ -1922,11 +1951,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (uniqueAgentIds.length === 0) return 0;
 
     return db.transaction(async tx => {
+      const agentScope = inArray(agentWakeupRequests.agentId, uniqueAgentIds);
+      const retryFence = options.preservePauseDeferred && reason === AGENT_LIFECYCLE_STOP_REASON
+        ? await excludeAndHintFailedTurnRetries(tx, agentScope) : undefined;
       const wakeups = await tx
         .select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
         .from(agentWakeupRequests)
         .where(and(
           inArray(agentWakeupRequests.agentId, uniqueAgentIds),
+          retryFence,
           inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
           isNull(agentWakeupRequests.runId),
           // A pause is temporary: a message it deferred waits for the pause to
@@ -1943,6 +1976,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         status: "cancelled", finishedAt: now, error: reason, updatedAt: now,
       }).where(and(
         inArray(agentWakeupRequests.id, wakeups.map(row => row.id)),
+        agentScope, retryFence,
         inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId),
       )).returning({ id: agentWakeupRequests.id });
