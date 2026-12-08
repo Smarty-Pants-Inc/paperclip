@@ -37,7 +37,8 @@ function start() {
   const stack: number[] = [];
   const tasks: { startUtc: string; ms: number; name: string }[] = [];
   const utc = (t: number) => new Date(performance.timeOrigin + t).toISOString();
-  createHook({
+  const tasksEnabled = process.env.PAPERCLIP_TRACE_22682_TASKS === "1";
+  if (tasksEnabled) createHook({
     before() { stack.push(performance.now()); },
     after() {
       const from = stack.pop();
@@ -61,7 +62,7 @@ function start() {
     if (!out.destroyed) out.write(JSON.stringify({ pid: process.pid, from: utc(last), to: utc(now), windowMs: now - last,
       mainCpuMs: (used.user - cpu.user + used.system - cpu.system) / 1000,
       loopMs: { p99: loop.count ? loop.percentile(99) / 1e6 : null, max: loop.count ? loop.max / 1e6 : null },
-      tasks, gc, statements: takeStatementTrace22682(), published, enqueued, maxDepth, overflows, stagesMs }) + "\n");
+      tasksEnabled, tasks, gc, statements: takeStatementTrace22682(), published, enqueued, maxDepth, overflows, stagesMs }) + "\n");
     cpu = used; last = now; loop.reset(); tasks.length = 0;
     gc.count = gc.totalMs = gc.maxMs = gc.maxObserverLagMs = 0;
     published = enqueued = maxDepth = overflows = 0;
