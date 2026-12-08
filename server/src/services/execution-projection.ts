@@ -365,7 +365,7 @@ export async function executionProjectionsForRuns(
     distinctPredecessors.length > 0 && distinctPredecessors.length <= MAX_PREDECESSOR_CLEANUP_CHECKS
       ? timePhase("predecessor_cleanup", () => read(() => pendingRunCleanupRunIds(db, companyId, distinctPredecessors)))
       : Promise.resolve(new Set<string>()),
-    unstartedQueuedRuns.length ? serverRunAtCapacity(db) : Promise.resolve(false),
+    unstartedQueuedRuns.length ? read(() => serverRunAtCapacity(db)) : Promise.resolve(false),
   ]);
   const ownerChatRunIds = serverAtCapacity
     ? await read(() => readOwnerChatRunIds(db, unstartedQueuedRuns.map((run) => run.id))) : null;
