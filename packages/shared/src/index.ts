@@ -122,7 +122,6 @@ export type {
 export {
   getAgentOrgChainHealth,
   getAgentWorkEligibility,
-  indexAgentsById,
   isAgentAssignableToWork,
   isAgentInvokable,
   isAgentStatusAssignableToWork,

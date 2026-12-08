@@ -123,22 +123,11 @@ function buildRepairGuidance(
   ].join(" ");
 }
 
-/**
- * The id lookup the chain walk reads. A caller that reads many agents against
- * one list builds it once and passes it as `agentsById`; without it every read
- * builds a map of the whole list again (N maps of N entries for N agents).
- */
-export function indexAgentsById(agents: AgentEligibilityAgent[]): ReadonlyMap<string, AgentEligibilityAgent> {
-  return new Map(agents.map((agent) => [agent.id, agent]));
-}
-
 export function getAgentOrgChainHealth(input: {
   agent: AgentEligibilityAgent;
   agents: AgentEligibilityAgent[];
-  /** `indexAgentsById(agents)` of this same list, when the caller already built it. */
-  agentsById?: ReadonlyMap<string, AgentEligibilityAgent>;
 }): AgentOrgChainHealth {
-  const byId = input.agentsById ?? indexAgentsById(input.agents);
+  const byId = new Map(input.agents.map((agent) => [agent.id, agent]));
   const fullChain: AgentOrgChainEntry[] = [chainEntry(input.agent, 0, "self")];
   const invalidAncestors: AgentInvalidOrgChainAncestor[] = [];
   const pausedAncestors: AgentInvalidOrgChainAncestor[] = [];
@@ -234,8 +223,6 @@ export function getAgentOrgChainHealth(input: {
 export function getAgentWorkEligibility(input: {
   agent: AgentEligibilityAgent;
   agents: AgentEligibilityAgent[];
-  /** `indexAgentsById(agents)` of this same list, when the caller already built it. */
-  agentsById?: ReadonlyMap<string, AgentEligibilityAgent>;
 }): AgentWorkEligibility {
   const orgChainHealth = getAgentOrgChainHealth(input);
   const assignabilityReason: AgentEligibilityLifecycleReason = !isAgentStatusAssignableToWork(input.agent.status)

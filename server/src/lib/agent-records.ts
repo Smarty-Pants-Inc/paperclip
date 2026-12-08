@@ -4,7 +4,7 @@ import { agents, costEvents, type Db } from "@paperclipai/db";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
   agentAppearanceSchema, resolveAgentAppearance, agentAvatarUrl,
-  AGENT_DEFAULT_MAX_CONCURRENT_RUNS, agentRuntimeConfigSchema, getAgentWorkEligibility, indexAgentsById,
+  AGENT_DEFAULT_MAX_CONCURRENT_RUNS, agentRuntimeConfigSchema, getAgentWorkEligibility,
   normalizeAgentUrlKey, type AgentEligibilityAgent, type AgentRunnerChoice,
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
@@ -375,8 +375,6 @@ export function agentRecordQueries(db: Db) {
 
   function normalizeAgentRows(rows: (typeof agents.$inferSelect)[], allCompanyRows: AgentEligibilityRow[] = rows) {
     const eligibilityAgents = allCompanyRows.map(toEligibilityAgent);
-    // One id lookup for the whole list, not one for each row of it.
-    const agentsById = indexAgentsById(eligibilityAgents);
     return rows.map((row) => {
       const base = normalizeAgentBaseRow(row);
       const appearance = resolveAgentAppearance(row.appearance, row.id);
@@ -387,7 +385,6 @@ export function agentRecordQueries(db: Db) {
         orgChainHealth: getAgentWorkEligibility({
           agent: toEligibilityAgent(row),
           agents: eligibilityAgents,
-          agentsById,
         }).orgChainHealth,
       };
     });

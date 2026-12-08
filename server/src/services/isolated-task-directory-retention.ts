@@ -91,30 +91,6 @@ export function hasPendingTaskDirectoryRetention(workspace: Pick<Workspace, "met
   return Boolean(state && !state.removed && ["archived", "cleanup_failed"].includes(workspace.status));
 }
 
-// A dry run deletes nothing and decides nothing. The sweep stores on the row
-// that it looked, for which task, directory and closing of the task tree
-// (`cycle`, the time the directory became due). So it reads a task directory
-// once each time the tree closes, and not again after a restart, a hint or an
-// unrelated write to the row. A real run never reads the mark.
-export const TASK_DIRECTORY_DRY_RUN_KEY = "taskDirectoryDryRunInspection";
-
-export function readTaskDirectoryDryRunMark(workspace: Pick<Workspace, "metadata" | "cwd" | "sourceIssueId">, cycle: string) {
-  const mark = workspace.metadata?.[TASK_DIRECTORY_DRY_RUN_KEY] as { issueId?: unknown; cwd?: unknown; cycle?: unknown; retryAt?: unknown } | undefined;
-  if (!mark || typeof mark !== "object" || mark.issueId !== workspace.sourceIssueId || mark.cwd !== workspace.cwd || mark.cycle !== cycle) return null;
-  const retryAt = mark.retryAt === null ? null : typeof mark.retryAt === "string" ? Date.parse(mark.retryAt) : Number.NaN;
-  return retryAt === null || Number.isFinite(retryAt) ? { retryAt } : null;
-}
-
-/** Stores the mark without moving `updatedAt`, so the sweep's own write does not change the row's version. */
-export async function recordTaskDirectoryDryRunMark(db: Db, workspace: Pick<Workspace, "id" | "cwd" | "sourceIssueId">, cycle: string, checkedAt: Date,
-  retryAt: number | null) {
-  const mark = { issueId: workspace.sourceIssueId, cwd: workspace.cwd, cycle, checkedAt: checkedAt.toISOString(),
-    retryAt: retryAt === null ? null : new Date(retryAt).toISOString() };
-  await db.update(executionWorkspaces)
-    .set({ metadata: sql`coalesce(${executionWorkspaces.metadata}, '{}'::jsonb) || jsonb_build_object(${TASK_DIRECTORY_DRY_RUN_KEY}::text, ${JSON.stringify(mark)}::jsonb)` })
-    .where(eq(executionWorkspaces.id, workspace.id));
-}
-
 export function isRetryableTaskDirectorySkip(reason: string | null) {
   return reason !== null && RETRYABLE_SKIPS.has(reason);
 }
