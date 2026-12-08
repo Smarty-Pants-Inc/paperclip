@@ -1107,12 +1107,14 @@ async function startServerWithDatabaseTeardown(
     const unregisterQueuedRunDispatch = registerCrossProcessWorkTopic(db as any, DELIVERY_QUEUES.queuedRunDispatch, {
       roles: ["controller"],
     });
+    const unregisterAgentTimers = registerCrossProcessWorkTopic(db as any, DELIVERY_QUEUES.agentTimers, { roles: ["controller"] });
     const stop = await startCrossProcessWork(db as any,
       process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString, processMayOwnRuns);
     stopCrossProcessWork = async () => {
       try {
         await stop();
       } finally {
+        unregisterAgentTimers();
         unregisterQueuedRunDispatch();
         unregisterNativeTopics();
       }
@@ -2133,13 +2135,13 @@ async function startServerWithDatabaseTeardown(
       }
       const scheduled = registerScheduledWork(deliveryWork, {
         retryMs: config.heartbeatSchedulerIntervalMs,
-        tickAgentTimers: async signal => {
+        tickAgentTimers: async (signal, canContinue) => {
           const result = await heartbeat.tickAgentTimers(new Date(),
-            () => !signal.aborted && readTaskDrain(new Date()) === null && !isWarmStandby() && !heartbeatSchedulerStopped);
+            () => !signal.aborted && canContinue() && readTaskDrain(new Date()) === null && !isWarmStandby() && !heartbeatSchedulerStopped);
           if (result.enqueued > 0) logger.info({ ...result }, "heartbeat timer tick enqueued runs");
         },
         canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
-        nextAgentTimerAt: () => heartbeat.nextAgentTimerAt(),
+        nextAgentTimerAt: canContinue => heartbeat.nextAgentTimerAt(new Date(), canContinue),
         nextIssueMonitorAt: () => heartbeat.nextIssueMonitorAt(),
         tickIssueMonitors: signal => heartbeat.tickIssueMonitors(new Date(),
           () => !signal.aborted && !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped),

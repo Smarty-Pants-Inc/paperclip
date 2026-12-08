@@ -458,6 +458,13 @@ An API-only process does not run local delivery workers. Its queue writes
 publish settlement only after commit and do not keep a local XID to reconcile.
 The controller reads the durable queue on notification or reconnect.
 
+With cross-process work enabled, queued-run wakes can name an agent or run.
+Startup, reconnect, and company-wide policy changes still reconcile broadly.
+Agent timer discovery runs on the ready controller with the lowest lease
+creation epoch (boot ID breaks ties). A readiness change triggers fresh
+schedule discovery; the existing database claim still protects each due slot.
+Issue monitors and routine schedules are not part of this election.
+
 ## Plugin database namespaces
 
 The plugin runtime tracks plugin-owned database namespaces and migrations in `plugin_database_namespaces` and `plugin_migrations`. Hosted deployments that separate runtime and migration connections should set `DATABASE_MIGRATION_URL`; plugin namespace migration work uses the migration connection when present.
