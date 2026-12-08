@@ -99,6 +99,7 @@ export function firstTurnClaimedCommentIds(run: { id: string; status?: string | 
 export function deferredWakeJoinsFirstTurn(
   wake: { agentId: string; status: string; requestedByActorType: string | null; requestedByActorId: string | null; reason: string | null; payload: unknown },
   run: { agentId: string; responsibleUserId: string | null },
+  issue?: { conversationAgentId: string | null; conversationUserId: string | null; conversationSessionGeneration: number | null },
 ): boolean {
   const payload = record(wake.payload);
   const context = record(payload[DEFERRED_WAKE_CONTEXT_KEY]);
@@ -109,6 +110,9 @@ export function deferredWakeJoinsFirstTurn(
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester &&
+    // Ordinary Agent Chat wakes start their own runs. A passive handback has no such route.
+    (!issue?.conversationAgentId || (payload.preDispatchInputOnly === true &&
+      issue.conversationUserId === run.responsibleUserId && context.conversationSessionGeneration === issue.conversationSessionGeneration)) &&
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
     !payload.queuedCommentInterrupt && context.resumeIntent !== true &&
@@ -268,7 +272,7 @@ export async function claimFirstTurnQueuedInput(
         [...new Map(messages.map(message => [message.id, message])).values()].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()));
     // Lock in the queue routes' order (task, queue, run) so a concurrent
     // Interrupt and this seal serialize instead of deadlocking.
-    const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId, executionRunId: issues.executionRunId,
+    const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, executionRunId: issues.executionRunId,
       assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
       conversationSessionGeneration: issues.conversationSessionGeneration })
       .from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update").limit(1);
@@ -300,16 +304,10 @@ export async function claimFirstTurnQueuedInput(
       // guarantee for an arbitrary unguarded/injected backend.
       return renderWholeFirstTurnQueuedInput(await redact(messages));
     }
-    // Conversation input pending at this seal is part of the submitted user
-    // message too. Only later arrivals belong to the live-turn steer path.
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
-    const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run) &&
-      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true &&
-      (wake.payload?.preDispatchInputOnly !== true || !issue?.conversationAgentId ||
-        record(wake.payload?._paperclipWakeContext).conversationSessionGeneration === issue.conversationSessionGeneration));
-    // Passive pre-dispatch receipts join the next admitted turn; ordinary
-    // conversation input retains its existing first-turn and interaction rules.
+    const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
+      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
     const handback = joining.some(wake => wake.payload?.preDispatchInputOnly === true);
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
@@ -399,6 +397,7 @@ export const firstTurnWakeColumns = {
 /** The lean payload fields `deferredWakeJoinsFirstTurn` reads, for a `jsonb_build_object` projection. */
 export function firstTurnWakePayloadFields(payload: typeof agentWakeupRequests.payload) {
   return sql`'interactionId', ${payload}->'interactionId',
+    'preDispatchInputOnly', ${payload}->'preDispatchInputOnly',
     'queuedCommentInterrupt', ${payload}->'queuedCommentInterrupt'->'requestedAt',
     'externalChatProvider', ${payload}->'externalChatProvider'`;
 }
@@ -406,6 +405,7 @@ export function firstTurnWakePayloadFields(payload: typeof agentWakeupRequests.p
 /** The lean `_paperclipWakeContext` fields `deferredWakeJoinsFirstTurn` reads. */
 export function firstTurnWakeContextFields(payload: typeof agentWakeupRequests.payload) {
   return sql`'wakeReason', ${payload}->'_paperclipWakeContext'->'wakeReason',
+    'conversationSessionGeneration', ${payload}->'_paperclipWakeContext'->'conversationSessionGeneration',
     'interactionId', ${payload}->'_paperclipWakeContext'->'interactionId',
     'interactionStatus', ${payload}->'_paperclipWakeContext'->'interactionStatus',
     'resumeIntent', ${payload}->'_paperclipWakeContext'->'resumeIntent',
@@ -444,7 +444,7 @@ export async function firstTurnQueuedCommentIds(
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
     conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
-    executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId,
+    executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
     assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
     conversationSessionGeneration: issues.conversationSessionGeneration,
   }).from(heartbeatRuns)
@@ -460,7 +460,7 @@ export async function firstTurnQueuedCommentIds(
     return wakeIds.filter(id => sealed.has(id));
   }
   if (!ownsFirstTurnIssue(row, run) || !run.responsibleUserId) return [];
-  if (!deferredWakeJoinsFirstTurn(wake, run) ||
+  if (!deferredWakeJoinsFirstTurn(wake, run, row) ||
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession === true) return [];
   if (!(await runAcceptsFirstTurnQueuedInput(tx, run))) return [];
   const eligible = await tx.select({ id: issueComments.id }).from(issueComments).where(and(

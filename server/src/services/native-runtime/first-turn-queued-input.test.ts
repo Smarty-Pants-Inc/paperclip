@@ -120,17 +120,45 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect(await runAcceptsFirstTurnQueuedInput(db, await readRun(f.runId))).toBe(false);
   });
 
-  // The board's queue view reads a lean projection of the wake. It must decide as
-  // the first-turn claim does, or a waiting /swarm looks sent and loses its controls.
+  // The board's queue view reads a lean projection of the wake. It must decide as the claim does.
+  const leanWakes = (companyId: string) => db.select({ id: agentWakeupRequests.id, ...firstTurnWakeColumns, status: agentWakeupRequests.status,
+    payload: sql<Record<string, unknown>>`jsonb_build_object(${firstTurnWakePayloadFields(agentWakeupRequests.payload)},
+      '_paperclipWakeContext', jsonb_build_object(${firstTurnWakeContextFields(agentWakeupRequests.payload)},
+        'wakeCommentIds', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds'))` })
+    .from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+
+  it("keeps ordinary Agent Chat wakes independent of passive handbacks in the board and seal", async () => {
+    const f = await seed();
+    await db.update(issues).set({ conversationAgentId: f.agentId, conversationUserId: USER,
+      conversationState: "active", conversationSessionGeneration: 2 }).where(eq(issues.id, f.issueId));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, conversationSessionGeneration: 2 } }).where(eq(heartbeatRuns.id, f.runId));
+    const queue = async (body: string, generation: number, passive: boolean) => {
+      const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+        authorType: "user", authorUserId: USER, body }).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+        status: "deferred_issue_execution", source: "issue", reason: "issue_execution_deferred", requestedByActorType: "user", requestedByActorId: USER,
+        payload: { issueId: f.issueId, ...(passive ? { preDispatchInputOnly: true } : {}), _paperclipWakeContext: {
+          wakeReason: "issue_commented", conversationSessionGeneration: generation, wakeCommentIds: [comment!.id] } } }).returning();
+      return { id: wake!.id, commentId: comment!.id };
+    };
+    const passive = await queue("Saved opening", 2, true);
+    const ordinary = await queue("Independent follow-up", 2, false);
+    const stale = await queue("Before reset", 1, true);
+    const previews = async () => Object.fromEntries(await Promise.all((await leanWakes(f.companyId)).map(async wake =>
+      [wake.id, await firstTurnQueuedCommentIds(db, { ...f, wake })])));
+    const expected = { [passive.id]: [passive.commentId], [ordinary.id]: [], [stale.id]: [] };
+    expect(await previews()).toEqual(expected);
+    const text = await claimFirstTurnQueuedInput(db, f);
+    expect(text).toContain(passive.commentId);
+    expect(readFirstTurnQueuedInputReceipt(await readRun(f.runId))).toMatchObject({ wakeupRequestIds: [passive.id], commentIds: [passive.commentId] });
+    expect(await previews()).toEqual(expected);
+    expect(await claimFirstTurnQueuedInput(db, f)).toBe(text);
+  });
+
   it("keeps a queued /swarm waiting in the board's lean view, as the first-turn claim does", async () => {
     const f = await seed();
     const ordinary = await queueMessage(f, "an ordinary message");
-    const lean = async () => (await db.select({ ...firstTurnWakeColumns, status: agentWakeupRequests.status,
-      payload: sql<Record<string, unknown>>`jsonb_build_object(${firstTurnWakePayloadFields(agentWakeupRequests.payload)},
-        '_paperclipWakeContext', jsonb_build_object(${firstTurnWakeContextFields(agentWakeupRequests.payload)},
-          'wakeCommentIds', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds'))` })
-      .from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))[0]!;
-    const view = async () => firstTurnQueuedCommentIds(db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId, wake: await lean() });
+    const view = async () => firstTurnQueuedCommentIds(db, { ...f, wake: (await leanWakes(f.companyId))[0]! });
     expect(await view()).toEqual([ordinary]);
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
     await db.update(agentWakeupRequests).set({ payload: { ...wake!.payload,
