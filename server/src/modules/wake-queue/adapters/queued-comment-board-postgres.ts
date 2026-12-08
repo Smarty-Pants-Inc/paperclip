@@ -8,7 +8,7 @@ import { accessService } from "../../../services/access.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../../services/activity-log.js";
 import type { createDeliveryWorkCoordinator } from "../../../services/delivery-work-coordinator.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
-import { acknowledgeNativeSteering, assertNativeSteeringOwner, enqueueNativeSteering, readRemoteSteeringDisposition, registerNativeSteeringDelivery,
+import { acknowledgeNativeSteering, assertNativeSteeringOwner, enqueueNativeSteering, readRemoteSteeringDisposition, registerNativeSteeringDelivery, reserveNativeSteering,
   steeringMessageDigest, waitForNativeSteering, type NativeSteeringCommand, type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
@@ -444,9 +444,7 @@ async function readLockedBoardQueue(
   return { activeRun, wake, queueRun, state, queue, queueState };
 }
 
-type LockedSteeringTarget = QueuedCommentSteeringTransaction<RunIdentityContext> & {
-  enqueue(authority: SteeringAuthority): Promise<void>;
-};
+type LockedSteeringTarget = QueuedCommentSteeringTransaction<RunIdentityContext>;
 
 async function assertSteeringAccess(tx: IssueQueueTx, issue: IssueRow, authority: SteeringAuthority) {
   const deny = () => new QueuedCommentMutationForbiddenError("You no longer have access to steer this run.");
@@ -491,8 +489,8 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
     rejectIdentity: (identity) => rejectSteeredIdentity(db, identity),
     isDeliveryUncertain: steeringDeliveryIsUncertain,
 
-    async withLockedTarget<T>(input: SteerQueuedCommentInput, apply: (target: LockedSteeringTarget) => Promise<T>) {
-      const publications: ActivityPublication[] = [];
+    async withLockedTarget<T>(input: SteerQueuedCommentInput, apply: (target: LockedSteeringTarget, tx: IssueQueueTx, wake: IssueQueueWake | null) => Promise<T>) {
+      const publications: ActivityPublication[] | undefined = command ? [] : undefined;
       const result = await db.transaction(async (tx) => {
         const { issue, wake } = await lockBoardQueueRows({ ...input, tx });
         const { companyId } = issue;
@@ -538,19 +536,15 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
               companyId, issueId: issue.id, agentId: run!.agentId, commentId, lock: true,
             });
           },
-          async enqueue(authority) {
-            await enqueueNativeSteering(tx, input, authority, async () => (await readSteeringTarget(target, input)).message);
-          },
           deliver: (message, identity) => deliverSteeredMessage(db, {
             executor: tx, companyId, runId: targetRunId, messageId: commentId, message, identity,
-            expectedTurnId: command?.turnId,
           }),
           async acceptAcknowledgement({ identity, turnId, remainingIds }) {
             if (!runScope || !wake) return null;
             // PRP event ingestion needs this row to persist its ACK. Re-read and
             // lock it now so concurrent receipts survive the result merge.
             const [acknowledgedRun] = await tx.select().from(heartbeatRuns).where(and(
-              runScope, eq(heartbeatRuns.status, "running"),
+              runScope, command ? undefined : eq(heartbeatRuns.status, "running"),
             )).for("update");
             if (!acknowledgedRun || !runTargetsIssue(acknowledgedRun, issue.id)) return null;
             if (command && turnId !== command.turnId) throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering receipt targets a different turn");
@@ -562,7 +556,9 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
             const now = new Date();
             const wakeScope = and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, companyId));
             let nextWake: IssueQueueWake | null = null;
-            if (remainingIds.length === 0) {
+            if (command && (wake.status !== "deferred_issue_execution" || acknowledgedRun.status !== "running")) {
+              nextWake = null;
+            } else if (remainingIds.length === 0) {
               await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(wakeScope);
             } else {
               const [updated] = await tx.update(agentWakeupRequests).set({
@@ -588,12 +584,13 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
             return readBoardQueuedComments({
               executor: tx, issue, actor, activeRun: acknowledgedRun,
               queueState: nextWake ? { wake: nextWake, state: "deferred", queueRun: null } : null,
+              steeringDisposition: command ? "temporarily_unavailable" : undefined,
             });
           },
         };
-        return apply(target);
+        return apply(target, tx, wake);
       });
-      for (const publication of publications) publishActivity(publication);
+      if (publications) for (const publication of publications) publishActivity(publication);
       return result;
     },
   } satisfies QueuedCommentSteeringPort<RunIdentityContext>;
@@ -613,29 +610,56 @@ export function createBoardQueuedCommentSteering(db: Db) {
       const ack = tx.previousAcknowledgement;
       return ack.status === "acknowledged" && ack.queueId === target.queueId && typeof ack.turnId === "string" ? ack.turnId : null;
     };
-    const prior = await adapter.withLockedTarget(target, async tx => {
-      const turnId = readAcknowledgement(tx);
-      if (turnId) return { queue: await tx.readReplayQueue(), duplicate: true, turnId };
-      await tx.enqueue(authority);
-      return null;
+    const admission = await adapter.withLockedTarget(target, async (locked, tx) => {
+      const turnId = readAcknowledgement(locked);
+      if (turnId) return { turnId };
+      const attemptId = await enqueueNativeSteering(tx, target, authority, () => readSteeringTarget(locked, target));
+      return { attemptId };
     });
-    if (prior) return prior;
-    const turnId = await waitForNativeSteering(db, target);
+    const turnId = admission.turnId ?? await waitForNativeSteering(db, target, admission.attemptId);
     const [issue] = await db.select().from(issues).where(and(eq(issues.id, target.issue.id), eq(issues.companyId, target.issue.companyId)));
     if (!issue) throw new QueuedCommentMutationError("queued_comment_issue_not_found", "Issue not found");
     const [activeRun] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, target.targetRunId),
       eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.status, "running")));
     const queue = await readBoardQueuedComments({ executor: db, issue, actor: target.actor,
       activeRun: activeRun && runTargetsIssue(activeRun, issue.id) ? activeRun : null });
-    return { queue, duplicate: false, turnId };
+    return { queue, duplicate: Boolean(admission.turnId), turnId };
   };
+}
+
+async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringCommand) {
+  const { input } = command;
+  const adapter = createQueuedCommentSteeringAdapter(db, { command });
+  const identity = await adapter.reserveIdentity(input);
+  let attempted = false;
+  try {
+    const message = await adapter.withLockedTarget(input, async (locked, tx) => {
+      const ack = locked.previousAcknowledgement;
+      if (ack.status === "acknowledged" && ack.queueId === input.queueId) return null;
+      const selected = await readSteeringTarget(locked, input, body => steeringMessageDigest(body) === command.messageDigest);
+      return await reserveNativeSteering(tx, command) ? selected : null;
+    });
+    if (message === null) return;
+    attempted = true;
+    const { turnId } = await deliverSteeredMessage(db, { companyId: input.issue.companyId, runId: input.targetRunId,
+      messageId: input.commentId, message, identity, expectedTurnId: command.turnId });
+    await adapter.withLockedTarget(input, async (locked, _tx, wake) => {
+      if (locked.previousAcknowledgement.status === "acknowledged" && locked.previousAcknowledgement.queueId === input.queueId) return;
+      const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
+      if (!await locked.acceptAcknowledgement({ identity, turnId, remainingIds })) {
+        throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering target is no longer available");
+      }
+    });
+  } catch (error) {
+    if (identity && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
+    throw error;
+  }
 }
 
 export function registerBoardQueuedCommentSteering(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) {
   return registerNativeSteeringDelivery(db, coordinator, async command => {
     try {
-      await createSteerQueuedComment(createQueuedCommentSteeringAdapter(db, { command }))(command.input,
-        message => steeringMessageDigest(message) === command.messageDigest);
+      await deliverBoardSteeringCommand(db, command);
       return "acknowledged";
     } catch (error) {
       if (error instanceof QueuedCommentMutationForbiddenError || (error instanceof HttpError && error.status === 403)) return "denied";
