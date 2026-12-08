@@ -139,15 +139,21 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
 
 
   useEffect(() => {
-    const context = [retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient];
-    const refreshExisting = context.some((value, index) => value !== refreshContextRef.current[index]);
+    const context = [stream.healthy, stream.epoch, retryGeneration, options.enabled, options.companyId, queryClient];
+    const changed = context.map((value, index) => value !== refreshContextRef.current[index]);
+    const streamChanged = changed[0] || changed[1];
+    const refreshExisting = changed.slice(2).some(Boolean);
     refreshContextRef.current = context;
     const runsById = new Map(nativeRuns.map(run => [run.id, run]));
+    // A stream transition has nothing to add to an already-hydrated terminal
+    // run. Every other run is disposed here and re-read below, as on Retry.
+    const settled = (run: NativeRunTranscriptSource) => !isLive(run.status) && hydratedStatusByRun.get(run.id) === run.status
+      && !errorsByRun.has(run.id) && !historyReadsRef.current.has(run.id) && !sequence(run.id).needsCatchup;
     // Reconcile each run's reader, not the whole effect's shared lifetime.
     // Adding/removing a sibling or changing its status must not abort this run.
     for (const [id, lifetime] of readLifetimesRef.current) {
       const run = runsById.get(id);
-      if (options.enabled === false || refreshExisting || !run
+      if (options.enabled === false || refreshExisting || !run || (streamChanged && !settled(run))
         || lifetime.status !== run.status || lifetime.conversationOnly !== Boolean(run.conversationOnly)) {
         lifetime.dispose();
         readLifetimesRef.current.delete(id);
