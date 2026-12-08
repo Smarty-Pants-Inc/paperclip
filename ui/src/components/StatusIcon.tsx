@@ -101,7 +101,12 @@ export function StatusIcon({ onChange, className, glyphContainerClassName, showL
               setOpen(false);
             }}
           >
-            <StatusIcon status={s} lifecycle size="lg" />
+            <StatusIcon
+              status={s}
+              lifecycle
+              size="lg"
+              className={s === "in_progress" && s !== status ? "motion-safe:animate-none" : undefined}
+            />
             {taskStatusLabel(s)}
           </Button>
         ))}

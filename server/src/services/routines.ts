@@ -37,7 +37,6 @@ import {
   routineTriggers,
   routineWebhookTestReceipts,
   userWorkspacePreferences,
-  withDedicatedDbConnection,
 } from "@paperclipai/db";
 import type {
   CreateRoutine,
@@ -1485,6 +1484,17 @@ export function routineService(
               and own_issue.origin_kind = 'routine_execution'
               and own_issue.origin_id = ${routine.id}
           )`,
+          sql`not (
+            ${activityLog.actorType} = 'system'
+            and exists (
+              select 1
+              from ${issues} own_source_issue
+              where own_source_issue.company_id = ${routine.companyId}
+                and own_source_issue.id::text = ${activityLog.details} ->> 'sourceIssueId'
+                and own_source_issue.origin_kind = 'routine_execution'
+                and own_source_issue.origin_id = ${routine.id}
+            )
+          )`,
           projectScopeCondition,
         ),
       )
@@ -1867,8 +1877,7 @@ export function routineService(
     const idempotentRunId = input.routineIdempotency && input.idempotencyKey
       ? routineScopedRunId(input.routine.id, input.source, input.idempotencyKey) : null;
     let reusedExistingRun = false;
-    // The lock-holding dispatch transaction needs its own owner while issue creation and wakeup commit separately.
-    const run = await withDedicatedDbConnection(db, connection => connection.transaction(async (tx) => {
+    const run = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       await tx.execute(
         sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
@@ -2132,7 +2141,7 @@ export function routineService(
         }, txDb);
         return failed ?? createdRun;
       }
-    }));
+    });
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
       const actorId = input.source === "schedule" ? "routine-scheduler" : "routine-webhook";
@@ -2191,6 +2200,7 @@ export function routineService(
         responsibleUserId?: string;
         /** Filed under this responsibility, directly or through its project. */
         responsibilityId?: string;
+        ownerUserId?: string;
         /** Filed under no proposed or active responsibility, directly or through its project. */
         unfiled?: boolean;
       },
@@ -2208,7 +2218,7 @@ export function routineService(
       const filedUnder = (responsibility: SQL) => sql`exists (
         select 1 from ${responsibilityLinks} fl
         join ${responsibilities} fr on fr.id = fl.responsibility_id
-        where ${responsibility} and fr.company_id = ${companyId}
+        where ${responsibility} and fr.company_id = ${companyId} and fr.owner_user_id = ${filters?.ownerUserId ?? null}
           and (fl.routine_id = ${routines.id} or (${routines.projectId} is not null and fl.project_id = ${routines.projectId})))`;
       if (filters?.responsibilityId) conditions.push(filedUnder(sql`fr.id = ${filters.responsibilityId}`));
       if (filters?.unfiled) conditions.push(sql`not ${filedUnder(sql`fr.status in ('proposed', 'active')`)}`);
@@ -3329,7 +3339,7 @@ export function routineService(
             appDelivery = verifyAppWebhook({
               secret: await resolveTriggerSecret(trigger, routine.companyId),
               publicId, authorization: input.authorizationHeader,
-              signature: input.firefliesSignatureHeader ?? input.hubSignatureHeader,
+              signature: input.hubSignatureHeader ?? input.firefliesSignatureHeader,
               rawBody: input.rawBody, idempotencyKey: input.idempotencyKey,
             });
           } else if (trigger.signingMode === "fireflies_hmac") {

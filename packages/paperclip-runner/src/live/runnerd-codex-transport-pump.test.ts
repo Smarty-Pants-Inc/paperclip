@@ -169,6 +169,13 @@ async function openTraceTransport(tracePath: string, provider: "codex" | "pi_rpc
   // a real pre-fake-clock retry interval into that writer's correlation queue.
   const environment: Record<string, string> = {};
   const session = await openTransport("file", undefined, environment, provider);
+  // The Runner reports its provider launch in two harness.diagnostic events, "intent" then "spawned". They can be
+  // committed after the session has opened, and one delivered once the trace path is set enters that queue.
+  // "spawned" is the last event of a start-up: wait for it, then for the pass that delivers it.
+  await vi.waitFor(() => expect(session.core.store.state.committedEvents.some((event) => {
+    const report = (event.envelope.payload as { payload?: { code?: unknown; startup?: { phase?: unknown } } } | undefined)?.payload;
+    return event.eventType === "harness.diagnostic" && report?.code === "provider_startup_ownership" && report.startup?.phase === "spawned";
+  }), "the Runner's second launch report").toBe(true), { timeout: 10_000, interval: 5 });
   await nextTask();
   environment.PAPERCLIP_PROVIDER_TRACE_PATH = tracePath;
   return session;

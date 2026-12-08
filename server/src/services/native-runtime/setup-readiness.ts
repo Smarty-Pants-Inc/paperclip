@@ -13,6 +13,7 @@ import { readRemoteUserHome } from "./remote-user-home.js";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { resolvePaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
 import { createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
+import { setupProbeFailure } from "./setup-probe-failure.js";
 import { resolvePaperclipRunnerNativeProviderInput } from "./provider-profile.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 
@@ -299,12 +300,16 @@ export async function testNativeRunnerAuthentication(context: AdapterEnvironment
       try { await error.retired; } catch { throw error; }
       error = error.operationError ?? error;
     }
+    // Merge note (#22042): upstream's setup-probe classification applies to stock providers; Pi keeps its own codes.
+    const setupFailure = provider === "pi_rpc" ? null : setupProbeFailure(error);
+    const classified = setupFailure !== null && setupFailure.code !== "runner_hello_probe_failed";
     const failure = provider === "pi_rpc" ? providerFailureFromError(error) : null;
-    const message = redactNativeProbeMessage(failure?.message ?? (error instanceof Error ? error.message : "The selected native runtime could not verify this account."), { ...(provider === "pi_rpc" ? Object.fromEntries(Object.entries(environment).map(([key, value]) => [`${key}_SECRET`, value])) : environment), ...(sourceAuthJson ? { [authKey]: sourceAuthJson } : {}) });
-    const authentication = /(?:invalid (?:api[- ]?key|auth(?:entication)? token)|authentication (?:failed|required)|unauthenticated|unauthorized|not authenticated|please (?:log|sign) in|not logged in|\b(?:401|403)\b)/i.test(message);
+    const message = classified ? setupFailure.message : redactNativeProbeMessage(failure?.message ?? (error instanceof Error ? error.message : "The selected native runtime could not verify this account."), { ...(provider === "pi_rpc" ? Object.fromEntries(Object.entries(environment).map(([key, value]) => [`${key}_SECRET`, value])) : environment), ...(sourceAuthJson ? { [authKey]: sourceAuthJson } : {}) });
+    const authentication = classified ? setupFailure.code === "runner_hello_probe_auth_required"
+      : /(?:invalid (?:api[- ]?key|auth(?:entication)? token)|authentication (?:failed|required)|unauthenticated|unauthorized|not authenticated|please (?:log|sign) in|not logged in|\b(?:401|403)\b)/i.test(message);
     const rejectedModel = provider === "codex" ? CODEX_CHATGPT_MODEL_REJECTION_RE.exec(message)?.[1] : undefined;
     const retirementHint = rejectedModel ? codexChatGptRetirementHint(rejectedModel) : null;
-    return { adapterType: "paperclip_runner", status: "fail", testedAt: new Date().toISOString(), checks: [{ code: `${provider}_hello_probe_${authentication ? "auth_required" : failure?.category === "model_unavailable" ? "model_unavailable" : /timed out/i.test(message) ? (provider === "pi_rpc" ? "timed_out" : "timeout") : "failed"}`, level: "error", message,
+    return { adapterType: "paperclip_runner", status: "fail", testedAt: new Date().toISOString(), checks: [classified ? setupFailure : { code: `${provider}_hello_probe_${authentication ? "auth_required" : failure?.category === "model_unavailable" ? "model_unavailable" : /timed out/i.test(message) ? (provider === "pi_rpc" ? "timed_out" : "timeout") : "failed"}`, level: "error", message,
       hint: retirementHint ?? "Check the selected account, model access, and native runtime prerequisites, then retry." },
       ...(authentication && provider === "codex" ? [{ code: ADAPTER_AUTH_MISSING_CHECK_CODE, level: "error" as const,
         message: "The selected Codex account needs authentication.",

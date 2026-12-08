@@ -4,6 +4,7 @@ import {
   createIssueWakePreflightReader,
   createPostgresIssueWakeAdmission,
   createPostgresWakeQueueAdapter,
+  FreshIssueAdmissionRollbackError,
   type IssueAdmissionDbTransaction,
   type IssueAdmissionRow,
   type IssueAdmissionTarget,
@@ -45,7 +46,9 @@ export type {
 export { createAutomaticGoalCommentSteering } from "./application/automatic-goal-comment-steering.js";
 export { WakeQueueApplicationError } from "./application/types.js";
 export { hasRetainedExternalChatRetry } from "./domain/context.js";
-export { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringComment } from "./domain/policy.js";
+export { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringComment, isAutomaticSteeringWake } from "./domain/policy.js";
+export { createQueuedCommentSteeringAdapter, createSteerQueuedComment, readBoardQueuedComments };
+export { QUEUED_MESSAGE_DISCARD_REASON } from "./domain/values.js";
 export type {
   IssueSnapshot,
   RunSnapshot,
@@ -142,7 +145,9 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
             if (input.issue.id !== issueId || input.contextSnapshot.issueId !== issueId) {
               throw new Error("wake-queue: admission does not match the locked issue");
             }
-            return admitFresh(input);
+            const run = await admitFresh(input);
+            if (!run && input.explicitContinuationRunId) throw new FreshIssueAdmissionRollbackError();
+            return run;
           }, deferBlockedWake),
         });
       }), effects);

@@ -4,6 +4,7 @@ import type { ExecutionAgentQueue, ExecutionProjection } from "@paperclipai/shar
 import { heartbeatsApi } from "@/api/heartbeats";
 import { agentsApi } from "@/api/agents";
 import { queryKeys } from "@/lib/queryKeys";
+import { retryTransientOnly } from "@/lib/query-client";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { formatAnswerDuration } from "./TaskChatAnswerFooter";
@@ -96,12 +97,12 @@ function StatusLineAvatar({ agent, name }: { agent?: AvatarAgent | null; name?: 
  * child drops the old avatar immediately when the run changes. Cache/query
  * ownership stays with the existing API; no timers or extra polling. */
 function StatusLineRunAvatar({ runId }: { runId: string }) {
-  const run = useQuery({ queryKey: queryKeys.runDetail(runId), queryFn: () => heartbeatsApi.get(runId), retry: false });
+  const run = useQuery({ queryKey: queryKeys.runDetail(runId), queryFn: () => heartbeatsApi.get(runId), retry: retryTransientOnly(0) });
   const agentId = run.data?.agentId;
   const agent = useQuery({
     queryKey: queryKeys.agents.detail(agentId ?? ""),
     queryFn: () => agentsApi.get(agentId!, run.data!.companyId),
-    enabled: Boolean(agentId && run.data?.companyId), retry: false,
+    enabled: Boolean(agentId && run.data?.companyId), retry: retryTransientOnly(0),
   });
   if (run.isError || agent.isError || !run.data || run.data.id !== runId ||
       !agent.data || agent.data.id !== agentId || agent.data.companyId !== run.data.companyId) return null;

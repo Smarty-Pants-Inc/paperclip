@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { TaskChatRetainedContent } from "../task-chat/TaskChatAnswerPlacement";
 import type { McpAppViewSummary } from "@paperclipai/shared";
 import { Maximize2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -103,13 +102,13 @@ function RunViews({ runId, ...freshness }: { runId: string } & McpAppViewsFreshn
   const shown = showAll ? views : views.slice(0, MCP_APP_VIEWS_PER_RUN);
   const hidden = views.length - shown.length;
   return (
-    <TaskChatRetainedContent><div className="flex min-w-0 flex-col gap-6 py-4" data-testid="mcp-app-turn-views">
+    <div className="flex min-w-0 flex-col gap-6 py-4" data-testid="mcp-app-turn-views">
       {shown.map((view) => <McpAppRunView key={view.id} issueId={issueId} view={view} />)}
       {hidden > 0 ? (
         <Button type="button" variant="ghost" size="sm" className="self-start" onClick={() => setShowAll(true)}>
           Show {hidden} more
         </Button>
       ) : null}
-    </div></TaskChatRetainedContent>
+    </div>
   );
 }

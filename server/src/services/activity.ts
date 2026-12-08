@@ -1,3 +1,4 @@
+import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueStatusProjectionFields } from "./issue-display-status.js";
 import { skillAccessService } from "./skill-access.js";
@@ -38,6 +39,7 @@ export interface ActivityFilters {
   limit?: number;
   readCondition?: SQL<boolean>;
   caseReadCondition?: SQL<boolean>;
+  dashboardUserId?: string | null;
 }
 
 const DEFAULT_ACTIVITY_LIMIT = 100;
@@ -194,6 +196,13 @@ export function activityService(db: Db) {
           then ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure' end,
         'workspaceRestorePath', case when length(${heartbeatRuns.resultJson} ->> 'workspaceRestorePath') <= 180
           then ${heartbeatRuns.resultJson} -> 'workspaceRestorePath' end,
+        -- A failed /swarm offers Retry unless the swarm route said the person must
+        -- change something first (task-interruption-presentation.ts decides the same).
+        'providerFailure', case when ${heartbeatRuns.errorCode} = 'antigravity_swarm_unavailable'
+          and jsonb_typeof(${heartbeatRuns.resultJson} -> 'providerFailure') = 'object'
+          then jsonb_strip_nulls(jsonb_build_object(
+            'provider', ${heartbeatRuns.resultJson} #>> '{providerFailure,provider}',
+            'retryability', ${heartbeatRuns.resultJson} #>> '{providerFailure,retryability}')) end,
         'finalResponseRecorded', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'finalResponseRecorded') = 'boolean'
           then ${heartbeatRuns.resultJson} -> 'finalResponseRecorded' end,
         'billingType', coalesce(${heartbeatRuns.resultJson} -> 'billingType', ${heartbeatRuns.resultJson} -> 'billing_type'),
@@ -220,7 +229,6 @@ export function activityService(db: Db) {
           and ${heartbeatRuns.resultJson} #>> '{cancellation,initiator,type}' = 'user'
           then '{"source":"operator","initiator":{"type":"user"}}'::jsonb end,
         'continuousReplies', ${heartbeatRuns.resultJson} -> 'continuousReplies',
-        'queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson} -> 'queuedSteeringAcknowledgements',
         'effectiveTimeoutSec', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutSec',
         'effectiveTimeoutMs', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutMs',
         'timeoutConfigured', ${heartbeatRuns.resultJson} -> 'timeoutConfigured',
@@ -426,6 +434,7 @@ export function activityService(db: Db) {
   return {
     list: async (filters: ActivityFilters) => {
       const conditions = [eq(activityLog.companyId, filters.companyId), await skillAccessService(db).activityCondition(filters.companyId),
+        dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
         filters.caseReadCondition ?? sql<boolean>`${activityLog.entityType} <> 'case'`];
       const limit = normalizeActivityLimit(filters.limit);
 
@@ -494,17 +503,32 @@ export function activityService(db: Db) {
         : row.actorType === "user" ? userNames.get(row.actorId) : undefined) ?? activityActorFallbackName(row.actorType, row.actorId) }));
     },
 
-    forIssue: (issueId: string, limit?: number) => {
+    forIssue: (issueId: string, limit?: number, companyId?: string) => {
+      const companyPredicate = companyId
+        ? eq(activityLog.companyId, companyId)
+        : sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`;
       const query = db
         .select()
         .from(activityLog)
         .where(
           or(
-            and(eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId)),
-            // Written as the predicate of activity_log_source_issue_idx, so this
-            // arm is an index probe; without it the whole log was read per call.
-            and(sql`${activityLog.action} in ('project.created', 'company.skill_created')`, sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
-              sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`),
+            and(
+              ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
+              eq(activityLog.entityType, "issue"),
+              eq(activityLog.entityId, issueId),
+            ),
+            and(
+              companyPredicate,
+              eq(activityLog.entityType, "project"),
+              eq(activityLog.action, "project.created"),
+              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            ),
+            and(
+              companyPredicate,
+              eq(activityLog.entityType, "company_skill"),
+              eq(activityLog.action, "company.skill_created"),
+              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            ),
           ),
         )
         .orderBy(desc(activityLog.createdAt), desc(activityLog.id));
@@ -563,6 +587,9 @@ export function activityService(db: Db) {
           // Queued messages this run's own accepted first turn took.
           firstTurnCommentIds: acceptedFirstTurnCommentIdsSql(heartbeatRuns),
           queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`,
+          triggeringChatInputId: sql<string | null>`case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' = 'issue_commented'
+            then coalesce(${heartbeatRuns.contextSnapshot} ->> 'interactionId',
+              ${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId', ${heartbeatRuns.contextSnapshot} ->> 'commentId') end`,
           wakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
           contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
           contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,

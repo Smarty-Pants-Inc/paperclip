@@ -23,12 +23,11 @@ export function summarySlotSessionTaskKey(input: {
   return `summary-slot:${input.companyId}:${input.scopeKind}:${input.scopeId ?? "company"}:${input.slotKey}`;
 }
 
-export function summarySlotRoutes(db: Db) {
+export function summarySlotRoutes(db: Db, heartbeat = heartbeatService(db)) {
   const router = Router();
   const access = accessService(db);
   const settings = instanceSettingsService(db);
   const svc = summarySlotService(db);
-  const heartbeat = heartbeatService(db);
 
   async function assertSummariesEnabled() {
     const experimental = await settings.getExperimental();
