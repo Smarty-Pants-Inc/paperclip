@@ -519,26 +519,31 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
     return applyOperatorGeneralDefaults(normalizeGeneralSettings(raw), operatorDefaults);
   }
 
-  function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
+  function projectExperimental(raw: unknown): InstanceExperimentalSettingsWithManaged {
     const stored = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     const defaults = staging ? { ...managedConfig?.features, ...stored } : raw;
     const { experimental, managedKeys } = applyManagedExperimentalOverlay(
       applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
       enforcedManagedConfig,
     );
-    if (!options.runtimeEnv) {
-      setResolvedCloudTrialInferenceEnabled(experimental.enableCloudTrialInference === true);
-    }
     // Self-hosted responses stay byte-identical: no managedKeys field at all.
     return managedConfig ? { ...experimental, managedKeys } : experimental;
   }
 
-  function toInstanceSettings(row: typeof instanceSettings.$inferSelect): InstanceSettings {
+  function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
+    const experimental = projectExperimental(raw);
+    if (!options.runtimeEnv) {
+      setResolvedCloudTrialInferenceEnabled(experimental.enableCloudTrialInference === true);
+    }
+    return experimental;
+  }
+
+  function toInstanceSettings(row: typeof instanceSettings.$inferSelect, experimental = toExperimentalView(row.experimental)): InstanceSettings {
     return {
       id: row.id,
       defaultEnvironmentId: row.defaultEnvironmentId ?? null,
       general: toGeneralView(row.general),
-      experimental: toExperimentalView(row.experimental),
+      experimental,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     } as InstanceSettings;
@@ -697,8 +702,9 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       const current = await getOrCreateRow();
       // Guarded Cloud flags stay absent from the row unless chosen, so the
       // read-time catalog default keeps applying (see stripCloudCatalogDefaultEchoes).
+      const currentView = projectExperimental(current.experimental);
       const nextExperimental = staging
-        ? applyExperimentalSettingsPatch(toExperimentalView(current.experimental), patch, options)
+        ? applyExperimentalSettingsPatch(currentView, patch, options)
         : stripCloudCatalogDefaultEchoes(
           current.experimental,
           patch,
@@ -714,9 +720,10 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         }
       }
       const now = new Date();
+      const nextView = projectExperimental(nextExperimental);
       const [updated] = await db.transaction(async tx => {
         const consumers = Object.hasOwn(patch, "enableManagedSandboxOnly") ||
-          toExperimentalView(current.experimental).enableManagedSandboxOnly !== toExperimentalView(nextExperimental).enableManagedSandboxOnly
+          currentView.enableManagedSandboxOnly !== nextView.enableManagedSandboxOnly
           ? await lockHeldNativeSettingsConsumers(tx as unknown as Db) : undefined;
         await announceInstanceSettingsChange(tx);
         if (patch.enableStatusCards !== undefined) await notifyStatusCardEvaluation(tx);
@@ -727,7 +734,7 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
-        if (toExperimentalView(current.experimental).enableMuse !== toExperimentalView(nextExperimental).enableMuse || toExperimentalView(current.experimental).enableNativeRunner !== toExperimentalView(nextExperimental).enableNativeRunner) await notifyMuseContactVerification(tx);
+        if (currentView.enableMuse !== nextView.enableMuse || currentView.enableNativeRunner !== nextView.enableNativeRunner) await notifyMuseContactVerification(tx);
         if (patch.enableExternalObjects !== undefined) await notifyExternalObjectRefresh(tx);
         if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
         if (patch.enableWorktreeRunExecution !== undefined) {
@@ -759,9 +766,10 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
           })
           .where(eq(instanceSettings.id, current.id))
           .returning();
-        const settings = toInstanceSettings(rows[0] ?? current);
+        const row = rows[0] ?? current;
+        const settings = toInstanceSettings(row, projectExperimental(row.experimental));
         if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
-          toExperimentalView(current.experimental).enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
+          currentView.enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
           await requestHeldNativeConfigurationEndForSettings(tx as unknown as Db, settings, consumers);
         }
         return rows;
