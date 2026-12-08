@@ -744,6 +744,33 @@ function preserveNativeExecutionObligationsSql(incoming: Record<string, unknown>
 }
 
 /** Run lifecycle binds status, progress, liveness, and completion operations. */
+export async function notifyRunStatusTransition(tx: Db, status: string,
+  previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null) {
+  if (previous?.runtimeMode === "native" && isHeartbeatRunTerminalStatus(status))
+    await notifyExternalAgentSettlement(tx, { companyId: previous.companyId, runId: previous.id });
+  if (previous?.runtimeMode === "native") await notifyNativeRecoveryNotices(tx, { companyId: previous.companyId, runId: previous.id });
+  if (previous?.runtimeMode === "native") await notifyNativeRunProjection(tx, { companyId: previous.companyId, runId: previous.id });
+  if (previous?.runtimeMode === "native") await notifyNativeEnvironmentSettlement(tx, { companyId: previous.companyId, runId: previous.id });
+  if (previous && previous.status !== status) await notifyUnsafeWorkspaceExportRunChange(tx, previous);
+  if (previous && (previous.status === "scheduled_retry" || status === "scheduled_retry"))
+    await notifyScheduledRetryCancellation(tx, { companyId: previous.companyId, runId: previous.id });
+  if (previous) await notifyInstructionCollection(tx, { companyId: previous.companyId, runId: previous.id });
+  if (previous) await notifyCancelledWorkspacePreservation(tx, { companyId: previous.companyId, runId: previous.id });
+  if (previous && isHeartbeatRunTerminalStatus(status))
+    await notifyRetainedNativeSessionCleanup(tx, { companyId: previous.companyId, runId: previous.id });
+  if (isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, previous?.companyId);
+  const runIssueId = previous ? previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) : null;
+  if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyTerminalWorkspaceWork(tx, `issue:${runIssueId}`);
+  await notifyExecutionRunWork(tx, previous ? { companyId: previous.companyId, runId: previous.id,
+    issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined } : undefined);
+  if (previous) await notifyChatRunMilestones(tx, { companyId: previous.companyId, runId: previous.id,
+    issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined });
+  // A running run may hold a shared workspace that parked retries wait for.
+  if (previous?.status === "running" && isHeartbeatRunTerminalStatus(status))
+    await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
+      contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
+}
+
 export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycleDependencies) {
   const {
     issuesSvc,
@@ -1127,34 +1154,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
   async function writeRunStatus<T>(status: string, previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null,
     write: (tx: Db) => Promise<T>) {
-    const companyId = previous?.companyId;
     // Register on the outer transaction before the terminal write. An unknown
     // commit cannot strand newly-actionable accounting after the live event.
     return db.transaction(async transaction => {
       const tx = transaction as unknown as Db;
-      if (previous?.runtimeMode === "native" && isHeartbeatRunTerminalStatus(status))
-        await notifyExternalAgentSettlement(tx, { companyId: previous.companyId, runId: previous.id });
-      if (previous?.runtimeMode === "native") await notifyNativeRecoveryNotices(tx, { companyId: previous.companyId, runId: previous.id });
-      if (previous?.runtimeMode === "native") await notifyNativeRunProjection(tx, { companyId: previous.companyId, runId: previous.id });
-      if (previous?.runtimeMode === "native") await notifyNativeEnvironmentSettlement(tx, { companyId: previous.companyId, runId: previous.id });
-      if (previous && previous.status !== status) await notifyUnsafeWorkspaceExportRunChange(tx, previous);
-      if (previous && (previous.status === "scheduled_retry" || status === "scheduled_retry"))
-        await notifyScheduledRetryCancellation(tx, { companyId: previous.companyId, runId: previous.id });
-      if (previous) await notifyInstructionCollection(tx, { companyId: previous.companyId, runId: previous.id });
-      if (previous) await notifyCancelledWorkspacePreservation(tx, { companyId: previous.companyId, runId: previous.id });
-      if (previous && isHeartbeatRunTerminalStatus(status))
-        await notifyRetainedNativeSessionCleanup(tx, { companyId: previous.companyId, runId: previous.id });
-      if (isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
-      const runIssueId = previous ? previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) : null;
-      if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyTerminalWorkspaceWork(tx, `issue:${runIssueId}`);
-      await notifyExecutionRunWork(tx, previous ? { companyId: previous.companyId, runId: previous.id,
-        issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined } : undefined);
-      if (previous) await notifyChatRunMilestones(tx, { companyId: previous.companyId, runId: previous.id,
-        issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined });
-      // A running run may hold a shared workspace that parked retries wait for.
-      if (previous?.status === "running" && isHeartbeatRunTerminalStatus(status))
-        await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
-          contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
+      await notifyRunStatusTransition(tx, status, previous);
       return write(tx);
     });
   }

@@ -21,7 +21,7 @@ export function laterConversationTurn(issueId: SQL | string) {
   );
 }
 
-export function nativeResponsePresentationCandidates(scope?: NativeResponsePresentationScope, after?: string, runId?: string) {
+export function nativeResponsePresentationCandidates(scope?: NativeResponsePresentationScope, after?: string, runId?: string, retiringRunId?: string) {
   const db = new QueryBuilder();
   return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
     issueId: nativeRunFinalizations.issueId, agentId: heartbeatRuns.agentId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
@@ -65,7 +65,8 @@ export function nativeResponsePresentationCandidates(scope?: NativeResponsePrese
             and(or(ne(statusDecisions.reasonCode, "conversation_turn_finished"), eq(issues.status, "in_progress")),
               eq(issues.conversationAgentId, heartbeatRuns.agentId), eq(issues.conversationUserId, heartbeatRuns.responsibleUserId),
               eq(issues.conversationState, "active"),
-              or(isNull(issues.executionRunId), eq(issues.executionRunId, heartbeatRuns.id)),
+              or(isNull(issues.executionRunId), eq(issues.executionRunId, heartbeatRuns.id),
+                retiringRunId ? eq(issues.executionRunId, retiringRunId) : undefined),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issues.id}::text`,
               sql`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration') = 'number'`,
               sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,

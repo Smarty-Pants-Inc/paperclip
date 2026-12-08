@@ -1,8 +1,7 @@
-import { agentWakeupRequests, agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
+import { agentWakeupRequests, agents, environmentLeases, heartbeatRuns, issues,
   nativeRunFinalizations, statusDecisionEffects, statusDecisions, workAssessments, workspaceOperations, type Db } from "@paperclipai/db";
 import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { readProviderFailure } from "@paperclipai/shared";
-import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { budgetServiceInTransaction } from "../budgets.js";
 import { readChatControlRecoveryStop } from "../chat-control-recovery-stop.js";
@@ -106,31 +105,5 @@ export async function readNativeMonitorRecoveryHandoff(db: Db, binding: Binding,
   if (expected) await lockNativeGovernanceSources({ db, companyId, issueId });
   if (await pendingNativeGovernance({ db, companyId, issueId, runId, executionState: issue.executionState })) return null;
 
-  if (isConversation(issue)) {
-    // Only an owed turn in the current conversation can justify another run.
-    // If this turn already answered (or has a saved final reply), the ordinary
-    // presentation path owns it, not this task recovery handoff.
-    const anchor = run.contextSnapshot?.conversationReplyBoundaryCommentId ?? run.contextSnapshot?.wakeCommentId ?? run.contextSnapshot?.commentId;
-    if (issue.conversationState !== "active" || issue.conversationAgentId !== agentId ||
-        issue.conversationUserId !== run.responsibleUserId ||
-        run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration ||
-        run.resultJson?.presentationDecision || typeof anchor !== "string") return null;
-    const input = db.select({ id: issueComments.id }).from(issueComments).where(and(
-      sql`${issueComments.id}::text = ${anchor}`, eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-      eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, run.responsibleUserId),
-      isNull(issueComments.deletedAt))).limit(1);
-    const [message] = await (expected ? input.for("share", lock) : input);
-    if (!message) return null;
-    const [reply] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId),
-      eq(issueComments.authorAgentId, agentId), eq(issueComments.origin, "comment"))).limit(1);
-    const [finalOutput] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.agentId, agentId),
-      eq(heartbeatRunEvents.eventType, "item.completed"),
-      sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,kind}' = 'agentMessage'`,
-      sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,channel}' = 'final'`,
-      sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,text}' ~ '[^[:space:]]'`)).limit(1);
-    if (reply || finalOutput) return null;
-  }
   return { successorRunId: match.successorRunId, wakeId: match.wakeId, sourceDecisionId };
 }
