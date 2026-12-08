@@ -78,7 +78,7 @@ import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coo
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
-import { crossProcessWorkEnabled, startCrossProcessWork } from "./services/cross-process-work.js";
+import { crossProcessWorkEnabled, registerCrossProcessWorkTopic, startCrossProcessWork } from "./services/cross-process-work.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
 import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
@@ -1096,10 +1096,18 @@ async function startServerWithDatabaseTeardown(
   const crossProcessWork = crossProcessWorkEnabled();
   if (crossProcessWork) {
     const unregisterNativeTopics = registerNativeCommandTopics(db as any);
+    const unregisterQueuedRunDispatch = registerCrossProcessWorkTopic(db as any, DELIVERY_QUEUES.queuedRunDispatch, {
+      roles: ["controller"], payload: "batch",
+    });
     const stop = await startCrossProcessWork(db as any,
       process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString, processMayOwnRuns);
     stopCrossProcessWork = async () => {
-      try { await stop(); } finally { unregisterNativeTopics(); }
+      try {
+        await stop();
+      } finally {
+        unregisterQueuedRunDispatch();
+        unregisterNativeTopics();
+      }
     };
   }
   const deploymentHints = mayOwnRuns && deploymentListenUrl !== null
@@ -1362,10 +1370,13 @@ async function startServerWithDatabaseTeardown(
   // Deploy overlap: once this server starts runs, an older server still serving
   // leaves new run starts to it (and starts them again if this server stops).
   // Only where servers overlap and hear each other's notifications.
-  const runStartHandover = deploymentListenUrl !== null && controllerInstanceLeaseWork && config.heartbeatSchedulerEnabled
+  const crossProcessRunStarts = crossProcessWork && mayOwnRuns;
+  const volumeFreeRunHandover = deploymentListenUrl !== null && controllerInstanceLeaseWork && config.heartbeatSchedulerEnabled;
+  const runStartHandover = crossProcessRunStarts || volumeFreeRunHandover
     ? createRunStartHandover({
       db: db as any,
       coordinator: deliveryWork,
+      crossProcessWork: crossProcessRunStarts,
       canDispatch: () => !heartbeatSchedulerStopped && !isProcessRunAdmissionClosed() && !isWarmStandby()
         && readTaskDrain(new Date()) === null,
       onResume: () => {
@@ -1376,6 +1387,7 @@ async function startServerWithDatabaseTeardown(
       },
     }) : null;
   registerRunStartHandover(runStartHandover);
+  if (crossProcessRunStarts) await runStartHandover?.begin();
   const waitForHeartbeatSchedulerIdle = async () => {
     while (heartbeatSchedulerInFlight.size > 0) {
       await Promise.allSettled([...heartbeatSchedulerInFlight]);
@@ -1969,7 +1981,7 @@ async function startServerWithDatabaseTeardown(
         startupTimeline.mark("queued_run_pass");
         // Queued-run dispatch is running here now: take new run starts over from
         // an older server, then sweep the queue so runs it left start at once.
-        if (runStartHandover && !heartbeatSchedulerStopped) {
+        if (runStartHandover && !crossProcessRunStarts && !heartbeatSchedulerStopped) {
           await runStartHandover.begin()
             .catch(err => logger.warn({ err }, "could not record that this server starts runs; an older server keeps starting them"));
           if (runStartHandover.isHandingOver()) work.wake();
@@ -2274,7 +2286,7 @@ async function startServerWithDatabaseTeardown(
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
     eventLoopStallMonitor.stop();
     const nativeHandOffStartedAt = Date.now();
-    const nativeHandOff = runStartHandover && handOffNativeRunsForShutdown
+    const nativeHandOff = volumeFreeRunHandover && runStartHandover && handOffNativeRunsForShutdown
       ? handOffNativeRunsForShutdown(signal).then(runIds => {
         logger.info({ signal, runs: runIds.length, durationMs: Date.now() - nativeHandOffStartedAt },
           "handed live native runs to the next server at shutdown start");
