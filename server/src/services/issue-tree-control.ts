@@ -2,14 +2,15 @@ import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js"
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
-import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
+import { notifyDeferredExecutionEligibility, notifyNativeStatusWakeWork } from "./deferred-execution-notifications.js";
+import { failedTurnSourceIdSql } from "../modules/wake-queue/adapters/failed-turn-handoff.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
-import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, not, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -1325,16 +1326,29 @@ export function issueTreeControlService(db: Db) {
     return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id };
   }
 
-  async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string) {
+  async function cancelUnclaimedWakeupsForTree(
+    companyId: string,
+    rootIssueId: string,
+    reason: "Cancelled because an active subtree pause hold was created" | "Cancelled because a subtree cancel operation was applied",
+  ) {
     const treeIssues = await listTreeIssues(companyId, rootIssueId);
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
     const now = new Date();
     return db.transaction(async tx => {
-      const affected = await tx.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
+      const scope = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
-      )).for("update");
+      );
+      const retry = reason === "Cancelled because an active subtree pause hold was created"
+        ? and(eq(agentWakeupRequests.status, "queued"), isNotNull(failedTurnSourceIdSql())) : undefined;
+      if (retry) {
+        const preserved = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(scope, retry));
+        for (const wake of preserved) await notifyNativeStatusWakeWork(tx, { companyId, requestId: wake.id });
+      }
+      const cancellable = and(scope, retry && not(retry));
+      const affected = await tx.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
+        .where(cancellable).for("update");
       for (const agentId of new Set(affected.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId });
       return tx
@@ -1345,14 +1359,7 @@ export function issueTreeControlService(db: Db) {
           error: reason,
           updatedAt: now,
         })
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, companyId),
-            inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
-            isNull(agentWakeupRequests.runId),
-            inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
-          ),
-        )
+        .where(cancellable)
         .returning({
           id: agentWakeupRequests.id,
           agentId: agentWakeupRequests.agentId,

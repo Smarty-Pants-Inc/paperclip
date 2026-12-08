@@ -2,7 +2,9 @@ import { deferManualPauseForAcceptedResult } from "../pause-turn-before-cancel.j
 import { requeueContinuousUnanswered } from "../native-runtime/native-continuous-unanswered.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
-import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
+import { notifyNativeStatusWakeWork, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
+import { failedTurnSourceIdSql } from "../../modules/wake-queue/adapters/failed-turn-handoff.js";
+import { AGENT_LIFECYCLE_STOP_REASON } from "../governance-pause-stop.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
@@ -100,9 +102,11 @@ import {
   lt,
   lte,
   ne,
+  not,
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1227,43 +1231,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     return rows.map((row) => row.id);
   }
 
-  async function listProjectScopedWakeupIds(
-    companyId: string,
-    projectId: string,
-    database: Db = db,
-  ) {
-    const wakeIssueId = sql<
-      string | null
-    >`${agentWakeupRequests.payload} ->> 'issueId'`;
-    const effectiveProjectId = sql<
-      string | null
-    >`coalesce(${agentWakeupRequests.payload} ->> 'projectId', ${issues.projectId}::text)`;
-
-    const rows = await database
-      .selectDistinctOn([agentWakeupRequests.id], {
-        id: agentWakeupRequests.id,
-      })
-      .from(agentWakeupRequests)
-      .leftJoin(
-        issues,
-        and(
-          eq(issues.companyId, companyId),
-          sql`${issues.id}::text = ${wakeIssueId}`,
-        ),
-      )
-      .where(
-        and(
-          eq(agentWakeupRequests.companyId, companyId),
-          inArray(agentWakeupRequests.status, [
-            "queued",
-            "deferred_issue_execution",
-          ]),
-          sql`${agentWakeupRequests.runId} is null`,
-          sql`${effectiveProjectId} = ${projectId}`,
-        ),
-      );
-
-    return rows.map((row) => row.id);
+  async function excludeAndHintFailedTurnRetries(tx: Pick<Db, "select">, scope: SQL) {
+    const retry = and(eq(agentWakeupRequests.status, "queued"), isNull(agentWakeupRequests.runId), isNotNull(failedTurnSourceIdSql()))!;
+    const preserved = await tx.select({ companyId: agentWakeupRequests.companyId, requestId: agentWakeupRequests.id })
+      .from(agentWakeupRequests).where(and(scope, retry));
+    for (const wake of preserved) await notifyNativeStatusWakeWork(tx, wake);
+    return not(retry);
   }
 
   async function cancelPendingWakeupsForBudgetScope(
@@ -1271,46 +1244,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     tx: Db,
   ) {
     const now = new Date();
-    let wakeupIds: string[] = [];
-
-    if (scope.scopeType === "company") {
-      wakeupIds = await tx
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, scope.companyId),
-            inArray(agentWakeupRequests.status, [
-              "queued",
-              "deferred_issue_execution",
-            ]),
-            sql`${agentWakeupRequests.runId} is null`,
-          ),
-        )
-        .then((rows) => rows.map((row) => row.id));
-    } else if (scope.scopeType === "agent") {
-      wakeupIds = await tx
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, scope.companyId),
-            eq(agentWakeupRequests.agentId, scope.scopeId),
-            inArray(agentWakeupRequests.status, [
-              "queued",
-              "deferred_issue_execution",
-            ]),
-            sql`${agentWakeupRequests.runId} is null`,
-          ),
-        )
-        .then((rows) => rows.map((row) => row.id));
-    } else {
-      wakeupIds = await listProjectScopedWakeupIds(
-        scope.companyId,
-        scope.scopeId,
-        tx,
-      );
-    }
+    const wakeProject = sql<string>`${agentWakeupRequests.payload}->>'projectId'`;
+    const projectIssues = tx.select({ id: sql<string>`${issues.id}::text` }).from(issues)
+      .where(and(eq(issues.companyId, scope.companyId), eq(issues.projectId, scope.scopeId)));
+    const target = and(eq(agentWakeupRequests.companyId, scope.companyId),
+      scope.scopeType === "agent" ? eq(agentWakeupRequests.agentId, scope.scopeId) : undefined,
+      scope.scopeType === "project" ? or(eq(wakeProject, scope.scopeId), and(isNull(wakeProject),
+        inArray(sql<string>`${agentWakeupRequests.payload}->>'issueId'`, projectIssues))) : undefined,
+      scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
+    )!;
+    const cancellable = and(target, await excludeAndHintFailedTurnRetries(tx, target),
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), isNull(agentWakeupRequests.runId));
+    const wakeupIds = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(cancellable).then(rows => rows.map(row => row.id));
 
     if (wakeupIds.length === 0) return 0;
 
@@ -1324,10 +1270,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         updatedAt: now,
       })
       .where(and(
-        inArray(agentWakeupRequests.id, wakeupIds),
-        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
-        isNull(agentWakeupRequests.runId),
-        scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
+        inArray(agentWakeupRequests.id, wakeupIds), cancellable,
       ));
 
     return wakeupIds.length;
@@ -1987,11 +1930,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (uniqueAgentIds.length === 0) return 0;
 
     return db.transaction(async tx => {
+      const agentScope = inArray(agentWakeupRequests.agentId, uniqueAgentIds);
+      const retryFence = options.preservePauseDeferred && reason === AGENT_LIFECYCLE_STOP_REASON
+        ? await excludeAndHintFailedTurnRetries(tx, agentScope) : undefined;
       const wakeups = await tx
         .select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
         .from(agentWakeupRequests)
         .where(and(
-          inArray(agentWakeupRequests.agentId, uniqueAgentIds),
+          agentScope, retryFence,
           inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
           isNull(agentWakeupRequests.runId),
           // A pause is temporary: a message it deferred waits for the pause to
@@ -2007,7 +1953,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const cancelled = await tx.update(agentWakeupRequests).set({
         status: "cancelled", finishedAt: now, error: reason, updatedAt: now,
       }).where(and(
-        inArray(agentWakeupRequests.id, wakeups.map(row => row.id)),
+        inArray(agentWakeupRequests.id, wakeups.map(row => row.id)), agentScope, retryFence,
         inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId),
       )).returning({ id: agentWakeupRequests.id });
