@@ -8,6 +8,7 @@ import { installDatabaseWorkSignals } from "./work-signals.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
 import { drizzleWithLazyTransactionQueries } from "./lazy-transaction-queries.js";
+import { installStatementSourceBeginProbe } from "./statement-count.js";
 import * as schema from "./schema/index.js";
 
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
@@ -671,6 +672,7 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState()
     : undefined;
   if (preparedState) installPreparedQueries(sql, preparedState);
+  installStatementSourceBeginProbe(sql);
   const key = hostPortKeyOrNull(url);
   if (key) registerClient(key, sql);
   // A disconnect can lose the response after a statement has committed.
