@@ -58,6 +58,7 @@ export function restoreStoppedCommentDrafts(
     if (draftStorage(draftKey).getItem(`${draftKey}:submission:v1`) !== null) return null;
     if (comments.some(comment => !comment.id || !comment.body)) return null;
     const included = new Set(includedComments.get(draftKey) ?? []);
+    const returnedBodies: string[] = [];
     for (const comment of comments) {
       const key = stoppedKey(draftKey, comment.id);
       const value = JSON.stringify({ id: comment.id, body: comment.body });
@@ -65,8 +66,12 @@ export function restoreStoppedCommentDrafts(
       if (previous !== null && previous !== value) return null;
       localStorage.setItem(key, value);
       if (localStorage.getItem(key) !== value) return null;
-      if (!included.has(comment.id)) body = body ? `${body}\n\n${comment.body}` : comment.body;
+      if (!included.has(comment.id)) returnedBodies.push(comment.body);
       included.add(comment.id);
+    }
+    if (returnedBodies.length) {
+      const returnedBlock = returnedBodies.join("\n\n");
+      body = body ? `${returnedBlock}\n\n${body}` : returnedBlock;
     }
     draftStorage(draftKey).setItem(draftKey, body);
     saveIncludedComments(draftKey, body, [...included]);
@@ -94,6 +99,7 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
     const snapshot = JSON.parse(draftStorage(draftKey).getItem(includedKey(draftKey)) ?? "null");
     if (snapshot?.body === body && Array.isArray(snapshot.ids) && snapshot.ids.every((id: unknown) => typeof id === "string")) ids = snapshot.ids;
   } catch { /* Missing identity hints may duplicate, never discard text. */ }
+  const returnedBodies: string[] = [];
   try {
     const prefix = stoppedPrefix(draftKey);
     for (let i = 0; i < localStorage.length; i++) {
@@ -102,11 +108,15 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
       const comment = JSON.parse(localStorage.getItem(key) ?? "null");
       if (typeof comment?.id !== "string" || typeof comment.body !== "string" || key !== stoppedKey(draftKey, comment.id)) continue;
       if (!ids.includes(comment.id)) {
-        body = body ? `${body}\n\n${comment.body}` : comment.body;
+        returnedBodies.push(comment.body);
         ids.push(comment.id);
       }
     }
   } catch { /* Receipt failure must not block the ordinary draft. */ }
+  if (returnedBodies.length) {
+    const returnedBlock = returnedBodies.join("\n\n");
+    body = body ? `${returnedBlock}\n\n${body}` : returnedBlock;
+  }
   includedComments.set(draftKey, ids);
   if (body !== null) {
     try {
