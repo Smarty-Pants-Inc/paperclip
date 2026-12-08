@@ -2547,27 +2547,42 @@ export function agentRoutes(
     };
   }
 
+  function resolvePiHireLevel(config: Record<string, unknown>, setupOnly = false, inherit = false) {
+    const model = asNonEmptyString(config.model) ?? "";
+    const fields = !(setupOnly && !model) && !/^[^/\s]+\/\S+$/.test(model) ? ["model"] : [];
+    const level = ["piRpcThinkingLevel", "piThinkingLevel", "thinking", "modelReasoningEffort", "reasoningEffort", "effort"]
+      .map(key => config[key]).find(value => value != null && (typeof value !== "string" || (value.trim() && (inherit || value !== "auto"))));
+    const hasLevel = level !== undefined && level !== "auto";
+    let resolved: ReturnType<typeof piRpcThinking> | undefined;
+    let reason = "";
+    try {
+      for (const key of ["piThinkingLevel", "thinking"]) piRpcThinking({ ...config, piRpcThinkingLevel: config[key] });
+      piRpcThinking(config);
+      if (hasLevel) resolved = piRpcThinking({ ...config, piRpcThinkingLevel: level });
+      else if (!setupOnly) fields.push("piRpcThinkingLevel");
+    } catch (error) {
+      if (!(error instanceof PaperclipRunnerProviderProfileError)) throw error;
+      fields.push("piRpcThinkingLevel");
+      reason = ` ${error.message}.`;
+    }
+    if (fields.length) throw unprocessable(
+      `Pi requires an explicit provider/model and reasoning level (off, minimal, low, medium, high, xhigh, max).${reason} Board: see Company settings → Connections (/company/settings/connections) or GET /api/companies/{companyId}/ai-connections. Agents: read the company skill hiring-models. If unavailable, use GET /api/agents/{id} to copy the choices from a working Pi agent you can read, or ask your manager.`,
+      { code: "agent_runner_config_incompatible", fields },
+    );
+    return resolved;
+  }
+
   function applyReasoningCreateDefaults(
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown> = {},
     requestedConfig: Record<string, unknown> = adapterConfig,
+    setupOnly = false,
   ): Record<string, unknown> {
     const native = adapterType === "paperclip_runner";
     if (native && adapterConfig.provider === "pi_rpc") {
-      const requested = { ...requestedConfig, provider: "pi_rpc" };
-      for (const key of ["piThinkingLevel", "thinking"]) {
-        const value = requestedConfig[key];
-        validatePiReasoningSelection({ adapterType, adapterConfig: { ...requested, piRpcThinkingLevel: value } });
-      }
-      validatePiReasoningSelection({ adapterType, adapterConfig: requested });
-      const level = ["piRpcThinkingLevel", "piThinkingLevel", "thinking", "modelReasoningEffort", "reasoningEffort", "effort"]
-        .map(key => requestedConfig[key]).find(value => value != null && value !== "" && value !== "auto");
+      const piRpcThinkingLevel = resolvePiHireLevel(requestedConfig, setupOnly);
       const { piThinkingLevel, thinking, ...nativeConfig } = adapterConfig;
-      return {
-        ...nativeConfig,
-        piRpcThinkingLevel: piRpcThinking({ ...requested, piRpcThinkingLevel: level }),
-        model: asNonEmptyString(requestedConfig.model) ? requestedConfig.model : "paperclip/claude-opus-5-5",
-      };
+      return { ...nativeConfig, piRpcThinkingLevel };
     }
     const codex = native ? adapterConfig.provider === "codex" : adapterType === "codex_local";
     const claude = native
@@ -4870,7 +4885,9 @@ export function agentRoutes(
       if (caller.adapterType !== "paperclip_runner") {
         throw unprocessable("The caller must use the paperclip_runner adapter");
       }
-      hireInput.adapterConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
+      const inheritedConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
+      if (inheritedConfig.provider === "pi_rpc") resolvePiHireLevel(inheritedConfig, false, true);
+      hireInput.adapterConfig = inheritedConfig;
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
     } else {
       await inheritCallerEnvironment(req, companyId, hireInput);
@@ -5252,12 +5269,12 @@ export function agentRoutes(
     let configurationWarnings: AgentConfigurationWarning[] = [];
     createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
     if (createInput.adapterType === "paperclip_runner" && createInput.adapterConfig?.provider === "pi_rpc") {
-      createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
+      createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId));
     }
     await inheritCallerEnvironment(req, companyId, createInput);
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
       pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
-    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
+    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId));
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, createInput.runtimeConfig);

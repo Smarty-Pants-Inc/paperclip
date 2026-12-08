@@ -958,7 +958,7 @@ describe("agent routes adapter validation", () => {
         runner: installation === "legacy" ? "legacy" : "auto", ...(!hire && installation !== "native missing model" ? { setupId: "00000000-0000-4000-8000-000000000092" } : {}), adapterConfig: config,
       }));
       const broken = ["missing driver", "missing runtime", "missing resources", "removed pack", "damaged manifest"].includes(installation);
-      const rejected = broken || ["native invalid", "native conflict", "native missing model", "native disabled", "native unsupported"].includes(installation);
+      const rejected = broken || ["native hire", "native invalid", "native conflict", "native missing model", "native disabled", "native unsupported"].includes(installation);
       expect(response.status, JSON.stringify(response.body)).toBe(rejected ? 422 : 201);
       if (rejected) {
         if (broken) expect(response.body.details?.code).toBe("pi_rpc_driver_unavailable");
@@ -967,7 +967,7 @@ describe("agent routes adapter validation", () => {
         const agent = hire ? response.body.agent : response.body;
         expect(agent).toMatchObject({ adapterType: installation === "legacy" ? "pi_local" : "paperclip_runner",
           adapterConfig: installation.startsWith("native") || installation.startsWith("saved native")
-            ? { provider: "pi_rpc", piRpcThinkingLevel: level ?? (["native", "native rpc high"].includes(installation) || installation.startsWith("saved native") ? "high" : "medium") }
+            ? { provider: "pi_rpc", ...(level || ["native", "native rpc high"].includes(installation) || installation.startsWith("saved native") ? { piRpcThinkingLevel: level ?? "high" } : {}) }
             : installation === "legacy" ? { model: "openrouter/test-model" } : { provider: "acpx", acpxAgent: "pi", piThinkingLevel: installation === "stock default" ? "low" : "high" },
         });
         if (installation !== "native draft") expect(agent.adapterConfig.model).toBe("openrouter/test-model");
