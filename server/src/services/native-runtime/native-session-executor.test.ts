@@ -1,4 +1,3 @@
-import { requeueNativePreDispatchInput } from "./native-predispatch-input.js";
 import { sandboxRestartMetadata } from "../sandbox-snapshot-restore.js";
 import { PROVIDER_PACK_COMPATIBILITY, type NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
@@ -10008,7 +10007,7 @@ describe("native startup restart detachment", () => {
 });
 
 describe("native turn budget executor metadata", () => {
-  it.skipIf(!recoveryPostgresSupport.supported)("answers three successive own messages after a failed-start Pi agent's plugin handback through the executor's claim callback", async () => {
+  it.skipIf(!recoveryPostgresSupport.supported)("claims a saved legacy passive receipt once across three guarded plugin-task turns", async () => {
     const pg = await startRecoveryPostgres("plugin-handback-budget-"), db = createDb(pg.connectionString);
     const directory = await mkdtemp(join(tmpdir(), "native-plugin-handback-budget-")), previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
     process.env.PAPERCLIP_RUNNER_STATE_DIR = directory;
@@ -10039,9 +10038,12 @@ describe("native turn budget executor metadata", () => {
       const [failed] = await db.insert(heartbeatRuns).values({ ...scope, status: "failed", runtimeMode: "native", nativeIssueId: issue.id,
         responsibleUserId: userId, contextSnapshot: { issueId: issue.id, wakeCommentId: owed.id, wakeCommentIds: [owed.id] },
         resultJson: { executionRecovery: { providerWorkStarted: false } } }).returning();
-      await db.update(issues).set({ executionRunId: failed.id }).where(eq(issues.id, issue.id));
-      await requeueNativePreDispatchInput(db, { id: failed.id, companyId: company.id });
-      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, company.id)))[0].payload).toMatchObject({ preDispatchInputOnly: true });
+      const [legacyReceipt] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: agent.id,
+        source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
+        requestedByActorType: "user", requestedByActorId: userId, idempotencyKey: `continuous-unanswered:${failed.id}`,
+        payload: { issueId: issue.id, commentId: owed.id, preDispatchInputOnly: true, preDispatchSourceRunId: failed.id,
+          _paperclipWakeContext: { issueId: issue.id, source: "issue.comment", wakeReason: "issue_commented", forceFreshSession: false,
+            commentId: owed.id, wakeCommentId: owed.id, wakeCommentIds: [owed.id] } } }).returning({ id: agentWakeupRequests.id });
       let handbackDeliveries = 0;
       for (let index = 1; index <= 3; index++) {
         const [own] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: userId,
@@ -10100,6 +10102,7 @@ describe("native turn budget executor metadata", () => {
         else expect(queued).toBeNull();
         const sealed = firstTurnInput.readFirstTurnQueuedInputReceipt((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]);
         expect(sealed?.commentIds).toEqual(index === 1 ? [owed.id] : []);
+        expect(sealed?.wakeupRequestIds).toEqual(index === 1 ? [legacyReceipt.id] : []);
         if (index === 1) expect([...await deliveredQueuedCommentIds(db, { ...scope, commentIds: [owed.id] })]).toEqual([]);
         await runEventWriter.appendHeartbeatRunEvent(db, { companyId: company.id, runId: run.id, agentId: agent.id,
           eventType: "turn.accepted", stream: "system", level: "info", message: "accepted" });
