@@ -1,6 +1,7 @@
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativePromptRefusalRemedies, NATIVE_TURN_COMMAND_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, shortenNativeHandoffReplies, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
@@ -256,7 +257,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     wakePrompt,
     // Durable task questions must survive the current provider turn.
     // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
-    "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with resolverPolicy:human_only and continuationPolicy:wake_assignee. Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
+    NATIVE_HUMAN_INPUT_GUIDANCE,
     externalChatTurn && wake?.externalChatProvider === "github"
       ? NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE
       : "",
@@ -437,6 +438,8 @@ function isNativeWriteOperation(operationId: string): boolean {
   try { return ["POST", "PUT", "PATCH", "DELETE"].includes(runnerApiOperation(operationId).method); } catch { return false; }
 }
 
+const NATIVE_HUMAN_INPUT_GUIDANCE = "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with resolverPolicy:human_only and continuationPolicy:wake_assignee. Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.";
+
 /** Match rendered JSON data without depending on PostgreSQL JSONB key order.
  * Used ONLY for locating bytes: output is always the original slice or a fresh
  * render, never this normalized text. Equal lengths preserve slice offsets.
@@ -463,22 +466,55 @@ export function assertNativeFreshFallbackCoverage(execution: NativeExecutionInpu
   }
 }
 
-/** Diagnose only a refused composed command. Removing text here is a byte
- * comparison for guidance, never a change to the turn or stored input. */
-function explainNativeTurnRefusal(execution: NativeExecutionInput, text: string, totalBytes: number, remainingBytes: number,
-  continuation?: ExecutionContinuationEnvelope, readState?: NativeContinuationReadState) {
-  const messages = continuation?.messages.filter(message => message.authorType === "user" && !message.createdByRunId && !message.deleted) ?? [];
+type RefusalSource = { kind: NativePromptRefusalCause["kind"]; body: string; unread?: boolean };
+type RefusalPart = Omit<RefusalSource, "body"> & { bytes: number; encodedBytes: number; copies: number };
+const escape = (value: string) => JSON.stringify(value).slice(1, -1);
+const refusalPart = ({ kind, body, unread }: RefusalSource, encoded: string): RefusalPart => ({
+  kind, unread, bytes: Buffer.byteLength(body), encodedBytes: Buffer.byteLength(escape(encoded)), copies: 1,
+});
+
+function messageRefusalSources(messages: ExecutionContinuationEnvelope["messages"], readState?: NativeContinuationReadState): RefusalSource[] {
+  const people = messages.filter(message => message.authorType === "user" && !message.createdByRunId && !message.deleted);
   const read = new Set(readState?.readCommentIds);
-  const newest = messages.at(-1);
-  const sources: Array<{ kind: NativePromptRefusalCause["kind"]; body: string; unread?: boolean }> = [
+  const newest = people.at(-1);
+  return people.filter(message => message === newest || !read.has(message.id)).map(message => ({
+    kind: message === newest ? "newest_message" : "unread_message", body: message.body, unread: !read.has(message.id),
+  }));
+}
+
+/** Locate the constructor's assignment suffix, not the surrounding wake or turn additions. */
+function requiredAssignmentPart(execution: NativeExecutionInput, text: string, wake: string): RefusalPart | undefined {
+  const prompt = execution.task.prompt;
+  const wakeStart = wake ? prompt.indexOf(wake) : -1;
+  const wakeEnd = wakeStart < 0 ? 0 : wakeStart + wake.length;
+  const framed = `\n\n${prompt}\n\n`;
+  const marker = `\n\n${NATIVE_HUMAN_INPUT_GUIDANCE}\n\n`;
+  const start = framed.indexOf(marker, wakeEnd);
+  if (start >= 0 && framed.indexOf(marker, start + 1) >= 0) return;
+  // Older full inputs can be assignment-only. Never count an attested wake as assignment.
+  let bodies = wakeStart < 0 ? [prompt] : [prompt.slice(0, wakeStart), prompt.slice(wakeEnd)];
+  if (start >= 0) {
+    const assignment = framed.slice(start + marker.length, -2);
+    const githubGuidance = `${NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE}\n\n`;
+    bodies = [assignment === NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE ? ""
+      : assignment.startsWith(githubGuidance) ? assignment.slice(githubGuidance.length) : assignment];
+  }
+  if (!bodies.every(body => text.includes(escape(body)))) return;
+  const description = execution.task.description?.trim();
+  const chunks = description ? bodies.flatMap(body => body.split(description)) : bodies;
+  if (!chunks.some(chunk => chunk.trim())) return;
+  return refusalPart({ kind: "protected_input", body: chunks.join("") }, chunks.map(escape).join(""));
+}
+
+/** Diagnose only a refused composed command, without changing the turn or stored input. */
+function explainNativeTurnRefusal(execution: NativeExecutionInput, text: string, totalBytes: number, remainingBytes: number,
+  continuation: ExecutionContinuationEnvelope | undefined, readState: NativeContinuationReadState | undefined, wake: string) {
+  const sources: RefusalSource[] = [
     { kind: "task_description", body: execution.task.description ?? "" },
     ...[...(continuation?.humanResponses ?? []).map(answer => answer.result), ...execution.interactionResponses.map(answer => answer.response.result)]
       .map(result => ({ kind: "human_response", body: JSON.stringify(result) ?? "null" })),
-    ...messages.filter(message => message === newest || !read.has(message.id)).map(message => ({
-      kind: message === newest ? "newest_message" : "unread_message", body: message.body, unread: !read.has(message.id),
-    })),
+    ...messageRefusalSources(continuation?.messages ?? [], readState),
   ];
-  const escape = (value: string) => JSON.stringify(value).slice(1, -1);
   const rendered = Buffer.from(text);
   const located: Array<{ start: number; end: number }> = [];
   const parts = sources.sort((a, b) => b.body.length - a.body.length).flatMap(({ kind, body, unread }) => {
@@ -496,22 +532,62 @@ function explainNativeTurnRefusal(execution: NativeExecutionInput, text: string,
       }
       if (start < 0) continue;
       located.push({ start, end: start + needle.length });
-      return [{ kind, bytes: Buffer.byteLength(body), encodedBytes: Buffer.byteLength(escape(value)), copies: 1, unread }];
+      return [refusalPart({ kind, body, unread }, value)];
     }
     return [];
   });
+  return measuredRefusal(parts, totalBytes, remainingBytes, () => requiredAssignmentPart(execution, text, wake));
+}
+
+function measuredRefusal(parts: RefusalPart[], totalBytes: number, remainingBytes: number, assignment?: () => RefusalPart | undefined) {
   const deficit = remainingBytes - NATIVE_TURN_COMMAND_MAX_BYTES;
   const single = parts.find(part => part.encodedBytes >= deficit);
   const unread = parts.filter(part => part.unread);
   const group = unread.length > 1 && unread.reduce((sum, part) => sum + part.encodedBytes, 0) >= deficit;
-  const error = new NativeTurnPromptExceedsCommandBoundError(single
-    ? { kind: single.kind, bytes: single.bytes, remedies: nativePromptRefusalRemedies(single.kind) }
+  const required = !single && !group ? assignment?.() : undefined;
+  if (required) parts.push(required);
+  const source = single ?? (required && required.encodedBytes >= deficit ? required : undefined);
+  const error = new NativeTurnPromptExceedsCommandBoundError(source
+    ? { kind: source.kind, bytes: source.bytes, remedies: nativePromptRefusalRemedies(source.kind) }
     : group ? { kind: "unread_messages", bytes: unread.reduce((sum, part) => sum + part.bytes, 0), count: unread.length,
         remedies: nativePromptRefusalRemedies("unread_messages") }
       : { kind: "command", bytes: totalBytes, measure: "command", remedies: nativePromptRefusalRemedies("command") });
   error.promptMeasure = { totalBytes, limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES,
     parts: parts.sort((a, b) => b.encodedBytes - a.encodedBytes).slice(0, 8).map(({ kind, bytes, encodedBytes, copies }) => ({ kind, bytes, encodedBytes, copies })) };
   return error;
+}
+
+// JSONB can reorder keys. Match the sent rows structurally, in sent order.
+function ownedCompactRows<T extends { id: string }>(sent: unknown, owned: readonly T[] | undefined): T[] | undefined {
+  if (!Array.isArray(sent) || !Array.isArray(owned)) return;
+  const byId = new Map<string, T>(owned.map(row => [row?.id, row]));
+  const rows: T[] = [];
+  for (const entry of sent) {
+    const row = byId.get(entry?.id);
+    if (!row || !isDeepStrictEqual(entry, row)) return;
+    byId.delete(row.id);
+    rows.push(row);
+  }
+  return rows;
+}
+
+/** Count only fields sent by buildNativeContinuationPrompt, not bootstrap or suffix text. */
+function compactRefusalParts(eventsText: string, execution: NativeExecutionInput, wakePayload: unknown, readState?: NativeContinuationReadState): RefusalPart[] {
+  const continuation = normalizePaperclipWakePayload(wakePayload)?.executionContinuation;
+  if (!continuation || continuation.companyId !== execution.binding.companyId || continuation.issueId !== execution.binding.issueId) return [];
+  let events: { messages?: unknown; humanResponses?: unknown; taskChanges?: { description?: unknown } } | null;
+  try { events = JSON.parse(eventsText); } catch { return []; }
+  if (!events || JSON.stringify(events) !== eventsText) return [];
+  const messages = ownedCompactRows(events.messages, continuation.resumeDelta?.messages);
+  const answers = ownedCompactRows(events.humanResponses ?? [], continuation.humanResponses ?? []);
+  if (!messages || !answers || messages.some(message => typeof message.body !== "string")) return [];
+  const sources = messageRefusalSources(messages, readState);
+  const description = events.taskChanges?.description;
+  if (typeof description === "string") sources.push({ kind: "task_description", body: description });
+  for (const answer of answers) sources.push({ kind: "human_response", body: JSON.stringify(answer.result) ?? "null" });
+  // String fields are escaped in events JSON, then events is escaped in the envelope.
+  return sources.filter(({ body }) => body.trim()).sort((a, b) => b.body.length - a.body.length).map(source =>
+    refusalPart(source, escape(source.kind === "human_response" ? source.body : escape(source.body))));
 }
 
 /** Run the existing budgeter on the owned full-history part of an oversized command. */
@@ -522,7 +598,18 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
   const { execution, handoff, resumed } = input;
   if (typeof payload.text !== "string") return;
   const base = resumed ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution);
-  if (!("task" in base) || !base.task.prompt.endsWith(execution.task.prompt)) return;
+  if (!("task" in base)) {
+    if (input.dryRun || handoff) return;
+    const addition = [input.attachmentPrompt, input.queuedInput].filter(Boolean).join("\n\n");
+    const events = addition ? `${base.events}\n\n${addition}` : base.events;
+    if (payload.text !== JSON.stringify({ ...base, events })) return;
+    const total = measure(payload);
+    if (total <= NATIVE_TURN_COMMAND_MAX_BYTES) return;
+    const parts = compactRefusalParts(base.events, execution, input.wakePayload, input.readState);
+    if (parts.length) throw measuredRefusal(parts, total, total);
+    return;
+  }
+  if (!base.task.prompt.endsWith(execution.task.prompt)) return;
   const prefix = execution.provider.kind === "codex" ? payload.text.match(/^\$[a-zA-Z0-9_-]+(?: \$[a-zA-Z0-9_-]+)*\n\n/)?.[0] ?? "" : "";
   let envelope: typeof base;
   const raw = payload.text.slice(prefix.length);
@@ -541,6 +628,7 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
   const continuation = wake?.executionContinuation
     ? (input.wakePayload as { executionContinuation?: ExecutionContinuationEnvelope }).executionContinuation : undefined;
   const originalPrompt = execution.task.prompt;
+  let originalWake = "";
   try {
     assertNativeFreshFallbackCoverage(execution, continuation);
   } catch (error) {
@@ -563,7 +651,7 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
     const total = measure(payload);
     if (total <= NATIVE_TURN_COMMAND_MAX_BYTES) return;
     const remaining = candidate(prompt);
-    throw explainNativeTurnRefusal(execution, String(remaining.text), total, measure(remaining), shown, readState);
+    throw explainNativeTurnRefusal(execution, String(remaining.text), total, measure(remaining), shown, readState, originalWake);
   };
   if (continuation?.version !== 1) return refuse(originalPrompt);
   const caseWake = caseWakeWithInstructionReference(input.wakePayload, input.caseContext);
@@ -582,7 +670,7 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
     return index < 0 || orderedPrompt.indexOf(orderedWake, index + 1) >= 0
       ? "" : originalPrompt.slice(index, index + originalWake.length);
   };
-  let originalWake = locate();
+  originalWake = locate();
   if (!originalWake) { assignmentMarkdown = ""; originalWake = locate(); }
   let prompt = originalPrompt, shown = continuation;
   try {

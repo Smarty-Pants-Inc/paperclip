@@ -698,6 +698,23 @@ describe("native serialized-command budget", () => {
     expect(await submit(prepared, { resumed: true })).toEqual(delta);
     expect(prepared.input.continuationPrompt).not.toContain("History was cut");
     expect(buildNativeModelEnvelope(prepared.input)).toEqual(full);
+
+    // The same bytes are in the unchanged description, but only the edited message is sent.
+    const newest = c.messages.at(-1)!;
+    newest.body = "n".repeat(600_000);
+    newest.updatedAt = "2026-01-03T00:00:00Z";
+    c.objectiveSource = { kind: "comment", id: newest.id, revision: newest.updatedAt };
+    const issue = { ...args.issue, description: newest.body };
+    const oversized = prepare(c, { issue, taskPrompt: newest.body, resumedSession: true,
+      previousTurn: { runId: "previous", task: issue },
+      wakePayload: { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c } });
+    const options = { resumed: true, readState: readHistory(c) };
+    const selected = composed(oversized, options).envelope;
+    if (!("events" in selected)) throw new Error("Expected a continuation turn");
+    expect(JSON.parse(selected.events)).toEqual({ messages: [newest] });
+    const bytes = Buffer.byteLength(newest.body);
+    await expectSpecificRefusal(oversized, { kind: "newest_message", bytes, remedies: messageRemedies },
+      asciiPart("newest_message", bytes), options);
   });
   it.each([100, 900000])("preserves late additions and dollar tokens through failed-resume composition (%s)", async chars => {
     const c = shape(31, 100, 1), body = "Person's exact words: $& $' $` $$ END";
@@ -887,7 +904,17 @@ describe("native serialized-command budget", () => {
     await expectSpecificRefusal(prepared, { kind, bytes,
       remedies: kind === "task_description" ? ["edit_task_description", "new_followup_task"] : messageRemedies,
     }, asciiPart(kind, bytes), { resumed: true, readState: readHistory(c) });
-    if (kind === "task_description") for (const size of [72_853, 100_000]) longBriefGoesOnce(size);
+    if (kind === "task_description") {
+      for (const size of [72_853, 100_000]) longBriefGoesOnce(size);
+
+      // An older bootstrap has only the assignment; none of its saved wake can be located in the prompt.
+      const assignment = "Required task instructions: Verify this reference payload: ".padEnd(600_000, "a");
+      const opaque = prepare(shape(3, 100), { issue: { ...args.issue, description: "Short canonical description." }, normalizedSessionId: null });
+      opaque.input.task.prompt = assignment;
+      const assignmentBytes = Buffer.byteLength(assignment);
+      await expectSpecificRefusal(opaque, { kind: "protected_input", bytes: assignmentBytes, remedies: ["new_followup_task"] },
+        asciiPart("protected_input", assignmentBytes));
+    }
   });
   function longBriefGoesOnce(size: number) {
     // SMA-5632 (72,853 B) and 100 KB: a first turn with no person message. The
@@ -954,6 +981,22 @@ describe("native serialized-command budget", () => {
       expect(() => withComposedNativeTurnBudget(args.runId, () => true, fit,
         () => core.queueCommand("turn.start", { text: JSON.stringify(mismatched) }, "mismatched")))
         .toThrow(expect.objectContaining(measuredRefusal));
+
+      // Recognizable description bytes do not authorize diagnostics outside the owned scope or envelope.
+      const description = "d".repeat(600_000), scoped = shape(3, 100);
+      const diagnostic = prepare(scoped, { issue: { ...args.issue, description }, taskPrompt: description });
+      const owned = composed(diagnostic);
+      for (const scope of [{ companyId: "other-company" }, { issueId: "other-task" }]) {
+        const foreign = composed({ ...diagnostic,
+          wakePayload: { reason: scoped.trigger.reason, executionContinuation: { ...scoped, ...scope } } });
+        expect(() => withComposedNativeTurnBudget(args.runId, () => true, foreign.fit,
+          () => core.queueCommand("turn.start", { text: JSON.stringify(owned.envelope) }, "foreign-scope")))
+          .toThrow(expect.objectContaining(measuredRefusal));
+      }
+      expect(() => withComposedNativeTurnBudget(args.runId, () => true, owned.fit,
+        () => core.queueCommand("turn.start", { text: "/compact", opaque: description }, "oversized-compact")))
+        .toThrow(expect.objectContaining(measuredRefusal));
+
       withComposedNativeTurnBudget(args.runId, () => ready, fit, () => {
         expect(() => queue("not-ready")).toThrow(expect.objectContaining(measuredRefusal));
         ready = true;

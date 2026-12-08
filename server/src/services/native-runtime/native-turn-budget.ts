@@ -336,8 +336,9 @@ export function boundNativeExecutionContinuation(
   throw new NativeTurnPromptExceedsCommandBoundError();
 }
 
-// The stock packet has at most four final replies, newest first. Omit only
-// these optional rows; never remove a person's message or a saved decision.
+// Match the stock handoff's optional-final policy on command overflow. The packet
+// has at most four final replies, newest first; omission affects only the prompt,
+// not the stored run events, and does not imply task-history readback.
 export function shortenNativeHandoffReplies(handoff: string, issueId: string, fits: (packet: string) => boolean): string {
   if (!handoff.startsWith("## Fresh session handoff\n")) return handoff;
   const end = handoff.lastIndexOf("\n") + 1;
