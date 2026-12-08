@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { conflict, forbidden } from "../../errors.js";
@@ -13,6 +13,8 @@ import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type SteeringAuthority = { userId: string; source?: AuthorizationActor["source"]; keyId?: string | null };
 export type NativeSteeringCommand = {
+  attemptId?: string;
+  reserved?: boolean;
   input: SteerQueuedCommentInput;
   authority: SteeringAuthority;
   messageDigest: string;
@@ -26,6 +28,23 @@ const runScope = ({ issue, targetRunId }: SteerQueuedCommentInput) =>
   and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, targetRunId));
 const sameCommand = (saved: NativeSteeringCommand, input: SteerQueuedCommentInput) =>
   saved.input.queueId === input.queueId && saved.input.commentId === input.commentId;
+
+export function nativeSteeringReserved(result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) {
+  return commands(result).some(command => command.state === "pending" && command.reserved === true
+    && command.input.queueId === queueId && command.input.commentId === commentId);
+}
+
+export async function reserveNativeSteering(tx: Tx, command: NativeSteeringCommand) {
+  const scope = runScope(command.input);
+  const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(scope, eq(heartbeatRuns.status, "running"))).for("no key update");
+  const saved = commands(run?.result);
+  const current = saved.find(item => sameCommand(item, command.input) && item.attemptId === command.attemptId);
+  if (!current || current.state !== "pending") return false;
+  if (!current.reserved) await tx.update(heartbeatRuns).set({ resultJson: { ...run.result,
+    nativeSteeringCommands: saved.map(item => item === current ? { ...item, reserved: true } : item) } }).where(scope);
+  return true;
+}
 
 export const steeringMessageDigest = (message: string) => createHash("sha256").update(message).digest("hex");
 
@@ -66,25 +85,28 @@ export async function enqueueNativeSteering(tx: Tx, input: SteerQueuedCommentInp
     mode: heartbeatRuns.runtimeMode,
   }).from(heartbeatRuns).where(scope).for("no key update");
   const existing = commands(run?.result);
-  if (existing.some(command => sameCommand(command, input))) {
+  const prior = existing.findLast(command => sameCommand(command, input));
+  if (prior && (prior.state === "pending" || prior.state === "acknowledged" || (prior.input.revision === input.revision
+    && prior.authority.userId === authority.userId && prior.authority.source === authority.source && prior.authority.keyId === authority.keyId))) {
     await notifyNativeCommand(tx, topic, input.targetRunId);
-    return;
+    return prior.attemptId;
   }
   if (run?.status !== "running" || run.mode !== "native") throw conflict("The queued message targets a stale run");
   const message = await readMessage();
   const turnId = await readActiveSteeringTurn(tx, input.issue.companyId, input.targetRunId);
   if (!turnId) throw conflict("The target turn is not active.", { code: "steering_temporarily_unavailable", retryable: true });
-  const command: NativeSteeringCommand = { input, authority, messageDigest: steeringMessageDigest(message), turnId, state: "pending" };
+  const command: NativeSteeringCommand = { input, authority, attemptId: randomUUID(), messageDigest: steeringMessageDigest(message), turnId, state: "pending" };
   await notifyNativeCommand(tx, topic, input.targetRunId);
   await tx.update(heartbeatRuns).set({ resultJson: { ...run.result, nativeSteeringCommands: [...existing, command] } }).where(scope);
+  return command.attemptId;
 }
 
-export async function waitForNativeSteering(db: Db, input: SteerQueuedCommentInput, timeoutMs = 20_000) {
+export async function waitForNativeSteering(db: Db, input: SteerQueuedCommentInput, attemptId: string | undefined, timeoutMs = 20_000) {
   return waitForNativeCommandAck(db, topic, input.targetRunId, timeoutMs, () =>
     conflict("Steering is recorded; the native session has not acknowledged it yet.",
       { code: "native_steer_pending", runId: input.targetRunId }), async () => {
     const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(runScope(input));
-    const command = commands(run?.result).find(saved => sameCommand(saved, input));
+    const command = commands(run?.result).find(saved => sameCommand(saved, input) && saved.attemptId === attemptId);
     if (command?.state === "acknowledged") return command.turnId;
     if (command?.state === "denied") throw forbidden("You no longer have access to steer this run.");
     if (!command || command.state === "rejected") throw conflict("Steering could not be delivered to the target turn. Your message is still queued.");
@@ -93,7 +115,7 @@ export async function waitForNativeSteering(db: Db, input: SteerQueuedCommentInp
 
 export async function acknowledgeNativeSteering(tx: Tx, result: Record<string, unknown>, command: NativeSteeringCommand): Promise<Record<string, unknown>> {
   await notifyNativeCommand(tx, topic, command.input.targetRunId);
-  return { ...result, nativeSteeringCommands: commands(result).map(saved => sameCommand(saved, command.input)
+  return { ...result, nativeSteeringCommands: commands(result).map(saved => sameCommand(saved, command.input) && saved.attemptId === command.attemptId
     ? { ...saved, state: "acknowledged" } : saved) };
 }
 
@@ -132,7 +154,7 @@ export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<t
             const scope = runScope(command.input);
             const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(scope).for("no key update");
             const saved = commands(run?.result);
-            const current = saved.find(item => sameCommand(item, command.input));
+            const current = saved.find(item => sameCommand(item, command.input) && item.attemptId === command.attemptId);
             if (!current || current.state !== "pending") return;
             await notifyNativeCommand(tx, topic, command.input.targetRunId);
             await tx.update(heartbeatRuns).set({ resultJson: { ...run?.result, nativeSteeringCommands: saved.map(item =>

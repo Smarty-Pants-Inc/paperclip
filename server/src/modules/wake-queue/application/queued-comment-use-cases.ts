@@ -62,12 +62,11 @@ export type SteerQueuedCommentResult = {
   duplicate: boolean;
 };
 
-export async function readSteeringTarget(
-  tx: Pick<QueuedCommentSteeringTransaction<never>, "readPendingQueue" | "assertDeliveryAllowed">,
+function steeringTargetMessage(
+  queue: QueuedCommentQueueSnapshot,
   input: SteerQueuedCommentInput,
   matchesAdmittedMessage?: (message: string) => boolean,
 ) {
-  const queue = await tx.readPendingQueue();
   if (!matchesAdmittedMessage) requireQueuedCommentMutationTarget(queue, input.queueId, input.revision);
   else if (queue.queueId !== input.queueId) {
     throw new QueuedCommentMutationError("queued_comment_stale_queue", "The queued message targets a stale queue");
@@ -84,13 +83,21 @@ export async function readSteeringTarget(
     throw new QueuedCommentMutationError("queued_response_requires_fresh_session",
       "This approval needs a fresh turn. Interrupt or wait for the current turn to finish.");
   }
+  return entry.comment.body;
+}
+
+export async function readSteeringTarget(
+  tx: Pick<QueuedCommentSteeringTransaction<never>, "readPendingQueue" | "assertDeliveryAllowed">,
+  input: SteerQueuedCommentInput,
+  matchesAdmittedMessage?: (message: string) => boolean,
+) {
+  const message = steeringTargetMessage(await tx.readPendingQueue(), input, matchesAdmittedMessage);
   await tx.assertDeliveryAllowed();
-  return { queue, message: entry.comment.body };
+  return message;
 }
 
 export function createSteerQueuedComment<Identity>(steering: QueuedCommentSteeringPort<Identity>) {
-  return async function steerQueuedComment(input: SteerQueuedCommentInput,
-    matchesAdmittedMessage?: (message: string) => boolean): Promise<SteerQueuedCommentResult> {
+  return async function steerQueuedComment(input: SteerQueuedCommentInput): Promise<SteerQueuedCommentResult> {
     const identity = await steering.reserveIdentity(input);
     let attempted = false;
     try {
@@ -101,7 +108,9 @@ export function createSteerQueuedComment<Identity>(steering: QueuedCommentSteeri
             turnId: typeof prior.turnId === "string" ? prior.turnId : null };
         }
 
-        const { queue, message } = await readSteeringTarget(tx, input, matchesAdmittedMessage);
+        const queue = await tx.readPendingQueue();
+        const message = steeringTargetMessage(queue, input);
+        await tx.assertDeliveryAllowed();
         attempted = true;
         const { turnId } = await tx.deliver(message, identity);
         const remainingIds = queue.entries.map(({ comment }) => comment.id).filter((id) => id !== input.commentId);
@@ -159,7 +168,7 @@ function requireEditableQueue(locked: Pick<LockedQueuedCommentState, "queue" | "
 export function createEditQueuedComment(deps: { issueLock: QueuedCommentIssueLockWriter }) {
   return async function editQueuedComment(input: EditQueuedCommentInput): Promise<EditQueuedCommentResult> {
     return deps.issueLock.withLockedQueue(
-      { issue: input.issue, actor: input.actor, queueId: input.queueId },
+      input,
       async (locked, tx) => {
         requireQueuedCommentMutationTarget(locked.queue, input.queueId, input.revision);
         requireEditableQueue(locked);
@@ -324,7 +333,7 @@ export type DiscardQueuedCommentResult = {
 export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssueLockWriter }) {
   return async function discardQueuedComment(input: DiscardQueuedCommentInput): Promise<DiscardQueuedCommentResult> {
     return deps.issueLock.withLockedQueue(
-      { issue: input.issue, actor: input.actor, queueId: input.queueId },
+      input,
       async (locked, tx) => {
         if (input.revision !== undefined) {
           requireQueuedCommentMutationTarget(locked.queue, input.queueId, input.revision);
