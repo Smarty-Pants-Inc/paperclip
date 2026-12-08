@@ -503,8 +503,9 @@ Before a newly claimed run acquires an environment lease, the controller can
 start a missing local worker for the selected environment. If an enabled plugin
 is still not ready after the two-second wait, the controller releases the
 claim. The same run returns to the queue without a failed attempt or a Retry.
-The releasing controller waits for local reconciliation before offering the run
-a local slot again. A peer with a ready worker can claim it in the meantime.
+All heartbeat queues in the releasing process skip that run while its local
+worker reconciles. If reconciliation fails, a short local backoff applies before
+redispatch. A peer with a ready worker can claim the run in the meantime.
 
 Run-to-issue links authorize through `getRunReadAccess`, which reads only the run
 ID, company ID, scope kind, and issue ID. The existing visibility policy then
