@@ -616,11 +616,10 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
   try { envelope = JSON.parse(raw); } catch { return; }
   const addition = [input.attachmentPrompt, input.queuedInput].filter(Boolean).join("\n\n");
   const guidance = base.task.prompt.slice(0, base.task.prompt.length - execution.task.prompt.length);
-  let selectedHandoff = handoff;
-  const compose = (prompt: string, packet = selectedHandoff) => `${packet ? `${packet}\n\n` : ""}${guidance}${prompt}${addition ? `\n\n${addition}` : ""}`;
+  const compose = (prompt: string, packet = handoff) => `${packet ? `${packet}\n\n` : ""}${guidance}${prompt}${addition ? `\n\n${addition}` : ""}`;
   if (envelope?.schema !== base.schema || envelope.task?.identifier !== base.task.identifier || envelope.task?.title !== base.task.title ||
     envelope.task?.prompt !== compose(execution.task.prompt) || JSON.stringify(envelope) !== raw) return;
-  const candidate = (prompt: string, packet = selectedHandoff) => ({ ...payload,
+  const candidate = (prompt: string, packet?: string) => ({ ...payload,
     text: prefix + JSON.stringify({ ...envelope, task: { ...envelope.task, prompt: compose(prompt, packet) } }) });
   const wake = normalizePaperclipWakePayload(input.wakePayload);
   if (wake?.executionContinuation && (wake.executionContinuation.issueId !== execution.binding.issueId
@@ -635,25 +634,24 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
     if (error instanceof NativeTurnPromptExceedsCommandBoundError) return;
     throw error;
   }
-  // Both the pre-seal estimate and the final guard enter here only on overflow.
-  // They can vary the exact handoff prefix, not the attachment or queued suffix.
-  let handoffFit: Record<string, unknown> | undefined;
-  if (handoff) selectedHandoff = shortenNativeHandoffReplies(handoff, execution.binding.issueId, packet => {
-    const next = candidate(originalPrompt, packet);
-    if (measure(next) > NATIVE_TURN_COMMAND_MAX_BYTES) return false;
-    handoffFit = next;
-    return true;
-  });
-  if (handoffFit) return handoffFit;
   const readState = resumed ? input.readState : undefined;
-  const refuse = (prompt: string, shown?: ExecutionContinuationEnvelope): undefined => {
+  // Only shrink the handoff if the continuation cannot fit with it intact.
+  const fitHandoffOrRefuse = (prompt: string, shown?: ExecutionContinuationEnvelope): Record<string, unknown> | undefined => {
+    let handoffFit: Record<string, unknown> | undefined;
+    const packet = handoff ? shortenNativeHandoffReplies(handoff, execution.binding.issueId, packet => {
+      const next = candidate(prompt, packet);
+      if (measure(next) > NATIVE_TURN_COMMAND_MAX_BYTES) return false;
+      handoffFit = next;
+      return true;
+    }) : handoff;
+    if (handoffFit) return handoffFit;
     if (input.dryRun) return;
     const total = measure(payload);
     if (total <= NATIVE_TURN_COMMAND_MAX_BYTES) return;
-    const remaining = candidate(prompt);
+    const remaining = candidate(prompt, packet);
     throw explainNativeTurnRefusal(execution, String(remaining.text), total, measure(remaining), shown, readState, originalWake);
   };
-  if (continuation?.version !== 1) return refuse(originalPrompt);
+  if (continuation?.version !== 1) return fitHandoffOrRefuse(originalPrompt);
   const caseWake = caseWakeWithInstructionReference(input.wakePayload, input.caseContext);
   let assignmentMarkdown = originalPrompt;
   const render = (value: ExecutionContinuationEnvelope) => selectPaperclipPromptSections({
@@ -672,13 +670,18 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
   };
   originalWake = locate();
   if (!originalWake) { assignmentMarkdown = ""; originalWake = locate(); }
-  let prompt = originalPrompt, shown = continuation;
+  if (!originalWake) return fitHandoffOrRefuse(originalPrompt);
+  let prompt = originalPrompt;
+  let least = { size: Infinity, prompt, shown: continuation };
   try {
     boundNativeExecutionContinuation(continuation, value => {
       if (value !== continuation) (value.coverage as NativeContinuationCoverage).nativeSessionId = execution.session.normalizedSessionId ?? undefined;
-      if (originalWake) shown = value;
-      prompt = originalWake && value !== continuation ? originalPrompt.replace(originalWake, () => render(value)) : originalPrompt;
-      return measure(candidate(prompt));
+      prompt = value !== continuation ? originalPrompt.replace(originalWake, () => render(value)) : originalPrompt;
+      const next = candidate(prompt), bytes = measure(next);
+      // The dry-run reserve can give differently sized envelopes the same bound.
+      const size = input.dryRun ? Buffer.byteLength(JSON.stringify(next.text)) : bytes;
+      if (size < least.size) least = { size, prompt, shown: { ...value } };
+      return bytes;
     }, readState,
     operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } },
     operationId => ["PATCH /api/issues/{id}", "POST /api/issues/{id}/comments", "PUT /api/issues/{id}/documents/{key}"].includes(operationId)
@@ -686,7 +689,7 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
     "completionSources" in execution ? execution.completionSources?.criteria.flatMap(({ source }) => source.kind === "comment" ? [source.id] : []) : undefined,
     input.dryRun);
   } catch (error) {
-    if (error instanceof NativeTurnPromptExceedsCommandBoundError) return refuse(prompt, originalWake ? shown : undefined);
+    if (error instanceof NativeTurnPromptExceedsCommandBoundError) return fitHandoffOrRefuse(least.prompt, least.shown);
     throw error;
   }
   return candidate(prompt);

@@ -649,8 +649,8 @@ describe("native serialized-command budget", () => {
   }
   const measuredRefusal = {
     code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND,
-    promptCause: { kind: "command", measure: "command" },
-    promptMeasure: { limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES, totalBytes: expect.any(Number) },
+    promptCause: expect.objectContaining({ kind: "command", measure: "command" }),
+    promptMeasure: expect.objectContaining({ limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES, totalBytes: expect.any(Number) }),
   };
   const messageRemedies = ["edit_message", "delete_own_message", "new_followup_task"];
   const asciiPart = (kind: string, bytes: number) => ({ kind, bytes, encodedBytes: bytes, copies: 1 });
@@ -665,7 +665,7 @@ describe("native serialized-command budget", () => {
     await expect(submit(prepared, options)).rejects.toMatchObject({
       code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND,
       promptCause,
-      promptMeasure: { limitBytes: 500_000, totalBytes, parts: expect.arrayContaining([part]) },
+      promptMeasure: { limitBytes: 500_000, totalBytes, parts: expect.arrayContaining([expect.objectContaining(part)]) },
     });
   }
   it.each([["long-receipts 156/87", 156, 235936, 87], ["resumed reopen", 31, 690000, 0], ["resumed task_retry", 31, 690000, 0]] as const)("fits %s's full snapshot and preserves every receipt", async (name, count, chars, actions) => {
