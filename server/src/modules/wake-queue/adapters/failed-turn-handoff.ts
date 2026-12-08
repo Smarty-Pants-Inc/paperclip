@@ -88,13 +88,13 @@ export async function failedTurnRecoveryOwner(tx: Db, { intent, run }: Turn) {
   const [owner] = await tx.execute<{ id: string }>(sql`select h.id from issue_recovery_actions h left join heartbeat_runs s
     on s.id = ${uuid(sql`h.evidence->>'continuationRunId'`)} and s.retry_of_run_id = ${run.id} and s.context_snapshot->>'recoveryActionId' = h.id::text
     and (s.company_id, s.issue_id, s.agent_id) = (h.company_id, h.source_issue_id, h.return_owner_agent_id)
-    where h.company_id = ${companyId} and h.source_issue_id = ${issueId} and (h.status in ('active', 'escalated') or
-      (h.return_owner_agent_id = ${agentId} and (h.id = ${pending?.sourceRunId === run.id ? pending.recoveryActionId : null} or
+    where h.company_id = ${companyId} and h.source_issue_id = ${issueId} and h.return_owner_agent_id = ${agentId}
+      and (h.id = ${pending?.sourceRunId === run.id ? pending.recoveryActionId : null} or
         (h.id::text = ${typeof ref === "string" ? ref : null} and h.kind = 'active_run_watchdog' and h.evidence->>'runId' = ${run.id}
           and h.cause = 'native_continuation_requires_reconciliation' and h.fingerprint = ${`native-continuation:${run.id}`}) or
         (h.status = 'resolved' and h.evidence#>>'{executionReconciliation,runId}' = ${run.id} and
           ((s.id is not null and h.evidence->>'continuationDelivery' = 'delivered') or
-           (not (h.evidence ? 'freshContinuation') and h.evidence->>'continuationDelivery' = 'pending')))))) limit 1`);
+           (not (h.evidence ? 'freshContinuation') and h.evidence->>'continuationDelivery' = 'pending')))) limit 1`);
   if (owner) return owner;
   const blocker = await getExecutionBlocker(tx, companyId, issueId, { recoveryHoldOnly: true });
   return blocker?.recoveryActionId ? { id: blocker.recoveryActionId } : null;
