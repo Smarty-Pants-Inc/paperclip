@@ -158,7 +158,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
     // independently validated owed-question attribution after legacy filtering.
-    commentIds = [...new Set([...commentIds, ...(input.retryQuestionCommentIds ?? [])])];
+    commentIds = [...new Set([...(input.retryQuestionCommentIds ?? []), ...commentIds])];
 
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();

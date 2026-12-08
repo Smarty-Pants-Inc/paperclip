@@ -329,6 +329,7 @@ suite("fresh-continuation fallback", () => {
         startedAt: new Date(Date.now() - 118_000), contextSnapshot: { issueId: f.issueId,
           ...(route === "task_retry_lost_context" ? {} : { wakeCommentId: questionId }), conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, f.runId));
       expect((await conversationOwedInputs(db, companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(questionId);
+      const held = route === "task_retry_lost_context" ? [] : await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user", authorUserId: userId, body: "Newer, still in the Agent Chat outbox: not this Retry's.", clientRequestId: randomUUID(), createdAt: new Date(Date.now() - 119_800) }).returning();
       await occupySlot();
       if (route !== "per_run") {
         const retry = await requestTaskRetry({ db, companyId, issueId: f.issueId, actorId: userId, observedRunId: f.runId,
@@ -342,6 +343,7 @@ suite("fresh-continuation fallback", () => {
         sql`${heartbeatRuns.id} <> ${f.runId}`));
       expect(next).toBeDefined();
       expect(next!.contextSnapshot).toMatchObject({ forceFreshSession: true, wakeCommentIds: [questionId] });
+      for (const comment of held) await db.delete(issueComments).where(eq(issueComments.id, comment.id));
       const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
       expect(await personRetryOwedQuestionIds(db, { companyId, issueId: f.issueId, agentId, sourceRunId: f.runId, userId: "another-person" })).toEqual([]);
       const currentIssue = await issue(f.issueId);

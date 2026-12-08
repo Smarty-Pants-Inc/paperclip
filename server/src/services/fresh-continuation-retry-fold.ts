@@ -28,14 +28,12 @@ export async function retryStartsFresh(tx: Pick<Db, "select">, input: { companyI
   return sessionCannotContinue(source);
 }
 
-/** A Retry is not a new question. Carry the source's still-owed question into
- * the replacement's submitted input, so the existing final-reply publisher
- * writes its exact questionCommentIds receipt. Never borrow a later question
- * or one from another task, assignee, person or conversation generation.
- * Caller holds the issue lock and already authenticated the person's Retry. */
-export async function personRetryOwedQuestionIds(tx: Db, input: {
-  companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean;
-}): Promise<string[]> {
+/** A Retry is not a new question. Carry each message the source was handed and left unanswered, in the order handed, so the
+ * final-reply publisher writes its exact questionCommentIds receipt. A person's Retry of a source whose wake lost its IDs also gets
+ * the newest owed question that predates it. A Retry the server requests takes only `held`: Agent Chat outbox receipts bound to a
+ * source whose Runner is proven gone before it connected. Never one still in the outbox, or another task's, person's or generation's. */
+export async function personRetryOwedQuestionIds(tx: Db, input: { companyId: string; issueId: string; agentId: string;
+  sourceRunId: string; userId: string; automatic?: boolean }): Promise<string[]> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration')`,
     generation: issues.conversationSessionGeneration, held: sql<string[]>`array(select w.idempotency_key from agent_wakeup_requests w where w.company_id = heartbeat_runs.company_id and w.run_id = heartbeat_runs.id
@@ -51,9 +49,10 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   const sealed = readFirstTurnQueuedInputReceipt({ id: source.id, contextSnapshot: source.context });
   const ids = new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? [])]);
-  const owed = (await (await import("./conversation-owed-input.js")).conversationOwedInputs(tx, input.companyId, [input.issueId])).get(input.issueId);
-  // A Retry the server requests takes the owed question only through `held`: its own Agent Chat outbox receipt, bound to a source run whose Runner is proven gone before it connected. A person's Retry may also submit one that predates a source whose wake lost its IDs; never a later message.
-  return owed && (input.automatic ? source.held.includes(`conversation-comment:${owed.commentId}`) : ids.has(owed.commentId) || owed.createdAt <= source.createdAt) ? [owed.commentId] : [];
+  const owedOf = async (only?: string) => (await (await import("./conversation-owed-input.js")).conversationOwedInputs(tx, input.companyId, [input.issueId], only)).get(input.issueId);
+  const newest = input.automatic ? undefined : await owedOf(); if (newest && newest.createdAt <= source.createdAt) ids.add(newest.commentId);
+  for (const id of ids) if ((input.automatic && !source.held.includes(`conversation-comment:${id}`)) || (await owedOf(id))?.awaitingFirstWake !== false) ids.delete(id);
+  return [...ids];
 }
 
 export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
