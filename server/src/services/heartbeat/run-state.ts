@@ -16,6 +16,7 @@ import {
   gt,
   isNotNull,
   isNull,
+  lt,
   notExists,
   notInArray,
   or,
@@ -62,8 +63,9 @@ import {
 import { isUuidLike } from "@paperclipai/shared";
 import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "@paperclipai/shared";
 import { isUnsafeSessionWorkspaceCwd } from "../session-workspace-cwd.js";
-import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
+import { runContentDeleted, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
+import { mergeRunSpanEvents, runEventPageLimit, runSpanEventSnapshotColumns, type RunSpanEventSnapshot } from "./run-span-events.js";
 
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
   "execution_review_participant_recovery";
@@ -377,6 +379,10 @@ const heartbeatRunReadAccessColumns = {
   scopeKind: heartbeatRuns.scopeKind,
   issueId: heartbeatRuns.issueId,
 } as const;
+
+type HeartbeatRunReadAccess = Pick<typeof heartbeatRuns.$inferSelect, keyof typeof heartbeatRunReadAccessColumns> & {
+  eventSnapshot?: RunSpanEventSnapshot;
+};
 
 const heartbeatRunLogAccessColumns = {
   ...heartbeatRunReadAccessColumns,
@@ -1232,7 +1238,13 @@ export function createHeartbeatRunState(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
-  async function getRunReadAccess(runId: string) {
+  async function getRunReadAccess(runId: string, includeEventSnapshot = false): Promise<HeartbeatRunReadAccess | null> {
+    if (includeEventSnapshot) {
+      return db.select({ ...heartbeatRunReadAccessColumns, eventSnapshot: runSpanEventSnapshotColumns })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId))
+        .then((rows) => rows[0] ?? null);
+    }
     return db
       .select(heartbeatRunReadAccessColumns)
       .from(heartbeatRuns)
@@ -2082,8 +2094,10 @@ export function createHeartbeatRunState(db: Db) {
       };
     },
 
-    listEvents: async (runId: string, afterSeq = 0, limit = 200, conversationOnly = false) => {
-      const events = await db
+    listEvents: async (runId: string, afterSeq = 0, limit = 200, conversationOnly = false, eventSnapshot?: RunSpanEventSnapshot) => {
+      const snapshot = conversationOnly ? undefined : eventSnapshot;
+      const pageLimit = runEventPageLimit(limit);
+      const readDatabaseEvents = () => db
         .select(conversationOnly ? conversationEventColumns(runId) : getTableColumns(heartbeatRunEvents))
         .from(heartbeatRunEvents)
         .where(
@@ -2091,10 +2105,19 @@ export function createHeartbeatRunState(db: Db) {
             eq(heartbeatRunEvents.runId, runId),
             gt(heartbeatRunEvents.seq, afterSeq),
             conversationOnly ? conversationEventCondition(runId) : undefined,
+            snapshot ? eq(heartbeatRunEvents.companyId, snapshot.companyId) : undefined,
+            snapshot ? lt(heartbeatRunEvents.seq, snapshot.nextEventSeq) : undefined,
           ),
         )
         .orderBy(asc(heartbeatRunEvents.seq))
-        .limit(Math.max(1, Math.min(limit, 1000)));
+        .limit(pageLimit);
+      let events = await readDatabaseEvents();
+      if (snapshot && snapshot.logSpanIndex !== null && !snapshot.contentDeletedAt) {
+        events = await mergeRunSpanEvents(snapshot, events, { afterSeq, limit: pageLimit });
+        if (events.some(({ id }) => id < 0) && await runContentDeleted(db, snapshot.companyId, runId)) {
+          events = await readDatabaseEvents();
+        }
+      }
       if (events.length || afterSeq !== 0) return events;
 
       // A filtered page can be empty even when all saved activity is intact.
@@ -2104,6 +2127,10 @@ export function createHeartbeatRunState(db: Db) {
         isNotNull(heartbeatRuns.finishedAt),
         notInArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
         gt(heartbeatRuns.nextEventSeq, 1),
+        snapshot ? eq(heartbeatRuns.companyId, snapshot.companyId) : undefined,
+        snapshot ? eq(heartbeatRuns.nextEventSeq, snapshot.nextEventSeq) : undefined,
+        sql`case when jsonb_typeof(${heartbeatRuns.logSpanIndex}->'ranges') = 'array'
+          then jsonb_array_length(${heartbeatRuns.logSpanIndex}->'ranges') = 0 else true end`,
         notExists(db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
           .where(eq(heartbeatRunEvents.runId, runId))),
       )).limit(1);

@@ -8222,12 +8222,16 @@ export function agentRoutes(
 
   router.get("/heartbeat-runs/:runId/events", async (req, res) => {
     const runId = readHeartbeatRunId(req);
-    const run = await getAccessibleResource(req, res, heartbeat.getRunReadAccess(runId), "Heartbeat run not found");
+    const view = req.query.view;
+    const runLookup = view === "conversation" || view === "plugin-panels"
+      ? heartbeat.getRunReadAccess(runId)
+      : heartbeat.getRunReadAccess(runId, true);
+    const run = await getAccessibleResource(req, res, runLookup, "Heartbeat run not found");
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAllowed(req, res, run))) return;
 
-    if (req.query.view === "plugin-panels") {
+    if (view === "plugin-panels") {
       const options = await getCurrentUserRedactionOptions();
       const panels = redactCurrentUserValue(await readTaskPanelActivations(db, run.companyId, run.id), options);
       res.json(await runRedactions.redactForRun(run.companyId, run.id, panels.map(panel => redactEventPayload({ ...panel }))));
@@ -8238,9 +8242,11 @@ export function agentRoutes(
     const limit = Number(req.query.limit ?? 200);
     const cursor = Number.isFinite(afterSeq) ? afterSeq : 0;
     const pageLimit = Number.isFinite(limit) ? limit : 200;
-    const events = await (req.query.view === "conversation"
+    const events = await (view === "conversation"
       ? heartbeat.listEvents(runId, cursor, pageLimit, true)
-      : heartbeat.listEvents(runId, cursor, pageLimit));
+      : run.eventSnapshot
+        ? heartbeat.listEvents(runId, cursor, pageLimit, false, run.eventSnapshot)
+        : heartbeat.listEvents(runId, cursor, pageLimit));
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const redactedEvents = events.map((event) =>
       redactCurrentUserValue({
