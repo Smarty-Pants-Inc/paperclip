@@ -1387,6 +1387,12 @@ const sandboxSnapshotRequalifications = new Map<string, Promise<{ environment: E
 /** A failed re-check answers later runs for the same saved config for this
  * long, so a queue of runs behind a broken snapshot boots one probe, not one each. */
 const FAILED_SANDBOX_REQUALIFICATION_REUSE_MS = 2 * 60_000;
+/** The run-time exec parent recorded for each sandbox lease, replayed around the
+ * lease's release RPC. Routes and services each build their own runtime, and
+ * any of them can win a lease's release, so the entries are shared across all
+ * of them: the runtime that releases a lease finds, and drops, the entry the
+ * executing runtime recorded. Keyed by database lease id. */
+const runExecParentByLeaseId = new Map<string, StartupSpanContext>();
 
 function createSandboxEnvironmentDriver(
   db: Db,
@@ -1559,9 +1565,6 @@ function createSandboxEnvironmentDriver(
       return await input.teardown(metadata);
     }
   };
-
-
-  const runExecParentByLeaseId = new Map<string, StartupSpanContext>();
 
   // Run a lease-release RPC under the lease's recorded exec parent context, and
   // then drop the entry — the lease is gone. Under the parent the host mints a
