@@ -14,7 +14,7 @@ import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCaptur
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
-import { runFailureMessage } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
 import { nativePostResultFailureCategory, type NativePostResultFailureCategory } from "./native-post-result-failure.js";
 import { logger } from "../../middleware/logger.js";
@@ -63,7 +63,7 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
-import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
+import { canonicalProviderPackJson, type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
 import { toPackProvider } from "./provider-pack-compatibility.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { NATIVE_SESSION_EXECUTION_LEASE_TTL_MS, lockNativeExecutionLeaseForReacquire, nativeExecutionLeaseHeldCondition, releaseUnstartedNativeExecutionClaim, startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "./native-execution-lease.js";
@@ -291,7 +291,11 @@ import {
 import {
   agentWakeupRequests,
   documentRevisions,
+  environments,
   environmentLeases,
+  executionWorkspaceRepositories,
+  executionWorkspaceSnapshots,
+  executionWorkspaces,
   heartbeatRunEvents,
   heartbeatRuns,
   issueDocuments,
@@ -299,6 +303,7 @@ import {
   issues,
   nativeRunFinalizations,
   nativeRunResults,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
@@ -10424,6 +10429,221 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+type RunnerStartCaptureReceipt = {
+  schema: "paperclip.runner-start-capture-receipt.v1";
+  snapshot: { snapshotId: string; name: string; sourceSandboxId: string; createdAt: string };
+  runner: { path: string; sha256: string; buildMetadata: Record<string, unknown> };
+  providerPack: {
+    root: string; manifestPath: string; manifestSha256: string; manifest: Record<string, unknown>;
+    nodeProxyTuple: {
+      nodeCommand: { path: string; sha256: string };
+      proxies: Record<string, { path: string; sha256: string }>;
+    };
+  };
+  receiptSha256: string;
+};
+type RunnerStartAdmission = { receipt: RunnerStartCaptureReceipt; workspacePreparationIdentity: string };
+
+type RunnerStartLaunchBundle = { targetPath: string; files: Array<{ path: string; mode: number; base64: string }> };
+type RunnerStartLaunchPayload = {
+  receipt: RunnerStartCaptureReceipt;
+  workspaceReady: { root: string; preparationIdentity: string };
+  bundles: RunnerStartLaunchBundle[];
+  runtimeContext: { path: string; base64: string } | null;
+};
+
+const RUNNER_START_LAUNCH_ASSET_LIMIT_BYTES = 8 * 1024 * 1024;
+
+function buildRunnerStartLaunchPayload(input: {
+  receipt: RunnerStartCaptureReceipt;
+  workspaceReady: { root: string; preparationIdentity: string };
+  root: string;
+  source: NativeRuntimeContextSnapshot | null;
+  target: NativeRuntimeContextSnapshot | null;
+  filesystemRoot: string | null;
+}): RunnerStartLaunchPayload | null {
+  if (Boolean(input.source) !== Boolean(input.target) || Boolean(input.source) !== Boolean(input.filesystemRoot)) return null;
+  let totalBytes = 0;
+  const bundles: RunnerStartLaunchBundle[] = [];
+  const addBundle = (sourcePath: string, targetPath: string): boolean => {
+    const files: RunnerStartLaunchBundle["files"] = [];
+    const visit = (relative: string) => {
+      const source = relative ? resolve(sourcePath, relative) : sourcePath;
+      const stat = lstatSync(source);
+      if (stat.isDirectory() && !stat.isSymbolicLink()) {
+        for (const name of readdirSync(source)) visit(relative ? `${relative}/${name}` : name);
+        return;
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("runner_start_asset_invalid");
+      const bytes = readFileSync(source);
+      totalBytes += bytes.byteLength;
+      if (totalBytes > RUNNER_START_LAUNCH_ASSET_LIMIT_BYTES) throw new Error("runner_start_asset_too_large");
+      files.push({ path: relative, mode: stat.mode & 0o777, base64: bytes.toString("base64") });
+    };
+    try {
+      visit("");
+    } catch {
+      return false;
+    }
+    files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    bundles.push({ targetPath, files });
+    return true;
+  };
+  if (input.source && input.target) {
+    const sources = [input.source.instructions.bundle, ...input.source.skills.map(skill => skill.bundle)];
+    const targets = [input.target.instructions.bundle, ...input.target.skills.map(skill => skill.bundle)];
+    if (sources.length !== targets.length) return null;
+    for (let index = 0; index < sources.length; index += 1) {
+      if (!addBundle(sources[index]!.rootPath, targets[index]!.rootPath)) return null;
+    }
+  }
+  let runtimeContext: RunnerStartLaunchPayload["runtimeContext"] = null;
+  if (input.source && input.filesystemRoot) {
+    const sourcePath = resolve(input.root, "runtime-context.json");
+    try {
+      const bytes = readFileSync(sourcePath);
+      totalBytes += bytes.byteLength;
+      if (totalBytes > RUNNER_START_LAUNCH_ASSET_LIMIT_BYTES) return null;
+      runtimeContext = { path: posix.join(input.filesystemRoot, "runtime-context.json"), base64: bytes.toString("base64") };
+    } catch {
+      return null;
+    }
+  }
+  return { receipt: input.receipt, workspaceReady: input.workspaceReady, bundles, runtimeContext };
+}
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const hasExactKeys = (value: Record<string, unknown>, keys: readonly string[]) =>
+  Object.keys(value).length === keys.length && keys.every(key => Object.prototype.hasOwnProperty.call(value, key));
+const isSha256Hex = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const isPrefixedSha256 = (value: unknown): value is string => typeof value === "string" && /^sha256:[0-9a-f]{64}$/.test(value);
+
+function readRunnerStartCaptureReceipt(value: unknown): RunnerStartCaptureReceipt | null {
+  if (!isPlainRecord(value) || !hasExactKeys(value, ["schema", "snapshot", "runner", "providerPack", "receiptSha256"])) return null;
+  const receiptSha256 = value.receiptSha256;
+  const unsigned = { ...value };
+  delete unsigned.receiptSha256;
+  if (value.schema !== "paperclip.runner-start-capture-receipt.v1" || !isSha256Hex(receiptSha256)
+    || nativeSha256(unsigned) !== receiptSha256) return null;
+  const snapshot = value.snapshot;
+  const runner = value.runner;
+  const pack = value.providerPack;
+  if (!isPlainRecord(snapshot) || !hasExactKeys(snapshot, ["snapshotId", "name", "sourceSandboxId", "createdAt"])
+    || typeof snapshot.snapshotId !== "string" || !snapshot.snapshotId.trim()
+    || typeof snapshot.name !== "string" || !snapshot.name.trim()
+    || typeof snapshot.sourceSandboxId !== "string" || !snapshot.sourceSandboxId.trim()
+    || typeof snapshot.createdAt !== "string" || !Number.isFinite(Date.parse(snapshot.createdAt))) return null;
+  if (!isPlainRecord(runner) || !hasExactKeys(runner, ["path", "sha256", "buildMetadata"])
+    || typeof runner.path !== "string" || !posix.isAbsolute(runner.path) || !isSha256Hex(runner.sha256)
+    || !isPlainRecord(runner.buildMetadata) || runner.buildMetadata.schema !== "paperclip-runner/runnerd-build-metadata/v1"
+    || runner.buildMetadata.binaryName !== "paperclip-runnerd" || typeof runner.buildMetadata.packageVersion !== "string"
+    || Object.prototype.hasOwnProperty.call(runner.buildMetadata, "providerPacks")) return null;
+  if (!isPlainRecord(pack) || !hasExactKeys(pack, ["root", "manifestPath", "manifestSha256", "manifest", "nodeProxyTuple"])
+    || typeof pack.root !== "string" || !posix.isAbsolute(pack.root)
+    || typeof pack.manifestPath !== "string" || pack.manifestPath !== posix.join(pack.root, "provider-pack.json")
+    || !isSha256Hex(pack.manifestSha256) || !isPlainRecord(pack.manifest) || !isPlainRecord(pack.nodeProxyTuple)) return null;
+  const tuple = pack.nodeProxyTuple;
+  const manifest = pack.manifest;
+  const payload = record(manifest.payload);
+  const artifacts = record(payload.artifacts);
+  const nodeCommand = record(artifacts.nodeCommand);
+  const proxies = record(tuple.proxies);
+  const expectedProxyNames = Object.keys(artifacts).filter(name => name.toLowerCase().includes("proxy")).sort();
+  if (manifest.schema !== REMOTE_PROVIDER_PACK_SCHEMA || typeof manifest.digest !== "string"
+    || manifest.digest !== `sha256:${createHash("sha256").update(canonicalProviderPackJson(payload), "utf8").digest("hex")}`
+    || !hasExactKeys(tuple, ["nodeCommand", "proxies"]) || !isPlainRecord(tuple.nodeCommand)
+    || !hasExactKeys(tuple.nodeCommand, ["path", "sha256"]) || typeof tuple.nodeCommand.path !== "string"
+    || tuple.nodeCommand.path !== nodeCommand.path || !isPrefixedSha256(tuple.nodeCommand.sha256)
+    || tuple.nodeCommand.sha256 !== nodeCommand.sha256 || !isPlainRecord(tuple.proxies)
+    || Object.keys(proxies).sort().join("\0") !== expectedProxyNames.join("\0")) return null;
+  for (const name of expectedProxyNames) {
+    const expected = record(artifacts[name]);
+    const actual = record(proxies[name]);
+    if (!hasExactKeys(actual, ["path", "sha256"]) || typeof actual.path !== "string" || actual.path !== expected.path
+      || !isPrefixedSha256(actual.sha256) || actual.sha256 !== expected.sha256) return null;
+  }
+  if (typeof tuple.nodeCommand.path !== "string" || tuple.nodeCommand.path.startsWith("/")
+    || tuple.nodeCommand.path.split("/").some(segment => !segment || segment === "." || segment === "..")) return null;
+  for (const name of expectedProxyNames) {
+    const path = record(proxies[name]).path;
+    if (typeof path !== "string" || path.startsWith("/") || path.split("/").some(segment => !segment || segment === "." || segment === "..")) return null;
+  }
+  return {
+    schema: "paperclip.runner-start-capture-receipt.v1",
+    snapshot: { snapshotId: snapshot.snapshotId, name: snapshot.name, sourceSandboxId: snapshot.sourceSandboxId, createdAt: snapshot.createdAt },
+    runner: { path: runner.path, sha256: runner.sha256, buildMetadata: runner.buildMetadata },
+    providerPack: { root: pack.root, manifestPath: pack.manifestPath, manifestSha256: pack.manifestSha256,
+      manifest, nodeProxyTuple: tuple as RunnerStartCaptureReceipt["providerPack"]["nodeProxyTuple"] },
+    receiptSha256,
+  };
+}
+
+const runnerStartLaunchPreflight = `
+const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto"),cp=require("node:child_process");
+const fail=()=>{throw Error("runner_start_preflight_failed")}, ok=value=>{if(!value)fail()}, hash=bytes=>crypto.createHash("sha256").update(bytes).digest("hex");
+const canonical=value=>Array.isArray(value)?"["+value.map(canonical).join(",")+"]":value&&typeof value==="object"?"{"+Object.keys(value).sort((a,b)=>a.localeCompare(b)).map(key=>JSON.stringify(key)+":"+canonical(value[key])).join(",")+"}":JSON.stringify(value);
+const payload=JSON.parse(fs.readFileSync(0,"utf8")),receipt=payload.receipt;
+const [runtimeRunner,identityPath,sessionRoot,stateDirectory,providerStateName,requiredMode,runtimeRoot,filesystemRoot]=process.argv.slice(1);
+let claimed=false,createdLink=false;
+try {
+
+const runner=receipt.runner,pack=receipt.providerPack,manifest=pack.manifest,artifacts=manifest.payload.artifacts;
+const statFile=file=>{const stat=fs.lstatSync(file);ok(stat.isFile()&&!stat.isSymbolicLink());return fs.readFileSync(file)};
+ok(fs.realpathSync(runner.path)===runner.path);ok(hash(statFile(runner.path))===runner.sha256);
+const metadataResult=cp.spawnSync(runner.path,["--build-metadata","--provider-pack-root",pack.root],{encoding:"utf8",timeout:10000});
+ok(metadataResult.status===0&&!metadataResult.error&&!metadataResult.signal);const metadata=JSON.parse(metadataResult.stdout.trim());
+const installations=metadata.providerPacks;ok(Array.isArray(installations));const selectedInstallation=installations.find(installation=>installation&&installation.root===pack.root);
+ok(selectedInstallation&&selectedInstallation.immutable===true&&canonical(selectedInstallation.manifest)===canonical(manifest));delete metadata.providerPacks;
+ok(canonical(metadata)===canonical(runner.buildMetadata));ok(Array.isArray(metadata.prpTransportModes)&&metadata.prpTransportModes.includes(requiredMode));
+const manifestBytes=statFile(pack.manifestPath);ok(hash(manifestBytes)===pack.manifestSha256);const installedManifest=JSON.parse(manifestBytes.toString("utf8"));ok(canonical(installedManifest)===canonical(manifest));
+ok(manifest.digest==="sha256:"+hash(Buffer.from(canonical(manifest.payload),"utf8")));
+const packPath=relative=>{ok(typeof relative==="string"&&!relative.startsWith("/")&&!relative.includes(String.fromCharCode(92))&&!relative.split("/").some(part=>!part||part==="."||part===".."));const root=path.resolve(pack.root),target=path.resolve(root,relative),rel=path.relative(root,target);ok(rel!==".."&&!rel.startsWith(".."+path.sep)&&!path.isAbsolute(rel));return target};
+for(const [name,artifact] of Object.entries(artifacts)){ok(artifact&&typeof artifact.path==="string"&&/^sha256:[0-9a-f]{64}$/.test(artifact.sha256));ok(hash(fs.readFileSync(packPath(artifact.path)))===artifact.sha256.slice(7));}
+const nodeRecord=pack.nodeProxyTuple.nodeCommand;ok(artifacts.nodeCommand.path===nodeRecord.path&&artifacts.nodeCommand.sha256===nodeRecord.sha256);
+const nodePath=packPath(nodeRecord.path);ok(fs.realpathSync(process.execPath)===fs.realpathSync(nodePath));ok(hash(fs.readFileSync(nodePath))===nodeRecord.sha256.slice(7));
+const proxyNames=Object.keys(artifacts).filter(name=>name.toLowerCase().includes("proxy")).sort();
+ok(canonical(proxyNames)===canonical(Object.keys(pack.nodeProxyTuple.proxies).sort()));
+for(const name of proxyNames){const expected=pack.nodeProxyTuple.proxies[name],artifact=artifacts[name];ok(expected.path===artifact.path&&expected.sha256===artifact.sha256);}
+const tree=treeRoot=>{const digest=crypto.createHash("sha256"),visit=(directory,prefix="")=>{for(const entry of fs.readdirSync(directory,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const relative=prefix?prefix+"/"+entry.name:entry.name,absolute=path.join(directory,entry.name);if(entry.isDirectory()){digest.update("directory\\0"+relative+"\\n");visit(absolute,relative);}else if(entry.isFile()){digest.update("file\\0"+relative+"\\0sha256:"+hash(fs.readFileSync(absolute))+"\\n");}else if(entry.isSymbolicLink()){digest.update("symlink\\0"+relative+"\\0"+fs.readlinkSync(absolute)+"\\n");}else fail();}};visit(treeRoot);return "sha256:"+digest.digest("hex");};
+ok(tree(packPath("dist"))===manifest.payload.distDigest);
+for(const candidate of Object.values({...manifest.payload.providers,...manifest.payload.candidateProviders})){ok(candidate&&typeof candidate.path==="string"&&tree(packPath(candidate.path))===candidate.sha256);}
+const packageVersion=name=>{try{return JSON.parse(fs.readFileSync(path.join(pack.root,"node_modules",...name.split("/"),"package.json"),"utf8")).version;}catch{return null;}};
+const piOnly=canonical(manifest.payload.compatibility)===canonical({pi_rpc:manifest.payload.compatibility?.pi_rpc})&&manifest.payload.compatibility?.pi_rpc!==undefined;
+const expectedPackages={acpx:manifest.payload.pins.acpx,"@agentclientprotocol/claude-agent-acp":manifest.payload.pins.claudeAcp,"@agentclientprotocol/codex-acp":manifest.payload.pins.codexAcp,"opencode-ai":manifest.payload.pins.opencode};
+for(const [name,expected] of Object.entries(expectedPackages))if(!(piOnly&&expected===undefined))ok(packageVersion(name)===expected);
+if(!piOnly){const opencode=artifacts.opencodeCommand,versionResult=cp.spawnSync(packPath(opencode.path),["--version"],{encoding:"utf8",timeout:10000});ok(versionResult.status===0&&!versionResult.error&&!versionResult.signal&&versionResult.stdout.trim()===manifest.payload.pins.opencode);}
+const version=process.versions.node.split(".").map(Number),minimum=String(manifest.payload.pins.nodeMinimum).split(".").map(Number);
+ok(version[0]>minimum[0]||version[0]===minimum[0]&&(version[1]>minimum[1]||version[1]===minimum[1]&&version[2]>=minimum[2]));
+ok(process.platform===manifest.payload.target.platform&&process.arch===manifest.payload.target.architecture);
+const within=(root,target)=>{const rel=path.relative(root,target);ok(rel!==".."&&!rel.startsWith(".."+path.sep)&&!path.isAbsolute(rel));return rel};
+const absent=file=>{try{fs.lstatSync(file);return false}catch(error){if(error&&error.code==="ENOENT")return true;throw error}};
+const workspaceRoot=payload.workspaceReady.root,workspaceStat=fs.lstatSync(workspaceRoot);ok(workspaceStat.isDirectory()&&!workspaceStat.isSymbolicLink()&&fs.realpathSync(workspaceRoot)===workspaceRoot);
+ok(process.cwd()===workspaceRoot&&/^[0-9a-f]{64}$/.test(payload.workspaceReady.preparationIdentity));
+const workspaceEntries=fs.readdirSync(workspaceRoot).sort();ok(canonical(workspaceEntries)===canonical([".gitignore",".paperclip-runtime"]));
+const ignorePath=path.join(workspaceRoot,".gitignore"),ignoreStat=fs.lstatSync(ignorePath);ok(ignoreStat.isFile()&&!ignoreStat.isSymbolicLink());
+ok(fs.readFileSync(ignorePath,"utf8")==="/.paperclip-runtime/\\n/.paperclip-repositories/\\n");
+const workspaceRuntime=path.join(workspaceRoot,".paperclip-runtime"),workspaceRuntimeStat=fs.lstatSync(workspaceRuntime);ok(workspaceRuntimeStat.isDirectory()&&!workspaceRuntimeStat.isSymbolicLink());
+const workspaceMarker=path.join(workspaceRuntime,"workspace-ready.json"),workspaceMarkerStat=fs.lstatSync(workspaceMarker);
+ok(workspaceMarkerStat.isFile()&&!workspaceMarkerStat.isSymbolicLink()&&workspaceMarkerStat.nlink===1&&workspaceMarkerStat.size<=16384);
+const marker=JSON.parse(fs.readFileSync(workspaceMarker,"utf8"));ok(canonical(marker)===canonical({preparationIdentity:payload.workspaceReady.preparationIdentity}));
+ok(path.resolve(sessionRoot)===path.join(path.resolve(runtimeRoot),"sessions",path.basename(sessionRoot)));
+ok(path.resolve(stateDirectory)===path.join(path.resolve(sessionRoot),"runner"));ok(path.resolve(filesystemRoot)===path.join(path.resolve(sessionRoot),"filesystem"));
+ok(path.resolve(identityPath)===path.join(path.resolve(stateDirectory),"runner-process.identity"));ok(path.basename(providerStateName)===providerStateName);
+within(runtimeRoot,sessionRoot);within(runtimeRoot,runtimeRunner);
+ok(absent(identityPath)&&absent(path.join(stateDirectory,"runner-state.json"))&&absent(path.join(stateDirectory,providerStateName))&&absent(sessionRoot));
+const parent=path.dirname(runtimeRunner);fs.mkdirSync(parent,{recursive:true,mode:0o700});const parentStat=fs.lstatSync(parent);ok(parentStat.isDirectory()&&!parentStat.isSymbolicLink());
+if(absent(runtimeRunner)){fs.symlinkSync(runner.path,runtimeRunner);createdLink=true;}else ok(fs.lstatSync(runtimeRunner).isSymbolicLink()&&fs.realpathSync(runtimeRunner)===runner.path);
+ok(fs.realpathSync(runtimeRunner)===runner.path&&(fs.statSync(runtimeRunner).mode&0o111)!==0);
+const sessionParent=path.dirname(sessionRoot);fs.mkdirSync(sessionParent,{recursive:true,mode:0o700});const sessionParentStat=fs.lstatSync(sessionParent);ok(sessionParentStat.isDirectory()&&!sessionParentStat.isSymbolicLink());
+fs.mkdirSync(sessionRoot,{mode:0o700});claimed=true;fs.mkdirSync(stateDirectory,{mode:0o700});fs.mkdirSync(filesystemRoot,{mode:0o700});
+for(const bundle of payload.bundles){const root=path.resolve(bundle.targetPath);within(sessionRoot,root);ok(root!==sessionRoot);fs.mkdirSync(root,{recursive:true,mode:0o700});const directories=new Set([root]);
+ for(const file of bundle.files){ok(typeof file.path==="string"&&!path.isAbsolute(file.path)&&!file.path.split(/[\\/]/).some(part=>!part||part==="."||part===".."));const target=path.resolve(root,file.path);within(root,target);let dir=path.dirname(target);while(dir!==root){directories.add(dir);dir=path.dirname(dir);}fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700});const bytes=Buffer.from(file.base64,"base64");ok(bytes.toString("base64")===file.base64);fs.writeFileSync(target,bytes,{flag:"wx",mode:file.mode&0o777});fs.chmodSync(target,file.mode&0o777);}
+ for(const directory of [...directories].sort((a,b)=>b.length-a.length)){fs.chmodSync(directory,0o555);}}
+if(payload.runtimeContext){const target=path.resolve(payload.runtimeContext.path);within(filesystemRoot,target);fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700});fs.writeFileSync(target,payload.runtimeContext.base64?Buffer.from(payload.runtimeContext.base64,"base64"):"",{flag:"wx",mode:0o600});fs.chmodSync(target,0o600);}
+} catch { if(claimed)fs.rmSync(sessionRoot,{recursive:true,force:true});if(createdLink)fs.unlinkSync(runtimeRunner);process.exit(claimed?41:42); }
+`;
+
 type FirstAgentEventKind =
   | "reasoning"
   | "agentMessage"
@@ -17714,6 +17934,8 @@ export function createRemoteRunnerProcessLauncher(input: {
   /** Managed sandboxes only; never on a user's own host. Outside every saved directory. */
   diskReservePath?: string;
   ensureArtifact?: (spec: RunnerProcessLaunchSpec) => Promise<void>;
+  firstLaunchPreflight?: () => { script: string; args: string[]; stdin: string } | null;
+  onFirstLaunchPreflightRejected?: () => Promise<void>;
   requireProcessStartFingerprint?: boolean;
   onSpawn?: (meta: {
     pid: number;
@@ -17870,6 +18092,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       } else {
         remoteArgs.push("--diagnostics-directory", input.diagnosticsDirectory);
       }
+      const firstLaunchPreflight = !relaunch ? input.firstLaunchPreflight?.() ?? null : null;
       // Do not keep runnerd as the foreground command of a provider RPC. Some
       // sandbox command/session transports impose a provider-side lifetime on
       // that RPC even when Paperclip requests a longer timeout. Detach runnerd
@@ -17878,29 +18101,30 @@ export function createRemoteRunnerProcessLauncher(input: {
       // the exact persisted process identity below.
       await injectRunnerBindConflictForTest(runner, input.runnerInstanceId, remoteArgs, input.onLog);
       launchDispatched = true;
-      const launchResult = await runner.execute({
-        command: "sh",
-        args: [
-          "-c",
-          'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi',
-          "paperclip-runner-launch",
-          input.processIdentityPath,
-          identityNonce,
-          input.runnerInstanceId,
-          REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
-          input.diagnosticsDirectory,
-          input.remoteBinary,
-          ...remoteArgs,
-        ],
-        cwd: input.target.remoteCwd,
-        env: processEnvironment(launchEnvironment),
-        timeoutMs: 20_000,
-        bypassSession: true,
-        onLog: input.onLog,
-      }).catch((error: unknown) => {
-        if (isPluginRpcTimeout(error)) return null;
-        throw error;
-      });
+      const runLaunchCommand = (preflight: typeof firstLaunchPreflight) => {
+        const launchScript = preflight
+          ? 'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; node -e "$5" "$6" "$identity_path" "$7" "$8" "$9" "${10}" "${11}" "${12}"; shift 12; diagnostics_directory=$1; runner_binary=$2; shift 2; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$diagnostics_directory" "$runner_binary" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$diagnostics_directory" "$runner_binary" "$@" </dev/null >/dev/null 2>&1 & fi'
+          : 'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi';
+        const args = preflight
+          ? ["-c", launchScript, "paperclip-runner-launch", input.processIdentityPath, identityNonce,
+            input.runnerInstanceId, REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT, preflight.script, ...preflight.args,
+            input.diagnosticsDirectory, input.remoteBinary, ...remoteArgs]
+          : ["-c", launchScript, "paperclip-runner-launch", input.processIdentityPath, identityNonce,
+            input.runnerInstanceId, REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT, input.diagnosticsDirectory,
+            input.remoteBinary, ...remoteArgs];
+        return runner.execute({ command: "sh", args, ...(preflight ? { stdin: preflight.stdin } : {}),
+          cwd: input.target.remoteCwd, env: processEnvironment(launchEnvironment), timeoutMs: 20_000,
+          bypassSession: true, onLog: input.onLog }).catch((error: unknown) => {
+            if (isPluginRpcTimeout(error)) return null;
+            throw error;
+          });
+      };
+      let launchResult = await runLaunchCommand(firstLaunchPreflight);
+      if (firstLaunchPreflight && launchResult?.exitCode === 42 && !launchResult.timedOut) {
+        await input.onFirstLaunchPreflightRejected?.();
+        if (input.ensureArtifact) await input.ensureArtifact(spec);
+        launchResult = await runLaunchCommand(null);
+      }
       if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
         throw new Error(
           launchResult.timedOut
@@ -19171,6 +19395,105 @@ async function createRunnerdBackendWithinSessionClaim(
     providerPackVerified = true;
   };
 
+  const readFreshRunnerStartReceipt = async (): Promise<RunnerStartAdmission | null> => {
+    if (remoteTarget?.transport !== "sandbox" || !remoteTarget.environmentId || !remoteTarget.leaseId
+      || input.execution.provider.kind !== "pi_rpc" || sandboxLeaseAcquisition?.outcome !== "created"
+      || input.restartRecovery || input.remoteWarmRecovery || retainedTransition || stagedRecovery
+      || input.retainedPluginTaskOwner || input.beginRetainedRunAttachment
+      || remoteTarget.runnerTask || !remoteSessionRoot || !remoteStateDirectory
+      || durableIdentity || durableBinding || reattachProviderPack || !expectedProviderPackManifest
+      || harnessBackupCandidates(root).some(candidate => existsSync(resolve(candidate, "manifest.json")))) return null;
+    try {
+      const environment = await input.db.select({ driver: environments.driver, status: environments.status, config: environments.config })
+        .from(environments).where(eq(environments.id, remoteTarget.environmentId)).limit(1).then(rows => rows[0]);
+      if (!environment || environment.driver !== "sandbox" || environment.status !== "active"
+        || typeof environment.config.from !== "string") return null;
+      const receipt = readRunnerStartCaptureReceipt(environment.config.runnerStartCaptureReceipt);
+      if (!receipt || receipt.snapshot.name !== environment.config.from
+        || receipt.runner.path !== "/opt/paperclip-runner/bin/paperclip-runnerd"
+        || receipt.providerPack.root !== "/opt/paperclip-runner/provider-pack"
+        || canonicalProviderPackJson(receipt.providerPack.manifest) !== canonicalProviderPackJson(expectedProviderPackManifest)) return null;
+      const [lease, workspace, run] = await Promise.all([
+        input.db.select({ companyId: environmentLeases.companyId, environmentId: environmentLeases.environmentId,
+          executionWorkspaceId: environmentLeases.executionWorkspaceId, heartbeatRunId: environmentLeases.heartbeatRunId,
+          providerLeaseId: environmentLeases.providerLeaseId, status: environmentLeases.status, metadata: environmentLeases.metadata })
+          .from(environmentLeases).where(eq(environmentLeases.id, remoteTarget.leaseId)).limit(1).then(rows => rows[0]),
+        input.db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.execution.binding.executionWorkspaceId),
+          eq(executionWorkspaces.companyId, input.execution.binding.companyId))).limit(1).then(rows => rows[0]),
+        input.db.select({ runnerProfileJson: heartbeatRuns.runnerProfileJson, contextSnapshot: heartbeatRuns.contextSnapshot })
+          .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.execution.binding.runId),
+            eq(heartbeatRuns.companyId, input.execution.binding.companyId), eq(heartbeatRuns.agentId, input.execution.binding.agentId)))
+          .limit(1).then(rows => rows[0]),
+      ]);
+      if (!lease || lease.status !== "active" || lease.companyId !== input.execution.binding.companyId
+        || lease.environmentId !== remoteTarget.environmentId || lease.executionWorkspaceId !== input.execution.binding.executionWorkspaceId
+        || lease.heartbeatRunId !== input.execution.binding.runId
+        || lease.providerLeaseId !== sandboxLeaseAcquisition.providerLeaseId
+        || !workspace || !run || !workspace.metadata) return null;
+      const context = record(run.contextSnapshot);
+      if (context.wakeReason === "task_retry" || context.taskRetryRequestId != null || context.explicitUserContinuation === true) return null;
+      for (const key of ["nativeWorkspaceMigration", "remoteWorkspaceMigration", "nestedCloneMigrationPending", "gitCacheRestoration"])
+        if (workspace.metadata[key]) return null;
+      const recoveredFiles = workspace.metadata.remoteWorkspaceRecoveredFiles;
+      if (Array.isArray(recoveredFiles) && recoveredFiles.some(item => {
+        const recovered = record(item);
+        return recovered.presentedToRunId === input.execution.binding.runId && recovered.retired !== true;
+      })) return null;
+      const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+      if (!authority || authority.schema !== "paperclip.remote-workspace.v1" || authority.source.kind !== "empty"
+        || (authority.source.repositories?.length ?? 0) !== 0 || authority.writerRunId !== input.execution.binding.runId
+        || authority.dirty !== true || !authority.snapshotId || !authority.location
+        || authority.location.environmentId !== remoteTarget.environmentId || authority.location.leaseId !== remoteTarget.leaseId
+        || authority.location.providerLeaseId !== sandboxLeaseAcquisition.providerLeaseId
+        || authority.location.remoteCwd !== remoteTarget.remoteCwd) return null;
+      const reference = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
+      if (!reference.success || reference.data.schema !== "paperclip.remote-workspace-run.v1"
+        || reference.data.workspaceId !== workspace.id || reference.data.leaseId !== remoteTarget.leaseId
+        || reference.data.providerLeaseId !== sandboxLeaseAcquisition.providerLeaseId || reference.data.remoteCwd !== remoteTarget.remoteCwd
+        || reference.data.epoch !== authority.epoch || reference.data.snapshotId !== authority.snapshotId
+        || reference.data.state !== "prepared") return null;
+      const [repositories, snapshots, forbiddenOperations] = await Promise.all([
+        input.db.select({ id: executionWorkspaceRepositories.id }).from(executionWorkspaceRepositories).where(and(
+          eq(executionWorkspaceRepositories.companyId, input.execution.binding.companyId),
+          eq(executionWorkspaceRepositories.executionWorkspaceId, workspace.id))).limit(1),
+        input.db.select({ id: executionWorkspaceSnapshots.id, sourceRunId: executionWorkspaceSnapshots.sourceRunId,
+          sourceOperationId: executionWorkspaceSnapshots.sourceOperationId, parentSnapshotId: executionWorkspaceSnapshots.parentSnapshotId,
+          generation: executionWorkspaceSnapshots.generation, epoch: executionWorkspaceSnapshots.epoch, status: executionWorkspaceSnapshots.status })
+          .from(executionWorkspaceSnapshots).where(and(eq(executionWorkspaceSnapshots.id, authority.snapshotId),
+            eq(executionWorkspaceSnapshots.companyId, input.execution.binding.companyId),
+            eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id))).limit(1),
+        input.db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+          eq(workspaceOperations.companyId, input.execution.binding.companyId),
+          eq(workspaceOperations.executionWorkspaceId, workspace.id),
+          inArray(workspaceOperations.phase, ["remote_workspace_restore", "remote_workspace_provision", "remote_workspace_migration"]))).limit(1),
+      ]);
+      const snapshot = snapshots[0];
+      if (repositories.length !== 0 || forbiddenOperations.length !== 0 || !snapshot
+        || snapshot.sourceRunId !== input.execution.binding.runId || snapshot.parentSnapshotId !== null
+        || snapshot.generation !== 1 || snapshot.epoch !== authority.epoch || snapshot.status !== "committed") return null;
+      const [snapshotOperation] = await input.db.select({ heartbeatRunId: workspaceOperations.heartbeatRunId,
+        phase: workspaceOperations.phase, status: workspaceOperations.status, metadata: workspaceOperations.metadata })
+        .from(workspaceOperations).where(and(eq(workspaceOperations.id, snapshot.sourceOperationId),
+          eq(workspaceOperations.companyId, input.execution.binding.companyId),
+          eq(workspaceOperations.executionWorkspaceId, workspace.id))).limit(1);
+      if (!snapshotOperation || snapshotOperation.heartbeatRunId !== input.execution.binding.runId
+        || snapshotOperation.phase !== "remote_workspace_snapshot" || snapshotOperation.status !== "succeeded"
+        || snapshotOperation.metadata?.boundary !== "initial" || snapshotOperation.metadata?.snapshotId !== authority.snapshotId) return null;
+      if (!selectedRemoteMode) return null;
+      assertRemoteRunnerBuildMetadata(receipt.runner.buildMetadata, selectedRemoteMode);
+      const workspacePreparationIdentity = createHash("sha256").update(JSON.stringify([
+        input.execution.binding.companyId, workspace.id, input.execution.binding.runId, authority.epoch,
+        remoteTarget.leaseId, sandboxLeaseAcquisition.providerLeaseId, remoteTarget.remoteCwd, authority.source,
+      ])).digest("hex");
+      return { receipt, workspacePreparationIdentity };
+    } catch {
+      return null;
+    }
+  };
+  let freshRunnerStartReceipt: RunnerStartCaptureReceipt | null = null;
+  let freshRunnerStartLaunchPayload: RunnerStartLaunchPayload | null = null;
+  let freshRunnerStartPreflightRejected = false;
+
   const remoteNativeArtifacts = remoteTarget && remoteCommandRunner && remoteBinary && remoteRuntimeRoot
     ? createRemoteNativeArtifactPreparation({
         target: remoteTarget, runner: remoteCommandRunner, remoteBinary, controllerRunnerBinary,
@@ -19889,10 +20212,30 @@ async function createRunnerdBackendWithinSessionClaim(
         if (!selectedRemoteMode) {
           throw new Error("runner_remote_transport_mode_unresolved");
         }
+        if (launchScope === "launch" && !freshRunnerStartPreflightRejected && !freshRunnerStartReceipt
+          && persistenceProfile.directories.every(directory => directory.location === "runner")
+          && !remoteCaBundleMapping) {
+          const admission = await readFreshRunnerStartReceipt();
+          if (admission) {
+            const stagingContext = runtimeContextSource ? await runtimeContextSource.forStaging() : null;
+            const payload = buildRunnerStartLaunchPayload({ receipt: admission.receipt,
+              workspaceReady: { root: remoteTarget!.remoteCwd, preparationIdentity: admission.workspacePreparationIdentity }, root,
+              source: stagingContext ?? null, target: remoteRuntimeContext, filesystemRoot: remoteRunnerFilesystemRoot });
+            if (payload && Buffer.byteLength(JSON.stringify(payload), "utf8") <= RUNNER_START_LAUNCH_ASSET_LIMIT_BYTES * 2) {
+              freshRunnerStartReceipt = admission.receipt;
+              freshRunnerStartLaunchPayload = payload;
+              activeRemoteProviderPackRoot = admission.receipt.providerPack.root;
+              expectedProviderPackManifest = admission.receipt.providerPack.manifest as RemoteProviderPackManifest;
+              providerPackVerified = true;
+              remotePrepared = true;
+            }
+          }
+        }
+        const capturedFreshRunnerStart = freshRunnerStartReceipt !== null && freshRunnerStartLaunchPayload !== null;
         try {
-          await verifyRemoteRunner(selectedRemoteMode);
-          await verifyRemoteCodex();
-          if (requiresRemoteProviderPack) {
+          if (!capturedFreshRunnerStart) await verifyRemoteRunner(selectedRemoteMode);
+          if (!capturedFreshRunnerStart) await verifyRemoteCodex();
+          if (requiresRemoteProviderPack && !capturedFreshRunnerStart) {
             if (!activeRemoteProviderPackRoot) {
               throw new Error(
                 "runner_remote_provider_artifact_incompatible: provider pack was not prepared",
@@ -19903,6 +20246,11 @@ async function createRunnerdBackendWithinSessionClaim(
         } catch {
           remotePrepared = false;
           await prepareRemoteRunner(selectedRemoteMode);
+        }
+        if (capturedFreshRunnerStart && !remoteHarnessStatePrepared) {
+          // The launch preflight atomically claims a new session root and folds
+          // the absent-state proof into the same command that installs its assets.
+          remoteHarnessStatePrepared = true;
         }
         if (!remoteHarnessStatePrepared) {
           await measureNativeRunnerSpan(input.trace, "stage.asset.home", () =>
@@ -20145,7 +20493,7 @@ async function createRunnerdBackendWithinSessionClaim(
         // this invocation's isolated Codex auth/config. The later launch must
         // still stage those fresh files even when history was already restored.
         // Launch material is never recovered from a failover backup.
-        if (remoteTarget && remoteCommandRunner) {
+        if (remoteTarget && remoteCommandRunner && !capturedFreshRunnerStart) {
           await stageRemoteLaunchAssets({
             scope: launchScope,
             root,
@@ -20505,6 +20853,22 @@ async function createRunnerdBackendWithinSessionClaim(
             const isolatedCodex = input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured");
             return ensureRemoteRunner(sourceRun ? isolatedCodex ? "recovery" : "none" : "launch");
+          },
+          firstLaunchPreflight: () => freshRunnerStartReceipt && freshRunnerStartLaunchPayload
+            && remoteSessionRoot && remoteStateDirectory && remoteRuntimeRoot && remoteRunnerFilesystemRoot && remoteBinary && selectedRemoteMode
+            ? { script: runnerStartLaunchPreflight,
+                args: [remoteBinary, remoteSessionRoot, remoteStateDirectory, runnerProviderStateFilename(input.execution),
+                  selectedRemoteMode, remoteRuntimeRoot, remoteRunnerFilesystemRoot],
+                stdin: JSON.stringify(freshRunnerStartLaunchPayload) }
+            : null,
+          onFirstLaunchPreflightRejected: async () => {
+            freshRunnerStartPreflightRejected = true;
+            freshRunnerStartReceipt = null;
+            freshRunnerStartLaunchPayload = null;
+            activeRemoteProviderPackRoot = null;
+            providerPackVerified = false;
+            remotePrepared = false;
+            remoteHarnessStatePrepared = false;
           },
           onSpawn: input.onSpawn,
           onLog: input.onLog,
