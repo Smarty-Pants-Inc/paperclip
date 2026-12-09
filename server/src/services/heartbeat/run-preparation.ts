@@ -60,9 +60,6 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
-  routineRevisions,
-  routineRuns,
-  routines,
   toolMcpGateways,
   toolMcpGatewayTokens,
   toolCatalogEntries,
@@ -125,6 +122,7 @@ import {
   isUuidLike,
 } from "@paperclipai/shared";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
+import { mergeExecutionEnv, readRoutineExecutionEnvironment, readRoutineExecutionEnvironmentForLaunch } from "../execution-environment-bindings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
@@ -520,10 +518,6 @@ export async function resolveExecutionRunAdapterConfig(input: {
     { adapterType: input.adapterType ?? null },
   );
   if (Object.keys(environmentEnvResolution.env).length > 0) {
-    resolvedConfig.env = {
-      ...environmentEnvResolution.env,
-      ...parseObject(resolvedConfig.env),
-    };
     for (const key of environmentEnvResolution.secretKeys) {
       secretKeys.add(key);
     }
@@ -549,10 +543,6 @@ export async function resolveExecutionRunAdapterConfig(input: {
       )
     : { env: {}, secretKeys: new Set<string>(), manifest: [] };
   if (Object.keys(projectEnvResolution.env).length > 0) {
-    resolvedConfig.env = {
-      ...parseObject(resolvedConfig.env),
-      ...projectEnvResolution.env,
-    };
     for (const key of projectEnvResolution.secretKeys) {
       secretKeys.add(key);
     }
@@ -578,13 +568,18 @@ export async function resolveExecutionRunAdapterConfig(input: {
       )
     : { env: {}, secretKeys: new Set<string>(), manifest: [] };
   if (Object.keys(routineEnvResolution.env).length > 0) {
-    resolvedConfig.env = {
-      ...parseObject(resolvedConfig.env),
-      ...routineEnvResolution.env,
-    };
     for (const key of routineEnvResolution.secretKeys) {
       secretKeys.add(key);
     }
+  }
+  if ([environmentEnvResolution, projectEnvResolution, routineEnvResolution]
+    .some(({ env }) => Object.keys(env).length > 0)) {
+    resolvedConfig.env = mergeExecutionEnv({
+      environment: environmentEnvResolution.env,
+      agent: parseObject(resolvedConfig.env),
+      project: projectEnvResolution.env,
+      routine: routineEnvResolution.env,
+    });
   }
   if (
     allowTrustedEnvProjection &&
@@ -2061,7 +2056,7 @@ export async function attestReviewedExternalChatRun(input: {
               eq(issues.companyId, input.companyId),
             ),
           )
-          .for("update", { noWait: true })
+          .for("share", { noWait: true })
           .limit(1);
         const [run] = await tx
           .select()
@@ -2073,7 +2068,7 @@ export async function attestReviewedExternalChatRun(input: {
               eq(heartbeatRuns.agentId, input.agentId),
             ),
           )
-          .for("update", { noWait: true })
+          .for("share", { noWait: true })
           .limit(1);
         const [actor] = await tx
           .select({ status: agents.status })
@@ -2084,7 +2079,7 @@ export async function attestReviewedExternalChatRun(input: {
               eq(agents.companyId, input.companyId),
             ),
           )
-          .for("update", { noWait: true })
+          .for("share", { noWait: true })
           .limit(1);
         if (!issue || !run || !actor) return { denied: "binding_missing" };
         if (
@@ -3198,87 +3193,20 @@ export function createHeartbeatRunPreparation(db: Db) {
 
   async function getRoutineEnvForExecutionIssue(
     companyId: string,
-    issueContext: { originKind: string | null; originId: string | null; originRunId: string | null } | null,
+    issueContext: Parameters<typeof readRoutineExecutionEnvironment>[2],
     reader: Pick<Db, "select"> = db,
-  ): Promise<{ routineId: string | null; liveRoutineId?: string | null;
-    env: NonNullable<RoutineRevisionSnapshotV1["routine"]["env"]> | null; responsibleUserId: string | null }> {
-    if (
-      !issueContext ||
-      issueContext.originKind !== "routine_execution" ||
-      !issueContext.originId
-    ) {
-      return { routineId: null, liveRoutineId: null, env: null, responsibleUserId: null };
-    }
+  ) {
+    const routine = await readRoutineExecutionEnvironment(reader, companyId, issueContext);
+    return { ...routine, env: routine.env ?? null };
+  }
 
-    const routineRun = issueContext.originRunId
-      ? await reader
-          .select({
-            routineRevisionId: routineRuns.routineRevisionId,
-            responsibleUserId: routineRuns.responsibleUserId,
-          })
-          .from(routineRuns)
-          .where(
-            and(
-              eq(routineRuns.id, issueContext.originRunId),
-              eq(routineRuns.companyId, companyId),
-              eq(routineRuns.routineId, issueContext.originId),
-            ),
-          )
-          .then((rows) => rows[0] ?? null)
-      : null;
-
-    if (routineRun?.routineRevisionId) {
-      const revision = await reader
-        .select({
-          snapshot: routineRevisions.snapshot,
-          responsibleUserId: routineRevisions.responsibleUserId,
-        })
-        .from(routineRevisions)
-        .where(
-          and(
-            eq(routineRevisions.id, routineRun.routineRevisionId),
-            eq(routineRevisions.companyId, companyId),
-            eq(routineRevisions.routineId, issueContext.originId),
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
-      const snapshot = revision?.snapshot as
-        RoutineRevisionSnapshotV1 | undefined;
-      if (snapshot?.version === 1) {
-        return {
-          routineId: issueContext.originId,
-          // Immutable revision: later routine saves must not retire this launch.
-          liveRoutineId: null,
-          env: snapshot.routine.env ?? null,
-          responsibleUserId:
-            routineRun?.responsibleUserId ??
-            revision?.responsibleUserId ??
-            snapshot.routine.responsibleUserId ??
-            null,
-        };
-      }
-    }
-
-    const routine = await reader
-      .select({
-        env: routines.env,
-        responsibleUserId: routines.responsibleUserId,
-      })
-      .from(routines)
-      .where(
-        and(
-          eq(routines.id, issueContext.originId),
-          eq(routines.companyId, companyId),
-        ),
-      )
-      .then((rows) => rows[0] ?? null);
-    return {
-      routineId: issueContext.originId,
-      liveRoutineId: issueContext.originId,
-      env: routine?.env ?? null,
-      responsibleUserId:
-        routineRun?.responsibleUserId ?? routine?.responsibleUserId ?? null,
-    };
+  async function getRoutineEnvForExecutionIssueWithFence(
+    companyId: string,
+    issueContext: Parameters<typeof readRoutineExecutionEnvironment>[2],
+    reader: Pick<Db, "select"> = db,
+  ) {
+    const routine = await readRoutineExecutionEnvironmentForLaunch(reader, companyId, issueContext);
+    return { ...routine, env: routine.env ?? null };
   }
 
   async function resolveCompanyDefaultResponsibleUserId(companyId: string, reader: Pick<Db, "select"> = db) {
@@ -3507,6 +3435,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     getIssueExecutionContext,
     getPinnedSkillTestContext,
     getRoutineEnvForExecutionIssue,
+    getRoutineEnvForExecutionIssueWithFence,
     resolveResponsibleUserIdForRunSeed,
     resolveResponsibleUserIdForRun,
     resolveResponsibleUserIdForRunContext,

@@ -193,7 +193,7 @@ describe("project env routes", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockProjectService.update).toHaveBeenCalledWith("project-1", expect.objectContaining({ env }));
     expect(mockSecretService.syncEnvBindingsForTarget).toHaveBeenCalledWith("company-1",
-      { targetType: "project", targetId: "project-1" }, env);
+      { targetType: "project", targetId: "project-1" }, env, { db: expect.anything() });
     expect(mockHeldConfigurationEnd).toHaveBeenCalledWith(expect.anything(), [
       { companyId: "company-1", targetType: "project", targetId: "project-1" },
     ]);
