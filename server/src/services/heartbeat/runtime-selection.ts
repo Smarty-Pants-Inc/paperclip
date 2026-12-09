@@ -94,7 +94,6 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown } from "@pap
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { nativeContinuationProviderSessionId, nativeContinuationReadState, type NativeInputRevision } from "../native-runtime/native-turn-budget.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -574,21 +573,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             beforeCreatedAt: run.createdAt,
           }))
         : null;
-    // The previous provider must be witnessed by the reading run itself, not
-    // context.nativeContinuationReadState (rebuilt for the selected provider).
-    const [previousNativeGeneration] = previousNativeRun ? await db.select({ providerSessionId: sql<string | null>`coalesce(
-      (select generation_event.payload->'prpEvent'->'payload'->>'providerSessionId'
-        from ${heartbeatRunEvents} generation_event
-        -- Drizzle renders single-table columns unqualified; inside this subquery an
-        -- unqualified id / company_id would bind to heartbeat_run_events' own columns.
-        where generation_event.company_id = "heartbeat_runs"."company_id" and generation_event.run_id = "heartbeat_runs"."id"
-          and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-        order by generation_event.seq desc limit 1),
-      ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId',
-      ${heartbeatRuns.contextSnapshot}->'executionContinuation'->'coverage'->>'providerSessionId')` })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, agent.companyId),
-        eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.id, previousNativeRun.id))).limit(1) : [];
-    const previousProviderSessionId = readNonEmptyString(previousNativeGeneration?.providerSessionId);
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&
       previousNativeRun.nativeSessionId ===
@@ -890,17 +874,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               ].filter(Boolean).join("\n\n"),
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
               wakePayload: context.paperclipWake,
-              boundCommandBytes: agent.adapterType === "paperclip_runner",
-              inputRevision: context.nativeInputRevision as NativeInputRevision | undefined,
-              continuationReadState: nativeContinuationReadState(context.nativeContinuationReadState),
-              continuationProviderSessionId: nativeContinuationProviderSessionId(previousNativeRun, normalizedSessionId, previousProviderSessionId),
-              onContinuationBudgeted: bounded => {
-                // Called only for a full-render cut. Delta turns retain the
-                // unbounded snapshot so later deltas never resurrect old IDs.
-                // The lazy handoff loader retains this object; update in place.
-                Object.assign(parseObject(context.executionContinuation), bounded);
-                parseObject(context.paperclipWake).executionContinuation = bounded;
-              },
               caseContext: nativeReviewRequest ? null : context.paperclipCase as CaseExecutionContext | undefined,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
