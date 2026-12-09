@@ -7678,7 +7678,7 @@ export function agentRoutes(
         await db.transaction(tx => returnQueuedStopInput(tx, { id: runId, companyId: existing.companyId, agentId: existing.agentId, issueId }, { userId, pressedAt })); };
       await mark(true);
       const routed = crossProcessWorkEnabled();
-      const outcome = preparing ? "no_turn" : routed ? await requestPersonStopInterrupt(db, existing.companyId, runId, { press: true })
+      const outcome = preparing ? "no_turn" : routed ? await requestPersonStopInterrupt(db, existing.companyId, runId, { press: { pressedAt, userId: req.actor.userId ?? null } })
         : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       // Attached with no live turn and a result already accepted: the run is finishing, so Stop is a no-op.
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })

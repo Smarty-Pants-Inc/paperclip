@@ -10,6 +10,7 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Interrupt = { companyId: string; turnId: string; attemptId?: string; dispatchedAt?: string;
   state: "pending" | "acknowledged" | "no_turn" | "unconfirmed" };
 type Owner = { bootId: string; generation: number };
+type Press = { pressedAt: string; userId: string | null };
 const topic = DELIVERY_QUEUES.nativeCancellation;
 const interrupt = () => sql<Interrupt | null>`${heartbeatRuns.resultJson} #> '{personStop,interrupt}'`;
 const scope = (companyId: string, runId: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId));
@@ -32,9 +33,11 @@ function outcome(command: Interrupt) {
   if (command.state !== "pending") return null;
 }
 
-async function createInterrupt(tx: Tx, companyId: string, runId: string, turnId: string) {
+/** The attempt it replaces stays readable as `superseded` for that press's waiter. */
+async function createInterrupt(tx: Tx, companyId: string, runId: string, turnId: string, replaced?: Interrupt | null) {
   const intent: Interrupt = { companyId, turnId, attemptId: randomUUID(), state: "pending" };
-  await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop,interrupt}', ${JSON.stringify(intent)}::jsonb)` })
+  const result = replaced ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop,superseded}', ${JSON.stringify(replaced)}::jsonb)` : sql`${heartbeatRuns.resultJson}`;
+  await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${result}, '{personStop,interrupt}', ${JSON.stringify(intent)}::jsonb)` })
     .where(scope(companyId, runId));
   await notifyNativeCommand(tx, topic, runId);
   return intent;
@@ -54,19 +57,34 @@ export async function settleOvertakenPersonStop(tx: Tx, companyId: string, runId
   return settled.length > 0;
 }
 
+/** As the route marks a press: an existing mark keeps its own press. */
+const markPress = (tx: Tx, companyId: string, runId: string, press: Press) => tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
+  ${JSON.stringify({ requestedAt: press.pressedAt, userId: press.userId })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb))` })
+  .where(and(scope(companyId, runId), eq(heartbeatRuns.status, "running")));
+
 /** A person's press starts a new attempt for the live turn when the last one
  * was settled without an acknowledgement for it. Hold loops only read. */
-export async function requestPersonStopInterrupt(db: Db, companyId: string, runId: string, input: { press?: boolean } = {}) {
+export async function requestPersonStopInterrupt(db: Db, companyId: string, runId: string, input: { press?: Press } = {}) {
   const runScope = scope(companyId, runId);
   const command = await db.transaction(async tx => {
-    await settleOvertakenPersonStop(tx, companyId, runId);
     const [run] = await tx.select({ status: heartbeatRuns.status, command: interrupt() }).from(heartbeatRuns)
       .where(and(runScope, sql`${heartbeatRuns.resultJson} #>> '{personStop,requestedAt}' is not null`)).for("no key update");
-    const saved = run?.command ?? null;
-    if (!run || saved?.state === "pending" || (saved && !input.press)) return saved;
-    const turnId = run.status === "running" ? await readActiveNativeTurn(tx, companyId, runId) : null;
+    if (!run) return null;
+    const saved = run.command ?? null;
+    const liveTurn = async () => run.status === "running" ? readActiveNativeTurn(tx, companyId, runId) : null;
+    if (saved?.state === "pending" && await settleOvertakenPersonStop(tx, companyId, runId, saved)) {
+      // That attempt's turn ended before it was sent, so its press missed and
+      // its mark went. This press, on a newer live turn, is marked and bound
+      // as a new attempt in the same transaction.
+      const turnId = input.press ? await liveTurn() : null;
+      if (!input.press || !turnId) return null;
+      await markPress(tx, companyId, runId, input.press);
+      return createInterrupt(tx, companyId, runId, turnId, { ...saved, state: "no_turn" });
+    }
+    if (saved?.state === "pending" || (saved && !input.press)) return saved;
+    const turnId = await liveTurn();
     if (!turnId || (saved?.state === "acknowledged" && saved.turnId === turnId)) return saved;
-    return createInterrupt(tx, companyId, runId, turnId);
+    return createInterrupt(tx, companyId, runId, turnId, saved);
   });
   if (!command) return "no_turn" as const;
   const settled = outcome(command);
@@ -74,9 +92,11 @@ export async function requestPersonStopInterrupt(db: Db, companyId: string, runI
   const pending = new Error("person_stop_interrupt_pending");
   try {
     return await waitForNativeCommandAck(db, topic, runId, 20_000, () => pending, async () => {
-      const [row] = await db.select({ command: interrupt() }).from(heartbeatRuns).where(runScope);
-      // A missed Stop is settled by removing its press mark.
-      return row?.command ? outcome(row.command) : "no_turn" as const;
+      const [row] = await db.select({ stop: sql<{ interrupt?: Interrupt; superseded?: Interrupt } | null>`${heartbeatRuns.resultJson}->'personStop'` })
+        .from(heartbeatRuns).where(runScope);
+      // Each press reads its own attempt. A missed one was settled by removing its mark.
+      const own = [row?.stop?.interrupt, row?.stop?.superseded].find(saved => saved?.attemptId === command.attemptId && saved?.turnId === command.turnId);
+      return own ? outcome(own) : "no_turn" as const;
     });
   } catch (error) {
     if (error === pending) return "pending" as const;
