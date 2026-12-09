@@ -1,3 +1,4 @@
+import { readReleaseRun } from "../../modules/wake-queue/adapters/release-run-read.js";
 import { loadFailedTurn, failedTurnSuccessor, failedTurnRecoveryOwner } from "../../modules/wake-queue/adapters/failed-turn-handoff.js";
 import { projectHeldFailedTurn, recordFailedTurnRefusal } from "../../modules/wake-queue/adapters/postgres.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
@@ -5884,6 +5885,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
     const turn = await lockPendingFailedTurn(tx, key);
     if (!turn) return "deferred";
+    if (turn.run.status === "running" && !filterZombieCoalesceTarget(turn.run, liveRunExecutions)) {
+      // Stock busy admission no longer sees a live process. Only a committed terminal write can release this retry.
+      const fresh = await readReleaseRun(tx, { companyId, runId: turn.run.id });
+      if (fresh.kind === "native") turn.run = fresh.run;
+    }
     const { run, intent } = turn;
     // Read the source under admission's issue lock, not from the dispatch hint.
     if (run.status === "timed_out" || run.status === "interrupted") return "ordinary";
