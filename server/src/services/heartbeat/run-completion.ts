@@ -1,7 +1,7 @@
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
-import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
+import { preserveAcceptedRunUsageProjectionSql, runUsageAccountingFields } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { NativeProviderStateIncompatibleError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
@@ -839,6 +839,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         persistedRunWrite.run?.status === status
       ) {
         const terminalRun = persistedRunWrite.run;
+        const lateUsage = { ...parseObject(terminalRun.usageJson), ...parseObject(finalRunPatch.usageJson) };
+        const sameTerminalRun = and(
+          eq(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.status, status),
+          eq(heartbeatRuns.companyId, run.companyId),
+          eq(heartbeatRuns.agentId, run.agentId),
+        );
         persistedRun = await db
           .update(heartbeatRuns)
           .set({
@@ -846,19 +853,47 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             resultJson: preserveWorkspaceRestoreRecoveryMetadataSql(
               cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
             ),
-            usageJson: preserveAcceptedRunUsageProjectionSql({ ...parseObject(terminalRun.usageJson), ...parseObject(finalRunPatch.usageJson) }),
+            usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
           })
-          .where(and(
-            eq(heartbeatRuns.id, run.id),
-            eq(heartbeatRuns.status, status),
-            eq(heartbeatRuns.companyId, run.companyId),
-            eq(heartbeatRuns.agentId, run.agentId),
-            writeCondition ?? runLogContentNotDeletedSql,
-          ))
+          .where(and(sameTerminalRun, writeCondition ?? runLogContentNotDeletedSql))
           .returning()
           .then((rows) => rows[0] ?? null);
+        // A person may delete the run's content once it is published terminal.
+        // The late result then brings only its accounting fields and exit status.
+        if (!persistedRun) {
+          const deletedRun = await db
+            .update(heartbeatRuns)
+            .set({
+              costAccountingPending: true,
+              exitCode: finalRunPatch.exitCode,
+              signal: finalRunPatch.signal,
+              usageJson: preserveAcceptedRunUsageProjectionSql({ ...parseObject(terminalRun.usageJson),
+                ...runUsageAccountingFields(parseObject(finalRunPatch.usageJson)) }),
+              finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
+              updatedAt: new Date(),
+            })
+            .where(and(sameTerminalRun, sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is not null`))
+            .returning()
+            .then((rows) => rows[0] ?? null);
+          if (deletedRun) {
+            // Settle the run, its wake, its agent and the task's queue, and publish
+            // nothing from the result: no liveness reading, summary, reply or event.
+            await measureRunPhase("completion.cost", () => accountRunCost(db, deletedRun.id, budgetHooks)).catch((err) => {
+              logger.error({ err, runId: run.id }, "Run accounting queued for recovery");
+            });
+            await setWakeupStatus(run.wakeupRequestId, outcome === "succeeded" ? "completed" : status, { finishedAt: new Date(), error: null });
+            await forgetSessionsOfDeletedRun(db, deletedRun);
+            await forgetHandoffAfterDeletedRuns(db, deletedRun);
+            await releaseIssueExecutionAndPromote(deletedRun, { suppressImmediateRecovery: true });
+            await finalizeAgentStatus(agent.id, outcome, null, {
+              keepIdleOnFailure: outcome === "failed" && runErrorCode === "provider_quota",
+              wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
+            });
+            return;
+          }
+        }
       }
       if (!persistedRun) {
         await measureRunPhase("completion.cost", () => accountRunCost(db, run.id, budgetHooks)).catch((err) => {
