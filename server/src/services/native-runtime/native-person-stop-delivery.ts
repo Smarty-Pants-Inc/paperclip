@@ -7,6 +7,7 @@ import { logActivity } from "../activity-log.js";
 import type { heartbeatService } from "../heartbeat.js";
 import { logger } from "../../middleware/logger.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
+import { cancellationIntentId } from "./native-cancellation-request.js";
 import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, waitForNativeCommandAck,
   type NativeCommandOwnerTarget } from "./native-command-delivery.js";
 
@@ -14,7 +15,9 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Run = typeof heartbeatRuns.$inferSelect;
 /** One interrupt of one turn. Presses on that turn share it; it changes only through its own guarded step. */
 type Attempt = { companyId: string; turnId: string; attemptId: string; state: "pending" | "acknowledged" | "no_turn" | "unconfirmed";
-  dispatchedAt?: string; ownerBootId?: string; ownerGeneration?: number; settledAt?: string; fallback?: "cancel_run" | "cancel_requested" };
+  dispatchedAt?: string; ownerBootId?: string; ownerGeneration?: number; settledAt?: string; fallback?: "cancel_run" | "cancel_requested";
+  /** The one request identity the owed run cancellation is made under, chosen when the debt is recorded. */
+  cancel?: { requestId: string; userId: string | null; admittedBy?: { bootId: string; generation: number } } };
 /** One person's press, with its own id, user, time and request id. A turn press is answered by its own attempt only. */
 type Press = { pressId: string; userId: string | null; pressedAt: string; requestId: string | null;
   target: "turn" | "hold" | "no_op"; attemptId: string | null };
@@ -165,54 +168,65 @@ export async function answerPersonStop(db: Db, companyId: string, runId: string,
 /** An owner write: coordinator, then issue, then run; the lease after every lock; then one change of
  * the named attempt in its expected state. Refused, it writes nothing and the attempt stays as it is. */
 async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expected: (attempt: Attempt) => boolean,
-  change: (attempt: Attempt) => Attempt, after?: (tx: Tx, run: Run, presses: Press[]) => Promise<void>) {
+  change: (attempt: Attempt, presses: Press[]) => Attempt, after?: (tx: Tx, run: Run, presses: Press[]) => Promise<void>) {
   return db.transaction(async tx => {
-    if (!await lockNativeCommandOwner(tx, target)) return false;
+    if (!await lockNativeCommandOwner(tx, target)) return null;
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, target.issueId), eq(issues.companyId, target.companyId))).for("no key update");
     const [run] = await tx.select().from(heartbeatRuns).where(scope(target.companyId, target.runId)).for("no key update");
-    if (!run || !await nativeCommandOwnerLive(tx, target)) return false;
+    if (!run || !await nativeCommandOwnerLive(tx, target)) return null;
     const stop = readStop(run.resultJson), attempts = attemptsOf(stop), presses = pressesOf(stop);
     const current = attempts.find(attempt => attempt.attemptId === attemptId);
-    if (!current || !expected(current)) return false;
-    const changed = change(current);
+    if (!current || !expected(current)) return null;
+    const own = presses.filter(press => press.attemptId === attemptId), changed = change(current, own);
     await writeStop(tx, target.companyId, target.runId, closeMissed(run.resultJson,
       withRecords(stop, attempts.map(attempt => attempt === current ? changed : attempt), presses)));
-    await after?.(tx, run, presses.filter(press => press.attemptId === attemptId));
-    return true;
+    await after?.(tx, run, own);
+    return changed;
   });
 }
 
 async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, state: Attempt["state"]) {
   const { owner } = target;
-  return changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.state === "pending", saved => ({ ...saved, state,
-    ownerBootId: owner.bootId, ownerGeneration: owner.generation, settledAt: now(),
-    // An unconfirmed interrupt owes the run cancellation a single server's Stop falls back to.
-    ...(state === "unconfirmed" ? { fallback: "cancel_run" as const } : {}) }), state !== "acknowledged" ? undefined : async (tx, run, presses) => {
+  return changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.state === "pending", (saved, presses) => {
+    // An unconfirmed interrupt owes the run cancellation a single server's Stop falls back to, under one
+    // request identity: the first of its presses that sent one, otherwise a new one for its first press.
+    const canonical = presses.find(press => press.requestId) ?? presses[0];
+    return { ...saved, state, ownerBootId: owner.bootId, ownerGeneration: owner.generation, settledAt: now(),
+      ...(state === "unconfirmed" ? { fallback: "cancel_run" as const,
+        cancel: { requestId: canonical?.requestId ?? randomUUID(), userId: canonical?.userId ?? null } } : {}) };
+  }, state !== "acknowledged" ? undefined : async (tx, run, presses) => {
     // Each press hands back its own person's queued messages, up to its own press time.
     for (const press of presses) if (press.userId) await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId,
       agentId: run.agentId, issueId: target.issueId }, { userId: press.userId, pressedAt: press.pressedAt }, { cutoff: "press" });
   });
 }
 
-/** The owner carries out the owed cancellation as the route's Stop does, then marks it requested for this
- * attempt. A failure leaves it owed for a later scan. */
-async function cancelUnconfirmedPersonStop(db: Db, cancellation: PersonStopRunCancellation, target: Owned, attempt: Attempt) {
-  const [current] = await db.select({ userId: sql<string | null>`${heartbeatRuns.resultJson} #>> '{personStop,userId}'` }).from(heartbeatRuns)
-    .where(scope(target.companyId, target.runId));
+/** The owner carries out the owed cancellation as the route's Stop does. The cancel is admitted by
+ * this generation for this exact debt; it is paid only when the run comes back cancelled, or cancelling
+ * under the debt's own request id, and the receipt and its audit entry commit together under the owner
+ * check. Anything else leaves it owed for a later scan or the next owner, under the same identity. */
+async function payOwedCancellation(db: Db, cancellation: PersonStopRunCancellation, target: Owned, attempt: Attempt) {
+  const admitted = await changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.fallback === "cancel_run",
+    saved => ({ ...saved, cancel: { ...(saved.cancel ?? { requestId: randomUUID(), userId: null }), admittedBy: target.owner } }));
+  if (!admitted?.cancel) return false;
+  const { requestId, userId } = admitted.cancel;
+  let run: Awaited<ReturnType<PersonStopRunCancellation["cancelRun"]>>;
   try {
-    const run = await cancellation.cancelRun(target.runId, "Cancelled by a board operator", {
-      resultJson: { cancelledByActorType: "user", cancelledByUserId: current?.userId ?? null },
-    });
-    if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation)) {
-      await logActivity(db, { companyId: run.companyId, actorType: "user", actorId: current?.userId ?? "board", action: "heartbeat.cancelled",
-        entityType: "heartbeat_run", entityId: run.id, details: { agentId: run.agentId } });
-    }
+    run = await cancellation.cancelRun(target.runId, "Cancelled by a board operator", { cancellationRequestId: requestId,
+      cancellationRequestedByUserId: userId, resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
   } catch (error) {
     logger.warn({ error, runId: target.runId }, "person Stop could not cancel the run after an unconfirmed interrupt");
     return false;
   }
-  await changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.fallback === "cancel_run", saved => ({ ...saved, fallback: "cancel_requested" }));
-  return true;
+  const result = object(run?.resultJson);
+  if (!run || (run.status !== "cancelled" && object(result.nativeCancellation).intentId !== cancellationIntentId(requestId)
+    && object(result.startupCancellation).cancellationRequestId !== requestId)) return false;
+  const paid = run;
+  return Boolean(await changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.fallback === "cancel_run",
+    saved => ({ ...saved, fallback: "cancel_requested" }), async tx => {
+      await logActivity(tx as unknown as Db, { companyId: paid.companyId, actorType: "user", actorId: userId ?? "board",
+        action: "heartbeat.cancelled", entityType: "heartbeat_run", entityId: paid.id, details: { agentId: paid.agentId } });
+    }));
 }
 
 async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attempt) {
@@ -228,7 +242,7 @@ async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attemp
   const claimFailures: unknown[] = [];
   // Recorded as sent by this generation before the provider call.
   const claim = () => changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.state === "pending", saved => ({ ...saved,
-    dispatchedAt: now(), ownerBootId: target.owner.bootId, ownerGeneration: target.owner.generation }))
+    dispatchedAt: now(), ownerBootId: target.owner.bootId, ownerGeneration: target.owner.generation })).then(Boolean)
     .catch(error => { claimFailures.push(error); return false; });
   const result = await interruptAttachedPersonTurn(runId, attempt.turnId, claim).catch(() => null);
   if (claimFailures.length) throw claimFailures[0];
@@ -291,7 +305,7 @@ export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: 
       .where(scope(row.companyId, row.id)))[0]?.result));
     for (const attempt of await read()) if (attempt.state === "pending") await deliverPersonStopInterrupt(db, target, attempt);
     if (cancellation) for (const attempt of await read()) {
-      if (attempt.fallback === "cancel_run" && !await cancelUnconfirmedPersonStop(db, cancellation, target, attempt)) again = true;
+      if (attempt.fallback === "cancel_run" && !await payOwedCancellation(db, cancellation, target, attempt)) again = true;
     }
   }
   return again;
