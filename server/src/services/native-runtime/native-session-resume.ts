@@ -908,6 +908,22 @@ export function rebindNativeSessionCheckpoint(input: {
     rawGoal !== null &&
     rawGoal !== undefined &&
     record(rawGoal).status !== "complete";
+  // A managed workspace keeps its row when the server restores it into another
+  // remote root (an abandoned preparation epoch is never reused). The saved
+  // session's state stays under the old root, so the Runner can only refuse to
+  // resume it in the assigned one. The server already knows the root moved:
+  // start a fresh session now, as a transient workspace with another cwd does,
+  // instead of failing a resume that cannot succeed. An unfinished goal still
+  // requires its own session and keeps the Runner's named refusal.
+  const savedRoot = rawCheckpoint.workingDirectory;
+  if (input.executionTargetKind === "remote" && !hasUnfinishedGoal &&
+    typeof savedRoot === "string" && savedRoot.length > 0 &&
+    typeof current.workspace.cwd === "string" && current.workspace.cwd.length > 0 &&
+    savedRoot !== current.workspace.cwd) {
+    // TEST build only (smarty-dev#4605): names the check, never a path.
+    try { warnRefusal("remote_workspace_root", "assigned", "moved"); } catch { /* measuring only */ }
+    return null;
+  }
   const providerRecoveryPolicy = hasUnfinishedGoal
     ? ("same_session_only" as const)
     : !input.refreshTools && priorSemanticResult.reportedWorkDisposition === "yielded" &&
