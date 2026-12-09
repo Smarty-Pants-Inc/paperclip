@@ -128,6 +128,7 @@ describe("managed GitHub launcher environment", () => {
 
   it("settles failed upload batches before rejecting and starting no later files", async () => {
     const fixture = await sandbox("usr/bin", true);
+    const execute = fixture.runner.execute.getMockImplementation()!;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let started = 0;
