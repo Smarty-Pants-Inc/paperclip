@@ -130,7 +130,7 @@ function resolvePiRunnerConfig(config: Record<string, unknown>): Record<string, 
   };
 }
 
-function resolveNativePiRunnerConfig(config: Record<string, unknown>, setupOnly?: boolean): Record<string, unknown> {
+export function resolveNativePiRunnerConfig(config: Record<string, unknown>, setupOnly?: boolean): Record<string, unknown> {
   const unsupported = ["extraArgs", "args"]
     .filter(key => config[key] !== undefined && config[key] !== "" && !(Array.isArray(config[key]) && config[key].length === 0));
   if (config.command && config.command !== "pi") unsupported.push("command");
