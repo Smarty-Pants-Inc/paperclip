@@ -1868,6 +1868,25 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
 
 // Only anonymous assets are retained here: never cache the per-run environment or a broker.
 const anonymousLauncherReceipts = new WeakMap<object, { directory: string; configuredPath?: string; check: string; env: Record<string, string> }>();
+// A staging before its Runner process exists (the run that launches it) waits here, by sandbox lease and
+// working directory, until that run binds the process it launched. Bounded: an unbound entry is only a miss.
+const pendingAnonymousLauncherReceipts = new Map<string, { directory: string; configuredPath?: string; verify: string; env: Record<string, string> }>();
+const MAX_PENDING_ANONYMOUS_LAUNCHER_RECEIPTS = 256;
+function anonymousLauncherLeaseKey(target: AdapterExecutionTarget | null | undefined): string | null {
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask) return null;
+  const leaseId = target.sandboxLeaseAcquisition?.providerLeaseId;
+  return leaseId ? JSON.stringify([target.environmentId ?? null, leaseId, target.remoteCwd]) : null;
+}
+/** Binds the launchers staged by the run that launched this Runner process to that process. */
+export function bindPendingAnonymousLaunchers(target: AdapterExecutionTarget | null | undefined, owner: { check: string }): void {
+  const key = anonymousLauncherLeaseKey(target);
+  const pending = key === null ? undefined : pendingAnonymousLauncherReceipts.get(key);
+  if (key === null || !pending) return;
+  pendingAnonymousLauncherReceipts.delete(key);
+  if (anonymousLauncherReceipts.has(owner)) return;
+  anonymousLauncherReceipts.set(owner, { directory: pending.directory, configuredPath: pending.configuredPath,
+    env: pending.env, check: ["set -eu", owner.check, pending.verify].join("\n") });
+}
 const verifyAnonymousLauncherFiles = String.raw`
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const [dir, files, pathHash] = process.argv.slice(1), entries = JSON.parse(files);
@@ -1907,8 +1926,9 @@ export async function prepareGitHubOperationLaunchers(input: {
   const remote = input.target?.kind === "remote" ? input.target : null;
   const directory = githubOperationLauncherDirectory(input);
   const configDirectory = path.posix.join(directory, "gh-config");
-  const owner = input.anonymous && !input.broker && remote?.transport === "sandbox" && !remote.runnerTask ? input.warmProcess : undefined;
-  const configuredPath = owner ? sanitizeRemoteExecutionEnv(input.env).PATH : undefined;
+  const retainable = input.anonymous && !input.broker && remote?.transport === "sandbox" && !remote.runnerTask;
+  const owner = retainable ? input.warmProcess : undefined;
+  const configuredPath = retainable ? sanitizeRemoteExecutionEnv(input.env).PATH : undefined;
   const prior = owner && anonymousLauncherReceipts.get(owner);
   if (remote && prior && prior.directory === directory && prior.configuredPath === configuredPath) {
     const hit = await adapterExecutionTargetCommandRunner(remote).execute({ command: "sh", args: ["-c", prior.check],
@@ -1959,12 +1979,21 @@ export async function prepareGitHubOperationLaunchers(input: {
   }
   const env = { PATH: managedPath, ZDOTDIR: directory, BASH_ENV: `${directory}/.bashrc`,
     GH_CONFIG_DIR: configDirectory, PAPERCLIP_GITHUB_LAUNCHER_DIR: directory };
-  if (owner) {
+  if (retainable) {
     const expected = Object.entries(files).map(([name, body]) => [name, Buffer.byteLength(body),
       createHash("sha256").update(body).digest("hex"), name === "git" || name === "gh"]);
     const pathHash = configuredPath === undefined ? createHash("sha256").update(basePath).digest("hex") : "";
-    const check = ["set -eu", owner.check, "exec node -e " + [verifyAnonymousLauncherFiles, directory, JSON.stringify(expected), pathHash].map(shellQuote).join(" ")].join("\n");
-    anonymousLauncherReceipts.set(owner, { directory, configuredPath, check, env });
+    const verify = "exec node -e " + [verifyAnonymousLauncherFiles, directory, JSON.stringify(expected), pathHash].map(shellQuote).join(" ");
+    const key = anonymousLauncherLeaseKey(remote);
+    if (owner) anonymousLauncherReceipts.set(owner, { directory, configuredPath, check: ["set -eu", owner.check, verify].join("\n"), env });
+    else if (key !== null) {
+      pendingAnonymousLauncherReceipts.delete(key);
+      pendingAnonymousLauncherReceipts.set(key, { directory, configuredPath, verify, env });
+      for (const stale of pendingAnonymousLauncherReceipts.keys()) {
+        if (pendingAnonymousLauncherReceipts.size <= MAX_PENDING_ANONYMOUS_LAUNCHER_RECEIPTS) break;
+        pendingAnonymousLauncherReceipts.delete(stale);
+      }
+    }
   }
   return { ...input.env, ...env };
 }
