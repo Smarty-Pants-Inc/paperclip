@@ -7,10 +7,11 @@ export function readServerProcessRole(): "api" | "controller" | undefined {
   if (role !== undefined && role !== "api" && role !== "controller") {
     throw new Error("PAPERCLIP_SERVER_ROLE must be api or controller, or be left unset");
   }
-  // Peers recover a stopped controller's work only once its instance lease fences it.
-  if (role !== "api" && !controllerInstanceLeaseEnabled()) {
-    throw new Error("PAPERCLIP_CROSS_PROCESS_WORK=true needs the controller instance lease on a process that owns runs:"
-      + " remove PAPERCLIP_CONTROLLER_INSTANCE_LEASE=off, or set PAPERCLIP_SERVER_ROLE=api");
+  // Peers recover a stopped process's work (its runs, or an api process's import claims) only once
+  // its instance lease fences it, so every process that can claim work keeps the lease.
+  if (!controllerInstanceLeaseEnabled()) {
+    throw new Error("PAPERCLIP_CROSS_PROCESS_WORK=true needs the controller instance lease on every process:"
+      + " remove PAPERCLIP_CONTROLLER_INSTANCE_LEASE=off");
   }
   return role;
 }

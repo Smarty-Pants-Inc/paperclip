@@ -1,6 +1,8 @@
 import { and, eq } from "drizzle-orm";
 import { processWorkClaims, type Db } from "@paperclipai/db";
 import { currentControllerProcess } from "./controller-process-identity.js";
+import { holdOwnControllerInstanceForClaim } from "./controller-instance-lease.js";
+import { processMayOwnRuns } from "./server-process-role.js";
 import { currentProcessProbe, proveOwnerGone } from "./owner-proof.js";
 
 type Claim = typeof processWorkClaims.$inferSelect;
@@ -13,10 +15,23 @@ type Claim = typeof processWorkClaims.$inferSelect;
 export const processStartedAt = new Date(Date.now() - Math.round(process.uptime() * 1000));
 type Work = { transferRunId: string } | { pluginJobRunId: string };
 
+/** A fenced or stopped boot may not claim work: the claim and the work's state change roll back. */
+export class ProcessWorkClaimRefusedError extends Error {
+  constructor() { super("This server boot is fenced or stopped; it cannot claim work"); }
+}
+
+/**
+ * The claim names this boot, so the boot's instance row (the proof a peer in another PID space
+ * uses) is created or held in the same transaction, whether or not an earlier stamp created it,
+ * and the claim records the boot's role. Throws, rolling the claim back, when the boot is fenced
+ * or stopped.
+ */
 export async function recordProcessWorkClaim(tx: Db, work: Work, id?: string) {
   const owner = await currentControllerProcess();
+  if (!await holdOwnControllerInstanceForClaim(tx)) throw new ProcessWorkClaimRefusedError();
   await tx.insert(processWorkClaims).values({ ...work, id, bootId: owner.bootId,
-    pid: owner.pid, processSpace: owner.hostHash, processStartedAt: owner.processStartedAt });
+    pid: owner.pid, processSpace: owner.hostHash, processStartedAt: owner.processStartedAt,
+    claimantRole: processMayOwnRuns() ? "controller" : "api" });
 }
 
 export async function releaseProcessWorkClaim(tx: Db, work: Work, id: string) {

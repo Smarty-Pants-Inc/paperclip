@@ -308,6 +308,26 @@ export async function holdControllerInstanceForLeaseWrite(tx: Pick<Db, "execute"
   return (rows as unknown as Array<{ held: boolean }>)[0]?.held === true;
 }
 
+/**
+ * Cross-process work: a process claim calls this first, in the claim's own transaction. It creates
+ * this boot's instance row when it is missing, or extends its lease, under the row lock a fence
+ * takes, so the boot row commits with the claim and a peer in another PID space can prove the
+ * claim's owner gone. False when the boot is fenced or stopped, or a fence of it has begun: the
+ * caller writes nothing.
+ */
+export async function holdOwnControllerInstanceForClaim(tx: Pick<Db, "execute">): Promise<boolean> {
+  const ttl = sql`${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval`;
+  const rows = await tx.execute<{ boot_id: string }>(sql`
+    insert into controller_instances (boot_id, process_space, pid, lease_expires_at)
+    values (${currentControllerBootId()}, ${currentProcessSpaceHash()}, ${process.pid}, clock_timestamp() + ${ttl})
+    on conflict (boot_id) do update set renewed_at = clock_timestamp(),
+      lease_expires_at = greatest(controller_instances.lease_expires_at, clock_timestamp() + ${ttl})
+    where controller_instances.fenced_at is null and controller_instances.stopped_at is null
+      and controller_instances.fenced_by_epoch is null
+    returning boot_id`);
+  return (rows as unknown as Array<{ boot_id: string }>).length > 0;
+}
+
 
 function mayFenceBoot(epoch: number, crossProcess: boolean, now: SQL = sql`now()`) {
   const older = sql`${controllerInstances.epoch} < ${epoch}`;

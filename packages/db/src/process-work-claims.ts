@@ -17,6 +17,8 @@ export const processWorkClaims = pgTable("process_work_claims", {
   processStartedAt: text("process_started_at"),
   /** When the owner took the claim; the owner's instance lease must outlive it. */
   claimedAt: timestamp("claimed_at", { withTimezone: true }).notNull().defaultNow(),
+  /** The claiming boot's role, fixed per boot: "api" never owns runs. Null on rows written before it. */
+  claimantRole: text("claimant_role").$type<"api" | "controller">(),
 }, (table) => ({
   oneRun: check("process_work_claims_one_run", sql`num_nonnulls(${table.transferRunId}, ${table.pluginJobRunId}) = 1`),
 }));
@@ -34,18 +36,23 @@ export async function provisionProcessWorkClaims(db: Pick<Db, "transaction">): P
       "pid" integer NOT NULL,
       "process_started_at" text,
       "claimed_at" timestamp with time zone DEFAULT now() NOT NULL,
+      "claimant_role" text,
       CONSTRAINT "process_work_claims_transfer_run_id_unique" UNIQUE("transfer_run_id"),
       CONSTRAINT "process_work_claims_plugin_job_run_id_unique" UNIQUE("plugin_job_run_id"),
       CONSTRAINT "process_work_claims_one_run" CHECK (num_nonnulls("process_work_claims"."transfer_run_id", "process_work_claims"."plugin_job_run_id") = 1),
       CONSTRAINT "process_work_claims_transfer_run_id_company_transfer_runs_id_fk" FOREIGN KEY ("transfer_run_id") REFERENCES "public"."company_transfer_runs"("id") ON DELETE cascade ON UPDATE no action,
       CONSTRAINT "process_work_claims_plugin_job_run_id_plugin_job_runs_id_fk" FOREIGN KEY ("plugin_job_run_id") REFERENCES "public"."plugin_job_runs"("id") ON DELETE cascade ON UPDATE no action
     )`);
-    // A table created by an earlier build lacks the claim time. Alter it only then,
-    // so a routine start takes no exclusive lock on the table.
+    // A table created by an earlier build lacks the claim time or the claimant's role. Alter it
+    // only then, so a routine start takes no exclusive lock on the table.
     await tx.execute(sql`DO $$ BEGIN
       IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'process_work_claims'::regclass
         AND attname = 'claimed_at' AND NOT attisdropped) THEN
         ALTER TABLE "process_work_claims" ADD COLUMN "claimed_at" timestamp with time zone DEFAULT now() NOT NULL;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'process_work_claims'::regclass
+        AND attname = 'claimant_role' AND NOT attisdropped) THEN
+        ALTER TABLE "process_work_claims" ADD COLUMN "claimant_role" text;
       END IF;
     END $$`);
   });
