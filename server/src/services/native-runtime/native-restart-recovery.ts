@@ -1240,7 +1240,7 @@ export async function claimNativeRestartRecoveries(input: {
 
   const dispositions: NativeRestartRecoveryDisposition[] = [];
   for (const candidate of candidates) {
-    const now = input.now ?? new Date();
+    let now = input.now ?? new Date();
     let claimScope: { companyId: string; issueId: string; controller: NativeControllerIdentity; remote: boolean } | undefined;
     // Set inside the transaction only when the write below genuinely
     // transitions the run into "failed". Read after the transaction
@@ -1292,6 +1292,9 @@ export async function claimNativeRestartRecoveries(input: {
       if (!row) {
         return busy();
       }
+      // With cross-process work every lease and wait below is judged by the
+      // database clock, read after these row locks, never by this host's clock.
+      if (crossProcessWorkEnabled()) now = new Date((await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`))[0].now);
       if (row.run.runnerProfileJson?.legacyWorkspaceRecoveryMigration != null)
         return { kind: "blocked", runId: row.run.id, reason: "legacy_workspace_recovery_migrated" } as const;
       const stopCleanup = row.coordinator.phase === "observed"
@@ -2352,22 +2355,26 @@ async function boundAwaitingEvidence(db: Db, candidate: { runId: string; company
         .for("update", { of: [heartbeatRuns, nativeRunFinalizations], skipLocked: true });
       if (!row || !["running", "queued"].includes(row.run.status) || row.coordinator.phase === "committed"
         || row.coordinator.resultId) return waiting;
+      // With cross-process work the lease another server renews is judged by the
+      // database clock, read after these row locks, never by this host's clock.
+      const decidedAt = crossProcessWorkEnabled()
+        ? new Date((await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`))[0].now) : now;
       const leaseExpiresAt = row.coordinator.leaseExpiresAt?.getTime() ?? 0;
       // A controller that still renews its lease is alive: never ended early.
-      if (leaseExpiresAt > now.getTime() || (crossProcessWorkEnabled() && await nativePreparationRetryAt(tx as unknown as Db, row.run))) return waiting;
+      if (leaseExpiresAt > decidedAt.getTime() || (crossProcessWorkEnabled() && await nativePreparationRetryAt(tx as unknown as Db, row.run))) return waiting;
       const detail = (row.coordinator.failureDetail ?? {}) as Record<string, unknown>;
       const since = typeof detail.restartEvidenceWaitSince === "string" ? Date.parse(detail.restartEvidenceWaitSince) : NaN;
       if (!Number.isFinite(since)) {
         await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
-          || ${JSON.stringify({ restartEvidenceWaitSince: now.toISOString() })}::jsonb` })
+          || ${JSON.stringify({ restartEvidenceWaitSince: decidedAt.toISOString() })}::jsonb` })
           .where(eq(nativeRunFinalizations.runId, row.run.id));
         return waiting;
       }
-      const lapsedFor = now.getTime() - Math.max(since, leaseExpiresAt);
-      if (lapsedFor < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS && now.getTime() - since < NATIVE_RESTART_EVIDENCE_HARD_CAP_MS) return waiting;
+      const lapsedFor = decidedAt.getTime() - Math.max(since, leaseExpiresAt);
+      if (lapsedFor < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS && decidedAt.getTime() - since < NATIVE_RESTART_EVIDENCE_HARD_CAP_MS) return waiting;
       const reason = `restart_evidence_timeout:${disposition.reason}`.slice(0, 120);
       const controller = await currentNativeControllerIdentity();
-      const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, row, now, reason, historyEntry({ now, restartKind, controller,
+      const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, row, decidedAt, reason, historyEntry({ now: decidedAt, restartKind, controller,
         generation: row.coordinator.controllerGeneration, disposition: "blocked", reason, requestId: null,
         providerAttempt: row.coordinator.attempt, processPid: row.run.processPid, processStartedAt: row.run.processStartedAt,
         hasCheckpoint: false, hasProviderEvidence: false, stderrTail: row.run.stderrExcerpt }), null);
