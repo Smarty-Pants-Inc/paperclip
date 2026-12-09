@@ -15,8 +15,9 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
+import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { normalizePiIssueModelSelection, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, normalizePiIssueModelSelection, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -5417,6 +5418,15 @@ export function issueRoutes(
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
+  /** An agent's SUBMITTED task override is checked here against the assignee that will hold the task
+   * (create, child, plan decomposition, PATCH), whatever runner or key the agent uses; Board requests keep
+   * stock behavior (smarty-dev#22761). */
+  async function assertAgentTaskPiLevel(req: Request, companyId: string, assigneeAgentId: string | null | undefined, overrides: unknown) {
+    if (req.actor.type !== "agent" || overrides == null || !assigneeAgentId) return;
+    const assignee = await agentsSvc.getById(assigneeAgentId);
+    if (assignee?.companyId === companyId) assertAgentPiTaskLevel(assignee, overrides);
+  }
+
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
     if (req.actor.type !== "agent") return;
     await assertCanAssignTasks(req, issue.companyId, {
@@ -9059,13 +9069,15 @@ export function issueRoutes(
       );
     }
     if (compactView) {
+      // A compact row omits the task's run settings (assigneeAdapterOverrides): label every row so a client
+      // never mistakes it for the task detail (smarty-dev#22761).
       const compactResult = result.map((issue) =>
         ({ ...toCompactIssue({
           ...issue,
           activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        }), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
+        }), listProjection: view === "rows" ? "rows" as const : "compact" as const }),
       );
       return {
         kind: "compact",
@@ -13933,6 +13945,7 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, companyId, createAssignmentScope);
       }
+      await assertAgentTaskPiLevel(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
       await assertIssueEnvironmentSelection(
         companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -14381,6 +14394,7 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
+      await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
       await assertIssueEnvironmentSelection(
         parent.companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -14633,6 +14647,7 @@ export function issueRoutes(
             assigneeUserId: childBody.assigneeUserId ?? null,
           });
         }
+        await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides);
         await assertIssueEnvironmentSelection(
           sourceIssue.companyId,
           childBody.executionWorkspaceSettings?.environmentId,
@@ -15605,6 +15620,12 @@ export function issueRoutes(
       const modelAssigneeId = normalizedAssigneeAgentId === undefined
         ? existing.assigneeAgentId : normalizedAssigneeAgentId;
       let endPiHeldTurn = false;
+      // A submitted override against the assignee that will hold the task. Resending the stored override
+      // unchanged is no new choice, so unrelated edits and comments work as before.
+      if (updateFields.assigneeAdapterOverrides !== undefined
+        && !isDeepStrictEqual(updateFields.assigneeAdapterOverrides ?? null, existing.assigneeAdapterOverrides ?? null)) {
+        await assertAgentTaskPiLevel(req, existing.companyId, modelAssigneeId, updateFields.assigneeAdapterOverrides);
+      }
       if (updateFields.assigneeAdapterOverrides !== undefined && modelAssigneeId) {
         const modelAgent = await agentsSvc.getById(modelAssigneeId);
         if (modelAgent?.companyId === existing.companyId) {

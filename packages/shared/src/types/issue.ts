@@ -930,8 +930,8 @@ export type IssueSummary = Pick<
 export interface Issue {
   /** Read-only status for task presentation; never use it for execution admission. */
   displayStatus?: IssueDisplayStatus;
-  /** Collection projections omit task bodies and cannot seed the detail cache. */
-  listProjection?: "index" | "rows";
+  /** Collection projections omit task bodies or run settings and cannot seed the detail cache. */
+  listProjection?: "index" | "rows" | "compact";
   statusVersion?: number;
   /** True only while the title is the provisional slice of the initial prompt. */
   titleNeedsGeneration?: boolean;
