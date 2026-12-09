@@ -839,6 +839,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         persistedRunWrite.run?.status === status
       ) {
         const terminalRun = persistedRunWrite.run;
+        const lateUsage = { ...parseObject(terminalRun.usageJson), ...parseObject(finalRunPatch.usageJson) };
+        const sameTerminalRun = and(
+          eq(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.status, status),
+          eq(heartbeatRuns.companyId, run.companyId),
+          eq(heartbeatRuns.agentId, run.agentId),
+        );
         persistedRun = await db
           .update(heartbeatRuns)
           .set({
@@ -846,17 +853,26 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             resultJson: preserveWorkspaceRestoreRecoveryMetadataSql(
               cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
             ),
-            usageJson: preserveAcceptedRunUsageProjectionSql({ ...parseObject(terminalRun.usageJson), ...parseObject(finalRunPatch.usageJson) }),
+            usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
           })
-          .where(and(
-            eq(heartbeatRuns.id, run.id),
-            eq(heartbeatRuns.status, status),
-            eq(heartbeatRuns.companyId, run.companyId),
-            eq(heartbeatRuns.agentId, run.agentId),
-            writeCondition ?? runLogContentNotDeletedSql,
-          ))
+          .where(and(sameTerminalRun, writeCondition ?? runLogContentNotDeletedSql))
+          .returning()
+          .then((rows) => rows[0] ?? null);
+        // A person may delete the run's content once it is published terminal.
+        // The late result still brings its usage and exit status, never its content.
+        persistedRun ??= await db
+          .update(heartbeatRuns)
+          .set({
+            costAccountingPending: true,
+            exitCode: finalRunPatch.exitCode,
+            signal: finalRunPatch.signal,
+            usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
+            finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
+            updatedAt: new Date(),
+          })
+          .where(and(sameTerminalRun, sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is not null`))
           .returning()
           .then((rows) => rows[0] ?? null);
       }
