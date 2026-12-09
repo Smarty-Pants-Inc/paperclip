@@ -29,6 +29,7 @@ import { providerFailureFromError, providerStartupFailedStage } from "../../vend
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
+import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -260,7 +261,7 @@ import {
   type RunnerProcessLaunchSpec,
   type NativeSessionGoalControl,
 } from "../../vendor/paperclip-runner/index.js";
-import { adapterExecutionTargetEnablesSandboxDuplexBridge, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { adapterExecutionTargetEnablesSandboxDuplexBridge, bindPendingAnonymousLaunchers, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
 import { createRunnerAttachmentGrant, runnerAttachmentDownloadUrl } from "./runner-attachment-download.js";
@@ -1023,6 +1024,33 @@ async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
 }
 
 const warmNativeSessions = new Map<string, WarmNativeSession>();
+// Launch/recovery identifies the OS process; session publication binds that receipt to the
+// authenticated Runner. A controller restart or replacement session never inherits a hint.
+const preparationProcesses = new WeakMap<AdapterExecutionTarget, { check: string; generation: string }>();
+const preparationSessions = new WeakMap<NativeSession, { check: string; generation: string }>();
+function rememberPreparationProcess(target: AdapterExecutionTarget, marker: string, nonce: string, runnerId: string,
+  pid: number, fingerprint?: string) {
+  if (!fingerprint || target.kind !== "remote" || target.transport !== "sandbox" || !target.sandboxLeaseAcquisition?.providerLeaseId) return;
+  const args = [marker, nonce, runnerId, String(pid), fingerprint];
+  const quote = (s: string) => `'${s.replaceAll("'", `'"'"'`)}'`;
+  preparationProcesses.set(target, {
+    check: ["sh", "-c", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, "runner-generation", ...args].map(quote).join(" "),
+    generation: createHash("sha256").update(JSON.stringify([target.providerKey, target.environmentId, target.sandboxLeaseAcquisition.providerLeaseId, ...args])).digest("hex"),
+  });
+}
+export function warmReturnPreparationProcess(target: AdapterExecutionTarget | null | undefined, companyId: string,
+  agentId: string, previousRunId?: string | null) {
+  if (!previousRunId || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask ||
+      target.sandboxLeaseAcquisition?.outcome !== "resumed" || !target.sandboxLeaseAcquisition.providerLeaseId || sandboxProcessRestartKey(target)) return;
+  for (const entry of warmNativeSessions.values()) {
+    if (entry.runId === previousRunId && entry.companyId === companyId && entry.agentId === agentId &&
+        entry.environmentId === target.environmentId && entry.providerLeaseId === target.sandboxLeaseAcquisition.providerLeaseId &&
+        entry.sandboxRunner?.remoteCwd === target.remoteCwd && !entry.released && !entry.closeOnReleaseReason && !entry.controllerDetachedForRestart) {
+      return preparationSessions.get(entry.session);
+    }
+  }
+}
+
 function forgetWarmNativeSession(scope: string, entry: WarmNativeSession) {
   if (warmNativeSessions.get(scope) !== entry) return;
   warmNativeSessions.delete(scope);
@@ -10609,6 +10637,7 @@ export async function steerNativeSession(input: {
   runId: string;
   message: string;
   correlationId: string;
+  expectedTurnId?: string;
   timeoutMs?: number;
   onAcknowledged?: () => Promise<void>;
 }): Promise<{ turnId: string }> {
@@ -10646,7 +10675,9 @@ export async function steerNativeSession(input: {
     }
     const snapshot = await active.session.snapshot();
     const turnId = snapshot.activeTurnId ?? null;
-    if (!turnId) throw new NativeSessionSteeringError("steering_stale_turn", "The target turn is no longer active.");
+    if (!turnId || (input.expectedTurnId && turnId !== input.expectedTurnId)) {
+      throw new NativeSessionSteeringError("steering_stale_turn", "The target turn is no longer active.");
+    }
     // A close can commit while either provider read is awaiting; never dispatch past it.
     await active.refreshHeldTurnWork?.();
     if (activeNativeSessions.get(input.runId) !== active || active.holdEndPending || active.holdCloseRequested || active.taskClaimed) throw closingTurn();
@@ -10729,13 +10760,14 @@ export async function closeHeldNativeTurn(runId: string): Promise<boolean> {
 }
 
 /** A person's Stop ends the live turn only: the stock turn interrupt, never cancel (seam 0233). */
-export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number; onlyIfHeldIdle?: boolean }): Promise<{ turnId: string } | "no_turn" | null> {
+export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number; onlyIfHeldIdle?: boolean; expectedTurnId?: string }): Promise<{ turnId: string } | "no_turn" | null> {
   const active = activeNativeSessions.get(input.runId);
   if (!active || active.cancelRequested || !active.session.interrupt) return active ? null : "no_turn";
   const activityVersion = active.holdActivityVersion;
   const snapshot = await active.session.snapshot();
   const turnId = snapshot.activeTurnId ?? null;
   if (!turnId) return "no_turn";
+  if (input.expectedTurnId !== undefined && (turnId !== input.expectedTurnId || activeNativeSessions.get(input.runId) !== active || active.cancelRequested)) return "no_turn";
   const pendingSteering = input.onlyIfHeldIdle && await active.refreshHeldTurnWork?.();
   // The outer PRP turn remains open during the driver's hold. Check logical
   // work again after snapshot, not merely whether that outer turn exists.
@@ -10764,6 +10796,13 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
     if (timeout) clearTimeout(timeout);
   }
   return { turnId };
+}
+
+export async function interruptAttachedPersonTurn(runId: string, expectedTurnId: string) {
+  const active = activeNativeSessions.get(runId);
+  if (!active) return undefined;
+  if (active.providerKind !== "pi_rpc") return null;
+  return interruptNativeTurn({ runId, reason: "person_stop", expectedTurnId });
 }
 
 const nativeCancellationsInFlight = new Map<string, Promise<unknown>>();
@@ -10922,7 +10961,7 @@ async function performNativeCancellation(
     const effects = cancellationDecision.effects.map((effect) => effect.kind);
     let intentPublication: Parameters<typeof publishActivity>[0] | null = null;
     const intent = await options.db.transaction(async (tx) => {
-      await notifyNativeCancellation(tx);
+      await notifyNativeCancellation(tx, runId);
       const lockedRun = await tx
         .select({
           agentId: heartbeatRuns.agentId,
@@ -11242,7 +11281,7 @@ async function performNativeCancellation(
         decisionId = committed.decision.id;
       }
       const acknowledgement = await options.db.transaction(async (tx) => {
-        await notifyNativeCancellation(tx);
+        await notifyNativeCancellation(tx, runId);
         const lockedRun = await tx
           .select({
             agentId: heartbeatRuns.agentId,
@@ -13491,6 +13530,7 @@ async function executePaperclipNativeSessionAttempt(
         else if (remoteWarmRecovery?.releasedSource && !releasedRecoveryOwner) releasedRecoveryOwner = owner;
       },
       beginRetainedRunAttachment: existingWarmSession && reusingReleasedRunner ? beginRetainedRunAttachment(existingWarmSession) : undefined,
+      retainedWarmAttachment: existingWarmSession !== undefined && remoteWarmRecovery === undefined,
       durableEnvironmentLeaseId: durableRunnerBinding?.environmentLeaseId,
       remoteWarmRecovery: remoteWarmRecovery ? (recovery => ({
         ...recovery,
@@ -13979,7 +14019,14 @@ async function executePaperclipNativeSessionAttempt(
               if (session) settleReattachRun(input.execution.binding.runId, "reached");
               if (session && relaunchReleased) relaunchReleased.published = true;
               input.bindAttachmentSession?.(session);
-              if (session) runnerdBackend?.bindDiagnosticSession?.(session);
+              if (session) {
+                const process = input.runnerExecutionTarget && preparationProcesses.get(input.runnerExecutionTarget);
+                if (process) {
+                  preparationSessions.set(session, process);
+                  bindPendingAnonymousLaunchers(input.runnerExecutionTarget, process);
+                }
+                runnerdBackend?.bindDiagnosticSession?.(session);
+              }
               if (session && input.runnerExecutionTarget?.kind === "remote"
                 && input.runnerExecutionTarget.transport === "sandbox") {
                 rmSync(resolve(scopedRunnerdStateRoot(input.execution), "plugin-runner-state.json"), { force: true });
@@ -14138,6 +14185,7 @@ async function executePaperclipNativeSessionAttempt(
                   await active.refreshHeldTurnWork();
                   reconcileHeldTurn(input.execution.binding.runId, active);
                 }
+                notifyNativeCommandOwnerAttached();
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 const stopBeforeProviderTurn = startup?.stopRequested === true && startup.sessionPublished !== true
                   && startup.providerWorkMayPrecede !== true;
@@ -17265,6 +17313,7 @@ export async function verifyRemoteRunnerReattachment(input: {
           Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY, Date.now() + 10_000)),
       } : {}) });
   }
+  rememberPreparationProcess(target, identityPath, nonce, runnerInstanceId, processIdentity.pid, expectedStartFingerprint);
   // These checks authorize an attempt to reconnect, not the task itself. The
   // transport still requires authentication against the exact durable PRP key.
   return {
@@ -17786,6 +17835,7 @@ export function createRemoteRunnerProcessLauncher(input: {
         throw new Error("runner_remote_process_identity_unavailable");
       }
       launchedIdentity = { nonce: identityNonce, ...identity };
+      rememberPreparationProcess(input.target, input.processIdentityPath, identityNonce, input.runnerInstanceId, identity.pid, identity.processStartFingerprint);
       child.pid = identity.pid;
       if (pendingSignal) child.kill(pendingSignal);
       await input.onSpawn?.({
@@ -17972,6 +18022,8 @@ export async function createRunnerdBackend(input: {
   relaunchReleased?: { source: DurableRecoveryIdentity; runner: { version: string; digest: string } };
   onPluginTaskOwner?: (owner: ReturnType<typeof createPluginRunnerTaskOwner>) => void;
   beginRetainedRunAttachment?: () => void;
+  /** This run attaches a retained warm session; it opens no session unless that attachment is replaced. */
+  retainedWarmAttachment?: boolean;
   pluginTaskDescription?: PluginTaskDescription;
   onSpawn?: (meta: {
     pid: number;
@@ -20548,11 +20600,19 @@ async function createRunnerdBackendWithinSessionClaim(
     }
     return current.execute(call);
   };
-  if (requiresRemoteProviderPack) {
-    await prepareNativeRemoteRunner({ target, runnerIngressAuthorized: input.runnerIngressAuthorized === true,
-      runnerPublicUrl: input.runnerPublicUrl, runnerCaBundlePath: input.runnerCaBundlePath,
-      runId: input.execution.binding.runId, prepareRemote: prepareRemoteRunner });
-  }
+  // A retained warm session attaches its live Runner through the transport that launched it, which keeps
+  // that launch's verified inputs. This backend reads its own launch inputs only when its transport factory
+  // opens, recovers or replaces a session, so verify them before those calls, not for an attachment.
+  const deferRemoteLaunchInputs = input.retainedWarmAttachment === true && remoteTarget?.transport === "sandbox"
+    && !input.restartRecovery && !input.remoteWarmRecovery && !adoptedProcess && !relaunchesSettledRemoteRunner;
+  let remoteLaunchInputs: Promise<void> | null = null;
+  const prepareRemoteLaunchInputs = () => remoteLaunchInputs ??= prepareNativeRemoteRunner({ target,
+    runnerIngressAuthorized: input.runnerIngressAuthorized === true, runnerPublicUrl: input.runnerPublicUrl,
+    runnerCaBundlePath: input.runnerCaBundlePath, runId: input.execution.binding.runId, prepareRemote: prepareRemoteRunner });
+  const prepareDeferredRemoteLaunchInputs = async () => {
+    if (requiresRemoteProviderPack && deferRemoteLaunchInputs) await prepareRemoteLaunchInputs();
+  };
+  if (requiresRemoteProviderPack && !deferRemoteLaunchInputs) await prepareRemoteLaunchInputs();
   const diagnosticOwner = { companyId: input.execution.binding.companyId,
     runId: input.execution.binding.runId, sessionScope: nativeSessionScopeKey(input.execution) };
   const diagnostics = new NativeSessionDiagnostics(diagnosticOwner, diagnosticOwner,
@@ -21114,6 +21174,7 @@ async function createRunnerdBackendWithinSessionClaim(
     },
     descriptor: () => (replacementBackend ?? backend).descriptor(),
     openSession: async (sessionInput) => {
+      await prepareDeferredRemoteLaunchInputs();
       cursorCloudRuntime?.register();
       try {
         const session = await backend.openSession(sessionInput);
@@ -21123,6 +21184,7 @@ async function createRunnerdBackendWithinSessionClaim(
       } catch (error) { cursorCloudRuntime?.unregister(); throw error; }
     },
     recoverSession: async (snapshot, options) => {
+      await prepareDeferredRemoteLaunchInputs();
       cursorCloudRuntime?.register({ cleanupOnly: true });
       transientResumeProviderStateReadFailure = undefined;
       try {

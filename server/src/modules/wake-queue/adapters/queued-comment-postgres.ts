@@ -1,5 +1,7 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { assertAgentInteraction } from "../../../services/agent-interaction-policy.js";
+import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
+import { nativeSteeringReserved } from "../../../services/native-runtime/native-steering-delivery.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
@@ -371,6 +373,9 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
               .then((rows) => rows[0] ?? null)
           : null;
 
+        if (crossProcessWorkEnabled() && input.commentId && nativeSteeringReserved(activeRunRow?.resultJson, wakeRow.id, input.commentId)) {
+          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
+        }
         const transaction = buildTransaction(tx, companyId, input.issue.id, deps, wakeRow.agentId, input.actor);
         const wake = toWakeRow(wakeRow);
         const queueRun = queueRunRow ? toRunRow(queueRunRow) : null;

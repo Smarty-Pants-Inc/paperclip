@@ -68,6 +68,14 @@ const DEFAULT_TIMING = {
 const interval = (ms: number) => sql`${`${ms} milliseconds`}::interval`;
 
 export type RunStartHandover = ReturnType<typeof createRunStartHandover>;
+export type ReadyRunController = { bootId: string; epoch: number; expiresAt: Date };
+type RunControllerReadiness = { self: ReadyRunController | null; peers: readonly ReadyRunController[] };
+type ReadinessRow = { bootId: string; epoch: number | string; expiresAt: string | Date };
+const noReadiness: RunControllerReadiness = { self: null, peers: [] };
+
+function readyController(row: ReadinessRow): ReadyRunController {
+  return { bootId: row.bootId, epoch: Number(row.epoch), expiresAt: new Date(row.expiresAt) };
+}
 
 export function createRunStartHandover(input: {
   db: Db;
@@ -75,6 +83,7 @@ export function createRunStartHandover(input: {
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>;
   /** This server may start runs now (not stopping, draining, or in standby). */
   canDispatch: () => boolean;
+  crossProcessWork?: boolean;
   /** Called when a yielding server starts runs again. */
   onResume?: () => void;
   bootId?: string;
@@ -86,6 +95,24 @@ export function createRunStartHandover(input: {
   const t = { ...DEFAULT_TIMING, ...input.timing };
   const bootId = input.bootId ?? currentControllerBootId();
   let stopped = false;
+  const shared = input.crossProcessWork === true;
+  let readiness = noReadiness;
+  let firstLeaseAttemptFinished = false;
+  const readinessListeners = shared ? new Set<() => void>() : undefined;
+  function notifyReadiness() {
+    if (!readinessListeners) return;
+    for (const listener of readinessListeners) {
+      try { listener(); } catch (err) { logger.warn({ err }, "run controller readiness listener failed"); }
+    }
+  }
+  function updateReadiness(next: RunControllerReadiness) {
+    const key = ({ self, peers }: RunControllerReadiness) => JSON.stringify([self?.bootId, ...peers.map(peer => peer.bootId)]);
+    const changed = key(next) !== key(readiness);
+    readiness = next;
+    if (changed) notifyReadiness();
+  }
+  const isReady = () => !released && readiness.self !== null
+    && readiness.self.expiresAt.getTime() > Date.now() && input.canDispatch();
   const listeners = new Set<() => void>();
   const changed = () => { for (const listener of listeners) { try { listener(); } catch { /* never blocks */ } } };
 
@@ -101,6 +128,7 @@ export function createRunStartHandover(input: {
   let lastClearAttemptAt = Number.NEGATIVE_INFINITY;
   let writes: Promise<void> = Promise.resolve();
   const handingOver = () => intendedAt !== null && !released && olderMayServe && Date.now() - intendedAt < t.maxMs;
+  const maintaining = () => intendedAt !== null && !released && (shared || handingOver());
   let reportedHandingOver = false;
   const reportHandingOver = () => {
     const now = handingOver();
@@ -140,7 +168,7 @@ export function createRunStartHandover(input: {
   };
 
   async function writeLease(announce: boolean) {
-    const [row] = await bounded<{ olderMayServe: boolean }>(sql`
+    const [row] = await bounded<ReadinessRow & { olderMayServe: boolean; peers?: ReadinessRow[] }>(sql`
       insert into controller_instances (boot_id, process_space, pid, lease_expires_at, dispatching_at, dispatch_lease_expires_at)
       values (${bootId}, ${input.processSpace ?? currentProcessSpaceHash()}, ${input.pid ?? process.pid}, now(), now(),
         now() + ${interval(t.ttlMs)})
@@ -151,7 +179,13 @@ export function createRunStartHandover(input: {
       returning exists (select 1 from controller_instances older
         where older.epoch < controller_instances.epoch and older.boot_id <> ${bootId}
           and older.stopped_at is null and older.fenced_at is null
-          and older.lease_expires_at > now() - ${interval(t.olderBootWindowMs)}) as "olderMayServe"`, t.writeStatementTimeoutMs,
+          and older.lease_expires_at > now() - ${interval(t.olderBootWindowMs)}) as "olderMayServe"
+      ${shared ? sql`, boot_id as "bootId", epoch, dispatch_lease_expires_at as "expiresAt",
+        (select jsonb_agg(jsonb_build_object('bootId', peer.boot_id, 'epoch', peer.epoch::text,
+          'expiresAt', peer.dispatch_lease_expires_at) order by peer.epoch, peer.boot_id)
+        from controller_instances peer where peer.boot_id <> ${bootId}
+          and peer.dispatching_at is not null and peer.dispatch_lease_expires_at > now()
+          and peer.stopped_at is null and peer.fenced_at is null) as peers` : sql``}`, t.writeStatementTimeoutMs,
       announce);
     return row ?? null;
   }
@@ -162,12 +196,13 @@ export function createRunStartHandover(input: {
     // Only a clear that succeeded ends the marker; a failed one is retried by the next release or renewal.
     leaseHeld = false;
     markerMayBeLive = false;
+    if (shared) updateReadiness({ ...readiness, self: null });
   }
 
   /** Set, renew, or clear the marker to match whether this server can start runs now. */
   function maintainLease(): Promise<void> {
     return serialize(async () => {
-      if (intendedAt === null || released || !handingOver() && leaseHeld) return;
+      if (intendedAt === null || released || !maintaining() && leaseHeld) return;
       if (!input.canDispatch()) {
         // Draining, standby or admission closed: the older server takes run starts back now.
         if (markerMayBeLive) {
@@ -190,10 +225,18 @@ export function createRunStartHandover(input: {
       }
       const regained = row !== null && !leaseHeld;
       leaseHeld = row !== null;
+      if (shared && !released) {
+        const wasReady = isReady();
+        updateReadiness({
+          self: row && input.canDispatch() ? readyController(row) : null,
+          peers: row?.peers?.map(readyController) ?? [],
+        });
+        if (firstLeaseAttemptFinished && !wasReady && isReady()) input.onResume?.();
+      }
       // No older server left to hand over from: the lease lapses without further writes.
       olderMayServe = row?.olderMayServe ?? false;
       if (regained) {
-        if (olderMayServe) logger.info("this server now starts runs; an older server still serving leaves new run starts to it");
+        if (olderMayServe && !shared) logger.info("this server now starts runs; an older server still serving leaves new run starts to it");
       }
     }).finally(reportHandingOver);
   }
@@ -272,11 +315,11 @@ export function createRunStartHandover(input: {
   function nextDeadline(): number | null {
     const deadlines: number[] = [];
     // A clear that has not succeeded yet, while this server cannot start runs: retry until the lease would lapse.
-    if (handingOver() && !input.canDispatch() && markerMayBeLive && Date.now() < lastWriteAt + t.ttlMs) {
+    if (maintaining() && !input.canDispatch() && markerMayBeLive && Date.now() < lastWriteAt + t.ttlMs) {
       deadlines.push(lastClearAttemptAt + t.clearRetryMs);
     }
     // Renew while handing over and able to start runs; a drain change wakes the worker otherwise.
-    if (handingOver() && input.canDispatch()) deadlines.push(lastWriteAt + t.renewMs);
+    if (maintaining() && input.canDispatch()) deadlines.push(lastWriteAt + t.renewMs);
     if (yieldingTo) deadlines.push(reading ? yieldUntil : Math.min(lastReadAt + t.recheckMs, yieldUntil));
     return deadlines.length ? Math.max(Date.now(), Math.min(...deadlines)) : null;
   }
@@ -290,8 +333,8 @@ export function createRunStartHandover(input: {
     run: async () => {
       if (stopped) return;
       expireYield();
-      if (handingOver()) await maintainLease();
-      if (readRequested || (yieldingTo && !reading && Date.now() - lastReadAt >= t.recheckMs)) {
+      if (maintaining()) await maintainLease();
+      if (!shared && (readRequested || (yieldingTo && !reading && Date.now() - lastReadAt >= t.recheckMs))) {
         readRequested = false;
         // Not awaited: a read stuck behind the pool must not hold the worker, whose lease-expiry deadline still fires.
         void refresh();
@@ -300,8 +343,12 @@ export function createRunStartHandover(input: {
     hasPending: async () => false,
     nextRunAt: nextDeadline,
   });
-  const stopDrainChanges = subscribeTaskDrainChanges(worker.wake);
-  const stopDrainExpiry = subscribeTaskDrainExpiry(worker.wake);
+  const drainChanged = () => {
+    if (shared && !input.canDispatch()) updateReadiness({ ...readiness, self: null });
+    worker.wake();
+  };
+  const stopDrainChanges = subscribeTaskDrainChanges(drainChanged);
+  const stopDrainExpiry = subscribeTaskDrainExpiry(drainChanged);
 
   return {
     ready: worker.ready,
@@ -310,11 +357,13 @@ export function createRunStartHandover(input: {
       if (stopped || released || intendedAt !== null) return;
       intendedAt = Date.now();
       await maintainLease();
+      if (shared) firstLeaseAttemptFinished = true;
       worker.wake();
     },
     /** Replacement side, final (shutdown): stop claiming run starts. Older boots resume at once. */
     async release(): Promise<void> {
       released = true;
+      if (shared) updateReadiness({ ...readiness, self: null });
       reportHandingOver();
       // Runs after any write already in flight, so nothing restores the marker afterwards.
       await serialize(async () => { if (markerMayBeLive) await clearLease(); });
@@ -327,7 +376,7 @@ export function createRunStartHandover(input: {
     },
     /** Before a dispatch pass: when the last read is older than staleAwaitMs, wait (briefly) for a fresh one. */
     refreshIfStale(): Promise<void> | null {
-      if (stopped || Date.now() - lastReadAt < t.staleAwaitMs) return null;
+      if (shared || stopped || Date.now() - lastReadAt < t.staleAwaitMs) return null;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const read = refresh();
       // The read keeps running (and stays the single flight) if this caller stops waiting. Until it
@@ -344,7 +393,20 @@ export function createRunStartHandover(input: {
       });
       return Promise.race([read, waited]).finally(() => clearTimeout(timer));
     },
-    refresh,
+    refresh: () => shared ? Promise.resolve() : refresh(),
+    isReady,
+    readReadiness(): RunControllerReadiness {
+      if (!shared) return noReadiness;
+      const now = Date.now();
+      return {
+        self: isReady() ? readiness.self : null,
+        peers: readiness.peers.filter(peer => peer.expiresAt.getTime() > now),
+      };
+    },
+    subscribeReadiness: readinessListeners && ((listener: () => void) => {
+      readinessListeners.add(listener);
+      return () => { readinessListeners.delete(listener); };
+    }),
     /** This server holds a hand-over an older server may be reading. */
     isHandingOver: () => handingOver(),
     isLeavingRunStarts: () => yieldingTo !== null,
@@ -370,12 +432,37 @@ export function createRunStartHandover(input: {
 // The process's hand-over, when this deployment can hand over (cloud overlap).
 let current: RunStartHandover | null = null;
 const processListeners = new Set<() => void>();
-let unsubscribeCurrent: () => void = () => {};
+const processReadinessListeners = new Set<() => void>();
+let unsubscribeCurrent: (() => void) | undefined;
+let unsubscribeReadiness: (() => void) | undefined;
 
 export function registerRunStartHandover(handover: RunStartHandover | null): void {
-  unsubscribeCurrent();
+  unsubscribeCurrent?.();
+  unsubscribeReadiness?.();
   current = handover;
-  unsubscribeCurrent = handover?.subscribe(() => { for (const listener of processListeners) listener(); }) ?? (() => {});
+  unsubscribeCurrent = handover?.subscribe(() => { for (const listener of processListeners) listener(); });
+  unsubscribeReadiness = handover?.subscribeReadiness?.(() => { for (const listener of processReadinessListeners) listener(); });
+}
+
+export function isRunControllerReady(): boolean {
+  return current?.isReady() ?? false;
+}
+
+export async function lockRunControllerReadiness(tx: Pick<Db, "execute">): Promise<boolean> {
+  const rows = await tx.execute(sql`
+    select 1 from controller_instances where boot_id = ${currentControllerBootId()}
+      and dispatching_at is not null and dispatch_lease_expires_at > clock_timestamp()
+      and stopped_at is null and fenced_at is null for share`);
+  return rows.length > 0;
+}
+
+export function readRunControllerReadiness(): RunControllerReadiness {
+  return current?.readReadiness() ?? noReadiness;
+}
+
+export function subscribeRunControllerReadiness(listener: () => void): () => void {
+  processReadinessListeners.add(listener);
+  return () => { processReadinessListeners.delete(listener); };
 }
 
 /** True while a newer server starts this server's new runs. No query on this path. */

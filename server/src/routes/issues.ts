@@ -475,6 +475,7 @@ import {
 import {
   NativeSessionSteeringError,
 } from "../services/native-runtime/native-session-executor.js";
+import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
@@ -18778,12 +18779,13 @@ export function issueRoutes(
         if (comment && isConversationReset(comment.body)) throw conflict("/new needs a new session and cannot be steered into this turn");
       }
       const actor = getActorInfo(req);
+      const crossProcess = crossProcessWorkEnabled();
       const { queue, turnId, duplicate } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({
           issue, actor, commentId, queueId: req.body.queueId, revision: req.body.revision, targetRunId: req.body.targetRunId,
-        }),
+        }, crossProcess ? { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId } : undefined),
       );
-      await logActivity(db, {
+      if (!crossProcess) await logActivity(db, {
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,

@@ -21,6 +21,7 @@ import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
+import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
@@ -414,6 +415,7 @@ import {
 import {
   dispatchNativeSessionResumptions,
   prepareIdleWarmNativeSessionsForSleep,
+  warmReturnPreparationProcess,
   NativeCancellationPendingRecoveryError,
   NativeControllerDetachedForRestartError,
   prepareNativeWorkspaceSync,
@@ -580,6 +582,8 @@ import {
   environmentRuntimeService,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
+import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
 
 import {
@@ -904,6 +908,7 @@ export function heartbeatService(
   db: Db,
   options: HeartbeatServiceOptions = {},
 ) {
+  const localDispatch = processRunDispatch(db);
   const { finalizeAgentStatus } = createHeartbeatAgentStatus(db);
   const {
     getAgent,
@@ -1137,7 +1142,10 @@ export function heartbeatService(
     registerNativeEnvironmentSettlementWork,
   } = createHeartbeatRecovery(db, {
     pluginWorkerManager: options.pluginWorkerManager,
-    enterShutdown: () => { shutdownInProgress = true; },
+    enterShutdown: () => {
+      shutdownInProgress = true;
+      if (crossProcessWorkEnabled()) heartbeatQueue.stopPluginWorkerRedispatch();
+    },
     scheduleBoundedRetryForRun,
     appendRunEvent,
     environmentRuntime,
@@ -1393,6 +1401,7 @@ export function heartbeatService(
     isHeartbeatRunTerminalStatus,
     liveRunExecutions,
     getSchedulingSuppression,
+    localDispatch,
     // A newer server that already starts runs takes new run starts during a deploy overlap.
     isRunAdmissionClosed: () => shutdownInProgress || isProcessRunAdmissionClosed()
       || (options.runStartHandover ? options.runStartHandover.isYielding() : isYieldingRunStarts()),
@@ -1989,10 +1998,11 @@ export function heartbeatService(
       nativeLeaseOwner?: string;
       nativeRestartRecovery?: NativeRestartRecoveryClaim;
       portablePreparationLeaseId?: string;
+      publishStartAfterPreparation?: true;
       onNativeExecutionLeaseAcquired?: () => Promise<void>;
     } = {},
   ) {
-    return withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
+    const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
       activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
       try { await executeRunAttempt(runId, runOptions); }
       finally {
@@ -2001,6 +2011,7 @@ export function heartbeatService(
         else activeRunEntryScopes.delete(runId);
       }
     }));
+    return localDispatch ? execution.finally(localDispatch.settled) : execution;
   }
 
   const { deferRunForProviderLimit } = createProviderLimitWait(db, {
@@ -2032,7 +2043,7 @@ export function heartbeatService(
   async function executeRunAttempt(
     runId: string,
     runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
-      onNativeExecutionLeaseAcquired?: () => Promise<void> },
+      publishStartAfterPreparation?: true; onNativeExecutionLeaseAcquired?: () => Promise<void> },
   ) {
     const attemptStartedAtMs = Date.now();
     let attestedQuestionResponseAtMs: number | null = null;
@@ -2057,6 +2068,7 @@ export function heartbeatService(
     if (!run) return;
     if (run.status !== "queued" && run.status !== "running") return;
 
+    let publishStartAfterPreparation = runOptions.publishStartAfterPreparation === true;
     if (run.status === "queued") {
       const claimed = await claimQueuedRun(run);
       if (!claimed) {
@@ -2064,6 +2076,7 @@ export function heartbeatService(
         return;
       }
       run = claimed;
+      publishStartAfterPreparation = crossProcessWorkEnabled();
     }
 
     const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
@@ -2274,6 +2287,7 @@ export function heartbeatService(
             "keep_running" | "stop_and_reuse" | "destroy_after_turn";
         }
       | undefined;
+    let pluginWorkerWait: { pending: Promise<boolean> } | null = null;
     let managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     let cloudTrialRuntimeCleanup: (() => Promise<void>) | undefined;
     let providerTraceCapture: Awaited<
@@ -3003,6 +3017,12 @@ export function heartbeatService(
         return { ...selection, sourceWorkspaceConfig };
       };
       let workspaceSelection = await selectWorkspace();
+      if (crossProcessWorkEnabled() && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !runOptions.portablePreparationLeaseId) {
+        pluginWorkerWait = await prepareEnvironmentPluginWorker(db, workspaceSelection.selectedEnvironmentForConfig,
+          options.pluginWorkerManager, executionControl.controller.signal);
+        if (pluginWorkerWait) return;
+      }
+      if (publishStartAfterPreparation) publishRunLifecyclePluginEvent(run);
       const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
         run, agent,
         task: { issueId, issueLaunchConfiguration: issueContext,
@@ -3366,6 +3386,7 @@ export function heartbeatService(
         const githubLaunchers = await timePreparation("github_launchers", () => prepareHeartbeatGitHubLaunchers({
           native: agent.adapterType === "paperclip_runner",
           githubConfigured: githubSelection.configured,
+          warmProcess: warmReturnPreparationProcess(executionTarget, agent.companyId, agent.id, taskSessionForRun?.lastRunId),
           agentId: agent.id,
           runId: run.id,
           target: executionTarget,
@@ -4337,7 +4358,7 @@ export function heartbeatService(
         // running or queued, force a terminal status before the lease is
         // released, so the UI never shows a finished task as "Live".
         if (
-          latestRun &&
+          latestRun && !pluginWorkerWait &&
           !nativeSessionResumeScheduled &&
           !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
@@ -4364,7 +4385,7 @@ export function heartbeatService(
             latestRun?.status,
           );
         if (
-          !nativeSessionResumeScheduled &&
+          !pluginWorkerWait && !nativeSessionResumeScheduled &&
           !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
         ) {
@@ -4573,6 +4594,7 @@ export function heartbeatService(
           adapterExecutionControls.delete(run.id);
         }
       }
+      if (pluginWorkerWait) await heartbeatQueue.releaseRunForPluginWorker(run, pluginWorkerWait.pending);
       if (configurationSuperseded && caseHandoffCleanupSettled && await requeueConfigurationSupersession(db, run)) {
         // Use the ordinary serialized queue claim, not a second direct executor
         // loop competing with the queued-work notification for this same run.
@@ -5006,6 +5028,12 @@ export function heartbeatService(
         promoteDueScheduledRetries: promoteConfigurationAwareScheduledRetries,
         nextScheduledRetryAt,
         resumeQueuedRunsAfterDrain,
+        localDispatch,
+        resolveQueuedRunAgent: localDispatch ? async (companyId, runId) => {
+          const [run] = await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
+          return run?.agentId;
+        } : undefined,
         listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
           { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
