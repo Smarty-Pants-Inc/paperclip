@@ -29,7 +29,7 @@ import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js"
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
-import { failedTurnRecoveryOwner, failedTurnSuccessor, loadFailedTurn, type FailedTurnRecoveryOwner } from "./failed-turn-handoff.js";
+import { failedTurnRecoveryOwner, failedTurnSuccessor, isFailedTurnHandoff, loadFailedTurn } from "./failed-turn-handoff.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
@@ -919,12 +919,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
   };
 }
 
-// Callers hold the issue lock and have ruled out a delivered successor and a
-// published chat Stop. A blocking action still needs stock's task projection.
-export async function projectHeldFailedTurn(tx: Db, turn: Parameters<typeof failedTurnRecoveryOwner>[1], issue: IssueRow, owner: FailedTurnRecoveryOwner, now: Date, releasing = false) {
-  const { run } = turn;
-  if (!owner.blocking || run.status !== "failed" || !run.finishedAt || issue.status === "blocked"
-    || (issue.executionRunId && !(releasing && issue.executionRunId === run.id)) || agentRunSupersededByFreshContinuation(run)) return;
+async function stockHoldAllowed(tx: Db, run: ReleaseRun, issue: IssueRow): Promise<boolean> {
+  if ((issue.executionRunId && issue.executionRunId !== run.id) || agentRunSupersededByFreshContinuation(run)) return false;
 
   // Admission may queue the next run without stamping either issue pointer.
   const [live] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -933,13 +929,21 @@ export async function projectHeldFailedTurn(tx: Db, turn: Parameters<typeof fail
     or(eq(heartbeatRuns.nativeIssueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
       issue.checkoutRunId ? eq(heartbeatRuns.id, issue.checkoutRunId) : undefined),
   )).limit(1);
-  if (!live) await recordNativeTerminalRecoveryIfNeeded(tx, run, issue, now);
+  return !live;
+}
+
+// Callers hold the issue lock, confirmed an effective blocker, and ruled out a
+// delivered successor and a published chat Stop.
+export async function projectHeldFailedTurn(tx: Db, turn: Parameters<typeof failedTurnRecoveryOwner>[1], issue: IssueRow, now: Date) {
+  const { run } = turn;
+  if (!isFailedTurnHandoff(turn) || !run.finishedAt || issue.status === "blocked" || issue.executionRunId) return;
+  if (await stockHoldAllowed(tx, run, issue)) await recordNativeTerminalRecoveryIfNeeded(tx, run, issue, now);
 }
 
 // Caller holds the issue and exact pending intent locks and has verified a refusal with no successor or published chat Stop.
 export async function recordFailedTurnRefusal(tx: Db, turn: Parameters<typeof failedTurnRecoveryOwner>[1], issue: IssueRow, now: Date): Promise<string | null> {
   const { run } = turn;
-  if (run.runtimeMode !== "native" || run.status !== "failed" || !run.finishedAt || run.companyId !== issue.companyId || (run.nativeIssueId !== null && run.nativeIssueId !== issue.id)) {
+  if (run.runtimeMode !== "native" || !isFailedTurnHandoff(turn) || !run.finishedAt || run.companyId !== issue.companyId || (run.nativeIssueId !== null && run.nativeIssueId !== issue.id)) {
     throw new Error("wake-queue: retry refusal requires this task's failed native source");
   }
   if (issue.assigneeUserId || recordedUserStop(run) || hasRecordedUserStopRequest(run)) return null;
@@ -954,11 +958,10 @@ export async function recordFailedTurnRefusal(tx: Db, turn: Parameters<typeof fa
         and ${h.createdAt} <= ${issueComments.createdAt}) as obsolete
     from ${h} where ${h.companyId} = ${issue.companyId} and ${h.sourceIssueId} = ${issue.id}
       and ${h.status} in ('active', 'escalated') for update`);
-  const owner = await failedTurnRecoveryOwner(tx, turn);
-  if (owner) {
-    await projectHeldFailedTurn(tx, turn, issue, owner, now);
-    return owner.id;
-  }
+  const { lineageActionId, effectiveBlockerId } = await failedTurnRecoveryOwner(tx, turn);
+  if (effectiveBlockerId) await projectHeldFailedTurn(tx, turn, issue, now);
+  if (lineageActionId || effectiveBlockerId) return lineageActionId ?? effectiveBlockerId;
+  if (!(await stockHoldAllowed(tx, run, issue))) return null;
   if (slot && !slot.obsolete) {
     // Preserve the unrelated row and use the stock blocked projection, without binding the intent to that row.
     await recordNativeTerminalRecoveryIfNeeded(tx, run, issue, now);
@@ -1683,8 +1686,9 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           issueRow?.assigneeAgentId && !issueRow.assigneeUserId && issueRow.assigneeAgentId !== run.agentId
           ? issueRow.assigneeAgentId : undefined;
 
-        const turn = issueRow && run.runtimeMode === "native" && run.finishedAt && (run.status === "failed" || isGovernancePauseStop(run))
-          ? await loadFailedTurn(tx, { companyId: run.companyId, issueId: issueRow.id, agentId: run.agentId, sourceRunId: run.id }) : null;
+        const turn = issueRow && run.runtimeMode === "native" && run.finishedAt
+          && (["failed", "timed_out", "interrupted"].includes(run.status) || isGovernancePauseStop(run))
+          ? await loadFailedTurn(tx, { companyId: run.companyId, issueId: issueRow.id, agentId: run.agentId, sourceRunId: run.id, skipUnmarkedInterrupts: true }) : null;
         const pending = turn && turn.intent.runId === null && ["queued", "claimed"].includes(turn.intent.status);
         if (pending) await notifyNativeStatusWakeWork(tx, { companyId: run.companyId, requestId: turn.intent.id });
         if (preDrain.kind === "released" && !handoffAssigneeAgentId) {
@@ -1757,7 +1761,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
         const checkRecovery = !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run);
-        if (checkRecovery && turn?.run.status === "failed" && turn.run.finishedAt
+        if (checkRecovery && turn && isFailedTurnHandoff(turn) && turn.run.finishedAt
           && issueRow.assigneeAgentId === run.agentId && !["done", "cancelled"].includes(issueRow.status)) {
           const scope = { companyId: run.companyId, issueId: issueRow.id, agentId: run.agentId, sourceRunId: run.id };
           if (issueRow.assigneeUserId || recordedUserStop(turn.run) || hasRecordedUserStopRequest(turn.run)
@@ -1766,10 +1770,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
             || await failedTurnSuccessor(tx, turn) || (await readChatControlRecoveryStop(tx, scope, true)).kind === "stopped") {
             return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
           }
-          const retryPending = pending && turn.currentAuthority;
-          const owner = retryPending && issueRow.status === "blocked" ? null : await failedTurnRecoveryOwner(tx, turn);
-          if (owner) await projectHeldFailedTurn(tx, turn, issueRow, owner, input.now, true);
-          if (owner || retryPending) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          const { lineageActionId, effectiveBlockerId } = await failedTurnRecoveryOwner(tx, turn);
+          if (!effectiveBlockerId && (lineageActionId || (pending && turn.currentAuthority))) {
+            return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          }
         }
         if (!handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
           && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {

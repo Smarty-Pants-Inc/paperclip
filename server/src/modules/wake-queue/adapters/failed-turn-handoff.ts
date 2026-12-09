@@ -39,7 +39,7 @@ const currentAuthority = sql<boolean>`exists (
            from status_decision_effects x where x.decision_id = p.id)
   ) select 1 from chain where id = d.assessment_id)`;
 
-type Scope = { companyId: string; issueId: string; agentId: string; intentId?: string; sourceRunId?: string };
+type Scope = { companyId: string; issueId: string; agentId: string; intentId?: string; sourceRunId?: string; skipUnmarkedInterrupts?: true };
 
 export async function loadFailedTurn(tx: Db, scope: Scope) {
   const [turn, duplicate] = await tx.select({ intent: i, runId: r.id, decisionId: sql<string>`d.id`, currentAuthority })
@@ -48,13 +48,20 @@ export async function loadFailedTurn(tx: Db, scope: Scope) {
       sql`d.company_id = ${scope.companyId} and d.issue_id = ${scope.issueId} and ${r.agentId} = ${scope.agentId}`,
       scope.intentId === undefined ? undefined : eq(i.id, scope.intentId),
       scope.sourceRunId === undefined ? undefined : eq(r.id, scope.sourceRunId),
+      scope.skipUnmarkedInterrupts ? sql`(${r.status} not in ('interrupted','timed_out') or ${i.payload}->>'failedTurnDeferredBehindRunId' = ${r.id}::text)` : undefined,
     )).limit(2);
   if (!turn || duplicate) return null;
   const { run } = await readReleaseRun(tx, { companyId: scope.companyId, runId: turn.runId });
-  return run?.runtimeMode === "native" ? { ...turn, run } : null;
+  if (run?.runtimeMode !== "native") return null;
+  const result = { ...turn, run };
+  return scope.skipUnmarkedInterrupts && ["interrupted", "timed_out"].includes(run.status) && !isFailedTurnHandoff(result) ? null : result;
 }
 
 type Turn = NonNullable<Awaited<ReturnType<typeof loadFailedTurn>>>;
+
+export function isFailedTurnHandoff({ intent, run }: { intent: typeof i.$inferSelect; run: { id: string; status: string } }) {
+  return run.status === "failed" || (["interrupted", "timed_out"].includes(run.status) && intent.payload?.failedTurnDeferredBehindRunId === run.id);
+}
 
 export async function failedTurnSuccessor(tx: Db, { intent, run, decisionId }: Turn) {
   const own = sql`(w.source, w.trigger_detail, w.reason, w.requested_by_actor_type) = ('automation', 'system', 'issue_status_changed', 'system')
@@ -81,9 +88,9 @@ export async function failedTurnSuccessor(tx: Db, { intent, run, decisionId }: T
   return successor ?? null;
 }
 
-export type FailedTurnRecoveryOwner = { id: string; blocking: boolean };
+type FailedTurnRecoveryOwner = { lineageActionId: string | null; effectiveBlockerId: string | null };
 
-export async function failedTurnRecoveryOwner(tx: Db, { intent, run }: Turn): Promise<FailedTurnRecoveryOwner | null> {
+export async function failedTurnRecoveryOwner(tx: Db, { intent, run }: Turn): Promise<FailedTurnRecoveryOwner> {
   const { companyId, agentId } = intent, issueId = String(intent.payload?.issueId);
   const ref = intent.status === "skipped" && !intent.runId && intent.finishedAt ? intent.payload?.failedTurnRecoveryActionId : null;
   const pending = await undeliveredContinuation(tx, { companyId, issueId });
@@ -99,8 +106,7 @@ export async function failedTurnRecoveryOwner(tx: Db, { intent, run }: Turn): Pr
       and ((${continuation}) or (h.id::text = ${typeof ref === "string" ? ref : null} and h.kind = 'active_run_watchdog'
         and h.evidence->>'runId' = ${run.id} and h.cause = 'native_continuation_requires_reconciliation'
         and h.fingerprint = ${`native-continuation:${run.id}`})) order by continuation desc limit 1`);
-  if (owner?.continuation) return { id: owner.id, blocking: false };
   const blocker = await getExecutionBlocker(tx, companyId, issueId, { recoveryHoldOnly: true });
-  const id = owner?.id ?? blocker?.recoveryActionId;
-  return id ? { id, blocking: blocker?.recoveryActionId === id } : null;
+  const effectiveBlockerId = blocker?.recoveryActionId ?? null;
+  return { lineageActionId: owner?.id ?? null, effectiveBlockerId: owner?.continuation && owner.id === effectiveBlockerId ? null : effectiveBlockerId };
 }

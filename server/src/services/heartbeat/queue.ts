@@ -1,5 +1,5 @@
 import { readReleaseRun } from "../../modules/wake-queue/adapters/release-run-read.js";
-import { loadFailedTurn, failedTurnSuccessor, failedTurnRecoveryOwner } from "../../modules/wake-queue/adapters/failed-turn-handoff.js";
+import { loadFailedTurn, isFailedTurnHandoff, failedTurnSuccessor, failedTurnRecoveryOwner } from "../../modules/wake-queue/adapters/failed-turn-handoff.js";
 import { projectHeldFailedTurn, recordFailedTurnRefusal } from "../../modules/wake-queue/adapters/postgres.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
@@ -2965,6 +2965,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.queuedCommentInterrupt;
       delete payload.manualUserWake;
       delete payload.taskRetry;
+      delete payload.failedTurnDeferredBehindRunId;
     }
     if (opts.manualUserWake) {
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
@@ -5892,13 +5893,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const { run, intent } = turn;
     // Read the source under admission's issue lock, not from the dispatch hint.
-    if (run.status === "timed_out" || run.status === "interrupted") return "ordinary";
-    const requeue = async () => {
-      await tx.update(agentWakeupRequests).set({ status: "queued", claimedAt: null, updatedAt: new Date() })
-        .where(eq(agentWakeupRequests.id, intent.id));
+    const handoff = isFailedTurnHandoff(turn);
+    if (!handoff && (run.status === "timed_out" || run.status === "interrupted")) return "ordinary";
+    const requeue = async (deferredBehindRunId?: string) => {
+      await tx.update(agentWakeupRequests).set({ status: "queued", claimedAt: null, updatedAt: new Date(),
+        ...(deferredBehindRunId ? { payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb)
+          || jsonb_build_object('failedTurnDeferredBehindRunId', ${deferredBehindRunId}::text)` } : {}),
+      }).where(eq(agentWakeupRequests.id, intent.id));
       return "deferred" as const;
     };
-    if (run.status === "queued" || run.status === "running") return requeue();
+    if (run.status === "queued" || run.status === "running") return requeue(run.id);
     const scope = { companyId, issueId, agentId, sourceRunId: run.id };
     const successor = await failedTurnSuccessor(tx, turn), owner = await failedTurnRecoveryOwner(tx, turn);
     const stop = await readChatControlRecoveryStop(tx, scope, true);
@@ -5906,10 +5910,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const final = !issue || (refusal === "company.inactive" && (!company || company.status === "archived")) || issue.assigneeAgentId !== agentId || issue.assigneeUserId || ["done", "cancelled"].includes(issue.status)
       || recordedUserStop(run) || hasRecordedUserStopRequest(run) || stop.kind === "stopped" || isGovernancePauseStop(run)
       || (run.status === "cancelled" && (await issueTreeControlService(tx).findOwedPauseResume(companyId, issueId))?.interruptedRunId === run.id);
-    if (owner && !successor && !final && issue) await projectHeldFailedTurn(tx, turn, issue, owner, new Date());
-    let hold = owner?.id;
+    if (owner.effectiveBlockerId && !successor && !final && issue) await projectHeldFailedTurn(tx, turn, issue, new Date());
+    let hold = owner.lineageActionId ?? owner.effectiveBlockerId ?? undefined;
     if (!successor && !hold && !final) {
-      if (run.status !== "failed" || !run.finishedAt) return requeue();
+      if (!handoff || !run.finishedAt) return requeue();
       const tree = await issueTreeControlService(tx).getActivePauseHoldGate(companyId, issueId);
       const budget = !tree && await budgetServiceInTransaction(tx).getInvocationBlock(companyId, agentId, { issueId, projectId: issue.projectId });
       const budgetWait = budget && (budget.scopeType !== "project" || await isBoardOwnedBudgetBlock(tx, companyId, budget)) ? budget.scopeId : null;
@@ -6004,8 +6008,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const key: FailedTurnKey | undefined = issueId && payload.retryCause === "native_run_failed" && candidate.reason === "issue_status_changed"
         ? { companyId: candidate.companyId, agentId: candidate.agentId, issueId, intentId: candidate.id } : undefined;
       // Classify known ordinary sources early; a live sample only carries the key to admission.
-      const turn = key && await loadFailedTurn(db, key);
-      const failedTurn: FailedTurnAttempt | undefined = key && turn && !["timed_out", "interrupted"].includes(turn.run.status)
+      const turn = key && await loadFailedTurn(db, { ...key, skipUnmarkedInterrupts: true });
+      const failedTurn: FailedTurnAttempt | undefined = key && turn
         ? { ...key, claimedAt: now } : undefined;
       const dispatchActorId = `native-status-wake-dispatch:${candidate.id}`;
       const existingDispatch = await db
@@ -6117,7 +6121,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
 
       let completedOnboardingGuard: WakeupOptions["issueStateGuard"];
-      if (issueId && !failedTurn) {
+      if (issueId) {
         const targetIssue = await db
           .select({
             status: issues.status,
