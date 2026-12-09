@@ -76,6 +76,7 @@ import { getSecretProvider } from "../../secrets/provider-registry.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
+import { assertAgentPiTaskLevel } from "../../adapters/pi-model-selection.js";
 import { casesDisabledError } from "../cases-disabled.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, executeRunnerApi, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
@@ -2679,6 +2680,13 @@ export class PaperclipRunnerToolAuthority {
         throw new Error("paperclip_runner_reassignment_conflict: refresh search_tasks before deciding again");
       }
     };
+    // The task keeps its stored override for the new holder: check that effective pair (smarty-dev#22761).
+    const assertNewHolderPiLevel = async (tx: Db, target: typeof issues.$inferSelect) => {
+      if (!assigneeAgentId || target.assigneeAgentId === assigneeAgentId || target.assigneeAdapterOverrides == null) return;
+      const [holder] = await tx.select({ id: agents.id, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+        .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
+      if (holder) assertAgentPiTaskLevel(holder, target.assigneeAdapterOverrides, { issueId: taskId });
+    };
     const assertReassignmentComment = async (tx: Db, target: typeof issues.$inferSelect) => {
       if (target.assigneeAgentId === assigneeAgentId && target.assigneeUserId === assigneeUserId) return;
       await assertAgentInteraction(tx, { companyId: this.binding.companyId, actorAgentId: this.binding.agentId,
@@ -2694,6 +2702,7 @@ export class PaperclipRunnerToolAuthority {
       const target = await authorize(tx as unknown as Db, context.run);
       if (await priorReceipt(tx as unknown as Db)) return null;
       validate(target);
+      await assertNewHolderPiLevel(tx as unknown as Db, target);
       await assertReassignmentComment(tx as unknown as Db, target);
       return target;
     });
@@ -2756,6 +2765,7 @@ export class PaperclipRunnerToolAuthority {
         if (run && ["running", "queued", "scheduled_retry"].includes(run.status)) throw new Error("paperclip_runner_reassignment_stop_unconfirmed");
       }
       const changed = target.assigneeAgentId !== assigneeAgentId || target.assigneeUserId !== assigneeUserId;
+      await assertNewHolderPiLevel(tx, target);
       await assertReassignmentComment(tx, target);
       const updated = changed ? await issueService(tx).update(taskId, {
         companyGuard: this.binding.companyId, assigneeAgentId, assigneeUserId,

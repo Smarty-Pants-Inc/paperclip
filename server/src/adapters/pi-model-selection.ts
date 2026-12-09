@@ -38,6 +38,45 @@ export function normalizePiHireConfig(adapterConfig: Record<string, unknown>, co
   return { ...nativeConfig, piRpcThinkingLevel: resolved };
 }
 
+const PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761). Callers pass the
+ * EFFECTIVE pair after an agent's write: the override that will apply (submitted, else the stored one kept)
+ * and the agent that will hold the task (new, else current), whenever the write changes either side. For a
+ * native Pi assignee (a `pi_rpc` Runner agent; never decided by a tag inside the override), every level key
+ * the override carries must be one of the levels: "auto", "none", blank and null would run at medium or at
+ * the saved level, which nobody chose for this task, and the run never reads piThinkingLevel or thinking.
+ * An override without a level key (none at all, or model only) passes. Other assignees keep stock behavior.
+ */
+export function assertAgentPiTaskLevel(
+  assignee: { id?: string; adapterType: string; adapterConfig: unknown } | null,
+  overrides: unknown,
+  stored?: { issueId: string },
+): void {
+  if (assignee?.adapterType !== "paperclip_runner" || parseObject(assignee.adapterConfig).provider !== "pi_rpc") return;
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  const sent = (key: string) => Object.prototype.hasOwnProperty.call(config, key);
+  const fields = [
+    ...["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort"]
+      .filter(key => sent(key) && !(typeof config[key] === "string" && PI_LEVELS.includes(config[key] as string))),
+    ...["piThinkingLevel", "thinking"].filter(sent),
+  ];
+  if (!fields.length) return;
+  const found = fields.map(key => `${key}: ${JSON.stringify(config[key] ?? null)}`).join(", ");
+  const choose = `one of ${PI_LEVELS.join(", ")}, with the provider/model you chose, for example `
+    + `{"assigneeAdapterOverrides":{"adapterConfig":{"model":"<provider/model>","piRpcThinkingLevel":"high"}}}`;
+  const why = `"auto", "none", blank and null are not levels, and a native Pi task never reads piThinkingLevel or thinking. `
+    + `Read the company skill hiring-models for the models and levels to choose from; GET /api/agents/${assignee.id ?? "{agentId}"} shows this assignee's own saved model and level.`;
+  throw unprocessable(stored
+    ? `This task keeps a saved override with ${found} in assigneeAdapterOverrides.adapterConfig, so this native Pi assignee would run at a level nobody chose; nothing was changed. `
+      + `Choose the level yourself: send assigneeAdapterOverrides.adapterConfig.piRpcThinkingLevel with the assignment (PATCH /api/issues/${stored.issueId}), ${choose}, `
+      + `or clear the saved override first with {"assigneeAdapterOverrides":null}. ${why}`
+    : `Choose the Pi reasoning level for this task yourself and send it as assigneeAdapterOverrides.adapterConfig.piRpcThinkingLevel, ${choose}. `
+      + `This request sent ${found}, so nothing was saved: ${why}`,
+    { code: "pi_task_level_required", fields, allowed: PI_LEVELS, ...(stored ? { savedOverride: true } : {}) },
+  );
+}
+
 /** Validate the same effective reasoning selection that the Pi runtime consumes. */
 export function validatePiReasoningSelection(
   agent: { adapterType: string; adapterConfig: unknown },

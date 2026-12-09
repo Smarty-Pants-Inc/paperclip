@@ -15,8 +15,9 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
+import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { normalizePiIssueModelSelection, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, normalizePiIssueModelSelection, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -5415,6 +5416,16 @@ export function issueRoutes(
     });
     if (decision.allowed) return;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
+  /** Every agent write that changes which task override applies to which assignee checks the effective
+   * pair here (create, child, plan decomposition, PATCH, checkout), whatever runner or key the agent
+   * uses; Board requests keep stock behavior (smarty-dev#22761). `stored`: the override is the one the task
+   * already keeps, not one this request sent. */
+  async function assertAgentTaskPiLevel(req: Request, companyId: string, assigneeAgentId: string | null | undefined, overrides: unknown, stored?: { issueId: string }) {
+    if (req.actor.type !== "agent" || overrides == null || !assigneeAgentId) return;
+    const assignee = await agentsSvc.getById(assigneeAgentId);
+    if (assignee?.companyId === companyId) assertAgentPiTaskLevel(assignee, overrides, stored);
   }
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
@@ -13933,6 +13944,7 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, companyId, createAssignmentScope);
       }
+      await assertAgentTaskPiLevel(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
       await assertIssueEnvironmentSelection(
         companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -14381,6 +14393,7 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
+      await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
       await assertIssueEnvironmentSelection(
         parent.companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -14633,6 +14646,7 @@ export function issueRoutes(
             assigneeUserId: childBody.assigneeUserId ?? null,
           });
         }
+        await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides);
         await assertIssueEnvironmentSelection(
           sourceIssue.companyId,
           childBody.executionWorkspaceSettings?.environmentId,
@@ -15605,6 +15619,15 @@ export function issueRoutes(
       const modelAssigneeId = normalizedAssigneeAgentId === undefined
         ? existing.assigneeAgentId : normalizedAssigneeAgentId;
       let endPiHeldTurn = false;
+      // The effective pair after this write, when it changes either side. Resending the stored override
+      // unchanged to the same assignee is no change, so unrelated edits and comments work as before.
+      const submittedOverrides = updateFields.assigneeAdapterOverrides;
+      if (modelAssigneeId !== existing.assigneeAgentId
+        || (submittedOverrides !== undefined && !isDeepStrictEqual(submittedOverrides ?? null, existing.assigneeAdapterOverrides ?? null))) {
+        await assertAgentTaskPiLevel(req, existing.companyId, modelAssigneeId,
+          submittedOverrides !== undefined ? submittedOverrides : existing.assigneeAdapterOverrides,
+          submittedOverrides !== undefined ? undefined : { issueId: existing.id });
+      }
       if (updateFields.assigneeAdapterOverrides !== undefined && modelAssigneeId) {
         const modelAgent = await agentsSvc.getById(modelAssigneeId);
         if (modelAgent?.companyId === existing.companyId) {
@@ -18234,6 +18257,8 @@ export function issueRoutes(
           assigneeAgentId: req.body.agentId,
           assigneeUserId: null,
         });
+        // The checkout body carries no override, but the task keeps its stored one for the new holder.
+        await assertAgentTaskPiLevel(req, issue.companyId, req.body.agentId, issue.assigneeAdapterOverrides, { issueId: issue.id });
       }
 
       const closedExecutionWorkspace =
