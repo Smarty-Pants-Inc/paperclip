@@ -1,0 +1,135 @@
+import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
+import { agents, type Db } from "@paperclipai/db";
+import { createAgentHireSchema, supportedEnvironmentDriversForAdapter } from "@paperclipai/shared";
+import { and, eq } from "drizzle-orm";
+import { findServerAdapter } from "../adapters/index.js";
+import { normalizePiHireConfig } from "../adapters/pi-model-selection.js";
+import { HttpError, unprocessable } from "../errors.js";
+import { isPlainRecord, type AgentHireRecord } from "../lib/agent-records.js";
+import { resolveNewAgentRunnerForCompany, assertRunnerTaskEnvironmentSupportsHarness, resolveNativePiRunnerConfig } from "./agent-runner-selection.js";
+import { adapterSettingsService } from "./adapter-settings.js";
+import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
+import { environmentService } from "./environments.js";
+import { installedNativePiDriverAvailable } from "./native-runtime/remote-provider-pack.js";
+import { checkAgentProtectedEnvironmentKeys } from "./protected-environment-keys.js";
+import { secretService } from "./secrets.js";
+
+type Payload = Record<string, unknown>;
+type Target = Pick<AgentHireRecord, "adapterType" | "adapterConfig" | "defaultEnvironmentId" | "status">;
+const unavailableTarget = () => unprocessable("The proposed hire no longer has a pending agent in this company.");
+
+/**
+ * An Auto or Paperclip Pi card, not yet resolved to an adapter: unlinked, any Pi proposal that does not ask for Legacy;
+ * linked, only one that names its runner over an agent of another adapter (a linked Legacy Pi hire names none).
+ */
+const isPiCard = (payload: Payload, target?: Target) => payload.adapterType === "pi_local" && payload.runner !== "legacy"
+  && (!target || (typeof payload.runner === "string" && target.adapterType !== "pi_local"));
+
+/**
+ * What a hire decision checks, as activation applies it: the proposal's own adapter type and config, and for a linked
+ * hire the pending agent's current ones where the proposal has none. A request or revision with a body is not a replay:
+ * it must state its own choices, and the linked agent may only name the provider (as on the parent).
+ */
+function toActivate(payload: Payload, target: Target | undefined, fresh: boolean) {
+  const adapterType = typeof payload.adapterType === "string" ? payload.adapterType : target?.adapterType ?? "process";
+  const row = target && isPlainRecord(target.adapterConfig) ? target.adapterConfig : undefined;
+  const own = isPlainRecord(payload.adapterConfig) ? payload.adapterConfig : undefined;
+  const config = { ...(own ?? (!fresh && adapterType === target?.adapterType ? row : undefined)) };
+  const provider = config.provider ?? row?.provider;
+  return { adapterType, config, native: adapterType === "paperclip_runner" && provider === "pi_rpc" };
+}
+
+/**
+ * Validates the configuration a hire decision will activate. A native Pi or Pi card configuration needs an explicit
+ * model and reasoning level (#346). Only an unlinked Pi card is resolved to an adapter, once; a linked hire is never
+ * given another configuration than the one it states.
+ */
+export async function resolveApprovedHireRunner(db: Db, companyId: string, payload: Payload, target?: Target | null, fresh = false) {
+  // A linked proposal whose agent is gone cannot be decided, whatever its adapter. The decision also refuses any
+  // approval that does not activate its pending agent.
+  if (target === null) throw unavailableTarget();
+  const { adapterType, config, native } = toActivate(payload, target, fresh);
+  const card = isPiCard(payload, target);
+  if (!native && !card) return;
+  if (card && target) {
+    normalizePiHireConfig(config);
+    return;
+  }
+  const placement = createAgentHireSchema.shape.defaultEnvironmentId.safeParse(
+    Object.hasOwn(payload, "defaultEnvironmentId") ? payload.defaultEnvironmentId : target?.defaultEnvironmentId);
+  if (!placement.success) throw unprocessable("Choose a valid environment for this hire.");
+  const defaultEnvironmentId = placement.data;
+  let selected = { adapterType, adapterConfig: native ? { ...config, provider: "pi_rpc" } : config };
+  if (card) {
+    const intent = createAgentHireSchema.shape.runner.safeParse(payload.runner);
+    if (!intent.success) throw unprocessable("Expected auto, paperclip or legacy for runner");
+    try { selected = await resolveNewAgentRunnerForCompany(db, companyId, { ...selected, defaultEnvironmentId, runner: intent.data }); }
+    catch (error) {
+      // The card selector may reject a missing model before the shared choice check can give guidance.
+      if (error instanceof HttpError && isPlainRecord(error.details) && (error.details.code === "pi_thinking_level_invalid"
+        || (error.details.code === "agent_runner_config_incompatible" && Array.isArray(error.details.fields)
+          && error.details.fields.includes("model")))) normalizePiHireConfig(config);
+      throw error;
+    }
+  }
+  if (selected.adapterType === "paperclip_runner" && selected.adapterConfig.provider === "pi_rpc") {
+    selected.adapterConfig = normalizePiHireConfig(selected.adapterConfig, config);
+    // Validate the native profile using the direct hire's projector, without adopting its defaults.
+    resolveNativePiRunnerConfig(selected.adapterConfig);
+    if (!await installedNativePiDriverAvailable().catch(() => false)) throw unprocessable(
+      "The native Pi driver is unavailable. Restore the installed provider pack and retry.", { code: "pi_rpc_driver_unavailable" });
+    if (!findServerAdapter(selected.adapterType) || (await adapterSettingsService(db).getDisabledTypes()).includes(selected.adapterType)) {
+      throw unprocessable("Paperclip Runner is not available on this instance. Enable it or choose another adapter.");
+    }
+    if (Object.hasOwn(config, "promptTemplate") || Object.hasOwn(config, "bootstrapPromptTemplate")) {
+      throw unprocessable("New agents must use instructionsBundle/AGENTS.md instead of a legacy prompt template.");
+    }
+    await assertEnvironmentSelectionForCompany(environmentService(db), companyId, defaultEnvironmentId, {
+      allowedDrivers: supportedEnvironmentDriversForAdapter(selected.adapterType),
+    });
+    await assertRunnerTaskEnvironmentSupportsHarness(db, companyId, { ...selected, defaultEnvironmentId });
+    await checkAgentProtectedEnvironmentKeys(db, selected.adapterConfig, defaultEnvironmentId);
+    selected.adapterConfig = normalizePaperclipRunnerAdapterConfig(selected.adapterType, selected.adapterConfig);
+  }
+  return { ...selected, defaultEnvironmentId };
+}
+
+/**
+ * Prepares a hire proposal for the approval: a new request (no stored proposal), a revision (replacement), or a resubmit
+ * without a body. As on the parent, a revision replaces the stored proposal and no body keeps it; nothing from a stored
+ * proposal is copied into a revision. Every linked proposal needs its agent present, in this company and pending.
+ */
+export async function prepareHireProposal(db: Db, companyId: string, replacement?: Payload, stored?: Payload) {
+  if (stored && replacement && Object.hasOwn(replacement, "agentId") && replacement.agentId !== stored.agentId) {
+    throw unprocessable("The proposal no longer refers to this agent.");
+  }
+  const proposal = replacement ?? stored!;
+  if (proposal.adapterType != null && typeof proposal.adapterType !== "string") throw unprocessable("Expected an adapter type string");
+  const link = (stored ?? replacement)?.agentId;
+  let target: Target | undefined;
+  if (link !== undefined) {
+    if (typeof link !== "string" || !createAgentHireSchema.shape.setupAgentId.safeParse(link).success) throw unprocessable("Expected a valid pending agent ID");
+    const [row] = await db.select({ status: agents.status, adapterType: agents.adapterType,
+      adapterConfig: agents.adapterConfig, defaultEnvironmentId: agents.defaultEnvironmentId }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, link))).for("no key update");
+    // Every linked proposal needs its agent present, in this company and still pending, before anything is written.
+    if (row?.status !== "pending_approval") throw unavailableTarget();
+    target = row;
+  }
+  let payload = stored && replacement && link !== undefined ? { ...replacement, agentId: link } : proposal;
+  // A request or revision with a body states its own choices; the linked agent may only name the provider. Without a
+  // body the stored proposal is kept exactly, as on the parent, and checked as Approve will activate it.
+  const selected = await resolveApprovedHireRunner(db, companyId, payload, target, replacement !== undefined);
+  if (!replacement) return payload;
+  const submitted = payload.adapterConfig;
+  if (selected && !target) {
+    // An unlinked Pi card is resolved once, here; the stored proposal names the adapter it resolved to.
+    payload = { ...payload, ...selected, ...(selected.adapterType === "pi_local" ? { runner: "legacy" } : {}) };
+  } else if (selected && isPlainRecord(submitted)) {
+    // As on the parent, a native config is stored with the provider and the choices it is decided with.
+    payload = { ...payload, adapterConfig: normalizePiHireConfig({ ...submitted, provider: "pi_rpc" }) };
+  }
+  return secretService(db).normalizeHireApprovalPayloadForPersistence(companyId, payload, {
+    strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
+  });
+}
