@@ -141,6 +141,7 @@ import {
   closeCheckpointDb,
   closeFileStorageDb,
   closeDedicatedDbConnections,
+  provisionProcessWorkClaims,
 } from "@paperclipai/db";
 import detectPort from "detect-port";
 import { createApp } from "./app.js";
@@ -780,6 +781,8 @@ async function startServerWithDatabaseTeardown(
   startupDatabase.close = closeDatabaseClients;
   installRunIntakeStallWatch(db);
   startupTimeline.mark("database");
+  // Split-process claims use a table that the migration sequence leaves out.
+  if (crossProcessWorkEnabled()) await provisionProcessWorkClaims(pluginMigrationDb);
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
   await migrateCloudConfiguration(db as any);
   await initializeAdapterSettings(db as any);

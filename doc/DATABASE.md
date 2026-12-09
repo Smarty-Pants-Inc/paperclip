@@ -437,6 +437,10 @@ uses the runtime database connection string by default. If the runtime uses a
 transaction pooler, set `PAPERCLIP_DATABASE_LISTEN_URL` to a direct PostgreSQL
 connection to the same database. Leave the setting unset for process-local
 behavior. Volume-free mode continues to use its existing overlap listener.
+With the setting on, startup also creates the `process_work_claims` table if it
+is missing, through the migration connection when one is set. The table is not
+part of the migration sequence, and its definition lives outside `schema/` so
+`db:generate` does not emit it.
 
 Durable delivery queues cross the connection. Any process can publish a queue
 write even if it has no worker for that queue. By default only controllers
