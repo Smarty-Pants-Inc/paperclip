@@ -315,9 +315,12 @@ export function setupLiveEventsWebSocketServer(
     const viewer = JSON.stringify([context.actor, context.apiKeyId]);
     // Only a signed-in page outside privacy shadow mode shares reads with the
     // person's other pages. Agent-key, delegated, cloud-header and shadow-mode
-    // sockets keep their own reads.
+    // sockets keep their own reads. Reads are shared only for events this process
+    // published itself: with cross-process live events, another publisher's event
+    // can carry the same id, so every socket then keeps its own reads.
+    const sharesEventReads = !opts.subscribeLiveEvents && context.actor.source === "session";
     const eventRead = <T,>(reads: LiveDeliveryReads, event: LiveEvent, sharedAs: string | null, key: string, read: () => Promise<T>) =>
-      context!.actor.source === "session" && issuePrivacyMode() !== "shadow"
+      sharesEventReads && issuePrivacyMode() !== "shadow"
         ? sharedEventRead(reads, event, sharedAs, key, read)
         : sharedDeliveryRead(reads, key, read);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
