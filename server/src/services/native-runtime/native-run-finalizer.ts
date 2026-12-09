@@ -2046,6 +2046,7 @@ export async function finalizeNativeRun(input: {
         requireMonitorDelivery: decision.reasonCode === "scheduled_monitor_dispatched"
           ? monitorDelivery ?? undefined : undefined,
         requireSupersededMonitorWait: decision.reasonCode === "scheduled_monitor_superseded"
+          || (proposedDecision.reasonCode === "scheduled_monitor_superseded" && supersededMonitorWait?.commentId === null)
           ? supersededMonitorWait ?? undefined : undefined,
         requirePreservedMonitorWait: decision.reasonCode === "scheduled_monitor_preserved"
           ? preservedMonitorWait ?? undefined : undefined,

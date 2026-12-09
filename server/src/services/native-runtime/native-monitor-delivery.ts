@@ -52,7 +52,7 @@ async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding)
 }
 
 export type NativeSupersededMonitorWait = {
-  agentId: string; resultId: string; wakeId: string; commentId: string; successorRunId: string | null;
+  agentId: string; resultId: string; wakeId: string; commentId: string | null; successorRunId: string | null;
 };
 
 export async function readNativeSupersededMonitorWait(db: Db, binding: MonitorBinding,
@@ -95,7 +95,21 @@ export async function readNativeSupersededMonitorWait(db: Db, binding: MonitorBi
         isNotNull(successor.id)),
     )).orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
   const [request] = await (lockProof ? query.for("share", { of: [agentWakeupRequests, issueComments], noWait: true }) : query);
-  return request ? { ...request, agentId: binding.agentId, resultId: source.resultId } : null;
+  if (request) return { ...request, agentId: binding.agentId, resultId: source.resultId };
+  // Recovery's own queued, never-started continuation of this run is the new
+  // action path its lost wait was recorded to wait for. Starting it is held
+  // on this run's finalization, so only this proof can release the pair.
+  const recovery = db.select({ wakeId: agentWakeupRequests.id, successorRunId: successor.id }).from(successor)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, successor.wakeupRequestId),
+      eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId)))
+    .where(and(eq(successor.companyId, binding.companyId), eq(successor.agentId, binding.agentId),
+      eq(successor.retryOfRunId, binding.runId), eq(successor.status, "queued"), isNull(successor.startedAt),
+      sql`coalesce(${successor.nativeIssueId}::text, ${successor.contextSnapshot}->>'issueId') = ${binding.issueId}`,
+      eq(agentWakeupRequests.reason, "issue_continuation_needed"), eq(agentWakeupRequests.requestedByActorType, "system"),
+      eq(agentWakeupRequests.status, "queued"), sql`${agentWakeupRequests.payload}->>'issueId' = ${binding.issueId}`,
+    )).orderBy(desc(successor.createdAt), desc(successor.id)).limit(1);
+  const [handoff] = await (lockProof ? recovery.for("share", { of: [successor, agentWakeupRequests], noWait: true }) : recovery);
+  return handoff ? { ...handoff, commentId: null, agentId: binding.agentId, resultId: source.resultId } : null;
 }
 
 export async function readNativeMonitorSource(
