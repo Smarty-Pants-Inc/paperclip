@@ -36,6 +36,7 @@ import { TERMINAL_WORKSPACE_PLUGIN_HINT } from "./terminal-workspace-work.js";
 import { announcePluginManifestChange } from "./plugin-manifest-revision.js";
 import { notifyPluginWorkerSync } from "./plugin-worker-sync-notifications.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { pluginJobStore } from "./plugin-job-store.js";
 
 function sameBundledPluginRegistration(existing: typeof plugins.$inferSelect, packageName: string, manifest: PaperclipPluginManifestV1): boolean {
   return existing.pluginKey === manifest.id && existing.packageName === packageName && existing.version === manifest.version && isDeepStrictEqual(existing.manifestJson, manifest);
@@ -100,6 +101,17 @@ export function pluginRegistryService(db: Db) {
       if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(tx, pluginId);
       return write(tx as unknown as Db);
     });
+  }
+
+  // With cross-process work, the change that takes a plugin out of `ready`
+  // also cancels its unstarted job runs, in that change's own transaction:
+  // exactly the runs waiting at that change, never one admitted after a later
+  // re-enable, and none left owed if the process stops right after.
+  async function cancelUnstartedJobRuns<T extends { id: string; status: string } | null>(database: Parameters<typeof pluginJobStore>[0], row: T): Promise<T> {
+    if (crossProcessWorkEnabled() && row && row.status !== "ready") {
+      await pluginJobStore(database).cancelUnstartedRuns(row.id, `Plugin is no longer ready (status: ${row.status})`);
+    }
+    return row;
   }
 
   async function nextInstallOrder(): Promise<number> {
@@ -262,7 +274,8 @@ export function pluginRegistryService(db: Db) {
         .set(setClause)
         .where(eq(plugins.id, id))
         .returning()
-        .then((rows) => rows[0] ?? null)).finally(announcePluginManifestChange);
+        .then((rows) => data.status === undefined ? rows[0] ?? null : cancelUnstartedJobRuns(database, rows[0] ?? null)))
+        .finally(announcePluginManifestChange);
     },
 
     // ----- Status ---------------------------------------------------------
@@ -283,7 +296,7 @@ export function pluginRegistryService(db: Db) {
         })
         .where(eq(plugins.id, id))
         .returning()
-        .then((rows) => rows[0] ?? null));
+        .then((rows) => cancelUnstartedJobRuns(database, rows[0] ?? null)));
     },
 
     /**
@@ -303,7 +316,7 @@ export function pluginRegistryService(db: Db) {
           expected.lastErrorPrefix === undefined ? undefined
             : sql`starts_with(${plugins.lastError}, ${expected.lastErrorPrefix})`))
         .returning()
-        .then((rows) => rows[0] ?? null));
+        .then((rows) => cancelUnstartedJobRuns(database, rows[0] ?? null)));
     },
 
     // ----- Uninstall / Remove --------------------------------------------
@@ -340,7 +353,7 @@ export function pluginRegistryService(db: Db) {
           })
           .where(eq(plugins.id, id))
           .returning()
-          .then((rows) => rows[0] ?? null);
+          .then((rows) => cancelUnstartedJobRuns(db, rows[0] ?? null));
       }).finally(announcePluginManifestChange);
     },
 

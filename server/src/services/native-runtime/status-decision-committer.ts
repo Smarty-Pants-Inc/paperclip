@@ -98,7 +98,7 @@ import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironment
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
-import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 
 export class NativeStatusRaceError extends Error {
@@ -1789,6 +1789,11 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
+/** A person's Stop or a manual agent pause ended the turn: it ends the turn, never the task. */
+export function nativeRunTurnStopRequested(resultJson: Record<string, unknown> | null | undefined): boolean {
+  return record(resultJson?.personStop).requestedAt !== undefined || record(resultJson?.pauseTurnStop).requestedAt !== undefined;
+}
+
 export async function commitNativeStatusDecision(input: {
   db: Db;
   companyId: string;
@@ -1819,6 +1824,8 @@ export async function commitNativeStatusDecision(input: {
   requireProviderFailureOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null };
   requireBoardResponseWaitSource?: NativeBoardResponseWaitSource;
   requireBoardResponseWaitOrigin?: NativeBoardResponseWaitOrigin;
+  /** Several servers: the finalizer token that decides, and the run's Stop the decision was built on. */
+  requireFinalizer?: { leaseOwner: string; stopRequested: boolean; turnStopRequested: boolean };
   reviewResponsePresentation?: {
     agentId: string;
     resultId: string;
@@ -1984,6 +1991,18 @@ export async function commitNativeStatusDecision(input: {
           throw new Error("native_committed_decision_missing");
         return { decision: existingDecision, issue, replayed: true };
       }
+    }
+    if (input.requireFinalizer) {
+      // The finalizer still holds its token by the database clock, and the run (locked after the
+      // coordinator and the issue) still carries the Stop the decision was built on.
+      const expected = input.requireFinalizer;
+      const [run] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("share");
+      const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
+      if (!run || coordinator.leaseOwner !== expected.leaseOwner || !coordinator.leaseExpiresAt
+        || coordinator.leaseExpiresAt <= new Date(clock.now)
+        || nativeRunHasStopRequest(run.resultJson) !== expected.stopRequested
+        || nativeRunTurnStopRequested(run.resultJson) !== expected.turnStopRequested) throw new NativeStatusRaceError();
     }
     if (
       issue.status !== input.priorStatus ||

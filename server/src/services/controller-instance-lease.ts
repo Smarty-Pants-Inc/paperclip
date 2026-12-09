@@ -1,8 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import {
-  DATABASE_CONNECTION_FENCED, assertDeclaredDatabaseEndpoints, controllerBootApplicationName, controllerBootFenceLockKey,
-  controllerInstanceLeaseDb, controllerInstanceLeaseDbWithoutStatementTimeout, controllerInstances, parseDirectDatabaseEndpoints,
+  DATABASE_CONNECTION_FENCED, assertDeclaredDatabaseEndpoints, controllerBootApplicationName, controllerInstanceLeaseDb,
+  controllerInstanceLeaseDbWithoutStatementTimeout, controllerInstances, parseDirectDatabaseEndpoints,
   setDatabaseConnectionFence, type Db,
 } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
@@ -138,6 +138,8 @@ function renewInDatabase(db: Db): (stampedRecently: boolean) => Promise<RenewRes
     const records = holdsStampedWorkSql(bootId);
     const holds = sql`(${stampedRecently} or ${records})`;
     const expires = sql`now() + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval`;
+    // Cross-process work: a boot that a prover decided to fence ("closing") renews nothing.
+    const notClosing = crossProcessWorkEnabled() ? sql` and controller_instances.fenced_by_epoch is null` : sql``;
     // Its own connection: a busy main pool (request bursts at a traffic switch,
     // a replacement's startup pass) must not delay the proof that this boot is
     // alive. One statement per renewal, so an idle boot's last check stays a
@@ -150,7 +152,7 @@ function renewInDatabase(db: Db): (stampedRecently: boolean) => Promise<RenewRes
       on conflict (boot_id) do update set
         lease_expires_at = case when ${holds} then ${expires} else controller_instances.lease_expires_at end,
         renewed_at = case when ${holds} then now() else controller_instances.renewed_at end
-      where controller_instances.fenced_at is null and controller_instances.stopped_at is null
+      where controller_instances.fenced_at is null and controller_instances.stopped_at is null${notClosing}
       returning epoch, ${holds} as holds, ${records} as records`) as unknown as Promise<Array<{ epoch: string | number; holds: boolean; records: boolean }>>;
     let rows: Awaited<ReturnType<typeof renew>>;
     try {
@@ -290,7 +292,7 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
 /**
  * Cross-process work: a write that extends a lease held by boot `bootId` calls
  * this in its own transaction, after the locks of the leased rows. It refuses
- * when the boot is fenced or stopped; otherwise it extends the boot's own
+ * when the boot is fenced, closing or stopped; otherwise it extends the boot's own
  * lease, as the write shows the boot is alive and holds work. A prover's fence
  * takes the same row lock and re-checks its grace after it, so exactly one
  * side wins: the fence, and every later lease write of the boot fails; or the
@@ -302,27 +304,49 @@ export async function holdControllerInstanceForLeaseWrite(tx: Pick<Db, "execute"
     with held as (
       update controller_instances set renewed_at = clock_timestamp(), lease_expires_at = greatest(lease_expires_at,
         clock_timestamp() + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval)
-      where boot_id = ${bootId} and fenced_at is null and stopped_at is null
+      where boot_id = ${bootId} and fenced_at is null and stopped_at is null and fenced_by_epoch is null
       returning boot_id)
     select exists (select 1 from held) or not exists (select 1 from controller_instances where boot_id = ${bootId}) as held`);
   return (rows as unknown as Array<{ held: boolean }>)[0]?.held === true;
 }
 
+/**
+ * Cross-process work: a process claim calls this first, in the claim's own transaction. It creates
+ * this boot's instance row when it is missing, or extends its lease, under the row lock a fence
+ * takes, so the boot row commits with the claim and a peer in another PID space can prove the
+ * claim's owner gone. False when the boot is fenced or stopped, or a fence of it has begun: the
+ * caller writes nothing.
+ */
+export async function holdOwnControllerInstanceForClaim(tx: Pick<Db, "execute">): Promise<boolean> {
+  const ttl = sql`${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval`;
+  const rows = await tx.execute<{ boot_id: string }>(sql`
+    insert into controller_instances (boot_id, process_space, pid, lease_expires_at)
+    values (${currentControllerBootId()}, ${currentProcessSpaceHash()}, ${process.pid}, clock_timestamp() + ${ttl})
+    on conflict (boot_id) do update set renewed_at = clock_timestamp(),
+      lease_expires_at = greatest(controller_instances.lease_expires_at, clock_timestamp() + ${ttl})
+    where controller_instances.fenced_at is null and controller_instances.stopped_at is null
+      and controller_instances.fenced_by_epoch is null
+    returning boot_id`);
+  return (rows as unknown as Array<{ boot_id: string }>).length > 0;
+}
 
-function mayFenceBoot(epoch: number, crossProcess: boolean, now: SQL = sql`now()`) {
+
+/**
+ * A boot fences an older boot. A ready dispatching controller also fences a newer dispatching
+ * sibling or, when the decision holds a claim that records the target as an `api` process
+ * (`apiOnly`), a newer `api` boot: no older controller could otherwise prove that claim's owner gone.
+ */
+function mayFenceBoot(epoch: number, crossProcess: boolean, now: SQL = sql`now()`, apiOnly = false) {
   const older = sql`${controllerInstances.epoch} < ${epoch}`;
   const self = crossProcess ? readRunControllerReadiness().self : null;
   if (!self || self.epoch !== epoch) return older;
   return sql`(${older} or (${controllerInstances.bootId} <> ${self.bootId}
-    and ${controllerInstances.dispatchingAt} is not null
+    ${apiOnly ? sql`` : sql`and ${controllerInstances.dispatchingAt} is not null`}
     and exists (select 1 from controller_instances prover where prover.boot_id = ${self.bootId}
       and prover.dispatching_at is not null and prover.dispatch_lease_expires_at > ${now}
-      and prover.fenced_at is null and prover.stopped_at is null)))`;
+      and prover.fenced_at is null and prover.fenced_by_epoch is null and prover.stopped_at is null)))`;
 }
 
-/** Bounds for ending a boot's sessions before its fence is published. */
-const FENCE_LOCK_ATTEMPTS = 3;
-const FENCE_LOCK_RETRY_MS = 500;
 /** `pg_terminate_backend` waits up to this long for each session's process to exit. */
 const FENCE_TERMINATE_WAIT_MS = 5_000;
 const FENCE_EXIT_CONFIRM_MS = 10_000;
@@ -358,42 +382,47 @@ async function endBootSessions(tx: Pick<Db, "execute">, bootId: string): Promise
 }
 
 /**
- * With cross-process work, the fence is published only under the boot's exclusive advisory lock,
- * after every session of the boot has exited, with eligibility checked again on current state. A new
- * session of the boot is admitted only under the shared lock and only while the boot is unfenced
- * (`setDatabaseConnectionFence`), so after publication no session of the boot can commit.
+ * With cross-process work a fence has two steps. The decision is one transaction: it locks this
+ * boot's own row (the decision can rely on its readiness), then the target's row, and its guarded
+ * statement re-checks eligibility by the database clock and records "closing" (fenced_by_epoch set,
+ * fenced_at null). From then on the target's renewals, lease holds, claims and new connections
+ * refuse it. Then any prover ends the target's sessions, confirms that each one has exited, and
+ * publishes fenced_at. So a boot loses its sessions only after a decision was committed, and once
+ * fenced_at is published none of its sessions can commit. It says nothing about its process.
  */
-async function fenceBootSessions(db: Db, bootId: string, epoch: number, eligible: SQL): Promise<ControllerInstanceState> {
-  const lock = sql`hashtextextended(${controllerBootFenceLockKey(bootId)}, 0)`;
-  const stillEligible = async (tx: Pick<Db, "select">) => (await tx.select({ bootId: controllerInstances.bootId })
-    .from(controllerInstances).where(and(eq(controllerInstances.bootId, bootId), eligible))).length > 0;
-  for (let attempt = 1; attempt <= FENCE_LOCK_ATTEMPTS; attempt++) {
-    const outcome = await db.transaction(async (tx) => {
-      const [lockRow] = await rowsOf<{ locked: boolean }>(tx.execute(sql`select pg_try_advisory_xact_lock(${lock}) as locked`));
-      if (!lockRow?.locked) return "contended";
-      if (!await stillEligible(tx)) return "ineligible";
-      if (!await endBootSessions(tx, bootId)) return "unconfirmed";
-      const [fenced] = await tx.update(controllerInstances).set({ fencedAt: sql`clock_timestamp()`, fencedByEpoch: epoch })
-        .where(and(eq(controllerInstances.bootId, bootId), eligible))
-        .returning({ bootId: controllerInstances.bootId });
-      return fenced ? "fenced" : "ineligible";
-    });
-    if (outcome === "fenced") return "fenced";
-    if (outcome !== "contended" || attempt === FENCE_LOCK_ATTEMPTS) break;
-    // A paused admission holds the boot's shared lock (or a peer is fencing). Ending the boot's
-    // sessions frees an admission's lock. This read only chooses what to end; the decision to
-    // publish is made again under the lock.
-    const ended = await db.transaction(async (tx) => await stillEligible(tx) && await endBootSessions(tx, bootId));
-    if (!ended) break;
-    await delay(FENCE_LOCK_RETRY_MS);
+async function fenceBootSessions(db: Db, bootId: string, epoch: number, eligible: (apiOnly: boolean) => SQL,
+  apiClaim?: ApiProcessClaim): Promise<ControllerInstanceState> {
+  const target = eq(controllerInstances.bootId, bootId);
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`select 1 from controller_instances where boot_id = ${currentControllerBootId()} for key share`);
+    // The lock the target's lease writes take, so one of them wins. Not FOR UPDATE: a claim of a
+    // paused target holds its row FOR KEY SHARE and would hold the decision; the sweep ends it.
+    await tx.execute(sql`select 1 from controller_instances where boot_id = ${bootId} for no key update`);
+    // The exact claim this proof is for, still held by the target as an api process. If its owner
+    // settled it first, the target is judged by the other rules.
+    const apiOnly = apiClaim !== undefined && (await rowsOf(tx.execute(sql`select 1 from process_work_claims
+      where id = ${apiClaim.id} and boot_id = ${bootId} and claimant_role = 'api' and ${"transferRunId" in apiClaim
+        ? sql`transfer_run_id = ${apiClaim.transferRunId}` : sql`plugin_job_run_id = ${apiClaim.pluginJobRunId}`}
+      for key share`))).length > 0;
+    await tx.update(controllerInstances).set({ fencedByEpoch: epoch })
+      .where(and(target, isNull(controllerInstances.fencedByEpoch), eligible(apiOnly)));
+  });
+  const closing = and(target, isNotNull(controllerInstances.fencedByEpoch), isNull(controllerInstances.fencedAt),
+    isNull(controllerInstances.stoppedAt));
+  const [decided] = await db.select({ bootId: controllerInstances.bootId }).from(controllerInstances).where(closing);
+  if (decided && await db.transaction(async (tx) => await endBootSessions(tx, bootId))) {
+    await db.update(controllerInstances).set({ fencedAt: sql`clock_timestamp()` }).where(closing);
   }
   const [after] = await db.select({ fenced: sql<boolean>`${controllerInstances.fencedAt} is not null` })
-    .from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
+    .from(controllerInstances).where(target);
   return after?.fenced ? "fenced" : "expired";
 }
 
+/** A process claim whose owner a fence decision may rely on being an `api` process. */
+export type ApiProcessClaim = { id: string } & ({ transferRunId: string } | { pluginJobRunId: string });
+
 export async function proveControllerInstance(db: Db, bootId: string, touchedAt: Date | null,
-  options: { readOnly?: boolean } = {}): Promise<ControllerInstanceState | null> {
+  options: { readOnly?: boolean; apiClaim?: ApiProcessClaim } = {}): Promise<ControllerInstanceState | null> {
   const crossProcess = crossProcessWorkEnabled();
   const expires = crossProcess ? sql`greatest(${controllerInstances.leaseExpiresAt},
     case when ${controllerInstances.dispatchingAt} is not null then ${controllerInstances.dispatchLeaseExpiresAt} end)`
@@ -417,12 +446,12 @@ export async function proveControllerInstance(db: Db, bootId: string, touchedAt:
   const epoch = await ownEpoch();
   if (epoch === null) return "expired";
   if (crossProcess) {
-    // Current time, not the transaction start: ending the sessions can take seconds.
+    // The database clock when the decision's guarded statement runs, after its lock waits.
     const now = sql`clock_timestamp()`;
-    return fenceBootSessions(db, bootId, epoch, and(isNull(controllerInstances.fencedAt), isNull(controllerInstances.stoppedAt),
-      sql<boolean>`greatest(${expires}, ${touchedAt.toISOString()}::timestamptz
+    return fenceBootSessions(db, bootId, epoch, apiOnly => and(isNull(controllerInstances.fencedAt),
+      isNull(controllerInstances.stoppedAt), sql<boolean>`greatest(${expires}, ${touchedAt.toISOString()}::timestamptz
         + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval) < ${now} - ${`${CONTROLLER_LEASE_FENCE_GRACE_MS} milliseconds`}::interval`,
-      mayFenceBoot(epoch, crossProcess, now))!);
+      mayFenceBoot(epoch, crossProcess, now, apiOnly))!, options.apiClaim);
   }
   const [fenced] = await db.update(controllerInstances).set({ fencedAt: sql`now()`, fencedByEpoch: epoch })
     .where(and(eq(controllerInstances.bootId, bootId), isNull(controllerInstances.fencedAt), isNull(controllerInstances.stoppedAt),

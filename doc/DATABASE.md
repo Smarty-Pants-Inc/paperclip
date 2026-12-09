@@ -442,11 +442,15 @@ With `PAPERCLIP_CROSS_PROCESS_WORK=true`, a server whose boot another server
 fenced can no longer write. Every connection of the process sends
 `application_name` `paperclip:<boot id>`; URL and pool names do not replace
 it. Before its first query, each new physical connection checks its tag and
-backend process ID, takes the boot's shared advisory lock, and is refused once
-the boot is fenced. The server then stops. The fencing server takes the
-boot's exclusive lock, ends every session of this database with the boot's
-exact tag (`pg_terminate_backend` with a timeout), confirms each one has
-exited, and only then publishes the fence. This needs PostgreSQL 14 or later,
+backend process ID, and is refused once another server has decided to fence
+the boot. The server then stops. The fencing server first commits that
+decision ("closing"): one transaction locks its own row and the boot's row and
+re-checks, by the database clock, that the boot's lease is past its grace and
+that the fencing server may fence it. From then on the boot's renewals, lease
+writes, claims and new connections are refused. Then any server ends every
+session of this database with the boot's exact tag (`pg_terminate_backend`
+with a timeout), confirms each one has exited, and only then publishes the
+fence. This needs PostgreSQL 14 or later,
 and the same database role on every server, or a role that can signal the
 others (`pg_signal_backend`). `PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS`
 must list every endpoint the server connects to (`DATABASE_URL`,
@@ -457,8 +461,8 @@ is missing or does not name an endpoint. On Supabase, list
 `db.[PROJECT-REF].supabase.co:5432`; never list a `*.pooler.supabase.com`
 host or port 6543. Without the switch the setting is not read.
 With the setting on, startup also creates the `process_work_claims` table if it
-is missing, through the migration connection when one is set, and adds its
-`claimed_at` column to a table an earlier build created. The table is not
+is missing, through the migration connection when one is set, and adds the
+`claimed_at` and `claimant_role` columns to a table an earlier build created. The table is not
 part of the migration sequence, and its definition lives outside `schema/` so
 `db:generate` does not emit it.
 

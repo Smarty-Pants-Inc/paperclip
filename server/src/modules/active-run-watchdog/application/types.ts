@@ -16,6 +16,7 @@ export type RunSnapshot = {
   wakeupRequestId: string | null;
   processPid: number | null;
   processGroupId: number | null;
+  controllerBootId?: string | null;
 };
 
 export type SourceIssueSnapshot = {
@@ -108,8 +109,20 @@ export type FoldSourceResolvedRunInput = {
   existingEvaluation: EvaluationIssueSnapshot | null;
   silenceStartedAt: Date | null;
   silenceAgeMs: number | null;
-  cleanup: RunProcessCleanupOutcome;
   now: Date;
+} & ({ cleanup: RunProcessCleanupOutcome; admission?: undefined } | { cleanup?: undefined; admission: FoldAdmission });
+
+/**
+ * With cross-process work the fold locks the run and, by the database clock,
+ * finds this controller its owner, or the owner the scan saw unchanged with its
+ * lease lapsed and no longer a live controller, and the run quiet for `quietMs`.
+ * Only then is `cleanup` run, inside that transaction.
+ */
+export type FoldAdmission = {
+  controllerBootId: string;
+  expectedOwnerBootId: string | null;
+  quietMs: number;
+  cleanup(): Promise<RunProcessCleanupOutcome>;
 };
 
 export type FoldOutcome =

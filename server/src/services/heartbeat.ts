@@ -2003,6 +2003,7 @@ export function heartbeatService(
       nativeRestartRecovery?: NativeRestartRecoveryClaim;
       portablePreparationLeaseId?: string;
       onNativeExecutionLeaseAcquired?: () => Promise<void>;
+      claim?: typeof heartbeatRuns.$inferSelect;
     } = {},
   ) {
     const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
@@ -2046,13 +2047,18 @@ export function heartbeatService(
   async function executeRunAttempt(
     runId: string,
     runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
-      onNativeExecutionLeaseAcquired?: () => Promise<void> },
+      onNativeExecutionLeaseAcquired?: () => Promise<void>; claim?: typeof heartbeatRuns.$inferSelect },
   ) {
     const attemptStartedAtMs = Date.now();
     let attestedQuestionResponseAtMs: number | null = null;
     if ((await getSchedulingSuppression()).suppressed) {
+      // With cross-process work another controller may hold the run by now. Release only the claim this
+      // execution was given, by its exact identity; an execution given none releases nothing.
+      const shared = crossProcessWorkEnabled();
+      if (shared && !runOptions.claim) return;
       try {
-        await releaseRunClaimedJustBeforeSuppression(runId);
+        if (shared) await releaseRunClaimedJustBeforeSuppression(runId, runOptions.claim);
+        else await releaseRunClaimedJustBeforeSuppression(runId);
       } catch (err) {
         logger.error(
           { err, runId },

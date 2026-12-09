@@ -31,11 +31,6 @@ export function controllerBootApplicationName(bootId: string): string {
   return `paperclip:${bootId}`;
 }
 
-/** Text whose `hashtextextended(..., 0)` is the boot's fence lock: shared to admit, exclusive to fence. */
-export function controllerBootFenceLockKey(bootId: string): string {
-  return `paperclip:controller-boot-fence:${bootId}`;
-}
-
 function normalizeHost(host: string): string {
   const bare = host.replace(/^\[(.*)\]$/, "$1");
   return bare.startsWith("/") ? bare : bare.toLowerCase();
@@ -69,16 +64,14 @@ function sqlLiteral(value: string): string {
 
 /**
  * The driver's admission for a fenced connection (patches/postgres@3.4.9.patch):
- * it runs before any other query on each new physical connection. The first
- * query checks the session's tag and backend process, then takes the boot's
- * shared lock. The second runs in a new transaction, so it reads committed
- * state from after the lock was granted, refuses a fenced boot, and releases
- * the lock. A refused session keeps the lock until it disconnects.
+ * it runs before any other query on each new physical connection. It checks the
+ * session's tag and backend process, and refuses a boot that another server
+ * decided to fence ("closing") or fenced. A session admitted before that decision
+ * committed already exists, so the fencing server ends it; a later one is refused.
  */
 export function databaseConnectionAdmission(fence: DatabaseConnectionFence) {
   if (!UUID.test(fence.bootId)) throw new Error("A database connection fence needs the boot's canonical id");
   const tag = sqlLiteral(controllerBootApplicationName(fence.bootId));
-  const lock = `hashtextextended(${sqlLiteral(controllerBootFenceLockKey(fence.bootId))}, 0)`;
   return {
     queries(backendPid: unknown): string[] {
       if (typeof backendPid !== "number" || !Number.isSafeInteger(backendPid) || backendPid <= 0) {
@@ -91,14 +84,12 @@ export function databaseConnectionAdmission(fence: DatabaseConnectionFence) {
   if pg_backend_pid() <> ${backendPid} then
     raise exception using errcode = 'P0F03', message = 'Paperclip connection admission: the backend differs from the startup handshake (a pooled endpoint)';
   end if;
-  perform pg_advisory_lock_shared(${lock});
-end $admit$`, `do $admit$ begin
   if to_regclass('controller_instances') is not null then
-    if exists (select 1 from controller_instances where boot_id = ${sqlLiteral(fence.bootId)} and fenced_at is not null) then
+    if exists (select 1 from controller_instances where boot_id = ${sqlLiteral(fence.bootId)}
+        and (fenced_at is not null or fenced_by_epoch is not null)) then
       raise exception using errcode = '${DATABASE_CONNECTION_FENCED}', message = 'Paperclip connection admission: another server fenced this server boot';
     end if;
   end if;
-  perform pg_advisory_unlock_shared(${lock});
 end $admit$`];
     },
     onrefused: fence.onRefused,

@@ -3679,8 +3679,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // A tool-authored saved comment has its own send position. It is
               // not a native-final receipt and must not inherit the run's
               // opening time above earlier comments or the question it answers.
+              // A completion reply is saved after its run ends, seconds after
+              // its final was drawn: keep it where the final was authored, not
+              // below a question sent in that gap.
               savedFinal && !replyPlacementByCommentId.has(finalResponse.id)
-                ? toMs(finalResponse.createdAtIso) : 0)
+                ? Math.min(toMs(finalResponse.createdAtIso), finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown
+                  ? toMs(finalEntry.firstSeenAt ?? finalEntry.ts) || Infinity : Infinity) : 0)
             : segment.startMs,
         });
       }

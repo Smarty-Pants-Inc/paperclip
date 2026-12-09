@@ -33,6 +33,7 @@ import type {
   QueuedCommentActor,
   QueuedCommentActivityLogInput,
   QueuedCommentActivityPublication,
+  QueuedCommentIssueContext,
   QueuedCommentIssueLockWriter,
   QueuedCommentQueueTransaction,
   QueuedCommentRunRow,
@@ -291,12 +292,15 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
       return db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as Db;
         const companyId = input.issue.companyId;
+        const issueScope = and(eq(issues.id, input.issue.id), eq(issues.companyId, companyId));
 
-        await tx
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(eq(issues.id, input.issue.id), eq(issues.companyId, companyId)))
-          .for("update");
+        let binding: Pick<QueuedCommentIssueContext, "assigneeAgentId" | "executionRunId"> = input.issue;
+        if (crossProcessWorkEnabled()) {
+          // Cross-process: the assignee and run bound to the issue now, under its lock.
+          const [locked] = await tx.select({ assigneeAgentId: issues.assigneeAgentId, executionRunId: issues.executionRunId })
+            .from(issues).where(issueScope).for("update");
+          binding = locked ?? input.issue;
+        } else await tx.select({ id: issues.id }).from(issues).where(issueScope).for("update");
 
         const wakeRow = await tx
           .select()
@@ -305,7 +309,7 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
             and(
               eq(agentWakeupRequests.id, input.queueId),
               eq(agentWakeupRequests.companyId, companyId),
-              input.issue.assigneeAgentId ? eq(agentWakeupRequests.agentId, input.issue.assigneeAgentId) : undefined,
+              binding.assigneeAgentId ? eq(agentWakeupRequests.agentId, binding.assigneeAgentId) : undefined,
             ),
           )
           .for("update")
@@ -362,7 +366,7 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           state = "queued";
         }
 
-        const activeRunId = state === "deferred" ? input.issue.executionRunId : null;
+        const activeRunId = state === "deferred" ? binding.executionRunId : null;
         const activeRunRow = activeRunId
           ? await tx
               .select()

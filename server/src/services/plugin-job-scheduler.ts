@@ -50,6 +50,13 @@ function nextCron(schedule: string, now: Date): Date | null {
   return schedule && !validateCron(schedule) ? nextCronTick(parseCron(schedule), now) : null;
 }
 
+// With cross-process work the database clock decides schedule times: hosts'
+// clocks differ, and a statement's own time can precede a lock wait.
+async function databaseNow(client: Pick<Db, "execute">): Promise<Date> {
+  const [row] = await client.execute(sql`select clock_timestamp() as now`) as unknown as Array<{ now: Date | string }>;
+  return new Date(row!.now);
+}
+
 export function createPluginJobScheduler(options: PluginJobSchedulerOptions): PluginJobScheduler {
   const { db, jobStore, workerManager, tickIntervalMs = 30_000,
     jobTimeoutMs = 5 * 60_000, settlementTimeoutMs = 30_000, maxConcurrentJobs = 10 } = options;
@@ -91,9 +98,11 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   }
 
   // Another process can disable a plugin while this process still runs its
-  // worker, so cross-process dispatch reads the persisted plugin status.
+  // worker, so cross-process admission reads the persisted plugin status. It
+  // locks the plugin row first (plugin, then job, then request): a status
+  // change waits for this decision, and the decision reads the status it holds.
   async function persistedPluginStatus(client: Pick<Db, "select">, pluginId: string) {
-    const [plugin] = await client.select({ status: plugins.status }).from(plugins).where(eq(plugins.id, pluginId));
+    const [plugin] = await client.select({ status: plugins.status }).from(plugins).where(eq(plugins.id, pluginId)).for("share");
     return plugin?.status;
   }
 
@@ -130,7 +139,8 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       if (trigger === "schedule") {
         const [current] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, job.id)).for("update");
         if (current && current.schedule === job.schedule && current.nextRunAt?.getTime() === job.nextRunAt?.getTime()) {
-          await store.updateRunTimestamps(job.id, finishedAt, nextCron(current.schedule, finishedAt));
+          await store.updateRunTimestamps(job.id, finishedAt,
+            nextCron(current.schedule, crossProcessJobs ? await databaseNow(tx) : finishedAt));
         }
       }
     }) });
@@ -153,6 +163,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     const finishDispatch = localJobDispatches ? trackLocalJobDispatch(job.pluginId) : undefined;
     try {
       const run = await db.transaction(async tx => {
+        const pluginStatus = crossProcessJobs ? await persistedPluginStatus(tx, job.pluginId) : undefined;
         const [current] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, job.id)).for("update");
         if (!current || current.status !== "active" || signal?.aborted || !canRun() || unregistered.has(job.pluginId)
           || !workerManager.isRunning(job.pluginId)) return null;
@@ -163,7 +174,6 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
             eq(pluginJobRuns.id, requestId), eq(pluginJobRuns.jobId, job.id), eq(pluginJobRuns.status, "pending"),
           )).for("update");
           if (!requested) return null;
-          const pluginStatus = await persistedPluginStatus(tx, job.pluginId);
           if (pluginStatus !== "ready") {
             await pluginJobStore(tx).completeRun(requested.id, { status: "cancelled", durationMs: null,
               error: `Plugin is not ready (status: ${pluginStatus ?? "missing"})` });
@@ -173,11 +183,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           await pluginJobStore(tx).markRunning(requested.id);
           return requested;
         }
-        if (claimId && await persistedPluginStatus(tx, job.pluginId) !== "ready") return null;
+        if (claimId && pluginStatus !== "ready") return null;
         const [outstanding] = await tx.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
           eq(pluginJobRuns.jobId, job.id), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
         )).limit(1);
         if (outstanding) return null;
+        // Due by the database clock, read after the job lock; this host only proposed it.
+        if (trigger === "schedule" && crossProcessJobs && current.nextRunAt! > await databaseNow(tx)) return null;
         const store = pluginJobStore(tx);
         const created = await store.createRun({ jobId: job.id, pluginId: job.pluginId, trigger });
         if (claimId) {
@@ -203,10 +215,12 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   async function enqueueTrigger(jobId: string, trigger: "manual" | "retry"): Promise<TriggerJobResult> {
     await reconcilePluginJobClaims(db, jobId);
     return db.transaction(async tx => {
+      // A job's plugin never changes, so the plugin row can be locked before the job.
+      const [owner] = await tx.select({ pluginId: pluginJobs.pluginId }).from(pluginJobs).where(eq(pluginJobs.id, jobId));
+      const pluginStatus = owner ? await persistedPluginStatus(tx, owner.pluginId) : undefined;
       const [job] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, jobId)).for("update");
       if (!job) throw new Error(`Job not found: ${jobId}`);
       if (job.status !== "active") throw new Error(`Job "${job.jobKey}" is not active (status: ${job.status})`);
-      const pluginStatus = await persistedPluginStatus(tx, job.pluginId);
       if (pluginStatus !== "ready") throw new Error(`Plugin "${job.pluginId}" is not ready (status: ${pluginStatus ?? "missing"})`);
       const [outstanding] = await tx.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
         eq(pluginJobRuns.jobId, jobId), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
@@ -251,28 +265,31 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       .from(pluginJobRuns).where(and(inArray(pluginJobRuns.jobId, runnable.map(job => job.id)),
         inArray(pluginJobRuns.status, ["pending", "queued", "running"])));
     const blocked = new Set(outstanding.map(run => run.jobId));
-    const now = new Date();
+    const hostNow = Date.now();
+    const now = crossProcessJobs ? await databaseNow(db) : new Date(hostNow);
+    // This process's own clock only places its next wake.
+    const wakeAt = (at: number) => at + hostNow - now.getTime();
     const dispatches: Promise<unknown>[] = [];
-    next = watchingClaims ? now.getTime() + tickIntervalMs : null;
+    next = watchingClaims ? hostNow + tickIntervalMs : null;
     for (const job of runnable) {
       if (!canRun() || signal?.aborted) break;
       if (blocked.has(job.id) || activeJobs.has(job.id) || pendingSettlements.has(job.id)) continue;
       if (!job.nextRunAt) {
         const deadline = nextCron(job.schedule, now);
         if (!deadline) continue;
-        await db.transaction(async tx => {
+        job.nextRunAt = await db.transaction(async tx => {
           const [current] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, job.id)).for("update");
-          if (current && current.nextRunAt === null && current.schedule === job.schedule && current.status === "active") {
-            await pluginJobStore(tx).updateRunTimestamps(job.id, current.lastRunAt ?? new Date(0), deadline);
-          }
+          if (!current || current.nextRunAt !== null || current.schedule !== job.schedule || current.status !== "active") return deadline;
+          const first = crossProcessJobs ? nextCron(current.schedule, await databaseNow(tx)) ?? deadline : deadline;
+          await pluginJobStore(tx).updateRunTimestamps(job.id, current.lastRunAt ?? new Date(0), first);
+          return first;
         });
-        job.nextRunAt = deadline;
       }
       const at = job.nextRunAt.getTime();
       if (at <= now.getTime() && activeJobs.size < maxConcurrentJobs) {
         dispatches.push(dispatch(job, "schedule", signal));
       } else if (activeJobs.size < maxConcurrentJobs) {
-        next = next === null ? at : Math.min(next, at);
+        next = next === null ? wakeAt(at) : Math.min(next, wakeAt(at));
       }
     }
     const results = await Promise.allSettled(dispatches);

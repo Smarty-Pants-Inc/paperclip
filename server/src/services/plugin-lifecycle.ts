@@ -46,7 +46,7 @@ import { pluginRegistryService } from "./plugin-registry.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { pluginLoader, type PluginLoader } from "./plugin-loader.js";
 import type { PluginWorkerManager, WorkerStartOptions } from "./plugin-worker-manager.js";
-import { badRequest, notFound } from "../errors.js";
+import { badRequest, conflict, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 
 // ---------------------------------------------------------------------------
@@ -363,11 +363,17 @@ export function pluginLifecycleManager(
 
     const previousStatus = plugin.status;
 
-    const updated = await registry.updateStatus(pluginId, {
-      status: to,
-      lastError,
-    });
+    // With cross-process work another process can change the status after it
+    // was read: the write then changes nothing, and no consequence follows.
+    const compareStatus = crossProcessWorkEnabled();
+    const updated = compareStatus
+      ? await registry.updateStatusIf(pluginId, { status: previousStatus }, { status: to, lastError })
+      : await registry.updateStatus(pluginId, {
+        status: to,
+        lastError,
+      });
 
+    if (!updated && compareStatus) throw conflict(`Plugin ${plugin.pluginKey} changed status before it could become '${to}'; try again`);
     if (!updated) throw notFound(`Plugin not found after status update: ${pluginId}`);
     const result = updated as PluginRecord;
 
