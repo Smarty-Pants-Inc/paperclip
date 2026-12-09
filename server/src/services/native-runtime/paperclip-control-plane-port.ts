@@ -37,6 +37,7 @@ import {
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeartbeatRunEventInput,
   type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createFreshSessionStartNotice } from "./fresh-session-start.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -655,7 +656,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
             level: persisted.row.level,
             payload: persisted.row.payload,
           },
-        });
+        }, crossProcessWorkEnabled() ? { runEventId: persisted.row.id } : undefined);
       } catch {
       }
       await this.#onCommittedEvent?.(event, persisted.row.seq);
