@@ -5649,9 +5649,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           },
           async executeIssueActions() {
             await executeIssuePostCommitActions(db, issuePostCommitActions);
-            // Agent-authored comments from either HTTP or plugin callers use
-            // one post-commit door. admitIssueWake awaits its transaction before
-            // executing these effects; comment creation has already committed.
+            // Agent-authored comments from either HTTP or plugin callers, and a
+            // person's message, use one post-commit door. admitIssueWake awaits
+            // its transaction before executing these effects; comment creation
+            // has already committed.
             // Never steer under admission's issue lock: this use case owns it.
             if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot)) {
               try {

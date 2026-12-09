@@ -275,6 +275,13 @@ active session goal is working. It suppresses the assignee's comment wake after
 the live runner acknowledges delivery. When the live command cannot deliver the
 comment, the comment follows the route's normal wake rules.
 
+An ordinary comment from another agent, or a person's own message, is steered
+the same way once the comment and its wake commit, through the Steer transaction
+described below, when that run offers steering. It does not need an open page.
+A person's message is steered here only while the steer countdown setting is
+off; with it on, the composer's countdown sends it. A message the run cannot
+take keeps its queued wake.
+
 The task composer offers Steer when the native session has an active provider
 turn that accepts steering. Wake-queue locks the task and receipt for the click,
 then locks and rereads the run after the provider acknowledges delivery. It
