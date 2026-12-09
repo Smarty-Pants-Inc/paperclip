@@ -565,6 +565,7 @@ describe("Paperclip runner adapter_type coverage", () => {
       muse: "muse",
       openai_dot: "openai_dot",
       cursor_cloud: "cursor_cloud",
+      pi_rpc: "pi_local",
       "acpx:grok": "grok_local",
       "acpx:claude": "claude_local",
       "acpx:cursor": "cursor",
