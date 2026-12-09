@@ -276,7 +276,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         logStore: writer.store,
         logRef: writer.logRef,
         ...(writer.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
-        ...(writer.store === "s3_segments" || run.logExcerptRef != null ? {
+        ...(excerptAttemptId || run.logExcerptRef != null ? {
           logExcerptRef: excerptAttemptId ? { attemptId: excerptAttemptId } : null,
         } : {}),
         ...(spanJournalEnabled || run.logSpanIndex != null ? {
@@ -286,12 +286,12 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         } : {}),
         updatedAt: new Date(),
       })
-      .where(and(
+      .where(excerptAttemptId ? and(
         eq(heartbeatRuns.id, runId),
         eq(heartbeatRuns.companyId, run.companyId),
         eq(heartbeatRuns.agentId, run.agentId),
         runLogContentNotDeletedSql,
-      ));
+      ) : eq(heartbeatRuns.id, runId));
 
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const appendIdentityRedactedLog = async (
