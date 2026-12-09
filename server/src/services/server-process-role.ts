@@ -1,10 +1,18 @@
+import { controllerInstanceLeaseEnabled } from "./controller-instance-lease.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
 export function readServerProcessRole(): "api" | "controller" | undefined {
   if (!crossProcessWorkEnabled()) return undefined;
   const role = process.env.PAPERCLIP_SERVER_ROLE;
-  if (role === undefined || role === "api" || role === "controller") return role;
-  throw new Error("PAPERCLIP_SERVER_ROLE must be api or controller, or be left unset");
+  if (role !== undefined && role !== "api" && role !== "controller") {
+    throw new Error("PAPERCLIP_SERVER_ROLE must be api or controller, or be left unset");
+  }
+  // Peers recover a stopped controller's work only once its instance lease fences it.
+  if (role !== "api" && !controllerInstanceLeaseEnabled()) {
+    throw new Error("PAPERCLIP_CROSS_PROCESS_WORK=true needs the controller instance lease on a process that owns runs:"
+      + " remove PAPERCLIP_CONTROLLER_INSTANCE_LEASE=off, or set PAPERCLIP_SERVER_ROLE=api");
+  }
+  return role;
 }
 
 export function processMayOwnRuns(): boolean {
