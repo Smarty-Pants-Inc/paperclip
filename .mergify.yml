@@ -8,6 +8,22 @@
 # regex below (the same test the two review gates use, plus secrets and credentials). A PR goes to the
 # first rule whose queue_conditions it matches, so the ordinary rule excludes that kind explicitly.
 queue_rules:
+  # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
+  # lands on its own build and case, ahead of everything else.
+  - name: fix-line-revert
+    batch_size: 1
+    merge_method: merge
+    queue_conditions:
+      - base = fix-line
+      - -draft
+      - -label = hold
+      - label = revert
+      - head ~= ^revert-
+      - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
+      - check-success = boat-image
+      - check-success = size
+      - check-success = boat-real-run
+    merge_conditions: []
   - name: fix-line-solo
     max_checks_retries: 1
     batch_size: 1
@@ -62,6 +78,11 @@ queue_rules:
       - check-success = boat-real-run
     merge_conditions: []
 priority_rules:
+  - name: revert
+    conditions:
+      - label = revert
+    priority: high
+    allow_checks_interruption: true
   - name: p0
     conditions:
       - label = p0
