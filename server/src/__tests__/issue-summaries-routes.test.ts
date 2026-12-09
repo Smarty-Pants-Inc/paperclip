@@ -104,7 +104,15 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
         rows = (await http.get(`/api/issues/${anchor.id}`).expect(200)).body[surface];
       }
       expect(new Set(rows.map(row => row.issueId ?? row.id))).toEqual(new Set(expected.keys()));
-      for (const row of rows) expect(row).toMatchObject(expected.get((row.issueId ?? row.id)!)!);
+      for (const row of rows) {
+        const { unblockDescriptor, displayStatus } = expected.get((row.issueId ?? row.id)!)!;
+        expect(row).toMatchObject({ displayStatus });
+        if ((surface === "blockedBy" || surface === "blocks") && unblockDescriptor === null) {
+          expect(row).not.toHaveProperty("unblockDescriptor");
+        } else {
+          expect(row).toHaveProperty("unblockDescriptor", unblockDescriptor);
+        }
+      }
     },
   );
 
