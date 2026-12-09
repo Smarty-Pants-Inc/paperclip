@@ -14,6 +14,7 @@ import {
 function makeLiveRun(overrides: Partial<LiveRunForIssue> = {}): LiveRunForIssue {
   return {
     id: "run-1",
+    runModel: null,
     status: "queued",
     invocationSource: "on_demand",
     triggerDetail: "manual",
