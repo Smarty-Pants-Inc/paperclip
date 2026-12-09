@@ -460,10 +460,16 @@ export async function proveControllerInstance(db: Db, bootId: string, touchedAt:
     stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
     live: sql<boolean>`${expires} > now()`,
     pastGrace,
+    ...(crossProcess ? { closing: sql<boolean>`${controllerInstances.fencedByEpoch} is not null` } : {}),
   }).from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
   if (!row) return null;
   if (row.stopped) return "stopped";
   if (row.fenced) return "fenced";
+  // A committed decision cannot change back: any prover finishes it without asking about liveness again,
+  // because the boot's lease writes are refused from the decision on.
+  if ("closing" in row && row.closing) {
+    return options.readOnly || await ownEpoch() === null ? "expired" : finishBootFence(db, bootId);
+  }
   if (row.live) return "live";
   if (!touchedAt) return "expired";
   if (!row.pastGrace) return "grace";
