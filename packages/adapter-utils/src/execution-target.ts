@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { githubLauncherSource } from "./github-launcher.js";
 import { ACP_PROCESS_TERMINAL_SIGNALS, type ACP_PROCESS_TERMINAL_SOURCES } from "./acpx-engine/constants.js";
 import type { SshRemoteExecutionSpec } from "./ssh.js";
@@ -1866,15 +1866,55 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
   };
 }
 
+// Only anonymous assets are retained here: never cache the per-run environment or a broker.
+const anonymousLauncherReceipts = new WeakMap<object, { directory: string; configuredPath?: string; check: string; env: Record<string, string> }>();
+const verifyAnonymousLauncherFiles = String.raw`
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const [dir, files, pathHash] = process.argv.slice(1), entries = JSON.parse(files);
+const ok = v => { if (!v) process.exit(1); };
+ok(!pathHash || crypto.createHash('sha256').update(process.env.PATH || '').digest('hex') === pathHash);
+const dirStamp = fs.lstatSync(dir, {bigint:true}).ctimeNs, config = path.join(dir,'gh-config');
+ok(fs.realpathSync(dir) === dir);
+for (const subdir of [dir, config]) {
+  const s = fs.lstatSync(subdir);
+  ok(s.isDirectory() && s.uid === process.getuid() && (s.mode & 0o7777) === (0o777 & ~process.umask()));
+}
+// A lock, partial upload or unexpected entry belongs to the full staging path.
+ok(fs.readdirSync(dir).length === entries.length + 1 && fs.readdirSync(config).length === 0);
+for (const [name, size, sha, executable] of entries) {
+  const file = path.join(dir,name), s = fs.lstatSync(file);
+  ok(s.isFile() && s.nlink === 1 && s.uid === process.getuid() && s.size === size &&
+     (s.mode & 0o7777) === (executable ? 0o700 : 0o666 & ~process.umask()));
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const before = fs.fstatSync(fd,{bigint:true}), bytes = Buffer.alloc(size);
+    ok(before.isFile() && before.size === BigInt(size) && Number(before.ino) === s.ino && Number(before.mode) === s.mode);
+    ok(fs.readSync(fd,bytes,0,size,0) === size && crypto.createHash('sha256').update(bytes).digest('hex') === sha);
+    ok(fs.fstatSync(fd,{bigint:true}).ctimeNs === before.ctimeNs);
+  } finally { fs.closeSync(fd); }
+}
+ok(fs.lstatSync(dir, {bigint:true}).ctimeNs === dirStamp);
+process.stdout.write('verified');`;
+
 /** Stage token-free launchers next to the execution, not in shared global Git config. */
 export async function prepareGitHubOperationLaunchers(input: {
   runId: string; target: AdapterExecutionTarget | null | undefined; cwd: string; env: Record<string, string>;
   broker?: { url: string; token: string };
   anonymous?: boolean;
+  /** Controller-owned, read-only process-generation check; never supplied by the runtime environment. */
+  warmProcess?: { check: string };
 }): Promise<Record<string, string>> {
   const remote = input.target?.kind === "remote" ? input.target : null;
   const directory = githubOperationLauncherDirectory(input);
   const configDirectory = path.posix.join(directory, "gh-config");
+  const owner = input.anonymous && !input.broker && remote?.transport === "sandbox" && !remote.runnerTask ? input.warmProcess : undefined;
+  const configuredPath = owner ? sanitizeRemoteExecutionEnv(input.env).PATH : undefined;
+  const prior = owner && anonymousLauncherReceipts.get(owner);
+  if (remote && prior && prior.directory === directory && prior.configuredPath === configuredPath) {
+    const hit = await adapterExecutionTargetCommandRunner(remote).execute({ command: "sh", args: ["-c", prior.check],
+      cwd: remote.remoteCwd, timeoutMs: 15_000 }).catch(() => null);
+    if (hit?.exitCode === 0 && !hit.timedOut && hit.stdout === "verified") return { ...input.env, ...prior.env };
+  }
   const basePath = await githubOperationLauncherBasePath(remote, input.env);
   const managedPath = basePath ? `${directory}:${basePath}` : directory;
   // Login shells may reorder PATH through /etc/profile or path_helper. Restore
@@ -1917,8 +1957,16 @@ export async function prepareGitHubOperationLaunchers(input: {
       await fs.rename(partial, path.join(directory, program));
     }
   }
-  return { ...input.env, PATH: managedPath, ZDOTDIR: directory, BASH_ENV: `${directory}/.bashrc`,
+  const env = { PATH: managedPath, ZDOTDIR: directory, BASH_ENV: `${directory}/.bashrc`,
     GH_CONFIG_DIR: configDirectory, PAPERCLIP_GITHUB_LAUNCHER_DIR: directory };
+  if (owner) {
+    const expected = Object.entries(files).map(([name, body]) => [name, Buffer.byteLength(body),
+      createHash("sha256").update(body).digest("hex"), name === "git" || name === "gh"]);
+    const pathHash = configuredPath === undefined ? createHash("sha256").update(basePath).digest("hex") : "";
+    const check = ["set -eu", owner.check, "exec node -e " + [verifyAnonymousLauncherFiles, directory, JSON.stringify(expected), pathHash].map(shellQuote).join(" ")].join("\n");
+    anonymousLauncherReceipts.set(owner, { directory, configuredPath, check, env });
+  }
+  return { ...input.env, ...env };
 }
 
 function buildBridgeResponseHeaders(response: Response): Record<string, string> {

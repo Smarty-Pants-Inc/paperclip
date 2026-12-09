@@ -1027,6 +1027,33 @@ async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
 }
 
 const warmNativeSessions = new Map<string, WarmNativeSession>();
+// Launch/recovery identifies the OS process; session publication binds that receipt to the
+// authenticated Runner. A controller restart or replacement session never inherits a hint.
+const preparationProcesses = new WeakMap<AdapterExecutionTarget, { check: string; generation: string }>();
+const preparationSessions = new WeakMap<NativeSession, { check: string; generation: string }>();
+function rememberPreparationProcess(target: AdapterExecutionTarget, marker: string, nonce: string, runnerId: string,
+  pid: number, fingerprint?: string) {
+  if (!fingerprint || target.kind !== "remote" || target.transport !== "sandbox" || !target.sandboxLeaseAcquisition?.providerLeaseId) return;
+  const args = [marker, nonce, runnerId, String(pid), fingerprint];
+  const quote = (s: string) => `'${s.replaceAll("'", `'"'"'`)}'`;
+  preparationProcesses.set(target, {
+    check: ["sh", "-c", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, "runner-generation", ...args].map(quote).join(" "),
+    generation: createHash("sha256").update(JSON.stringify([target.providerKey, target.environmentId, target.sandboxLeaseAcquisition.providerLeaseId, ...args])).digest("hex"),
+  });
+}
+export function warmReturnPreparationProcess(target: AdapterExecutionTarget | null | undefined, companyId: string,
+  agentId: string, previousRunId?: string | null) {
+  if (!previousRunId || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask ||
+      target.sandboxLeaseAcquisition?.outcome !== "resumed" || !target.sandboxLeaseAcquisition.providerLeaseId || sandboxProcessRestartKey(target)) return;
+  for (const entry of warmNativeSessions.values()) {
+    if (entry.runId === previousRunId && entry.companyId === companyId && entry.agentId === agentId &&
+        entry.environmentId === target.environmentId && entry.providerLeaseId === target.sandboxLeaseAcquisition.providerLeaseId &&
+        entry.sandboxRunner?.remoteCwd === target.remoteCwd && !entry.released && !entry.closeOnReleaseReason && !entry.controllerDetachedForRestart) {
+      return preparationSessions.get(entry.session);
+    }
+  }
+}
+
 function forgetWarmNativeSession(scope: string, entry: WarmNativeSession) {
   if (warmNativeSessions.get(scope) !== entry) return;
   warmNativeSessions.delete(scope);
@@ -14028,6 +14055,8 @@ async function executePaperclipNativeSessionAttempt(
               if (session && relaunchReleased) relaunchReleased.published = true;
               input.bindAttachmentSession?.(session);
               if (session) {
+                const process = input.runnerExecutionTarget && preparationProcesses.get(input.runnerExecutionTarget);
+                if (process) preparationSessions.set(session, process);
                 runnerdBackend?.bindDiagnosticSession?.(session);
                 runnerdBackend?.observeTurnBudgetSession?.(session);
               }
@@ -17317,6 +17346,7 @@ export async function verifyRemoteRunnerReattachment(input: {
           Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY, Date.now() + 10_000)),
       } : {}) });
   }
+  rememberPreparationProcess(target, identityPath, nonce, runnerInstanceId, processIdentity.pid, expectedStartFingerprint);
   // These checks authorize an attempt to reconnect, not the task itself. The
   // transport still requires authentication against the exact durable PRP key.
   return {
@@ -17838,6 +17868,7 @@ export function createRemoteRunnerProcessLauncher(input: {
         throw new Error("runner_remote_process_identity_unavailable");
       }
       launchedIdentity = { nonce: identityNonce, ...identity };
+      rememberPreparationProcess(input.target, input.processIdentityPath, identityNonce, input.runnerInstanceId, identity.pid, identity.processStartFingerprint);
       child.pid = identity.pid;
       if (pendingSignal) child.kill(pendingSignal);
       await input.onSpawn?.({
