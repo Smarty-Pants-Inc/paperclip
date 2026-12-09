@@ -279,9 +279,10 @@ export function setupLiveEventsWebSocketServer(
   // A socket that joins a read in flight also makes its own read: at once for a run
   // binding, which other people's pages share, and for a permission read once
   // JOINED_READ_HEDGE_MS has passed since it began authorizing the event. The first
-  // read to succeed is used. A failed read never grants: if the shared read fails,
-  // the socket's own read decides. So one stalled read cannot hold another page to
-  // its 5 s pending-work deadline.
+  // read to succeed is used, and the socket keeps its own read for later events only
+  // if that read won. A failed read never grants: if the shared read fails, the
+  // socket's own read decides. So a stalled shared read holds another page back by
+  // at most JOINED_READ_HEDGE_MS for a permission read, and not at all for a binding.
   const eventReads = new Map<number, LiveDeliveryReads>();
   const finishedBindings = new WeakSet<Promise<unknown>>();
   function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string,
@@ -315,11 +316,18 @@ export function setupLiveEventsWebSocketServer(
         clearTimeout(hedge);
         resolve(value);
       };
+      // The socket keeps its own read for later events only if that read wins:
+      // a losing read may still be pending and is never reused.
       const readOwn = () => {
         if (ownStarted) return;
         ownStarted = true;
         clearTimeout(hedge);
-        sharedDeliveryRead(reads, key, read).then(succeed, error => {
+        const ownRead = sharedDeliveryRead(undefined, key, read);
+        ownRead.then(value => {
+          if (settled) return;
+          if (!reads.has(key)) reads.set(key, ownRead);
+          succeed(value);
+        }, error => {
           ownFailure = { error };
           if (sharedFailed && !settled) { settled = true; reject(error); }
         });

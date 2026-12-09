@@ -42,10 +42,11 @@ permission read is not handed to another page, and a joined read is not kept for
 that page's later events. A page that joins a run binding read still in flight
 also makes its own read at once. A page that joins a permission read makes its
 own read too once 100 ms have passed since it began authorizing the event. The
-first read to succeed is used. A failed read never grants: if the shared read
-fails, the page's own read decides. Agent-key, delegated and cloud-header
-connections, privacy shadow mode, and servers that take their events from the
-cross-process relay keep one set of reads per page.
+first read to succeed is used, and a page keeps its own read for its later
+events only if that read was the one used. A failed read never grants: if the
+shared read fails, the page's own read decides. Agent-key, delegated and
+cloud-header connections, privacy shadow mode, and servers that take their
+events from the cross-process relay keep one set of reads per page.
 
 ## Additive negotiation
 
