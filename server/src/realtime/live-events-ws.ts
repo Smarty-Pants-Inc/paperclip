@@ -51,7 +51,7 @@ const { WebSocket, WebSocketServer } = require("ws") as {
   WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
 };
 
-import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { authorizationService, issuePrivacyMode, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { canActorReadCase } from "../services/case-access.js";
 
@@ -270,8 +270,9 @@ export function setupLiveEventsWebSocketServer(
   // 250 ms. A viewer's permission read is joined only while in flight, by an
   // identical authorization context: a completed allow is never handed to
   // another socket, and a joined read is not kept for that socket's later events.
+  // A failed read is not handed on either: each joining socket then makes its own read.
   const eventReads = new Map<number, LiveDeliveryReads>();
-  function eventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
+  function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
     const own = reads.get(key) as Promise<T> | undefined;
     if (own) return own;
     const opened = eventReads.get(event.id);
@@ -281,10 +282,13 @@ export function setupLiveEventsWebSocketServer(
       setTimeout(() => eventReads.delete(event.id), 250).unref();
     }
     const sharedKey = viewer ? `${viewer}:${key}` : key;
-    return sharedDeliveryRead(shared, sharedKey, () => {
-      const pending = sharedDeliveryRead(reads, key, read);
-      return viewer ? pending.finally(() => shared.delete(sharedKey)) : pending;
+    let started = false as boolean;
+    const pending = sharedDeliveryRead(shared, sharedKey, () => {
+      started = true;
+      const ownRead = sharedDeliveryRead(reads, key, read);
+      return viewer ? ownRead.finally(() => shared.delete(sharedKey)) : ownRead;
     });
+    return started ? pending : pending.catch(() => sharedDeliveryRead(reads, key, read));
   }
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
@@ -309,6 +313,13 @@ export function setupLiveEventsWebSocketServer(
 
     const access = authorizationService(db);
     const viewer = JSON.stringify([context.actor, context.apiKeyId]);
+    // Only a signed-in page outside privacy shadow mode shares reads with the
+    // person's other pages. Agent-key, delegated, cloud-header and shadow-mode
+    // sockets keep their own reads.
+    const eventRead = <T,>(reads: LiveDeliveryReads, event: LiveEvent, sharedAs: string | null, key: string, read: () => Promise<T>) =>
+      context!.actor.source === "session" && issuePrivacyMode() !== "shadow"
+        ? sharedEventRead(reads, event, sharedAs, key, read)
+        : sharedDeliveryRead(reads, key, read);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
