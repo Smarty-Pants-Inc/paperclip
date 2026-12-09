@@ -179,6 +179,8 @@ export interface TaskInterruptionPresentation {
   projectAccess?: { agentId: string; projectId: string | null; ready: boolean };
   sourceRunIds: string[];
   observedRunId: string | null;
+  /** Status of that exact attempt at projection time, independent of visible chat history. */
+  observedRunStatus?: import("../constants.js").HeartbeatRunStatus;
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

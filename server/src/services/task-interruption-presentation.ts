@@ -926,11 +926,10 @@ export async function taskInterruptionPresentations(
       waitingOnOpenSubtasks: waitingOnOpenSubtasks.has(issue.id),
       cleanupSettling: cleanupSettling.has(issue.id),
     }, now);
-    // A successfully completed attempt is no longer an interruption. Preserve
-    // resolved Stop/settled-work states.
-    result.set(issue.id, presentation?.state === "resolved" && facts.run?.status === "succeeded" ? null : presentation);
     const run = facts.run;
     const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
+    if (run && runStatus && presentation?.observedRunId === run.id) presentation.observedRunStatus = runStatus;
+    result.set(issue.id, presentation);
     const changedAt = taskInterruptionChangedAt(facts);
     if (presentation?.responsibility === "system" && presentation.state === "failed" && run && runStatus
         && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
