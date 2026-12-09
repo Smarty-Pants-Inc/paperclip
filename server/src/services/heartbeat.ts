@@ -112,6 +112,7 @@ import {
   createHeartbeatLifecycle,
   persistHeartbeatRunProcessMetadata,
   retryTransientRunWrite,
+  takeDeferredRunStart,
 } from "./heartbeat/run-lifecycle.js";
 export {
   redactDetectedSuccessfulRunProgressSummaryForBoard,
@@ -1997,7 +1998,6 @@ export function heartbeatService(
       nativeLeaseOwner?: string;
       nativeRestartRecovery?: NativeRestartRecoveryClaim;
       portablePreparationLeaseId?: string;
-      publishStartAfterPreparation?: true;
       onNativeExecutionLeaseAcquired?: () => Promise<void>;
     } = {},
   ) {
@@ -2042,7 +2042,7 @@ export function heartbeatService(
   async function executeRunAttempt(
     runId: string,
     runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
-      publishStartAfterPreparation?: true; onNativeExecutionLeaseAcquired?: () => Promise<void> },
+      onNativeExecutionLeaseAcquired?: () => Promise<void> },
   ) {
     const attemptStartedAtMs = Date.now();
     let attestedQuestionResponseAtMs: number | null = null;
@@ -2067,7 +2067,6 @@ export function heartbeatService(
     if (!run) return;
     if (run.status !== "queued" && run.status !== "running") return;
 
-    let publishStartAfterPreparation = runOptions.publishStartAfterPreparation === true;
     if (run.status === "queued") {
       const claimed = await claimQueuedRun(run);
       if (!claimed) {
@@ -2075,7 +2074,6 @@ export function heartbeatService(
         return;
       }
       run = claimed;
-      publishStartAfterPreparation = crossProcessWorkEnabled();
     }
 
     const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
@@ -3017,11 +3015,16 @@ export function heartbeatService(
       };
       let workspaceSelection = await selectWorkspace();
       if (crossProcessWorkEnabled() && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !runOptions.portablePreparationLeaseId) {
+        const releasedAfterLocalFailure = heartbeatQueue.takePluginWorkerFailure(run.id);
         pluginWorkerWait = await prepareEnvironmentPluginWorker(db, workspaceSelection.selectedEnvironmentForConfig,
           options.pluginWorkerManager, executionControl.controller.signal);
+        // This process already gave the run back once after its worker failed
+        // to start. Continue instead, so the run meets the ordinary unavailable
+        // worker failure and its bounded retry rather than another release.
+        if (pluginWorkerWait && releasedAfterLocalFailure) pluginWorkerWait = null;
         if (pluginWorkerWait) return;
       }
-      if (publishStartAfterPreparation) publishRunLifecyclePluginEvent(run);
+      if (takeDeferredRunStart(run.id)) publishRunLifecyclePluginEvent(run);
       const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
         run, agent,
         task: { issueId, issueLaunchConfiguration: issueContext,

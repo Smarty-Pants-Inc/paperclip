@@ -79,7 +79,7 @@ import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coo
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
-import { crossProcessWorkEnabled, registerCrossProcessWorkTopic, startCrossProcessWork } from "./services/cross-process-work.js";
+import { crossProcessWorkEnabled, registerCrossProcessWorkTopic, shareCrossProcessWorkSignals, startCrossProcessWork } from "./services/cross-process-work.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
 import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
@@ -558,6 +558,7 @@ async function startServerWithDatabaseTeardown(
 
     db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;
+    shareCrossProcessWorkSignals(pluginMigrationDb, db);
     logger.info("Using external PostgreSQL via DATABASE_URL/config");
     activeDatabaseConnectionString = startupConfig.databaseUrl;
     startupDbInfo = { mode: "external-postgres", connectionString: startupConfig.databaseUrl };

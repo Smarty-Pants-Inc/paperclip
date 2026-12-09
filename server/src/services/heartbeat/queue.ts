@@ -69,6 +69,7 @@ import { ONBOARDING_CHAT_GREETING_REASON } from "../onboarding-chat-prompt.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { createWorkScheduler } from "../work-scheduler.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
 import {
   undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
@@ -276,7 +277,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   /** Before a dispatch pass, refresh admission inputs that have gone stale; null when current. */
   refreshRunAdmission?: () => Promise<void> | null;
   canStartNewExternalBotWork: (agent: typeof agents.$inferSelect) => Promise<boolean>;
-  executeRun: (runId: string, options?: { publishStartAfterPreparation: true }) => Promise<void>;
+  executeRun: (runId: string) => Promise<void>;
   releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
@@ -459,6 +460,10 @@ interface PluginWorkerWait {
 }
 
 const pluginWorkerWaitsByDb = new WeakMap<Db, Map<string, PluginWorkerWait>>();
+// Runs this process released after its local worker failed to start. Each is
+// released here at most once; a peer with a ready worker can claim it meanwhile.
+const pluginWorkerFailuresByDb = new WeakMap<Db, Set<string>>();
+const MAX_PLUGIN_WORKER_FAILURES = 1_000;
 
 export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "companyId" | "agentId" | "runtimeMode" | "contextSnapshot">): Promise<boolean> {
@@ -1049,11 +1054,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   const pluginWorkerWaits = synchronizePluginWorkers ? pluginWorkerWaitsByDb.get(db) ?? new Map<string, PluginWorkerWait>() : null;
   if (pluginWorkerWaits) pluginWorkerWaitsByDb.set(db, pluginWorkerWaits);
   const pluginWorkerRedispatch = synchronizePluginWorkers ? createWorkScheduler() : null;
+  const pluginWorkerFailures = synchronizePluginWorkers ? pluginWorkerFailuresByDb.get(db) ?? new Set<string>() : null;
+  if (pluginWorkerFailures) pluginWorkerFailuresByDb.set(db, pluginWorkerFailures);
   const PLUGIN_WORKER_REDISPATCH_DELAY_MS = 1_000;
   let pluginWorkerRedispatchStopped = false;
 
+  /** True once per run this process already released after its local worker failed to start. */
+  function takePluginWorkerFailure(runId: string): boolean {
+    return pluginWorkerFailures?.delete(runId) ?? false;
+  }
+
   async function releaseRunForPluginWorker(run: HeartbeatRun, pending: Promise<boolean>) {
-    if (!pluginWorkerWaits || !pluginWorkerRedispatch) return;
+    if (!pluginWorkerWaits || !pluginWorkerRedispatch || !pluginWorkerFailures) return;
     const wait: PluginWorkerWait = { scheduler: pluginWorkerRedispatch };
     if (!pluginWorkerRedispatchStopped) pluginWorkerWaits.set(run.id, wait);
     const clearWait = () => pluginWorkerWaits.get(run.id) === wait && pluginWorkerWaits.delete(run.id);
@@ -1061,7 +1073,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     try {
       released = Boolean(await releaseRunClaimedJustBeforeSuppression(run.id, run));
       if (!released) return;
+      takeDeferredRunStart(run.id);
       void pending.then(ready => {
+        if (!ready) {
+          pluginWorkerFailures.add(run.id);
+          if (pluginWorkerFailures.size > MAX_PLUGIN_WORKER_FAILURES) {
+            pluginWorkerFailures.delete(pluginWorkerFailures.values().next().value!);
+          }
+        }
         if (pluginWorkerWaits.get(run.id) !== wait) return;
         pluginWorkerRedispatch.schedule(run.id, Date.now() + (ready ? 0 : PLUGIN_WORKER_REDISPATCH_DELAY_MS), () => {
           if (!clearWait()) return;
@@ -2016,6 +2035,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       },
     });
     if (!synchronizePluginWorkers) publishRunLifecyclePluginEvent(claimed);
+    else deferRunStartPluginEvent(claimed);
 
     if (!nativeReviewContext && parseObject(claimed.resultJson?.configurationSupersession).state !== "ready") {
       crashPoint("wake.claim.after_run_running_before_wakeup_claimed");
@@ -2940,9 +2960,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
 
     function startClaimedRun(claimedRun: typeof heartbeatRuns.$inferSelect) {
-      const execution = outsideAgentDispatch(() => synchronizePluginWorkers
-        ? executeRun(claimedRun.id, { publishStartAfterPreparation: true })
-        : executeRun(claimedRun.id)).catch((err) => {
+      const execution = outsideAgentDispatch(() => executeRun(claimedRun.id)).catch((err) => {
         logger.error(
           { err, runId: claimedRun.id },
           "queued heartbeat execution failed",
@@ -6240,6 +6258,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     releaseClaimBackoffsForTask,
     releaseRunClaimedJustBeforeSuppression,
     releaseRunForPluginWorker,
+    takePluginWorkerFailure,
     stopPluginWorkerRedispatch,
     claimQueuedRun,
     withChatControlRecoveryGate,

@@ -211,6 +211,18 @@ function notification(scope: Scope, topic: string) {
   if (!validTopic(topic)) throw new Error("Invalid database work topic");
   return JSON.stringify({ version: 1, origin: scope.notificationOrigin, topic });
 }
+/**
+ * A second pool for the same database (for example a privileged migration role)
+ * signals through its owner's scope, so work registered on its transactions
+ * reaches the owner's consumers and registered notifications at commit.
+ */
+export function shareDatabaseWorkSignals(connection: object, owner: object): void {
+  const context = contexts.get(connection);
+  const scope = contexts.get(owner)?.scope;
+  if (!context || !scope) throw new Error("Shared database work signals require createDb");
+  context.scope = scope;
+}
+
 export function enableDatabaseWorkNotifications(owner: object): void {
   const scope = contexts.get(owner)?.scope;
   if (!scope) throw new Error("Database work notifications require createDb");
