@@ -151,6 +151,7 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   const [remote] = await db.select({ workspace: executionWorkspaces,
     reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`,
     nativeSync: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'`,
+    pendingSelection: issues.workspacePendingSelection,
     headOwned: sql<boolean>`exists (select 1 from execution_workspace_snapshots s join ${workspaceOperations} o
       on o.id = s.source_operation_id and o.company_id = s.company_id and o.execution_workspace_id = s.execution_workspace_id
       where s.company_id = ${issues.companyId} and s.execution_workspace_id = ${executionWorkspaces.id}
@@ -166,6 +167,8 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   const reference = remoteWorkspaceRunReferenceSchema.safeParse(remote?.reference);
   if (remote && reference.success) {
     const { workspace } = remote;
+    // A workspace choice queued for the next admission applies after this decision; keep stock's fresh attempt.
+    if (remote.pendingSelection) return keepFresh("remote_workspace_selection_pending");
     if (remote.nativeSync !== null && remote.nativeSync !== undefined) return keepFresh("remote_workspace_mixed_profile");
     const authority = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!authority?.snapshotId) return keepFresh("remote_workspace_has_no_save");

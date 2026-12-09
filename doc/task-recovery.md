@@ -36,6 +36,8 @@ repeating the failed step. A Retry never silently drops the agent's work:
   kept when the sandbox that holds it resumes; otherwise preparation restores
   the last committed save into a root on the new sandbox. Otherwise the Retry
   starts a fresh attempt as below.
+  A workspace choice still waiting for the task's next start also keeps that
+  fresh attempt.
 - Otherwise the Retry continues in a fresh isolated attempt seeded from
   committed files. The previous directory is retained unmodified. The retried
   run's continuation context names it in `priorWorkspace`: its path, branch
