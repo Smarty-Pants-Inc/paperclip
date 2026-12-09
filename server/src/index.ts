@@ -94,8 +94,8 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 // instrumentationReady before opening DB connections or constructing the
 // HTTP server, so trace coverage does not depend on incidental timing.
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
-import { controllerInstanceLeaseEnabled, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
-  stopControllerInstanceLease } from "./services/controller-instance-lease.js";
+import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
+  registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
 import { setSentryRunLinkResolver } from "./sentry-links.js";
 import { createSentryRunLinkResolver } from "./services/sentry-run-links.js";
@@ -352,6 +352,9 @@ async function startServerWithDatabaseTeardown(
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) closeProcessRunAdmission();
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
+  // Before the first database connection: with cross-process work, every connection is fenced.
+  installControllerConnectionFence([startupConfig.databaseUrl, startupConfig.databaseMigrationUrl,
+    process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim()]);
   if ("deploymentMode" in startupConfig) {
     assertEphemeralServerConfig(startupConfig);
     ensureDecisionSigningSecret();
