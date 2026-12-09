@@ -2529,11 +2529,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         );
       const queuedComment = effectiveQueuedCommentQueue.entries.find(entry => entry.comment.id === commentId)?.comment;
       if (!queuedComment) throw new Error("The queued message is no longer available.");
-      const acknowledgeSteeringPlacement = () => setLocalSteeringPlacements((current) => {
-        const next = new Map(current);
-        next.set(commentId, { targetRunId, comment: queuedComment });
-        return next;
-      });
+      setLocalSteeringPlacements(current => new Map(current).set(commentId, { targetRunId, comment: queuedComment }));
+      setConsumedQueuedCommentIds(current => new Set(current).add(commentId));
       try {
         const nextQueue = await issuesApi.steerQueuedComment(
           issueId,
@@ -2544,10 +2541,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             revision,
           },
         );
-        // Retain the submitted input while the durable receipt refreshes. Only
-        // that receipt, never the POST callback's clock, places it in the thread.
-        acknowledgeSteeringPlacement();
-        setConsumedQueuedCommentIds((current) => new Set(current).add(commentId));
         storeQueuedCommentQueue(nextQueue);
         void Promise.all([
           queryClient.invalidateQueries({
@@ -2602,16 +2595,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const ids = queuedComments.map((comment) => comment.id);
       const anchorAt = new Date().toISOString();
       setClassicQueuedDeliveryError(null);
+      setConsumedQueuedCommentIds(current => new Set([...current, ...ids]));
+      setLocalInterruptPlacements((current) => {
+        const next = new Map(current);
+        queuedComments.forEach((comment, sequence) => next.set(comment.id, { anchorAt, sequence, comment }));
+        return next;
+      });
       try {
         const updatedQueue = await onInterruptQueued(runId);
-        setConsumedQueuedCommentIds((current) => new Set([...current, ...ids]));
-        setLocalInterruptPlacements((current) => {
-          const next = new Map(current);
-          queuedComments.forEach((comment, sequence) => {
-            next.set(comment.id, { anchorAt, sequence, comment });
-          });
-          return next;
-        });
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           const remaining = new Set(updatedQueue.entries.map(entry => entry.comment.id));
           setConsumedQueuedCommentIds(current => new Set([...current].filter(id => !remaining.has(id))));
@@ -2917,6 +2908,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onAttachImage={onAttachImage}
             onInterruptQueued={interruptQueuedComments}
             queuedCommentQueue={visibleQueuedCommentQueue}
+            chatSteeringDisposition={authoritativeQueuedCommentQueue?.steeringDisposition}
             sentCommentIds={sentCommentIds}
             hiddenThreadCommentIds={hiddenThreadCommentIds}
             hiddenQueuedCommentIds={hiddenQueuedCommentIds}
