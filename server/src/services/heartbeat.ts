@@ -2050,11 +2050,11 @@ export function heartbeatService(
     let attestedQuestionResponseAtMs: number | null = null;
     if ((await getSchedulingSuppression()).suppressed) {
       // With cross-process work another controller may hold the run by now. Release only the claim this
-      // execution was given, by its exact identity; an execution given none releases nothing.
+      // execution was given, by its exact identity, or, given none, a run this boot still owns.
       const shared = crossProcessWorkEnabled();
-      if (shared && !runOptions.claim) return;
       try {
-        if (shared) await releaseRunClaimedJustBeforeSuppression(runId, runOptions.claim);
+        if (shared && runOptions.claim) await releaseRunClaimedJustBeforeSuppression(runId, runOptions.claim);
+        else if (shared) await releaseRunClaimedJustBeforeSuppression(runId, undefined, legacyControllerBootId);
         else await releaseRunClaimedJustBeforeSuppression(runId);
       } catch (err) {
         logger.error(

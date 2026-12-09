@@ -143,6 +143,7 @@ import {
   issueRecoveryActions,
   issueRelations,
   issues,
+  nativeRunFinalizations,
 } from "@paperclipai/db";
 import {
   conflict,
@@ -2141,16 +2142,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // activeRunExecutionPromises while the wakeup stayed "claimed" or the
   // issue stayed locked to a queued run — task-drain status would then read
   // quiescent while the database still held part of the old claim.
-  async function releaseRunClaimedJustBeforeSuppression(runId: string, owned?: HeartbeatRun) {
+  async function releaseRunClaimedJustBeforeSuppression(runId: string, owned?: HeartbeatRun, ownerBootId?: string) {
     const now = new Date();
     return db.transaction(async (tx) => {
+      // With no claim to name, the run must still belong to this boot: its legacy controller, or a native run's
+      // coordinator. The coordinator is locked first (coordinator, then run) and both are named in the release.
+      if (ownerBootId) await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.controllerBootId, ownerBootId))).for("share");
+      const bootOwned = ownerBootId ? or(
+        and(eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.controllerBootId, ownerBootId)),
+        and(eq(heartbeatRuns.runtimeMode, "native"), sql`exists (select 1 from ${nativeRunFinalizations}
+          where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id} and ${nativeRunFinalizations.controllerBootId} = ${ownerBootId})`))
+        : undefined;
       const [candidate] = await tx.select({ companyId: heartbeatRuns.companyId, contextSnapshot: heartbeatRuns.contextSnapshot })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"), owned
           ? and(eq(heartbeatRuns.companyId, owned.companyId),
             owned.controllerBootId ? eq(heartbeatRuns.controllerBootId, owned.controllerBootId) : isNull(heartbeatRuns.controllerBootId),
             owned.startedAt ? eq(heartbeatRuns.startedAt, owned.startedAt) : isNull(heartbeatRuns.startedAt),
             or(eq(heartbeatRuns.executionStage, "preparing"), isNull(heartbeatRuns.executionStage)))
-          : undefined)).for("update");
+          : undefined, bootOwned)).for("update");
       if (!candidate) return;
       if (owned) await notifyQueuedRunDispatch(tx, { companyId: owned.companyId, runId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
@@ -2166,7 +2176,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           updatedAt: now,
         })
         .where(
-          and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running")),
+          and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"), bootOwned),
         )
         .returning()
         .then((rows) => rows[0] ?? null);
