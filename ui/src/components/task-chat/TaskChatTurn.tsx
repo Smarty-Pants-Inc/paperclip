@@ -1,3 +1,4 @@
+import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { useState, type ReactNode } from "react";
@@ -6,13 +7,12 @@ import { cn } from "@/lib/utils";
 import { TaskChatRunHealthBanner } from "./TaskChatRunHealthBanner";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { Check, ChevronRight, X } from "lucide-react";
-import { MarkdownBody } from "@/components/MarkdownBody";
 import type {
   TaskChatTurnItem,
   TaskChatTurnChildItem,
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
-import { TaskChatAgentIdentity } from "./TaskChatBubble";
+import { TaskChatAgentIdentity, TaskChatMessageBody } from "./TaskChatBubble";
 import { useReportTaskStatus } from "./TaskChatStatusContext";
 import { TaskChatAnswerFooter, answerEndState, answerCopyText } from "./TaskChatAnswerFooter";
 import { TaskChatRunStatusScope, taskChatRunHasContent, useTaskChatSessionRun } from "./TaskChatSessionLog";
@@ -96,7 +96,7 @@ function TaskChatTurnContent({
   const streamlined = useStreamlinedTaskChatPresentation();
   const currentRunId = useTaskChatSessionRun();
   const dockRunId = item.summary.failed || item.summary.personStopped ? null : currentRunId;
-  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim());
+  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim()) || item.hasSavedReply;
   const readRef = useAgentChatRead(item.finalResponse?.id ?? "", item.finalResponse?.createdAtIso,
     Boolean(item.standaloneHeader && item.finalResponse?.author === "agent" && !item.finalResponse.optimistic));
   const settledLabel = item.summary.personStopped ? "Stopped" : item.summary.failed ? "Couldn't finish" : "Worked";
@@ -107,12 +107,9 @@ function TaskChatTurnContent({
     : item.settled && (!item.historical || item.items.length > 0)
       ? item.historical ? "Activity" : turnSummaryText(item.summary) : "";
   useReportTaskStatus(summaryCopy, "footer");
-  // The new Paperclip Runner task surface owns one durable chronological
-  // timeline. The Worked/Stopped row is its stable header, so it stays directly
-  // below the preceding human bubble and above commentary, activity phases,
-  // request receipts, and plan artifacts. The classic task interface continues
-  // to use the run-wide fold below.
+  // Keep chronological phases and one ending; legacy turns keep the run-wide fold below.
   if (item.standaloneHeader) {
+    const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
     return (
       <RunnerReasoningDisplay><div
         data-testid="task-chat-turn"
@@ -131,6 +128,8 @@ function TaskChatTurnContent({
           ) : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
+        {item.workHistory?.label ? <TaskChatRunnerTimeline turnId={item.id} rows={[]} completed={completed}
+          history={item.workHistory} renderChild={() => null} /> : null}
         {item.items.length > 0 ? (
           <div
             className="flex min-w-0 flex-col gap-2 py-1"
@@ -151,15 +150,7 @@ function TaskChatTurnContent({
         ) : null}
         {item.finalResponse ? (
           <div ref={readRef} className="w-full" data-testid="task-chat-final-response">
-            <div
-              className="break-words px-1 py-2 text-sm text-foreground"
-              data-reply-run={item.finalResponse.sourceRunId}
-              data-testid="task-chat-agent-bubble"
-            >
-              <MarkdownBody softBreaks linkIssueReferences>
-                {item.finalResponse.text}
-              </MarkdownBody>
-            </div>
+            <TaskChatMessageBody item={item.finalResponse} />
           </div>
         ) : null}
         {item.settled && !hideFooter && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} waiting={Boolean(item.waitingLabel)}

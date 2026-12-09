@@ -23,7 +23,7 @@ function toTimestamp(value: Date | string | null | undefined): number {
 export function resolveIssueChatTranscriptRuns(args: {
   linkedRuns?: readonly IssueChatLinkedRun[];
   liveRuns?: readonly LiveRunForIssue[];
-  activeRun?: ActiveRunForIssue | null;
+  activeRun?: ActiveRunForIssue | LiveRunForIssue | null;
   limit?: number;
 }): RunTranscriptSource[] {
   const { linkedRuns = [], liveRuns = [], activeRun = null, limit = MAX_ISSUE_CHAT_TRANSCRIPT_RUNS } = args;

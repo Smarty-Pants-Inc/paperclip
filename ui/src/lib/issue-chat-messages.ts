@@ -52,6 +52,7 @@ export interface IssueChatLinkedRun {
   /** Existing first-turn receipt: these comments were folded into the opening input. */
   firstTurnCommentIds?: string[] | null;
   retryOfRunId?: string | null;
+  workPreview?: import("@/api/activity").RunWorkMark[];
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";
@@ -1066,7 +1067,7 @@ export function buildAssistantPartsFromTranscript(entries: readonly IssueChatTra
 
 function normalizeLiveRuns(
   liveRuns: readonly LiveRunForIssue[],
-  activeRun: ActiveRunForIssue | null | undefined,
+  activeRun: ActiveRunForIssue | LiveRunForIssue | null | undefined,
   issueId: string | undefined,
   issueStatus: string | null | undefined,
 ) {
@@ -1079,7 +1080,7 @@ function normalizeLiveRuns(
     deduped.set(activeRun.id, {
       id: activeRun.id,
       status: activeRun.status,
-      runModel: activeRun.runModel,
+      runModel: activeRun.runModel ?? null,
       invocationSource: activeRun.invocationSource,
       triggerDetail: activeRun.triggerDetail,
       contextCommentId: activeRun.contextCommentId,
@@ -1177,7 +1178,7 @@ export function buildIssueChatMessages(args: {
   timelineEvents: readonly IssueTimelineEvent[];
   linkedRuns: readonly IssueChatLinkedRun[];
   liveRuns: readonly LiveRunForIssue[];
-  activeRun?: ActiveRunForIssue | null;
+  activeRun?: ActiveRunForIssue | LiveRunForIssue | null;
   transcriptsByRunId?: ReadonlyMap<string, readonly IssueChatTranscriptEntry[]>;
   hasOutputForRun?: (runId: string) => boolean;
   includeSucceededRunsWithoutOutput?: boolean;
