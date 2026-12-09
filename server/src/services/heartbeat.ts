@@ -792,6 +792,13 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (isContextCompactionRun(input.contextSnapshot)) return false;
   const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
   if (!wakeReason) return false;
+  if (
+    input.contextSnapshot?.source === "issue.comment" &&
+    input.contextSnapshot.conversationMode === true &&
+    wakeReason === "issue_commented" &&
+    input.contextSnapshot.wakeSource === "on_demand" &&
+    input.contextSnapshot.wakeTriggerDetail === "manual"
+  ) return false;
   if (wakeReason === "issue_comment_mentioned") return false;
   if (wakeReason === "source_scoped_recovery_action") return false;
   if (wakeReason.startsWith("execution_")) return false;
