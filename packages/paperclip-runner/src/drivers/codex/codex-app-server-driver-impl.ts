@@ -231,9 +231,9 @@ export class CodexAppServerDriver implements HarnessDriver {
           text(tool.name) === "read_chat_attachment",
       );
     }
-    return [...supplied, ...codexSemanticToolSpecs().map(tool => this.#options.conversationReply
-      ? { ...tool, description: "Optional for this conversation: an ordinary reply needs only a final message. " + tool.description }
-      : tool)];
+    // The same specs a warm run attachment authorizes (runnerd-codex-transport), so a
+    // retained provider sees an unchanged tool set on the conversation's next run.
+    return [...supplied, ...codexSemanticToolSpecs()];
   }
 
   #baseInstructions(): string {
