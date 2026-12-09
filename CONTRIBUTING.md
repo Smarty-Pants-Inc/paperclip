@@ -48,6 +48,7 @@ PRs that follow this path are **much** more likely to be accepted, even when the
 
 - Do not submit a PR that moves a code file from less than 1,000 lines of code to more than 1,000 lines of code.
 - Do not submit a PR that includes code comments.
+- Draft pull requests whose title starts with `TEST:` are throwaway checks: they are closed without merging, so do not review them or build on them.
 
 ### Use the PR Template
 
