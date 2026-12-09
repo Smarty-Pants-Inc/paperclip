@@ -9,7 +9,7 @@ export function shouldTrackIssueActiveRun(
 
 export function resolveIssueActiveRun(
   issue: Pick<Issue, "status" | "executionRunId"> | null | undefined,
-  activeRun: ActiveRunForIssue | null | undefined,
+  activeRun: ActiveRunForIssue | LiveRunForIssue | null | undefined,
   liveRuns?: readonly LiveRunForIssue[],
 ): ActiveRunForIssue | LiveRunForIssue | null {
   if (!shouldTrackIssueActiveRun(issue)) return null;

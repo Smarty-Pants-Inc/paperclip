@@ -598,7 +598,7 @@ interface IssueChatThreadProps {
    */
   workModeChanges?: IssueWorkModeChange[];
   liveRuns?: LiveRunForIssue[];
-  activeRun?: ActiveRunForIssue | null;
+  activeRun?: ActiveRunForIssue | LiveRunForIssue | null;
   issueId?: string | null;
   blockedBy?: IssueRelationIssueSummary[];
   /** Company-wide set of issue ids with a live (queued/running) run. */

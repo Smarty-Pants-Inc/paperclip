@@ -17,7 +17,7 @@ export const STARTING_RUN_NOT_FOUND_MESSAGE =
   "Could not find a starting run to stop yet. Try Stop again if the agent starts.";
 
 export function resolveInterruptibleIssueRun(
-  activeRun: ActiveRunForIssue | null | undefined,
+  activeRun: ActiveRunForIssue | LiveRunForIssue | null | undefined,
   liveRuns: readonly LiveRunForIssue[] | undefined,
 ) {
   const issueLiveRun =
