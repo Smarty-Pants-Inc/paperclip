@@ -7664,13 +7664,14 @@ export function agentRoutes(
     }
     if ((existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc")) {
       // Record before interrupt/dispatch can race Stop; retain it while pre-turn settlement is pending.
-      const mark = (on: boolean) => db.update(heartbeatRuns).set({ resultJson: on
+      const mark = (on: boolean, unboundOnly = false) => db.update(heartbeatRuns).set({ resultJson: on
         ? sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
             ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb))`
         : sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'personStop'` })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
           ...(on ? [] : [sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`,
-            sql`${heartbeatRuns.resultJson}#>'{personStop,returned}' is null`])));
+            sql`${heartbeatRuns.resultJson}#>'{personStop,returned}' is null`,
+            ...(unboundOnly ? [sql`${heartbeatRuns.resultJson} #> '{personStop,interrupt}' is null`] : [])])));
       // Seam 0247: his messages still QUEUED behind this run (never delivered) go back to him with the Stop, beside 0237's.
       const returnQueued = async () => { const issueId = existing.nativeIssueId ?? asRecord(existing.contextSnapshot)?.issueId;
         const userId = req.actor.userId;
@@ -7724,7 +7725,10 @@ export function agentRoutes(
         return;
       }
       if (landed || finishing?.resultId || outcome === "no_turn") {
-        if (!landed) await mark(false); // No pending settlement: an already-finished turn is a no-op.
+        // No pending settlement: an already-finished turn is a no-op. Routed, a
+        // missed attempt already settled its own mark, and an interrupt still on
+        // the mark is a later press's attempt: only an unbound mark goes.
+        if (!landed) await mark(false, routed);
         const stopped = (await heartbeat.getRun(runId)) ?? existing;
         res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, stopped, getActorInfo(req).actorId));
         return;
