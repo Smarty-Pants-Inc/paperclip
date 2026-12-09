@@ -143,6 +143,7 @@ import { issueReviewPolicyBadge } from "../../lib/review-policy";
 import { IssueCasesPanel } from "../IssueCasesPanel";
 import { ExpandRelationListButton, RemovableIssueReferencePill } from "./relation-controls";
 import { RoutineOriginRow } from "./routine-origin-row";
+import { readComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { Badge } from "@/components/ui/badge";
 import {
   TaskDetailReferencesPanel,
@@ -792,10 +793,10 @@ export function IssueProperties({
   const assigneePrimaryModel =
     typeof assigneePrimaryAdapterConfig.model === "string" ? assigneePrimaryAdapterConfig.model : "";
   const effectiveAssigneeModel = assigneeOverrideModel || assigneePrimaryModel;
-  const assigneeOverrideThinkingEffort = thinkingEffortValueFor(
-    assigneeAdapterType,
-    assigneeOverrideAdapterConfig,
-  );
+  // A native Pi task level reads as the run and the task composer read it: unchosen values show as Default.
+  const assigneeOverrideThinkingEffort = assigneeAdapterType === "paperclip_runner" && assigneePrimaryAdapterConfig.provider === "pi_rpc"
+    ? readComposerRunSettings(assigneeAdapterOverrides, assigneeAdapterType, assignee?.adapterConfig).effort ?? ""
+    : thinkingEffortValueFor(assigneeAdapterType, assigneeOverrideAdapterConfig);
   const assigneeOverrideChrome = assigneeAdapterType === "claude_local"
     && assigneeOverrideAdapterConfig.chrome === true;
   const catalogProvider = assigneeAdapterType === "paperclip_runner" ? String(normalizeLegacyRunnerProvider(assigneePrimaryAdapterConfig).provider ?? "codex") : undefined;

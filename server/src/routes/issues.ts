@@ -15,8 +15,9 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
+import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { normalizePiIssueModelSelection, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -5418,6 +5419,15 @@ export function issueRoutes(
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
+  /** An agent's SUBMITTED task override is checked here against the assignee that will hold the task
+   * (create, child, plan decomposition, PATCH), whatever runner or key the agent uses; Board requests keep
+   * stock behavior (smarty-dev#22761). */
+  async function assertAgentTaskPiLevel(req: Request, companyId: string, assigneeAgentId: string | null | undefined, overrides: unknown) {
+    if (req.actor.type !== "agent" || overrides == null || !assigneeAgentId) return;
+    const assignee = await agentsSvc.getById(assigneeAgentId);
+    if (assignee?.companyId === companyId) assertAgentPiTaskLevel(assignee, overrides);
+  }
+
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
     if (req.actor.type !== "agent") return;
     await assertCanAssignTasks(req, issue.companyId, {
@@ -9060,13 +9070,15 @@ export function issueRoutes(
       );
     }
     if (compactView) {
+      // A compact row omits the task's run settings (assigneeAdapterOverrides): label every row so a client
+      // never mistakes it for the task detail (smarty-dev#22761).
       const compactResult = result.map((issue) =>
         ({ ...toCompactIssue({
           ...issue,
           activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        }), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
+        }), listProjection: view === "rows" ? "rows" as const : "compact" as const }),
       );
       return {
         kind: "compact",
@@ -13934,6 +13946,15 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, companyId, createAssignmentScope);
       }
+      // A keyed retry is not a new choice, and only the create service's own idempotency lookup knows whether a key
+      // replays. A keyed request this check refuses goes to the service with the refusal: a replay returns its stored
+      // task as before, a new task is refused there before any insert, and the named channel below is created only
+      // after the service replays (smarty-dev#22761).
+      const piLevelRefusalForNewIssue = await assertAgentTaskPiLevel(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides)
+        .then(() => null, (error: unknown) => {
+          if (!(error instanceof HttpError && error.status === 422 && createBody.idempotencyKey?.trim())) throw error;
+          return error;
+        });
       await assertIssueEnvironmentSelection(
         companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -13968,19 +13989,21 @@ export function issueRoutes(
       let deduplicationReason: "idempotency_key" | "recent_open_title" | null =
         null;
       assertActorMayWriteIssueScope(req, createBody.scope);
-      const {
-        channelPublications: createChannelPublications,
-        patch: structuredCreatePatch,
-      } = await resolveStructuredIssueCreateFields(db, req, companyId, {
+      const resolveStructuredCreateFields = () => resolveStructuredIssueCreateFields(db, req, companyId, {
         rawChannel,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
         description: createBody.description,
       });
+      const {
+        channelPublications: createChannelPublications,
+        patch: structuredCreatePatch,
+      } = piLevelRefusalForNewIssue ? { channelPublications: [] as ActivityPublication[], patch: {} } : await resolveStructuredCreateFields();
       const createInput = {
         ...createBody,
         ...structuredCreatePatch,
+        ...(piLevelRefusalForNewIssue ? { assertNewIssueAllowed: async () => { throw piLevelRefusalForNewIssue; } } : {}),
         workspaceSelectionActor: req.actor,
         projectId: createAssignmentScope.projectId,
         ...(taskBridgeOriginForActor(req) ?? {}),
@@ -14028,6 +14051,8 @@ export function issueRoutes(
           createInput;
         issue = await createAcceptedIssue(ordinaryCreateInput);
       }
+      // Only a replay gets here with a deferred refusal: its channel and field checks as before.
+      if (piLevelRefusalForNewIssue) createChannelPublications.push(...(await resolveStructuredCreateFields()).channelPublications);
       for (const pub of createChannelPublications) {
         publishActivity(pub);
       }
@@ -14325,16 +14350,6 @@ export function issueRoutes(
           : {}),
       };
       assertActorMayWriteIssueScope(req, createBody.scope);
-      const {
-        channelPublications: childChannelPublications,
-        patch: structuredChildPatch,
-      } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
-        rawChannel: rawChildChannel,
-        kvLabels: createBody.kvLabels,
-        resultSchemaRef: createBody.resultSchemaRef,
-        schemaBlocks: createBody.schemaBlocks,
-        description: createBody.description,
-      });
       // Board users nest freely, and watchdog follow-ups are located by parent.
       // Other agents build at most parent → child trees: a child of a child is
       // placed beside it instead (never rejected).
@@ -14382,6 +14397,7 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
+      await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
       await assertIssueEnvironmentSelection(
         parent.companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -14418,6 +14434,18 @@ export function issueRoutes(
         },
         actor,
       );
+      // As on top-level create, a named channel is created only after every check above (assignment, the Pi
+      // level), so a refused child leaves no channel or channel activity behind (smarty-dev#22761).
+      const {
+        channelPublications: childChannelPublications,
+        patch: structuredChildPatch,
+      } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
+        rawChannel: rawChildChannel,
+        kvLabels: createBody.kvLabels,
+        resultSchemaRef: createBody.resultSchemaRef,
+        schemaBlocks: createBody.schemaBlocks,
+        description: createBody.description,
+      });
       const { issue, parentBlockerAdded } = await svc.createChild(parent.id, {
         ...createBody,
         ...structuredChildPatch,
@@ -14592,6 +14620,10 @@ export function issueRoutes(
       if (!(await assertAgentIssueMutationAllowed(req, res, sourceIssue)))
         return;
 
+      // A retry of an accepted plan is not a new choice, and only the service's claim lookup knows whether this
+      // request is new. A child's Pi level refusal goes to the service, which raises it for a new claim before any
+      // write; an exact existing claim (same request) resumes or replays as before (smarty-dev#22761).
+      let piLevelRefusalForNewClaim: HttpError | null = null;
       const requestedChildren = [];
       for (const child of req.body.children as Array<
         (typeof req.body.children)[number]
@@ -14634,6 +14666,11 @@ export function issueRoutes(
             assigneeUserId: childBody.assigneeUserId ?? null,
           });
         }
+        piLevelRefusalForNewClaim ??= await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides)
+          .then(() => null, (error: unknown) => {
+            if (!(error instanceof HttpError && error.status === 422)) throw error;
+            return error;
+          });
         await assertIssueEnvironmentSelection(
           sourceIssue.companyId,
           childBody.executionWorkspaceSettings?.environmentId,
@@ -14706,6 +14743,7 @@ export function issueRoutes(
       const result = await svc.decomposeAcceptedPlan(sourceIssue.id, {
         acceptedPlanRevisionId: req.body.acceptedPlanRevisionId,
         children: normalizedChildren,
+        ...(piLevelRefusalForNewClaim ? { assertNewClaimAllowed: async () => { throw piLevelRefusalForNewClaim; } } : {}),
         actorAgentId: actor.agentId,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
         actorRunId: actor.runId ?? null,
@@ -15606,6 +15644,64 @@ export function issueRoutes(
       const modelAssigneeId = normalizedAssigneeAgentId === undefined
         ? existing.assigneeAgentId : normalizedAssigneeAgentId;
       let endPiHeldTurn = false;
+      // A submitted override is judged against the holder this request will actually produce: the participant a
+      // stage transition selects, else the body's assignee, else the current one. The policy transition is pure:
+      // it is previewed here with the inputs the route gives it below, before any write or stop, and is still
+      // applied below in its own order. Resending the stored level keys unchanged to the same holder is no new
+      // level choice (other keys such as the model may change), so unrelated edits and comments work as before
+      // (smarty-dev#22761).
+      if (req.actor.type === "agent" && updateFields.assigneeAdapterOverrides !== undefined
+        && piTaskLevelUnchosen(updateFields.assigneeAdapterOverrides)) {
+        // For an agent, the route below adds status "todo" only to a commented reopen/resume of a closed task or
+        // of a blocked one that may leave (the human-comment and scheduled-retry moves are for users).
+        let previewStatus = typeof updateFields.status === "string" ? updateFields.status : undefined;
+        if (previewStatus === undefined && commentBody && (reopenRequested || resumeRequested === true) && (isClosed || isBlocked)
+          && !isAssigneeSelfCommentOnTerminalIssue({ hasCommentBody: true, resumeRequested: resumeRequested === true,
+            issueStatus: existing.status, assigneeAgentId: existing.assigneeAgentId, actorType: actor.actorType, actorId: actor.actorId })
+          && !(isBlocked && ((await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired
+            || (await svc.getDependencyReadiness(existing.id)).unresolvedBlockerCount > 0))) {
+          previewStatus = "todo";
+        }
+        const previewPreviousPolicy = normalizeIssueExecutionPolicy(existing.executionPolicy ?? null);
+        const previewPolicy = req.body.executionPolicy !== undefined
+          ? applyActorMonitorScheduledBy(normalizeIssueExecutionPolicy(req.body.executionPolicy), actor.actorType)
+          : previewPreviousPolicy;
+        let resultingHolderAgentId: string | null = null;
+        try {
+          const { patch } = applyIssueExecutionPolicyTransition({
+            issue: existing,
+            policy: previewPolicy,
+            previousPolicy: previewPreviousPolicy,
+            requestedStatus: previewStatus,
+            requestedAssigneePatch: {
+              assigneeAgentId: normalizedAssigneeAgentId,
+              assigneeUserId: req.body.assigneeUserId === undefined ? undefined : (req.body.assigneeUserId as string | null),
+            },
+            actor: { agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null },
+            allowBoardOverride: false,
+            commentBody,
+            reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
+            monitorExplicitlyUpdated: (req.body.executionPolicy !== undefined
+              && normalizeIssueExecutionPolicy(req.body.executionPolicy)?.monitor != null)
+              || monitorPoliciesEqual(previewPreviousPolicy, previewPolicy) === false,
+          });
+          resultingHolderAgentId = (patch.assigneeAgentId !== undefined ? patch.assigneeAgentId
+            : normalizedAssigneeAgentId !== undefined ? normalizedAssigneeAgentId : existing.assigneeAgentId) as string | null;
+        } catch {
+          // The route refuses this transition below with its own error, so no holder results.
+        }
+        const storedLevelsResent = resultingHolderAgentId === existing.assigneeAgentId && isDeepStrictEqual(
+          piTaskLevelFields(updateFields.assigneeAdapterOverrides), piTaskLevelFields(existing.assigneeAdapterOverrides));
+        // Stock refuses an agent work update without a valid run of this agent in this company (no, malformed or
+        // unknown run id) with its run-context 403 in the cross-issue check below, which writes nothing for it. Such a
+        // request is left to stock's refusals in their own order, as on base (smarty-dev#22761).
+        const piCheckRunId = req.actor.runId;
+        if (!storedLevelsResent && req.actor.agentId && piCheckRunId && isUuidLike(piCheckRunId) && (await db.select({ id: heartbeatRuns.id })
+          .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, piCheckRunId), eq(heartbeatRuns.companyId, existing.companyId),
+            eq(heartbeatRuns.agentId, req.actor.agentId))).limit(1)).length > 0) {
+          await assertAgentTaskPiLevel(req, existing.companyId, resultingHolderAgentId, updateFields.assigneeAdapterOverrides);
+        }
+      }
       if (updateFields.assigneeAdapterOverrides !== undefined && modelAssigneeId) {
         const modelAgent = await agentsSvc.getById(modelAssigneeId);
         if (modelAgent?.companyId === existing.companyId) {
