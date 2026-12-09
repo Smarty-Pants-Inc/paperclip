@@ -88,6 +88,8 @@ export async function enqueueNativeSteering(tx: Tx, input: SteerQueuedCommentInp
     return prior.attemptId;
   }
   if (run?.status !== "running" || run.mode !== "native") throw conflict("The queued message targets a stale run");
+  // A Stop pressed for this run takes no new steer; replays above keep their answer.
+  if ((run.result as { personStop?: unknown } | null)?.personStop) throw conflict("This run is being stopped; the message is answered after it stops");
   const message = await readMessage();
   const turnId = await readActiveNativeTurn(tx, input.issue.companyId, input.targetRunId);
   if (!turnId) throw conflict("The target turn is not active.", { code: "steering_temporarily_unavailable", retryable: true });
