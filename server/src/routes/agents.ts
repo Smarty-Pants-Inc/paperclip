@@ -6,6 +6,8 @@ import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resol
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
+import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
+import { durableNativeResponsesEnabled } from "../services/native-runtime/native-command-delivery.js";
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
@@ -7895,9 +7897,10 @@ export function agentRoutes(
           throw conflict("This runtime request is stale or is no longer pending.");
         }
         let queued: { commandId: string };
-        if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true") {
+        if (durableNativeResponsesEnabled()) {
           queued = await enqueueNativeRuntimeResponse(db, { request: currentPendingRequest,
-            actor: resolutionActor, localImplicit: req.actor.source === "local_implicit", resolution });
+            actor: resolutionActor, localImplicit: req.actor.source === "local_implicit", resolution },
+            crossProcessWorkEnabled() ? req.actor.source === "board_key" ? req.actor.keyId : null : undefined);
         } else try {
           queued = await resolveNativeRuntimeRequest({
             runId,

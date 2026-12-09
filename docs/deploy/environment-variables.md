@@ -67,6 +67,13 @@ unstamped execution is not taken over automatically. Use a shared PID space
 as well as a shared instance directory. Drain in-flight work before upgrading
 from a release without claim ownership, or switching cross-process work off.
 
+With cross-process work enabled, the API can send Stop, queued-comment steer,
+answers, and approvals to the controller that owns the native run. Stop and
+steer report success only after the owner records its acknowledgement. If the
+wait expires, the API reports that the command is pending. The command remains
+on the run for the owner or its replacement. This does not enable the
+volume-free deployment handoff.
+
 Size PostgreSQL for the sum of the process budgets, migrations, and other
 clients. For this configuration, budget the following connections per process:
 
