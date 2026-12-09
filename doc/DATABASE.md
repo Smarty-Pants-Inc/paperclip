@@ -457,7 +457,8 @@ is missing or does not name an endpoint. On Supabase, list
 `db.[PROJECT-REF].supabase.co:5432`; never list a `*.pooler.supabase.com`
 host or port 6543. Without the switch the setting is not read.
 With the setting on, startup also creates the `process_work_claims` table if it
-is missing, through the migration connection when one is set. The table is not
+is missing, through the migration connection when one is set, and adds its
+`claimed_at` column to a table an earlier build created. The table is not
 part of the migration sequence, and its definition lives outside `schema/` so
 `db:generate` does not emit it.
 

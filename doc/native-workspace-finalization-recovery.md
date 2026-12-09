@@ -268,7 +268,12 @@ reused controller PID is sufficient. Either proof applies only while the run's
 workspace holds the matching remote authority (same epoch, with the run writing
 on its lease, or its saved snapshot); the claim rechecks it under the workspace
 row lock. Without it the receipt waits for the board's confirmation, and a local
-directory is never validated in place of the remote save. The snapshot does not copy files into a shared host workspace. The
+directory is never validated in place of the remote save. A controller can stop
+after its final remote save committed and before the finalize receipt, and
+cleanup can then destroy the sandbox and clear its location. The finalizer then
+records that committed save as the receipt, without the sandbox, when the run's
+saved reference, the workspace authority (writer released, nothing unsaved) and
+the committed snapshot name the same epoch and version. The snapshot does not copy files into a shared host workspace. The
 advisory lock, exact owner token, and workspace publication checks still apply.
 A host copyback continues to require its own process-group proof. Recovery applies the accepted result; it does not start a
 new provider turn.

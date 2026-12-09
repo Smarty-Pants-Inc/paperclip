@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, pgTable, text, uuid } from "drizzle-orm/pg-core";
+import { check, integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { companyTransferRuns } from "./schema/company_transfer_runs.js";
 import { pluginJobRuns } from "./schema/plugin_jobs.js";
 import type { Db } from "./client.js";
@@ -15,6 +15,8 @@ export const processWorkClaims = pgTable("process_work_claims", {
   processSpace: text("process_space").notNull(),
   pid: integer("pid").notNull(),
   processStartedAt: text("process_started_at"),
+  /** When the owner took the claim; the owner's instance lease must outlive it. */
+  claimedAt: timestamp("claimed_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
   oneRun: check("process_work_claims_one_run", sql`num_nonnulls(${table.transferRunId}, ${table.pluginJobRunId}) = 1`),
 }));
@@ -31,11 +33,20 @@ export async function provisionProcessWorkClaims(db: Pick<Db, "transaction">): P
       "process_space" text NOT NULL,
       "pid" integer NOT NULL,
       "process_started_at" text,
+      "claimed_at" timestamp with time zone DEFAULT now() NOT NULL,
       CONSTRAINT "process_work_claims_transfer_run_id_unique" UNIQUE("transfer_run_id"),
       CONSTRAINT "process_work_claims_plugin_job_run_id_unique" UNIQUE("plugin_job_run_id"),
       CONSTRAINT "process_work_claims_one_run" CHECK (num_nonnulls("process_work_claims"."transfer_run_id", "process_work_claims"."plugin_job_run_id") = 1),
       CONSTRAINT "process_work_claims_transfer_run_id_company_transfer_runs_id_fk" FOREIGN KEY ("transfer_run_id") REFERENCES "public"."company_transfer_runs"("id") ON DELETE cascade ON UPDATE no action,
       CONSTRAINT "process_work_claims_plugin_job_run_id_plugin_job_runs_id_fk" FOREIGN KEY ("plugin_job_run_id") REFERENCES "public"."plugin_job_runs"("id") ON DELETE cascade ON UPDATE no action
     )`);
+    // A table created by an earlier build lacks the claim time. Alter it only then,
+    // so a routine start takes no exclusive lock on the table.
+    await tx.execute(sql`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'process_work_claims'::regclass
+        AND attname = 'claimed_at' AND NOT attisdropped) THEN
+        ALTER TABLE "process_work_claims" ADD COLUMN "claimed_at" timestamp with time zone DEFAULT now() NOT NULL;
+      END IF;
+    END $$`);
   });
 }

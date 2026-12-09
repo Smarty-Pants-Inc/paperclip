@@ -104,6 +104,10 @@ export function installControllerConnectionFence(connectionStrings: readonly (st
 
 /** In-progress records stamped with this boot id: the process-owned kinds of the ownership registry. */
 function holdsStampedWorkSql(bootId: string) {
+  // An import or plugin job claim: the claim table exists only with cross-process work.
+  const claims = crossProcessWorkEnabled()
+    ? sql`
+    or exists (select 1 from process_work_claims where boot_id = ${bootId}::uuid)` : sql``;
   return sql`(
     exists (select 1 from environment_leases where
       (status = 'active' and metadata->'leaseController'->>'bootId' = ${bootId})
@@ -120,7 +124,7 @@ function holdsStampedWorkSql(bootId: string) {
       and lease_holder->>'token' = lease_owner and lease_holder->>'bootId' = ${bootId})
     or exists (select 1 from native_run_finalizations where controller_boot_id = ${bootId}
       and phase not in ('committed', 'terminal_failure', 'applied'))
-    or exists (select 1 from heartbeat_runs where status = 'running' and controller_boot_id::text = ${bootId}))`;
+    or exists (select 1 from heartbeat_runs where status = 'running' and controller_boot_id::text = ${bootId})${claims})`;
 }
 
 /**
