@@ -98,6 +98,8 @@ export function createRunStartHandover(input: {
   const shared = input.crossProcessWork === true;
   let readiness = noReadiness;
   let firstLeaseAttemptFinished = false;
+  /** A dispatch was refused because this controller was not ready: the next ready transition dispatches again. */
+  let dispatchRefused = false;
   const readinessListeners = shared ? new Set<() => void>() : undefined;
   function notifyReadiness() {
     if (!readinessListeners) return;
@@ -191,7 +193,10 @@ export function createRunStartHandover(input: {
   }
 
   async function clearLease() {
-    await bounded(sql`update controller_instances set dispatch_lease_expires_at = null
+    await bounded(shared
+      ? sql`update controller_instances set dispatch_lease_expires_at = null
+        where ${lockControllerRowForUpdate(bootId)} and dispatch_lease_expires_at is not null`
+      : sql`update controller_instances set dispatch_lease_expires_at = null
       where boot_id = ${bootId} and dispatch_lease_expires_at is not null`, t.writeStatementTimeoutMs, true);
     // Only a clear that succeeded ends the marker; a failed one is retried by the next release or renewal.
     leaseHeld = false;
@@ -231,7 +236,10 @@ export function createRunStartHandover(input: {
           self: row && input.canDispatch() ? readyController(row) : null,
           peers: row?.peers?.map(readyController) ?? [],
         });
-        if (firstLeaseAttemptFinished && !wasReady && isReady()) input.onResume?.();
+        if ((firstLeaseAttemptFinished || dispatchRefused) && !wasReady && isReady()) {
+          dispatchRefused = false;
+          input.onResume?.();
+        }
       }
       // No older server left to hand over from: the lease lapses without further writes.
       olderMayServe = row?.olderMayServe ?? false;
@@ -395,6 +403,12 @@ export function createRunStartHandover(input: {
     },
     refresh: () => shared ? Promise.resolve() : refresh(),
     isReady,
+    /** Whether a shared dispatch may claim now. A refusal is remembered, so the first lease also dispatches again. */
+    admitsDispatch(): boolean {
+      if (isReady()) return true;
+      if (shared) dispatchRefused = true;
+      return false;
+    },
     readReadiness(): RunControllerReadiness {
       if (!shared) return noReadiness;
       const now = Date.now();
@@ -445,14 +459,23 @@ export function registerRunStartHandover(handover: RunStartHandover | null): voi
 }
 
 export function isRunControllerReady(): boolean {
-  return current?.isReady() ?? false;
+  return current?.admitsDispatch() ?? false;
+}
+
+/**
+ * A shared claim holds its controller's row with FOR KEY SHARE until it commits. A lease renewal takes only the
+ * no-key update lock, so it never waits behind a claim. A write that can end readiness (clearing the dispatch
+ * lease, stopping or fencing the boot) first locks the row with this FOR UPDATE, so it still waits for the claims.
+ */
+export function lockControllerRowForUpdate(bootId: string): SQL {
+  return sql`boot_id in (select boot_id from controller_instances where boot_id = ${bootId} for update)`;
 }
 
 export async function lockRunControllerReadiness(tx: Pick<Db, "execute">): Promise<boolean> {
   const rows = await tx.execute(sql`
     select 1 from controller_instances where boot_id = ${currentControllerBootId()}
       and dispatching_at is not null and dispatch_lease_expires_at > clock_timestamp()
-      and stopped_at is null and fenced_at is null for share`);
+      and stopped_at is null and fenced_at is null for key share`);
   return rows.length > 0;
 }
 

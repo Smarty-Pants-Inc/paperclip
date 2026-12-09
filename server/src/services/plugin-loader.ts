@@ -33,6 +33,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
@@ -690,10 +691,19 @@ export interface PluginLoader {
    */
   requestActivationTimeoutRecovery(plugin: { id: string; status: string; lastError: string | null }): boolean;
 
-  /** Cancel pending activation-timeout retries and await the ones already running. */
   isRuntimeCurrent(plugin: PluginRecord): boolean;
   runtimePluginIds(): Iterable<string>;
   reconcileRuntime(pluginId: string, configCompanies?: ReadonlySet<string> | "all"): Promise<boolean>;
+  /**
+   * With cross-process work, publish a package revision only together with its
+   * plugin migrations and job declarations, because every process activates
+   * the published revision without preparing it.
+   */
+  publishPreparedRevision(pluginId: string, revision: {
+    manifest: PaperclipPluginManifestV1; packageRoot: string; packagePath?: string;
+  }): Promise<void>;
+
+  /** Cancel pending activation-timeout retries and await the ones already running. */
   stopActivationTimeoutRecovery(): Promise<void>;
 
   /**
@@ -1254,9 +1264,13 @@ export function pluginLoader(
   function reconcileRuntime(pluginId: string, configCompanies?: ReadonlySet<string> | "all"): Promise<boolean> {
     if (!localRuntime || !runtimeServices || shuttingDown) return Promise.resolve(false);
     const { reconciles, activations } = localRuntime;
-    const current = reconciles.get(pluginId);
-    if (!configCompanies && current) return current;
-    const operation = serializeRuntime(pluginId, async () => {
+    // Join only a pass that has not read the registry yet. A pass that already
+    // read it cannot see a change committed since, so a request (such as a
+    // disable hint during an on-demand start) queues a fresh read behind it.
+    const queued = reconciles.get(pluginId);
+    if (!configCompanies && queued) return queued;
+    const operation: Promise<boolean> = serializeRuntime(pluginId, async () => {
+      if (reconciles.get(pluginId) === operation) reconciles.delete(pluginId);
       if (shuttingDown) return false;
       const plugin = await registry.getById(pluginId);
       const { workerManager } = runtimeServices;
@@ -1285,7 +1299,10 @@ export function pluginLoader(
               return latest?.status === "ready"
                 && (await activatePluginRuntime(latest, { markErrorOnFailure: false, localOnly: true })).success;
             }
-            log.warn({ err: error, pluginId, companyId: row.companyId }, "Could not deliver plugin config to local worker");
+            // The worker's error text can repeat the config it rejected; log identifiers and the code only.
+            const code = (error as { code?: unknown } | null)?.code;
+            log.warn({ pluginId, companyId: row.companyId, code: typeof code === "number" ? code : null },
+              "Could not deliver plugin config to local worker");
           }
         }
       }
@@ -1587,16 +1604,21 @@ export function pluginLoader(
   }
 
   async function prepareAndPublishPluginPackage(
-    pluginId: string, packageName: string, manifest: PaperclipPluginManifestV1, packageRoot: string,
+    pluginId: string, packageName: string | undefined, manifest: PaperclipPluginManifestV1, packageRoot: string,
+    packagePath?: string,
   ) {
     const installDb = manifest.database ? migrationDb : db;
     await installDb.transaction(async tx => {
       const txDb = tx as unknown as Db;
+      // Processes that boot together publish the same revision one at a time.
+      await txDb.execute(sql`select 1 from plugins where id = ${pluginId} for update`);
       if (manifest.database) {
         await pluginDatabaseService(txDb).applyMigrations(pluginId, manifest, packageRoot, { persistFailure: false });
       }
       await pluginJobStore(txDb).syncJobDeclarations(pluginId, manifest.jobs ?? []);
-      await pluginRegistryService(txDb).update(pluginId, { packageName, version: manifest.version, manifest });
+      await pluginRegistryService(txDb).update(pluginId, {
+        packageName, version: manifest.version, manifest, ...(packagePath === undefined ? {} : { packagePath }),
+      });
     });
   }
 
@@ -2310,7 +2332,16 @@ export function pluginLoader(
       );
 
       if (localRuntime) {
-        await serializeRuntime(pluginId, () => teardownPluginRuntime(pluginId, pluginKey, true, drainJobs));
+        const { jobScheduler } = runtimeServices;
+        await serializeRuntime(pluginId, async () => {
+          await teardownPluginRuntime(pluginId, pluginKey, true, drainJobs);
+          // Only the operator's own process unloads without draining (disable,
+          // uninstall, upgrade, error). That decision ends the plugin's unstarted
+          // job runs for every process; a peer that follows it only detaches.
+          if (!drainJobs) await jobScheduler.unregisterPlugin(pluginId).catch(err => log.warn(
+            { pluginId, err: err instanceof Error ? err.message : String(err) },
+            "plugin-loader: failed to unregister from job scheduler (best-effort)"));
+        });
       } else await teardownPluginRuntime(pluginId, pluginKey);
 
       log.info(
@@ -2347,6 +2378,8 @@ export function pluginLoader(
     isRuntimeCurrent,
     runtimePluginIds: () => localRuntime ? new Set([...localRuntime.activations.keys(), ...localRuntime.operations.keys()]) : [],
     reconcileRuntime,
+    publishPreparedRevision: (pluginId, revision) =>
+      prepareAndPublishPluginPackage(pluginId, undefined, revision.manifest, revision.packageRoot, revision.packagePath),
     stopActivationTimeoutRecovery,
 
     async shutdownAll(): Promise<void> {

@@ -11,7 +11,33 @@ import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type PersonStop = { pressedAt: string; userId: string | null };
+
+/** Seam 0247: the person's messages still QUEUED behind a stopped turn (never delivered) go back with the Stop, beside 0237's.
+ * Issue -> run -> wake input, inside the caller's transaction. */
+export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; companyId: string; agentId: string; issueId: string },
+  { userId, pressedAt }: { userId: string; pressedAt: string }) {
+  const { id: runId, issueId } = stopped;
+  await tx.select({ id: issues.id }).from(issues)
+    .where(and(eq(issues.id, issueId), eq(issues.companyId, stopped.companyId))).for("no key update");
+  const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+  const wakes = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, stopped.companyId),
+    eq(agentWakeupRequests.agentId, stopped.agentId), inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"]),
+    isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(agentWakeupRequests.id).for("update", { skipLocked: true });
+  // A message this run already received (an acknowledged steer) stays in the thread (product rule). One sent after the press is a new message, not returned.
+  const received = Object.keys(asRecord(asRecord(run?.result)?.queuedSteeringAcknowledgements) ?? {}) // stock's first-turn receipt: sealed into its first prompt
+    .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? []);
+  const ids = wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id)), mine = ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
+    .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt),
+      sql`${issueComments.createdAt} <= coalesce(${asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : [];
+  if (!mine.length) return;
+  for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
+    const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
+    await tx.update(agentWakeupRequests).set(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
+      : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }
+  await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop,returned}', coalesce(${heartbeatRuns.resultJson}->'personStop'->'returned', '[]'::jsonb) || ${JSON.stringify(mine)}::jsonb)` }).where(eq(heartbeatRuns.id, runId));
+}
 
 /** Shared with first-turn admission: issue -> run -> wake input, never run -> issue.
  * Issue serialization must permit event persistence's FK KEY SHARE; no issue key changes. */
