@@ -12,9 +12,8 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { GITHUB_APP_BOT_LOOKUP_MS, isGitHubAppConnection, resolveGitHubAppBotIdentity, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
+import { gitHubAppBotIdentity, isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
-import { logger } from "../middleware/logger.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
 import { sharedAgentGrantIds } from "./tool-access/connections/agent-grant.js";
@@ -662,23 +661,11 @@ export async function resolveManagedGitHubCredential(
     }
     if (selection.connection && isGitHubAppConnection(selection.connection)) {
       const app = await resolveGitHubAppCredential(db, selection.connection, grant);
-      // Authorship only: the bot lookup gets a fixed budget. On timeout or error Git gets the token
-      // with the default author, and the next acquisition asks again.
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const githubIdentity = await Promise.race([
-        resolveGitHubAppBotIdentity(db, selection.connection, grant, app.token),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`The GitHub App bot lookup took over ${GITHUB_APP_BOT_LOOKUP_MS} ms`)), GITHUB_APP_BOT_LOOKUP_MS);
-        }),
-      ]).catch((error: unknown) => {
-        logger.warn({ connectionId: selection.connection!.id, reason: error instanceof Error ? error.message : String(error) },
-          "GitHub App bot identity unavailable; commits use the default author");
-        return undefined;
-      }).finally(() => clearTimeout(timer));
       const current = await resolveManagedGitHubIdentitySelection(db, companyId, context);
       if (current.grant?.id !== grant.id) throw new Error("The GitHub App audience changed during acquisition");
       return { configured: true, identitySource: selection.identitySource, credential: {
-        token: app.token, source: "managed_connection" as const, secretName: null, refreshPerOperation: true, githubIdentity,
+        token: app.token, source: "managed_connection" as const, secretName: null, refreshPerOperation: true,
+        githubIdentity: gitHubAppBotIdentity(grant.connectionId, app.appSlug, app.token),
         identitySource: selection.identitySource, connectionId: grant.connectionId, grantId: grant.id,
       } };
     }

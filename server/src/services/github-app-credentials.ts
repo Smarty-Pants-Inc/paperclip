@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { connectionGrants, toolConnections, type Db } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
-import { githubAppJwt, githubBotRequest, githubBotRequestOnce } from "./chat-github-client.js";
+import { githubAppJwt, githubBotRequest } from "./chat-github-client.js";
 import { resolveConnectionGrantSecret } from "./connection-credentials.js";
+import { logger } from "../middleware/logger.js";
 
 type Connection = typeof toolConnections.$inferSelect;
 type Grant = typeof connectionGrants.$inferSelect;
-const cache = new Map<string, { token: string; expiresAt: number }>();
+const cache = new Map<string, { token: string; expiresAt: number; appSlug?: string }>();
 const margin = 5 * 60_000;
 const profiles = {
   read: { contents: "read", pull_requests: "read", issues: "read" },
@@ -44,24 +45,28 @@ export async function resolveGitHubAppInstallation(db: Db, connection: Connectio
   return installation;
 }
 
-/** Budget for the optional bot lookup, well inside the Git launcher's 10 s per broker request. */
-export const GITHUB_APP_BOT_LOOKUP_MS = 3_000;
-const bots = new Map<string, { userId: string; login: string }>();
+const bots = new Map<string, { userId: string; login: string } | "pending">();
 /** The App's bot account (`<slug>[bot]`), which Git commits are attributed to; its user id is fixed per slug.
- * One request, no retry: authorship never holds up the credential. Only a success is cached. */
-export async function resolveGitHubAppBotIdentity(db: Db, connection: Connection, grant: Grant, token: string) {
-  const slug = (await resolveGitHubAppInstallation(db, connection, grant)).app_slug ?? "";
-  if (!/^[a-z0-9][a-z0-9-]{0,99}$/i.test(slug)) throw unprocessable("The GitHub App installation is unavailable");
-  const key = `${connection.id}:${slug.toLowerCase()}`;
-  const cached = bots.get(key);
-  if (cached) return cached;
-  const user = await githubBotRequestOnce<{ id?: number; login?: string; type?: string }>(fetch, token, `/users/${encodeURIComponent(`${slug}[bot]`)}`, {}, GITHUB_APP_BOT_LOOKUP_MS);
-  if (!Number.isSafeInteger(user.id) || user.id! <= 0 || user.type !== "Bot" || user.login?.toLowerCase() !== `${slug}[bot]`.toLowerCase())
-    throw unprocessable("The GitHub App bot account is unavailable");
+ * Synchronous, so authorship never holds up a credential: a miss starts one lookup in the background and
+ * returns undefined (the default author). Only a success is kept; a failure is logged and asked again next time. */
+export function gitHubAppBotIdentity(connectionId: string, appSlug: string | undefined, token: string) {
+  const slug = appSlug ?? "";
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/i.test(slug)) return undefined;
+  const key = `${connectionId}:${slug.toLowerCase()}`;
+  const known = bots.get(key);
+  if (known) return known === "pending" ? undefined : known;
   if (bots.size >= 128) bots.delete(bots.keys().next().value!);
-  const identity = { userId: String(user.id), login: user.login! };
-  bots.set(key, identity);
-  return identity;
+  bots.set(key, "pending");
+  void githubBotRequest<{ id?: number; login?: string; type?: string }>(fetch, token, `/users/${encodeURIComponent(`${slug}[bot]`)}`).then(user => {
+    if (!Number.isSafeInteger(user.id) || user.id! <= 0 || user.type !== "Bot" || user.login?.toLowerCase() !== `${slug}[bot]`.toLowerCase())
+      throw unprocessable("The GitHub App bot account is unavailable");
+    if (bots.has(key)) bots.set(key, { userId: String(user.id), login: user.login! });
+  }).catch((error: unknown) => {
+    bots.delete(key);
+    logger.warn({ connectionId, reason: error instanceof Error ? error.message : String(error) },
+      "GitHub App bot identity unavailable; commits use the default author");
+  });
+  return undefined;
 }
 
 /** Callers select/authorize the grant; stock vault ownership checks also run on cache hits. */
@@ -99,11 +104,12 @@ export async function resolveGitHubAppCredential(db: Db, connection: Connection,
   const minted = await githubBotRequest<{ token?: string; expires_at?: string }>(fetch, jwt, `/app/installations/${config.installationId}/access_tokens`, {
     method: "POST", body: { repositories: repositories.map(repo => repo.split("/")[1]), permissions },
   });
-  const credential = { token: minted.token ?? "", expiresAt: Date.parse(minted.expires_at ?? "") };
+  const credential = { token: minted.token ?? "", expiresAt: Date.parse(minted.expires_at ?? ""), appSlug: installation.app_slug };
   if (!credential.token.trim() || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= Date.now() + margin)
     throw unprocessable("GitHub returned an invalid installation access token");
   for (const [entry, value] of cache) if (value.expiresAt <= Date.now() + margin) cache.delete(entry);
   if (cache.size >= 128) cache.delete(cache.keys().next().value!);
   cache.set(key, credential);
+  gitHubAppBotIdentity(connection.id, credential.appSlug, credential.token); // warm-up, not awaited
   return credential;
 }

@@ -48,7 +48,7 @@ export async function githubBotRequest<T>(
   }
 }
 
-export async function githubBotRequestOnce<T>(
+async function githubBotRequestOnce<T>(
   fetchImpl: typeof fetch,
   token: string | null,
   path: string,
