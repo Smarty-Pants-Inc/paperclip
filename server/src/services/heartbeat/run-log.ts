@@ -1,5 +1,5 @@
 import { appendWithByteCap, MAX_EXCERPT_BYTES, parseObject } from "../../adapters/utils.js";
-import { REDACTED_EVENT_VALUE, redactSensitiveText, sanitizeRecord } from "../../redaction.js";
+import { REDACTED_EVENT_VALUE, redactEventPayload, redactSensitiveText, sanitizeRecord } from "../../redaction.js";
 import { redactInvitationTokens } from "../../middleware/invitation-token-redaction.js";
 import { redactCurrentUserText, redactCurrentUserValue, type CurrentUserRedactionOptions } from "../../log-redaction.js";
 
@@ -96,6 +96,19 @@ export function boundHeartbeatRunEventPayloadForStorage(
 ): Record<string, unknown> {
   const bounded = boundRunEventValue(payload, 0, new WeakSet());
   return parseObject(bounded) ?? { _truncated: true };
+}
+
+export function sanitizeStructuredRunEventContent(
+  event: { message?: string; payload?: Record<string, unknown> },
+  currentUser: CurrentUserRedactionOptions,
+) {
+  const message = event.message
+    ? redactSensitiveText(redactCurrentUserText(event.message, currentUser))
+    : event.message;
+  const payload = event.payload
+    ? redactEventPayload(boundHeartbeatRunEventPayloadForStorage(event.payload))
+    : event.payload;
+  return { message, payload: payload ? redactCurrentUserValue(payload, currentUser) : payload };
 }
 
 function redactInlineBase64ImageData(chunk: string) {

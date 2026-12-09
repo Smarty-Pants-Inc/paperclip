@@ -30,6 +30,7 @@ import { logger } from "../middleware/logger.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
+import { latestRunSpanAtSql, runSpanCountSql } from "./heartbeat/run-span-index.js";
 
 export interface ActivityFilters {
   companyId: string;
@@ -357,13 +358,28 @@ export function activityService(db: Db) {
         .from(activityLog)
         .where(and(eq(activityLog.companyId, companyId), eq(activityLog.runId, run.id)));
 
-      const [eventStats] = await db
-        .select({
-          count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
-          latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
-        })
-        .from(heartbeatRunEvents)
-        .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, run.id)));
+      // Only a run with a span index has spans in its S3 log to count.
+      const [eventStats] = await (run.logSpanIndexed
+        ? db
+          .select({
+            count: sql<number>`count(${heartbeatRunEvents.runId}) + ${runSpanCountSql}`.mapWith(Number),
+            latestAt: sql<Date | null>`greatest(max(${heartbeatRunEvents.createdAt}), ${latestRunSpanAtSql})`,
+          })
+          .from(heartbeatRuns)
+          .leftJoin(heartbeatRunEvents, and(
+            eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
+            eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+            sql`${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error')`,
+          ))
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)))
+          .groupBy(heartbeatRuns.id)
+        : db
+          .select({
+            count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
+            latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+          })
+          .from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, run.id))));
 
       const classification = classifyRunLiveness({
         runStatus: run.status,

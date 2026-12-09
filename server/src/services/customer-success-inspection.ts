@@ -111,7 +111,7 @@ export const inspectionReaders: Record<InspectionResource, Reader> = {
   skills: { table: schema.companySkills, omit: ["publicShareToken"] },
   skillVersions: { table: schema.companySkillVersions, parent: "companySkillId" },
   skillSources: { table: schema.companySkillSources, omit: ["leaseToken"] },
-  runs: { table: schema.heartbeatRuns, omit: ["logRef"] },
+  runs: { table: schema.heartbeatRuns, omit: ["logRef", "logSpanIndex"] },
   runEvents: { table: schema.heartbeatRunEvents, parent: "runId" },
   traceMetadata: { table: schema.providerTraceRecords, parent: "runId", omit: ["traceRef"] },
   activity: { table: schema.activityLog },
