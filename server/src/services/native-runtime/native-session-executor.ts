@@ -262,7 +262,7 @@ import {
   type RunnerProcessLaunchSpec,
   type NativeSessionGoalControl,
 } from "../../vendor/paperclip-runner/index.js";
-import { adapterExecutionTargetEnablesSandboxDuplexBridge, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { adapterExecutionTargetEnablesSandboxDuplexBridge, bindPendingAnonymousLaunchers, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
 import { createRunnerAttachmentGrant, runnerAttachmentDownloadUrl } from "./runner-attachment-download.js";
@@ -14057,7 +14057,10 @@ async function executePaperclipNativeSessionAttempt(
               input.bindAttachmentSession?.(session);
               if (session) {
                 const process = input.runnerExecutionTarget && preparationProcesses.get(input.runnerExecutionTarget);
-                if (process) preparationSessions.set(session, process);
+                if (process) {
+                  preparationSessions.set(session, process);
+                  bindPendingAnonymousLaunchers(input.runnerExecutionTarget, process);
+                }
                 runnerdBackend?.bindDiagnosticSession?.(session);
                 runnerdBackend?.observeTurnBudgetSession?.(session);
               }
