@@ -85,6 +85,7 @@ import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
   commitNativeStatusDecision,
   NativeStatusRaceError,
+  nativeRunTurnStopRequested,
   type NativeStatusCommitFailpoint,
 } from "./status-decision-committer.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -241,7 +242,7 @@ async function claimCoordinator(input: {
   preserveProviderAttempt?: boolean;
 }) {
   const leaseOwner = `native-finalizer:${randomUUID()}`;
-  const now = new Date();
+  let now = new Date();
   const claimed = await input.db.transaction(async (tx) => {
     const coordinator = await tx
       .select()
@@ -272,6 +273,12 @@ async function claimCoordinator(input: {
     }
     if (coordinator.phase === "terminal_failure")
       throw new Error("native_finalization_terminal_failure");
+    // Several servers share this row: judge and grant by the database clock,
+    // read after the row lock, not by this host's clock from before the wait.
+    if (crossProcessWorkEnabled()) {
+      const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
+      now = new Date(clock.now);
+    }
     if (input.onlyWhenDue && coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
       throw new NativeFinalizationDeferredError("retry_not_due");
     if (
@@ -1625,7 +1632,7 @@ export async function finalizeNativeRun(input: {
   const acceptedOutcome = readNativeAcceptedOutcome(envelope);
   const terminalState = applyNativeAcceptedOutcome(acceptedOutcome, terminal).runTerminalState;
 
-  await input.db
+  const readyForAssessment = await input.db
     .update(nativeRunFinalizations)
     .set({ phase: "ready_for_assessment", updatedAt: new Date() })
     .where(
@@ -1634,6 +1641,8 @@ export async function finalizeNativeRun(input: {
         eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner!),
       ),
     );
+  // Several servers: a token write that changed nothing means another finalizer holds the run.
+  if (crossProcessWorkEnabled() && readyForAssessment.count === 0) throw new NativeFinalizationDeferredError("lease_busy");
   const persistedIgnoredAttention = record(
     envelope.normalizationDiagnostics,
   ).ignoredAttentionRequests;
@@ -1976,7 +1985,7 @@ export async function finalizeNativeRun(input: {
       .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim()).filter(id => id.length > 0);
     if (returnedIds.length) await settleProviderReturnedStopInput(input.db, run, returnedIds);
     // A person's Stop (0236) or manual agent pause ends the turn, never the task.
-    if ((record(savedStop?.personStop).requestedAt !== undefined || record(savedStop?.pauseTurnStop).requestedAt !== undefined)
+    if (nativeRunTurnStopRequested(savedStop)
       && authoritativeIssue.status === "in_progress"
       && ["done", "in_review"].includes(proposedDecision.statusAction))
       proposedDecision = { ...proposedDecision, statusAction: "in_progress", toStatus: "in_progress",
@@ -2009,7 +2018,7 @@ export async function finalizeNativeRun(input: {
       preservedMonitorWait,
       supersededMonitorWait,
     });
-    await input.db
+    const arbitrating = await input.db
       .update(nativeRunFinalizations)
       .set({
         phase: "arbitrating",
@@ -2027,6 +2036,7 @@ export async function finalizeNativeRun(input: {
           eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner!),
         ),
       );
+    if (crossProcessWorkEnabled() && arbitrating.count === 0) throw new NativeFinalizationDeferredError("lease_busy");
     try {
       const repairBoardResponseWait =
         boardResponseWait !== null &&
@@ -2096,6 +2106,8 @@ export async function finalizeNativeRun(input: {
               }
             : undefined,
         failpoint: input.failpoint,
+        ...(crossProcessWorkEnabled() ? { requireFinalizer: { leaseOwner: claim.leaseOwner!,
+          stopRequested, turnStopRequested: nativeRunTurnStopRequested(savedStop) } } : {}),
       });
       crashPoint("native.finalize.after_decision_before_projection");
       const now = new Date();
