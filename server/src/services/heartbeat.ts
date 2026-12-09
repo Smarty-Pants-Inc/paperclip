@@ -414,6 +414,7 @@ import {
 import {
   dispatchNativeSessionResumptions,
   prepareIdleWarmNativeSessionsForSleep,
+  warmReturnPreparationProcess,
   NativeCancellationPendingRecoveryError,
   NativeControllerDetachedForRestartError,
   prepareNativeWorkspaceSync,
@@ -3366,6 +3367,7 @@ export function heartbeatService(
         const githubLaunchers = await timePreparation("github_launchers", () => prepareHeartbeatGitHubLaunchers({
           native: agent.adapterType === "paperclip_runner",
           githubConfigured: githubSelection.configured,
+          warmProcess: warmReturnPreparationProcess(executionTarget, agent.companyId, agent.id, taskSessionForRun?.lastRunId),
           agentId: agent.id,
           runId: run.id,
           target: executionTarget,
