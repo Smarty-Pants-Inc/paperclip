@@ -1,32 +1,12 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 5386086603..5c7820eb68 100644
+index 5c7820eb68..45e4739674 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -39,6 +39,9 @@ patchedDependencies:
-   '@discordjs/ws@1.2.3':
-     hash: vbylpnnxt5av2zdnuqmf6hjyjy
-     path: patches/@discordjs__ws@1.2.3.patch
-+  '@mdxeditor/editor@4.2.3':
-+    hash: c5n7gwwh2tjddlbp2cuxvfhfqu
-+    path: patches/@mdxeditor__editor@4.2.3.patch
-   acpx@0.22.0:
-     hash: 7cirnxnu5r6knlf33oxlyqv52u
-     path: patches/acpx@0.22.0.patch
-@@ -1242,7 +1245,7 @@ importers:
-         version: 1.2.3
-       '@mdxeditor/editor':
-         specifier: ^4.2.3
--        version: 4.2.3(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)
-+        version: 4.2.3(patch_hash=c5n7gwwh2tjddlbp2cuxvfhfqu)(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)
-       '@paperclipai/adapter-claude-local':
-         specifier: workspace:*
-         version: link:../packages/adapters/claude-local
-@@ -11785,7 +11788,7 @@ snapshots:
-       '@types/react': 19.2.18
-       react: 19.2.8
+@@ -7295,6 +7295,7 @@ packages:
+   glob@13.0.6:
+     resolution: {integrity: sha512-Wjlyrolmm8uDpm/ogGyXZXb1Z+Ca2B8NbJwqBVg0axK9GbBeoS7yGV6vjXnYdGm6X53iehEuxxbyiKp8QmN4Vw==}
+     engines: {node: 18 || 20 || >=22}
++    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
  
--  '@mdxeditor/editor@4.2.3(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)':
-+  '@mdxeditor/editor@4.2.3(patch_hash=c5n7gwwh2tjddlbp2cuxvfhfqu)(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)':
-     dependencies:
-       '@codemirror/commands': 6.11.0
-       '@codemirror/lang-markdown': 6.5.2
+   google-auth-library@11.1.0:
+     resolution: {integrity: sha512-YIBq5KNoHQrZ9PM4PeodDBqqBGlSTIxh1zibN8u3zNIO9UJg8gvKuCpdKV7fWXhsZ2zRkU6FhGrgKNgLJ2IRgw==}

@@ -52,6 +52,7 @@ export interface IssueChatLinkedRun {
   /** Existing first-turn receipt: these comments were folded into the opening input. */
   firstTurnCommentIds?: string[] | null;
   retryOfRunId?: string | null;
+  workPreview?: import("@/api/activity").RunWorkMark[];
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";
