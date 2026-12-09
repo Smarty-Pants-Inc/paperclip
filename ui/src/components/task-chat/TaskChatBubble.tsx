@@ -69,8 +69,6 @@ interface TaskChatBubbleProps {
    * Supplied by TaskChatThreadView when `item.attachedTurn` is set.
    */
   attachedTurn?: ReactNode;
-  /** New-runner Worked header, rendered above the durable final response. */
-  beforeTurn?: ReactNode;
   /** The durable runner turn already owns the shared agent identity row. */
   hideAgentIdentity?: boolean;
   /**
@@ -165,6 +163,42 @@ function uniqueAttachmentRefs(refs: AttachmentRef[]): AttachmentRef[] {
   );
 }
 
+export function TaskChatMessageBody({ item, text = item.text, testId, onImageClick, children, unheard = false }: {
+  item: TaskChatMessageItem;
+  text?: string;
+  testId?: string;
+  unheard?: boolean;
+  onImageClick?: (src: string) => void;
+  children?: ReactNode;
+}) {
+  const human = item.author === "human";
+  const ownMessage = human && item.isCurrentUser === true;
+  const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
+  return (
+    <div
+      data-conversation-text={ownMessage ? "human" : progress ? "progress" : "final"}
+      data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
+        && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}
+      data-testid={testId ?? (human ? "task-chat-human-bubble" : item.channel === "progress" && item.streaming ? "task-chat-phase-interstitial" : "task-chat-agent-bubble")}
+      data-delivery-state={ownMessage && unheard ? "unheard" : undefined}
+      aria-description={ownMessage && unheard ? "Recorded; not yet heard by the agent." : undefined}
+      className={cn(
+        "min-w-0 max-w-full break-words py-2 text-sm",
+        ownMessage
+          ? cn("max-w-(--pct-85) rounded-2xl rounded-br-sm px-3.5",
+            unheard ? "bg-card/95 text-foreground ring-1 ring-inset ring-border/55" : "bg-(--liveness-blue) text-white")
+          : "w-full bg-transparent px-1 text-foreground",
+      )}
+    >
+      <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
+        softBreaks linkIssueReferences onImageClick={onImageClick}>
+        {text}
+      </MarkdownBody>
+      {children}
+    </div>
+  );
+}
+
 export function TaskChatBubble(props: TaskChatBubbleProps) {
   const email = useEmailComment(props.item.id);
   return email ?? <TaskChatBubbleContent {...props} />;
@@ -181,7 +215,6 @@ function TaskChatBubbleContent({
   animateEntry = true,
   queuedAction,
   attachedTurn,
-  beforeTurn,
   hideAgentIdentity = false,
   actions,
   footer,
@@ -295,7 +328,7 @@ function TaskChatBubbleContent({
       ? -1
       : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
   if (currentRunId && (!item.sourceRunId || item.sourceRunId === currentRunId) && item.author === "agent" &&
-      !bodyText.trim() && imageRefs.length === 0 && attachmentRefs.length === 0 && !beforeTurn) return null;
+      !bodyText.trim() && imageRefs.length === 0 && attachmentRefs.length === 0) return null;
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
@@ -307,7 +340,6 @@ function TaskChatBubbleContent({
       )}
     >
       {!isHuman && Boolean(imageRefs.length || attachmentRefs.length || item.verificationCaveats?.length || item.chatMessage) ? <TaskChatRetainedContent /> : null}
-      {beforeTurn ? <div className="w-full pb-1">{beforeTurn}</div> : null}
       {item.chatMessage && <Link to={`/issues/${item.chatMessage.sourceTaskIdentifier}`} className="px-1 text-xs text-muted-foreground underline underline-offset-4">
         From {item.chatMessage.sourceTaskIdentifier}
       </Link>}
@@ -324,47 +356,12 @@ function TaskChatBubbleContent({
       {bodyText.length > 0 ? (
         <TaskChatPlacedAnswer disabled={isHuman} itemId={item.id} atMs={item.authoredAtMs ?? item.atMs ?? (item.createdAtIso ? Date.parse(item.createdAtIso) : undefined)}
           identity={item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : undefined}>
-        <div
-          data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
-            && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}
-          data-conversation-text={isHuman ? (isOwnMessage ? "human" : "progress") : item.channel === "progress" ? "progress" : "final"}
-          // Stable hook so the TaskChatLab bubble-treatment explorations
-          // (PAP-501) can scope background/border overrides to the agent
-          // bubble body without touching the live thread.
-          data-testid={
-            isHuman ? "task-chat-human-bubble" : item.channel === "progress" && item.streaming ? "task-chat-phase-interstitial" : "task-chat-agent-bubble"
-          }
-          data-delivery-state={isOwnMessage && unheard ? "unheard" : undefined}
-          aria-description={isOwnMessage && unheard ? "Recorded; not yet heard by the agent." : undefined}
-          className={cn(
-            "min-w-0 max-w-full break-words py-2 text-sm",
-            isOwnMessage
-              ? cn("max-w-(--pct-85) rounded-2xl rounded-br-sm px-3.5",
-                // Reuse the queued strip's subdued surface, not text opacity.
-                // An inset ring changes no geometry at acknowledgement.
-                unheard ? "bg-card/95 text-foreground ring-1 ring-inset ring-border/55" : "bg-(--liveness-blue) text-white")
-              : "w-full bg-transparent px-1 text-foreground",
-          )}
-        >
-          <MarkdownBody
-            // The own-message bubble sits on the solid --liveness-blue accent, so the
-            // prose body text must follow the bubble's `text-white` rather than
-            // the default light-mode prose color (which reads as black on blue).
-            // `paperclip-markdown-on-accent` flips prose tokens to currentColor
-            // (== inherited white) in both themes; dark mode was already correct
-            // only because `prose-invert` happened to lighten the text.
-            className={isOwnMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
-            softBreaks
-            linkIssueReferences
-            onImageClick={openImage}
-          >
-            {bodyText}
-          </MarkdownBody>
-          <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
-          <CommentKvLabelsBar kvLabels={item.kvLabels} />
-        </div>
-        {/* Only relocated prose takes its footer; retained files stay at source. */}
-        {!isHuman && answerTarget ? footer : null}
+          <TaskChatMessageBody item={item} text={bodyText} onImageClick={openImage} unheard={unheard}>
+            <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
+            <CommentKvLabelsBar kvLabels={item.kvLabels} />
+          </TaskChatMessageBody>
+          {/* Only relocated prose takes its footer; retained files stay at source. */}
+          {!isHuman && answerTarget ? footer : null}
         </TaskChatPlacedAnswer>
       ) : item.schemaBlocks?.length || (item.kvLabels && Object.keys(item.kvLabels).length > 0) ? (
         <div className="w-full px-1 py-1">
@@ -486,9 +483,9 @@ function TaskChatBubbleContent({
           </ul>
         </div>
       ) : null}
-      {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
+      {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
       {footer !== undefined ? null : item.optimistic ? (
-        <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
+        <span className="flex min-h-7 items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{item.optimistic === "queued" ? "Queued" : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}
         </span>
@@ -516,11 +513,7 @@ function TaskChatBubbleContent({
       ) : actions ? (
         streamlined ? (
           <div className="flex w-full items-center justify-between gap-2 px-1">
-            {timestamp ? (
-              <span className="text-(length:--text-micro) text-muted-foreground">
-                {timestamp}
-              </span>
-            ) : null}
+            <span className="text-(length:--text-micro) text-muted-foreground">{timestamp}</span>
             {actions}
           </div>
         ) : (

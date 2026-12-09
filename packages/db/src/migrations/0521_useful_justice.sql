@@ -1,1 +1,0 @@
-CREATE INDEX CONCURRENTLY IF NOT EXISTS "activity_log_source_issue_idx" ON "activity_log" USING btree (("details" ->> 'sourceIssueId')) WHERE "activity_log"."action" in ('project.created', 'company.skill_created');
