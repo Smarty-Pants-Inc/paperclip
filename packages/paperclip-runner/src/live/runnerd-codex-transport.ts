@@ -5277,27 +5277,50 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
     }
     if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
-    await this.#awaitWarmRunAttachmentReady();
-    if (retainingSource && !core.semanticToolResultsSettled()) {
-      throw new NativeRunnerSourceReconciliationRequiredError("semantic");
-    }
-    this.#assertStartupOpen();
-    const currentRunGrant = input.currentRunGrant
-      ? projectCopilotRunGrant(input.currentRunGrant, this.options.runnerFilesystemRoot)
-      : undefined;
-    if (this.options.provider === "acpx" && this.options.acpxAgent === "copilot" && !currentRunGrant) {
-      throw new Error("native_runner_current_instruction_grant_unavailable");
-    }
-    const prior = core.store.state.identity;
-    const desired: DurableRecoveryIdentity = {
-      ...prior,
+    const successorOf = (source: DurableRecoveryIdentity): DurableRecoveryIdentity => ({
+      ...source,
       runId: input.runId,
       turnId: input.turnId,
       itemId: input.itemId,
-    };
-    const registration = this.options.controlPlaneRegistration
-      ? await this.#registerControlPlane(core, desired)
+    });
+    // The successor's registration (its checkpoint writer and connection
+    // endpoint) sends nothing to the runner and opens no connection until
+    // activate(), so it runs beside the two readiness barriers. run.attach
+    // still waits for both barriers and for this registration.
+    const earlySource = structuredClone(core.store.state.identity);
+    const early = this.options.controlPlaneRegistration
+      ? { source: earlySource, registration: this.#registerControlPlane(core, successorOf(earlySource)) }
       : null;
+    void early?.registration.catch(() => undefined);
+    const releaseEarly = () => early?.registration.then(registration => registration.release(), () => undefined).catch(() => undefined);
+    let prior: DurableRecoveryIdentity;
+    let currentRunGrant: ReturnType<typeof projectCopilotRunGrant> | undefined;
+    try {
+      await this.#awaitWarmRunAttachmentReady();
+      if (retainingSource && !core.semanticToolResultsSettled()) {
+        throw new NativeRunnerSourceReconciliationRequiredError("semantic");
+      }
+      this.#assertStartupOpen();
+      currentRunGrant = input.currentRunGrant
+        ? projectCopilotRunGrant(input.currentRunGrant, this.options.runnerFilesystemRoot)
+        : undefined;
+      if (this.options.provider === "acpx" && this.options.acpxAgent === "copilot" && !currentRunGrant) {
+        throw new Error("native_runner_current_instruction_grant_unavailable");
+      }
+      prior = core.store.state.identity;
+    } catch (error) {
+      await releaseEarly();
+      throw error;
+    }
+    const desired = successorOf(prior);
+    let registration: ControlPlaneRegistration | null = null;
+    if (early && recoveryIdentityMatches(early.source, prior)) {
+      registration = await early.registration;
+    } else if (early) {
+      // The identity moved while the barriers ran: register for the current one, as before.
+      await releaseEarly();
+      registration = await this.#registerControlPlane(core, desired);
+    }
     const previousRelease = this.#controlPlaneRelease;
     let previousReleased = false;
     let activationStarted = false;
