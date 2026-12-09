@@ -8,7 +8,8 @@ import { accessService } from "../../../services/access.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../../services/activity-log.js";
 import type { createDeliveryWorkCoordinator } from "../../../services/delivery-work-coordinator.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
-import { acknowledgeNativeSteering, assertNativeSteeringOwner, assertNativeSteeringSettlement, enqueueNativeSteering, readRemoteSteeringDisposition, registerNativeSteeringDelivery, reserveNativeSteering,
+import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeSteeringSession, enqueueNativeSteering, lockNativeSteeringOwner,
+  nativeSteeringAttemptPending, readRemoteSteeringDisposition, registerNativeSteeringDelivery, reserveNativeSteering,
   steeringMessageDigest, waitForNativeSteering, type NativeSteeringCommand, type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
 import type { NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
@@ -494,6 +495,8 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
     async withLockedTarget<T>(input: SteerQueuedCommentInput, apply: (target: LockedSteeringTarget, tx: IssueQueueTx, wake: IssueQueueWake | null) => Promise<T>) {
       const publications: ActivityPublication[] | undefined = command ? [] : undefined;
       const result = await db.transaction(async (tx) => {
+        // An owner's claim or receipt locks the run's coordinator first (coordinator, issue, run).
+        if (command && owner) await lockNativeSteeringOwner(tx, input, owner);
         const { issue, wake } = await lockBoardQueueRows({ ...input, tx });
         const { companyId } = issue;
         const { targetRunId, commentId, actor } = input;
@@ -532,7 +535,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
           async assertDeliveryAllowed() {
             if (command) {
               await assertSteeringAccess(tx, issue, command.authority);
-              await assertNativeSteeringOwner(tx, input);
+              assertNativeSteeringSession(input);
             }
             await assertQueuedCommentInteractionDelivery(tx, {
               companyId, issueId: issue.id, agentId: run!.agentId, commentId, lock: true,
@@ -543,8 +546,6 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
           }),
           async acceptAcknowledgement({ identity, turnId, remainingIds }) {
             if (!runScope || !wake) return null;
-            // A late receipt after this controller lost the run is the new owner's to reconcile.
-            if (command && owner) await assertNativeSteeringSettlement(tx, input, owner);
             // PRP event ingestion needs this row to persist its ACK. Re-read and
             // lock it now so concurrent receipts survive the result merge.
             const [acknowledgedRun] = await tx.select().from(heartbeatRuns).where(and(
@@ -552,6 +553,9 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
             )).for("update");
             if (!acknowledgedRun || !runTargetsIssue(acknowledgedRun, issue.id)) return null;
             if (command && turnId !== command.turnId) throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering receipt targets a different turn");
+            // Only this still-pending attempt, under a live owner, takes the receipt and its effects.
+            if (command && !nativeSteeringAttemptPending(acknowledgedRun.resultJson, command)) return null;
+            if (command && owner) await assertNativeSteeringOwnerLive(tx, input, owner);
             const previousResult = parseObject(acknowledgedRun.resultJson);
             const result = command ? await acknowledgeNativeSteering(tx, previousResult, command) : previousResult;
             const providerAck = await storedSteeringAcknowledgement(tx, { companyId, runId: targetRunId, messageId: commentId });
@@ -643,7 +647,7 @@ async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringComman
       if (ack.status === "acknowledged" && ack.queueId === input.queueId) return null;
       const selected = await readSteeringTarget(locked, input, body => steeringMessageDigest(body) === command.messageDigest);
       // Nothing was reserved (the run ended or this attempt settled): that is not a receipt.
-      if (!await reserveNativeSteering(tx, command)) {
+      if (!await reserveNativeSteering(tx, command, owner)) {
         throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering target is no longer available");
       }
       return selected;

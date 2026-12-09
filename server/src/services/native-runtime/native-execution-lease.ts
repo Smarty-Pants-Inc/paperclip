@@ -114,7 +114,10 @@ export async function lockNativeExecutionLeaseForReacquire(tx: Pick<Db, "execute
    */
   leaseOwner?: string; preResultOnly?: boolean;
 }): Promise<boolean> {
-  const rows = await tx.execute<{ live: boolean }>(sql`select coalesce(${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp(), false) as live
+  const crossProcess = crossProcessWorkEnabled();
+  // Across processes the clock is read only after the lock: a lease can lapse
+  // during the wait, and the caller's take-back then reads the run.
+  const rows = await tx.execute<{ live: boolean }>(sql`select ${crossProcess ? sql`true` : sql`coalesce(${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp(), false)`} as live
     from ${nativeRunFinalizations}
     where ${nativeRunFinalizations.runId} = ${input.runId}
       and ${nativeRunFinalizations.companyId} = ${input.companyId}
@@ -124,11 +127,15 @@ export async function lockNativeExecutionLeaseForReacquire(tx: Pick<Db, "execute
     for update`);
   const row = (rows as unknown as Array<{ live: boolean }> | undefined)?.[0];
   if (!row) return false;
-  if (row.live) return true;
+  if (row.live && !crossProcess) return true;
   await tx.execute(sql`select 1 from ${heartbeatRuns}
     where ${heartbeatRuns.id} = ${input.runId} and ${heartbeatRuns.companyId} = ${input.companyId}
     for share`);
-  return false;
+  if (!crossProcess) return false;
+  const lease = await tx.execute<{ live: boolean }>(sql`select coalesce(${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp(), false) as live
+    from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${input.runId}
+      and ${nativeRunFinalizations.companyId} = ${input.companyId}`);
+  return (lease as unknown as Array<{ live: boolean }> | undefined)?.[0]?.live === true;
 }
 
 type OwnNativeRecoveryClaimInput = {

@@ -1,5 +1,5 @@
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
-import { currentControllerProcess } from "../controller-process-identity.js";
+import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { isAntigravitySwarmExecution } from "../antigravity-swarm.js";
@@ -28,7 +28,8 @@ import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from ".
 import { providerFailureFromError, providerStartupFailedStage } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
-import { nativeCancellationHasUnsettledOwner, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
+import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
@@ -414,6 +415,8 @@ type ActiveNativeSession = {
   session: NativeSession;
   providerKind: NativeProviderKind;
   cancelRequested: boolean;
+  /** The claim this session runs under; its owner writes name it across processes. */
+  claim?: { leaseOwner: string; generation: number };
   /** A continuous Pi final was published, with no later provider work or steer. */
   heldIdle?: boolean;
   holdActivityVersion?: number;
@@ -11285,6 +11288,12 @@ async function performNativeCancellation(
       }
       const acknowledgement = await options.db.transaction(async (tx) => {
         await notifyNativeCancellation(tx, runId);
+        const coordinatorWhere = and(eq(nativeRunFinalizations.runId, runId),
+          eq(nativeRunFinalizations.companyId, cancellationContext.companyId), eq(nativeRunFinalizations.issueId, cancellationContext.issueId));
+        // Across processes the acknowledging controller names itself; lock the coordinator before the run.
+        const owner = crossProcessWorkEnabled() ? await tx.select({ bootId: nativeRunFinalizations.controllerBootId,
+          generation: nativeRunFinalizations.controllerGeneration, leaseOwner: nativeRunFinalizations.leaseOwner })
+          .from(nativeRunFinalizations).where(coordinatorWhere).for("update").limit(1).then((rows) => rows[0] ?? null) : null;
         const lockedRun = await tx
           .select({
             agentId: heartbeatRuns.agentId,
@@ -11341,6 +11350,20 @@ async function performNativeCancellation(
                 ? intent.decisionId
                 : decisionId,
           };
+        }
+        if (owner) {
+          // Every lock is held: decide by the database clock. A dispatched Stop is
+          // acknowledged only under this session's live claim; a no-op one only
+          // while no other controller that can still acknowledge holds the run.
+          const bootId = currentControllerBootId();
+          const [state] = await tx.select({ live: sql<boolean>`coalesce(${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp(), false)`,
+            otherOwner: sql<boolean>`coalesce(${nativeRunFinalizations.controllerBootId} <> ${bootId}, false) and ${nativeCancellationOwnerCondition(bootId)}` })
+            .from(nativeRunFinalizations).where(coordinatorWhere).limit(1);
+          const claim = active?.claim;
+          const acting = dispatched
+            ? owner.bootId === bootId && !!claim && owner.generation === claim.generation && owner.leaseOwner === claim.leaseOwner && state?.live === true
+            : state?.otherOwner !== true;
+          if (!acting) throw new NativeCancellationPendingRecoveryError();
         }
 
         if (
@@ -12867,6 +12890,8 @@ async function executePaperclipNativeSessionAttempt(
         owner: { ...input.execution.binding, authorityRunId: input.execution.binding.runId,
           bootId: controller.bootId, leaseOwner, generation: controllerGeneration },
       } : undefined,
+      resultOwner: crossProcessWorkEnabled() ? { ...input.execution.binding, authorityRunId: input.execution.binding.runId,
+        bootId: controller.bootId, leaseOwner, generation: controllerGeneration } : undefined,
       onResultCommitted: async () => {
         const at=Date.now();
         await trace.record({name:"completion.result_committed",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});
@@ -14138,7 +14163,8 @@ async function executePaperclipNativeSessionAttempt(
                 }
               }
               if (session) {
-                const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController() };
+                const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
+                  claim: { leaseOwner, generation: controllerGeneration } };
                 if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
                     input.execution.provider.conversationMode !== true) {
                   // Reattachment restores only the latest unrejected claim before publication.

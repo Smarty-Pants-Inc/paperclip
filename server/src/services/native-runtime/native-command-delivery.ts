@@ -1,5 +1,5 @@
 import { heartbeatRunEvents, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "../cross-process-work.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "../delivery-work-notifications.js";
@@ -17,16 +17,29 @@ export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: st
 }
 
 export type NativeCommandOwner = { bootId: string; generation: number };
+export type NativeCommandOwnerTarget = { companyId: string; runId: string; owner: NativeCommandOwner };
 
-/** A command outcome is recorded only while the controller generation that acted
- * still holds an unexpired lease on the run. The share lock keeps that true until
- * the settling transaction commits; take it before the run row. */
-export async function holdsNativeCommandLease(tx: Pick<Db, "select">, companyId: string, runId: string, owner: NativeCommandOwner) {
-  const [held] = await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
-    eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, companyId),
-    eq(nativeRunFinalizations.controllerBootId, owner.bootId), eq(nativeRunFinalizations.controllerGeneration, owner.generation),
-    gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`))).for("share");
-  return Boolean(held);
+const ownerRow = ({ companyId, runId, owner }: NativeCommandOwnerTarget) => and(
+  eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, companyId),
+  eq(nativeRunFinalizations.controllerBootId, owner.bootId), eq(nativeRunFinalizations.controllerGeneration, owner.generation));
+
+/** The owner check for every write an owner makes on a run's commands, in two steps.
+ * First, before the issue and run locks, lock the run's coordinator row for this boot
+ * and generation. There is no time in this statement: a clock read in a locking
+ * statement can precede its own lock wait. False: this generation lost the run. */
+export async function lockNativeCommandOwner(tx: Pick<Db, "select">, target: NativeCommandOwnerTarget) {
+  const [locked] = await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+    .where(ownerRow(target)).for("share");
+  return Boolean(locked);
+}
+
+/** Second, after the transaction's last lock wait and directly before it writes: the
+ * lease of the locked row by the database clock, in a statement that cannot wait.
+ * False: write nothing and leave the command for the run's current owner. */
+export async function nativeCommandOwnerLive(tx: Pick<Db, "select">, target: NativeCommandOwnerTarget) {
+  const [row] = await tx.select({ live: sql<boolean>`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()` })
+    .from(nativeRunFinalizations).where(ownerRow(target));
+  return row?.live === true;
 }
 
 export function durableNativeResponsesEnabled(): boolean {

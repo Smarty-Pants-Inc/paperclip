@@ -48,6 +48,8 @@ import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransac
   type NativeTaskSessionPublicationContext, type NativeTaskSessionPublicationIssue } from "./native-task-session-publication.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import { lockNativeRunnerCheckpointOwner, nativeRunnerCheckpointOwnerLock, validateNativeRunnerCheckpointOwner, inspectNativeRunnerUpgradeHeader, type NativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
+import { NATIVE_SESSION_EXECUTION_LEASE_TTL_MS, nativeExecutionLeaseHeldCondition } from "./native-execution-lease.js";
+import { holdControllerInstanceForLeaseWrite } from "../controller-instance-lease.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { recordRunEventCommitted } from "../server-metrics.js";
@@ -136,6 +138,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
   readonly #taskSessionPublication?: NativeTaskSessionPublicationContext;
   readonly #taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
+  readonly #resultOwner?: NativeRunnerCheckpointOwner;
   readonly #deferredEventObservers = new Map<string, Promise<void>>();
   #deferredObserverFailure: { error: unknown } | null = null;
   /**
@@ -176,6 +179,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
       taskSessionPublication?: NativeTaskSessionPublicationContext;
       taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
+      /** With cross-process work, the local claim whose lease a result must still hold. */
+      resultOwner?: NativeRunnerCheckpointOwner;
       /** How long a text delta that is not the first after another event may wait for its batch. */
       streamingBatchMs?: number;
     } = {},
@@ -193,6 +198,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#nativeRecovery = options.nativeRecovery;
     this.#taskSessionPublication = options.taskSessionPublication ? structuredClone(options.taskSessionPublication) : undefined;
     this.#taskSessionPublicationOwner = options.taskSessionPublicationOwner;
+    this.#resultOwner = options.resultOwner;
   }
 
   #assertActive(options?: { signal: AbortSignal }): void {
@@ -863,7 +869,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       // A replay must follow that order too: holding the issue while waiting
       // for the coordinator deadlocks a status commit's issue UPDATE lock.
       const recovery = this.#nativeRecovery;
-      const owner = recovery ? await lockNativeRunnerCheckpointOwner(tx, recovery.owner) : null;
+      // Across processes a local owner's result is fenced as a remote one's is.
+      const localOwner = !recovery && crossProcessWorkEnabled() ? this.#resultOwner : undefined;
+      const fenceOwner = recovery?.owner ?? localOwner;
+      const owner = fenceOwner ? await lockNativeRunnerCheckpointOwner(tx, fenceOwner) : null;
       // Result insertion checks the task FK. Keep its parent lock before run.
       await tx.select({ id: issues.id }).from(issues)
         .where(and(eq(issues.id, this.#binding.issueId), eq(issues.companyId, this.#binding.companyId)))
@@ -882,6 +891,20 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
         await validateNativeRunnerCheckpointOwner(tx, recovery.owner, { ...owner, now: clock.now }, false);
       }
+      if (localOwner) {
+        // Every lock is held: the database clock decides the lease here. A lapsed
+        // lease nobody touched is taken back, as the owner's renewal would.
+        if (!await holdControllerInstanceForLeaseWrite(tx, localOwner.bootId)) throw new Error("native_session_lease_lost");
+        const [held] = await tx.update(nativeRunFinalizations).set({ leaseExpiresAt: sql`case when ${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()
+            then ${nativeRunFinalizations.leaseExpiresAt}
+            else clock_timestamp() + (${NATIVE_SESSION_EXECUTION_LEASE_TTL_MS} * interval '1 millisecond') end` })
+          .where(and(eq(nativeRunFinalizations.runId, localOwner.authorityRunId), eq(nativeRunFinalizations.companyId, localOwner.companyId),
+            eq(nativeRunFinalizations.controllerBootId, localOwner.bootId), eq(nativeRunFinalizations.controllerGeneration, localOwner.generation),
+            eq(nativeRunFinalizations.leaseOwner, localOwner.leaseOwner),
+            nativeExecutionLeaseHeldCondition({ remote: false, controllerGeneration: localOwner.generation })))
+          .returning({ runId: nativeRunFinalizations.runId });
+        if (!held) throw new Error("native_session_lease_lost");
+      }
 
       const callerConditions = [eq(nativeRunResults.serverFingerprint, serverFingerprint)];
       if (value.callerResultId) callerConditions.push(eq(nativeRunResults.callerResultId, value.callerResultId));
@@ -895,6 +918,11 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         return false;
       }
       if (owner?.resultId) throw new Error("structured_result_replay_conflict");
+      // A Stop recorded for the run wins over a result that has not committed yet.
+      const stop = record(record(run.resultJson).nativeCancellation);
+      if (crossProcessWorkEnabled() && stop.scope === "run" && stop.dispatchState === "pending") {
+        throw new Error("native_result_stop_pending");
+      }
       const acceptedOutcome = value.terminal.runTerminalState === "failed" && value.terminal.reportedWorkDisposition === "done"
         ? deriveNativeAcceptedOutcome({ terminal: value.terminal,
           ...await readPersistedNativeFailureEvidence(tx as unknown as Db, run, value.turnId ?? null, value.terminal) })

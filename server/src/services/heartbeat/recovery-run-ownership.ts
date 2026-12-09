@@ -27,6 +27,20 @@ export function activeRunOwnerLiveUntil(bootId: string) {
     .mapWith(heartbeatRuns.createdAt);
 }
 
+/**
+ * Read on a locked legacy run row: `bootId` owns the run, or the run's
+ * controller lease has lapsed and its owner is no live controller, both by the
+ * database clock now. Only then may another controller's watchdog settle it.
+ */
+export function legacyRunFoldableBy(bootId: string) {
+  const liveUntil = sql`greatest(${controllerInstances.leaseExpiresAt}, case when ${controllerInstances.dispatchingAt} is not null
+    then ${controllerInstances.dispatchLeaseExpiresAt} end)`;
+  return sql`(coalesce(${heartbeatRuns.controllerBootId}::text = ${bootId}, false) or (
+    coalesce(${heartbeatRuns.controllerLeaseExpiresAt} <= clock_timestamp(), true)
+    and not exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${heartbeatRuns.controllerBootId}::text
+      and ${controllerInstances.stoppedAt} is null and ${controllerInstances.fencedAt} is null and ${liveUntil} > clock_timestamp())))`;
+}
+
 /** Whether `bootId` may signal the run's recorded process: it owns the run, or the process is in its PID space. */
 export function runProcessSignalAllowed(bootId: string) {
   const space = currentProcessSpaceHash();

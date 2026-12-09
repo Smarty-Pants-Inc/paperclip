@@ -419,6 +419,20 @@ export function pluginJobStore(db: PluginJobDatabase) {
     },
 
     /**
+     * Cancel a plugin's runs that no process has started (pending or
+     * queued). Run inside the transaction that takes the plugin out of
+     * `ready`, so the set cancelled is exactly the set at that change.
+     */
+    async cancelUnstartedRuns(pluginId: string, error: string): Promise<void> {
+      return writePluginJobChange(db, async db => {
+        await db
+          .update(pluginJobRuns)
+          .set({ status: "cancelled" as PluginJobRunStatus, error, finishedAt: new Date() })
+          .where(and(eq(pluginJobRuns.pluginId, pluginId), inArray(pluginJobRuns.status, ["pending", "queued"])));
+      });
+    },
+
+    /**
      * Get a run by its primary key.
      *
      * @param runId - UUID of the run row

@@ -17,7 +17,7 @@ export type PersonStop = { pressedAt: string; userId: string | null };
 /** Seam 0247: the person's messages still QUEUED behind a stopped turn (never delivered) go back with the Stop, beside 0237's.
  * Issue -> run -> wake input, inside the caller's transaction. */
 export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; companyId: string; agentId: string; issueId: string },
-  { userId, pressedAt }: { userId: string; pressedAt: string }) {
+  { userId, pressedAt }: { userId: string; pressedAt: string }, options: { cutoff?: "press" } = {}) {
   const { id: runId, issueId } = stopped;
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issueId), eq(issues.companyId, stopped.companyId))).for("no key update");
@@ -30,7 +30,8 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
     .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? []);
   const ids = wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id)), mine = ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
     .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt),
-      sql`${issueComments.createdAt} <= coalesce(${asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : [];
+      // A routed press with its own record keeps its own cutoff; otherwise the run's first press's.
+      sql`${issueComments.createdAt} <= coalesce(${options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : [];
   if (!mine.length) return;
   for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
     const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
