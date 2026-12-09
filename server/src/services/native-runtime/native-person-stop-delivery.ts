@@ -3,6 +3,9 @@ import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type
 import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { returnQueuedStopInput } from "../person-stop-before-turn.js";
+import { logActivity } from "../activity-log.js";
+import type { heartbeatService } from "../heartbeat.js";
+import { logger } from "../../middleware/logger.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { notifyNativeCommand, readActiveNativeTurn, waitForNativeCommandAck } from "./native-command-delivery.js";
 
@@ -11,6 +14,8 @@ type Interrupt = { companyId: string; turnId: string; attemptId?: string; dispat
   state: "pending" | "acknowledged" | "no_turn" | "unconfirmed" };
 type Owner = { bootId: string; generation: number };
 type Press = { pressedAt: string; userId: string | null };
+/** The run cancellation a single server's Stop falls back to when its interrupt fails. */
+export type PersonStopRunCancellation = Pick<ReturnType<typeof heartbeatService>, "cancelRun">;
 const topic = DELIVERY_QUEUES.nativeCancellation;
 const interrupt = () => sql<Interrupt | null>`${heartbeatRuns.resultJson} #> '{personStop,interrupt}'`;
 const scope = (companyId: string, runId: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId));
@@ -140,22 +145,50 @@ function claimPersonStopAttempt(db: Db, input: Delivery) {
  * returns the person's queued input in the same transaction. */
 async function settlePersonStopAttempt(db: Db, input: Delivery, state: Interrupt["state"]) {
   const { companyId, runId, command, owner } = input;
-  await db.transaction(async tx => {
+  return db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, companyId))).for("no key update");
-    if (!await owns(tx, input)) return;
+    if (!await owns(tx, input)) return false;
+    // An unconfirmed interrupt owes the run cancellation a single server's
+    // Stop falls back to. It is recorded here, with the result, so it does not
+    // depend on the API process that accepted the press.
     const [settled] = await tx.update(heartbeatRuns).set({ resultJson: state === "no_turn" ? missed : sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop,interrupt}',
-      ${interrupt()} || jsonb_build_object('state', ${state}::text, 'ownerBootId', ${owner.bootId}::text, 'ownerGeneration', ${owner.generation}::int, 'settledAt', clock_timestamp()))` })
+      ${interrupt()} || jsonb_build_object('state', ${state}::text, 'ownerBootId', ${owner.bootId}::text, 'ownerGeneration', ${owner.generation}::int, 'settledAt', clock_timestamp())
+      || ${state === "unconfirmed" ? sql`'{"fallback":"cancel_run"}'::jsonb` : sql`'{}'::jsonb`})` })
       .where(and(scope(companyId, runId), sql`${interrupt()}->>'state' = 'pending'`, attempt(command))).returning({ result: heartbeatRuns.resultJson });
-    if (!settled) return;
+    if (!settled) return false;
     const stop = settled.result?.personStop as { userId?: unknown; requestedAt?: unknown } | undefined;
     if (state === "acknowledged" && typeof stop?.userId === "string" && typeof stop.requestedAt === "string") {
       await returnQueuedStopInput(tx, { id: runId, companyId, agentId: input.agentId, issueId: input.issueId }, { userId: stop.userId, pressedAt: stop.requestedAt });
     }
     await notifyNativeCommand(tx, topic, runId);
+    return true;
   });
 }
 
-async function deliverPersonStopInterrupt(db: Db, input: Delivery) {
+/** The owner carries out the owed cancellation as the route's Stop does, then
+ * marks it requested for this attempt. A failure leaves it owed for a later scan. */
+async function cancelUnconfirmedPersonStop(db: Db, cancellation: PersonStopRunCancellation, input: Delivery) {
+  const [current] = await db.select({ userId: sql<string | null>`${heartbeatRuns.resultJson} #>> '{personStop,userId}'` }).from(heartbeatRuns)
+    .where(and(scope(input.companyId, input.runId), sql`${interrupt()}->>'state' = 'unconfirmed' and ${interrupt()}->>'fallback' = 'cancel_run'`, attempt(input.command)));
+  if (!current) return true;
+  try {
+    const run = await cancellation.cancelRun(input.runId, "Cancelled by a board operator", {
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: current.userId },
+    });
+    if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation)) {
+      await logActivity(db, { companyId: run.companyId, actorType: "user", actorId: current.userId ?? "board", action: "heartbeat.cancelled",
+        entityType: "heartbeat_run", entityId: run.id, details: { agentId: run.agentId } });
+    }
+  } catch (error) {
+    logger.warn({ error, runId: input.runId }, "person Stop could not cancel the run after an unconfirmed interrupt");
+    return false;
+  }
+  await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop,interrupt,fallback}', '"cancel_requested"'::jsonb)` })
+    .where(and(scope(input.companyId, input.runId), sql`${interrupt()}->>'fallback' = 'cancel_run'`, attempt(input.command)));
+  return true;
+}
+
+async function deliverPersonStopInterrupt(db: Db, input: Delivery): Promise<"unconfirmed" | undefined> {
   const { companyId, runId, command } = input;
   if (await db.transaction(tx => settleOvertakenPersonStop(tx, companyId, runId, command))) return;
   // A turn.interrupted for this turn is the provider's own record that the
@@ -163,7 +196,7 @@ async function deliverPersonStopInterrupt(db: Db, input: Delivery) {
   const [interrupted] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.interrupted"),
     sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${command.turnId}`)).limit(1);
-  if (interrupted) return settlePersonStopAttempt(db, input, "acknowledged");
+  if (interrupted) { await settlePersonStopAttempt(db, input, "acknowledged"); return; }
   const { interruptAttachedPersonTurn } = await import("./native-session-executor.js");
   const claimFailures: unknown[] = [];
   const claim = () => claimPersonStopAttempt(db, input).catch(error => { claimFailures.push(error); return false; });
@@ -172,13 +205,15 @@ async function deliverPersonStopInterrupt(db: Db, input: Delivery) {
   if (result === undefined) return;
   // No live turn means this call sent nothing. A predecessor that sent this
   // attempt may still have stopped the turn, so that case stays unconfirmed.
-  await settlePersonStopAttempt(db, input, result === "no_turn" ? command.dispatchedAt ? "unconfirmed" : "no_turn" : result ? "acknowledged" : "unconfirmed");
+  const state = result === "no_turn" ? command.dispatchedAt ? "unconfirmed" : "no_turn" : result ? "acknowledged" : "unconfirmed";
+  if (await settlePersonStopAttempt(db, input, state) && state === "unconfirmed") return state;
 }
 
-/** Owner side: pending attempts and held Stops for this controller's live
- * executions, including runs that finished before their attempt was read.
- * Returns whether a held Stop is still waiting for its turn to be published. */
-export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: string, signal: AbortSignal) {
+/** Owner side: pending attempts, held Stops and owed run cancellations for
+ * this controller's live executions, including runs that finished before their
+ * attempt was read. Returns whether any of them needs another scan. */
+export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: string, signal: AbortSignal,
+  cancellation?: PersonStopRunCancellation) {
   const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: nativeRunFinalizations.issueId, generation: nativeRunFinalizations.controllerGeneration, command: interrupt() })
     .from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
@@ -186,17 +221,21 @@ export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: 
       inArray(heartbeatRuns.id, runIds), eq(nativeRunFinalizations.controllerBootId, bootId),
       gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
       or(sql`${interrupt()}->>'state' = 'pending' and ${interrupt()}->>'companyId' = ${heartbeatRuns.companyId}::text`,
+        cancellation ? sql`${interrupt()}->>'state' = 'unconfirmed' and ${interrupt()}->>'fallback' = 'cancel_run'` : undefined,
         and(eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson}->'personStopHeld' is not null
           and ${heartbeatRuns.resultJson} #>> '{personStop,requestedAt}' is not null and ${interrupt()} is null`)),
     ));
-  let waiting = false;
+  let again = false;
   for (const row of rows) {
     signal.throwIfAborted();
     if (!activeNativeExecutionRunIds.has(row.id)) continue;
     const command = row.command ?? await bindHeldPersonStop(db, row.companyId, row.id);
-    if (command === "waiting") waiting = true;
-    else if (command?.state === "pending") await deliverPersonStopInterrupt(db, { companyId: row.companyId, runId: row.id,
-      issueId: row.issueId, agentId: row.agentId, command, owner: { bootId, generation: row.generation } });
+    if (command === "waiting") { again = true; continue; }
+    if (!command) continue;
+    const input = { companyId: row.companyId, runId: row.id, issueId: row.issueId, agentId: row.agentId, command,
+      owner: { bootId, generation: row.generation } };
+    const owed = command.state === "pending" ? await deliverPersonStopInterrupt(db, input) === "unconfirmed" : command.state === "unconfirmed";
+    if (owed && cancellation && !await cancelUnconfirmedPersonStop(db, cancellation, input)) again = true;
   }
-  return waiting;
+  return again;
 }
