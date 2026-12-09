@@ -1,7 +1,9 @@
 import { and, eq } from "drizzle-orm";
 import { processWorkClaims, type Db } from "@paperclipai/db";
 import { currentControllerProcess } from "./controller-process-identity.js";
-import { holdOwnControllerInstanceForClaim } from "./controller-instance-lease.js";
+import {
+  holdOwnControllerInstanceForClaim, proveControllerInstance, registeredControllerInstanceDb, type ApiProcessClaim,
+} from "./controller-instance-lease.js";
 import { processMayOwnRuns } from "./server-process-role.js";
 import { currentProcessProbe, proveOwnerGone } from "./owner-proof.js";
 
@@ -44,11 +46,20 @@ export async function releaseProcessWorkClaim(tx: Db, work: Work, id: string) {
 /**
  * In the recorded PID space the owner's process decides. Elsewhere (another host, container or
  * kernel boot) the owner's instance lease decides: a stopped boot, or one fenced after its lease
- * lapsed past the claim, is gone, and a fenced boot can no longer commit.
+ * lapsed past the claim, is gone, and a fenced boot can no longer commit. The fence decision locks
+ * this exact claim: while it still names an api owner, a ready controller may fence that owner.
  */
 export async function processWorkOwnerGone(claim: Claim) {
+  const apiClaim: ApiProcessClaim = claim.transferRunId ? { id: claim.id, transferRunId: claim.transferRunId }
+    : { id: claim.id, pluginJobRunId: claim.pluginJobRunId! };
   const result = await proveOwnerGone({ kind: "local", scope: claim.transferRunId ? "import_apply" : "plugin_job",
     generation: null, host: null, bootId: claim.bootId, pid: claim.pid, processSpace: claim.processSpace,
-    processStartedAt: claim.processStartedAt, touchedAt: claim.claimedAt.toISOString() }, currentProcessProbe());
+    processStartedAt: claim.processStartedAt, touchedAt: claim.claimedAt.toISOString() }, {
+    ...currentProcessProbe(),
+    controllerInstance: async (bootId, touchedAt) => {
+      const db = registeredControllerInstanceDb();
+      return db ? proveControllerInstance(db, bootId, touchedAt, { apiClaim }) : null;
+    },
+  });
   return result.verdict === "gone";
 }

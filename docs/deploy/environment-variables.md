@@ -70,8 +70,11 @@ peer does not release a live claim. After proven owner loss, verify whether
 the import had effects before retrying. In the owner's PID namespace, import
 and plugin recovery check the recorded OS process identity. Elsewhere, for
 example after a host reboot or a container replacement, they check the owner's
-controller instance lease: an owner that stopped, or that a newer process
+controller instance lease: an owner that stopped, or that another process
 fenced after its lease lapsed, is gone, and a fenced owner can no longer write.
+A newer process fences an older one. To prove a claim of an `api` process
+gone, a ready controller also fences that process when it is newer, while the
+claim still exists.
 So an `api` process also keeps the controller instance lease while it holds an
 import, and like a controller it exits if it cannot renew the lease for 60
 seconds while it holds one. A claim commits with its process's instance row,
