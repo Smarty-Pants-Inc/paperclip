@@ -87,7 +87,7 @@ import {
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
-import { ResumeReviewAction, usesNativeReviewFooter } from "@/components/ResumeReviewAction";
+import { ResumeReviewAction } from "@/components/ResumeReviewAction";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -979,10 +979,9 @@ function ConfirmationCard({
   }
 
   function renderActions(secondary: ReactNode, primary: ReactNode) {
-    return usesNativeReviewFooter(interaction) ? (
+    return interaction.canResumeReview === true ? (
       <div className="mt-3">
-        <ResumeReviewAction interaction={interaction} available={interaction.canResumeReview === true}
-          disabled={working !== null} secondary={secondary} primary={primary} />
+        <ResumeReviewAction interaction={interaction} disabled={working !== null} secondary={secondary} primary={primary} />
       </div>
     ) : (
       <ActionRow>{secondary}{primary}</ActionRow>

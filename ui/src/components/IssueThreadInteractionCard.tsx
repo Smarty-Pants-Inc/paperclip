@@ -1,6 +1,6 @@
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
-import { ResumeReviewAction, usesNativeReviewFooter } from "./ResumeReviewAction";
+import { ResumeReviewAction } from "./ResumeReviewAction";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { appTabHref } from "@/pages/apps/app-tabs";
@@ -2710,7 +2710,7 @@ function ConfirmationActionRow({
       {resumeReview ? (!replaceMainActions ? (
         <div data-testid="confirmation-actions">
           {footerSlot ? <DecisionCardFooter leading={footerSlot} /> : null}
-          <ResumeReviewAction interaction={resumeReview} available={resumeReview.canResumeReview === true} disabled={working !== null} secondary={<>{rejectButton}{reviseButton}</>} primary={approveButton} />
+          <ResumeReviewAction interaction={resumeReview} disabled={working !== null} secondary={<>{rejectButton}{reviseButton}</>} primary={approveButton} />
         </div>
       ) : null) : (
         <DecisionCardFooter leading={footerSlot} className={replaceMainActions ? "hidden" : undefined}>
@@ -2751,7 +2751,7 @@ function ConfirmationActionRow({
           {resumeReview && replaceMainActions ? (
             <>
               {footerSlot ? <DecisionCardFooter leading={footerSlot} /> : null}
-              <ResumeReviewAction interaction={resumeReview} available={resumeReview.canResumeReview === true} disabled={working !== null} secondary={cancelRevision} primary={sendRevision} />
+              <ResumeReviewAction interaction={resumeReview} disabled={working !== null} secondary={cancelRevision} primary={sendRevision} />
             </>
           ) : (
             <DecisionCardFooter leading={footerSlot}>
@@ -3252,8 +3252,8 @@ function RequestConfirmationCard({
           approveVariant={isPlan ? "cta" : "default"}
           primaryActionOnRight={primaryActionOnRight}
           compact={compact}
-          resumeReview={usesNativeReviewFooter(interaction) ? interaction : undefined}
-          reviseLabel={compact ? compactActions.reviseLabel : usesNativeReviewFooter(interaction) ? interaction.payload.rejectLabel ?? undefined : undefined}
+          resumeReview={interaction.canResumeReview === true ? interaction : undefined}
+          reviseLabel={compact ? compactActions.reviseLabel : interaction.canResumeReview === true ? interaction.payload.rejectLabel ?? undefined : undefined}
           {...(compact ? { showReject: compactActions.showReject, sendLabel: compactActions.sendLabel } : {})}
           allowRevise={compact ? compactActions.allowRevise : allowRevise}
           rejectRequiresReason={rejectRequiresReason}
