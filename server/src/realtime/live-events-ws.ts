@@ -312,7 +312,7 @@ export function setupLiveEventsWebSocketServer(
     }
 
     const access = authorizationService(db);
-    const viewer = JSON.stringify([context.actor, context.apiKeyId]);
+    const viewer = JSON.stringify([context.actor, context.apiKeyId, context.companyId]);
     // Only a signed-in page outside privacy shadow mode shares reads with the
     // person's other pages. Agent-key, delegated, cloud-header and shadow-mode
     // sockets keep their own reads. Reads are shared only for events this process
