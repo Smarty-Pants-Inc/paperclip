@@ -71,15 +71,16 @@ export function TaskChatRunnerTimeline({ turnId, rows, completed, history, rende
       </ActivityDisclosureButton>}
       <div id={controls} className="contents">
         {expanded && historyMessage && <div role="status" className="text-xs text-muted-foreground">{historyMessage}</div>}
-        {groupImageResources(rows).map(row => fold && !expanded && isRunnerWorkRow(row) ? null : (
+        {groupImageResources(rows).map(row => fold && !expanded && isRunnerWorkRow(row)
+          && !(row.kind === "activity_phase" && row.interstitial) ? null : (
           <div key={row.id} className="min-w-0" data-testid="task-chat-turn-timeline-row"
             data-timeline-row-id={row.id} data-thread-anchor={row.id}>
             {fold && row.kind === "activity_phase" ? <>
               {row.interstitial && <TaskChatMessageBody item={row.interstitial} testId="task-chat-phase-interstitial" />}
-              <ol className="flex min-w-0 flex-col gap-1 pl-2" aria-label="Activity history">
+              {expanded && <ol className="flex min-w-0 flex-col gap-1 pl-2" aria-label="Activity history">
                 {row.items.map(item => <ExpandedActivity key={item.id} item={item} active={false}
                   showDetails={single && (Boolean(callName(item)) || activities.length === 1)} />)}
-              </ol>
+              </ol>}
             </> : renderChild(row)}
           </div>
         ))}
