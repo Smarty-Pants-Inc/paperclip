@@ -37,7 +37,14 @@ export async function retireNativeStatusRetriesContinuedBy(db: Db, input: {
     eq(agentWakeupRequests.coalescedCount, 0),
     sql`not (coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) ?| array['commentId', 'interactionId', 'queuedCommentInterrupt', 'manualUserWake'])`,
     sql`not (coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext', '{}'::jsonb) ?| array['commentId', 'wakeCommentId', 'interactionId'])`,
-    sql`coalesce(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) = '[]'::jsonb`);
+    sql`coalesce(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) = '[]'::jsonb`,
+    // The dispatcher can fold another wake for this agent and issue into a parked receipt by marking it
+    // coalesced with no run and no count on the receipt; then the receipt is that work's only delivery.
+    sql`not exists (select 1 from agent_wakeup_requests other where other.company_id = ${agentWakeupRequests.companyId}
+      and other.agent_id = ${agentWakeupRequests.agentId} and other.payload->>'issueId' = ${input.issueId}
+      and other.status = 'coalesced' and other.run_id is null and other.id <> ${agentWakeupRequests.id}
+      and other.id not in (${sql.join(intents.map(intent => sql`${intent.id}::uuid`), sql`, `)})
+      and other.updated_at >= ${agentWakeupRequests.createdAt})`);
   const [found] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(pending).limit(1);
   if (!found) return;
   await notifyStrandedAgentStatus(db, { companyId: input.companyId, agentId: input.agentId });
