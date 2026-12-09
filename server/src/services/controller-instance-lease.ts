@@ -7,6 +7,8 @@ import {
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { setControllerLeaseQuiesce, subscribeIdleWorkSettled } from "./task-admission.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { lockControllerRowForUpdate } from "./run-start-handover.js";
 
 export const CONTROLLER_LEASE_TTL_MS = 90_000;
 export const CONTROLLER_LEASE_RENEW_MS = 30_000;
@@ -239,8 +241,10 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
   if (current) { current.stopped = true; current.unsubscribe(); }
   state = null;
   if (!db || current?.epoch == null) return;
+  const bootId = currentControllerBootId();
   await db.update(controllerInstances).set({ stoppedAt: sql`now()` })
-    .where(eq(controllerInstances.bootId, currentControllerBootId()))
+    .where(crossProcessWorkEnabled() ? and(eq(controllerInstances.bootId, bootId), lockControllerRowForUpdate(bootId))
+      : eq(controllerInstances.bootId, bootId))
     .catch(error => logger.warn({ err: error }, "controller instance stop record failed"));
 }
 
@@ -277,7 +281,8 @@ export async function proveControllerInstance(db: Db, bootId: string, touchedAt:
       sql`greatest(${controllerInstances.leaseExpiresAt}, ${touchedAt.toISOString()}::timestamptz
         + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval)
         < now() - ${`${CONTROLLER_LEASE_FENCE_GRACE_MS} milliseconds`}::interval`,
-      sql`${controllerInstances.epoch} < ${epoch}`))
+      sql`${controllerInstances.epoch} < ${epoch}`,
+      crossProcessWorkEnabled() ? lockControllerRowForUpdate(bootId) : undefined))
     .returning({ bootId: controllerInstances.bootId });
   if (fenced) return "fenced";
   const [after] = await db.select({ fenced: sql<boolean>`${controllerInstances.fencedAt} is not null` })
