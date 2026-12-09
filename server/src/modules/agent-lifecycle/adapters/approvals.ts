@@ -1,4 +1,4 @@
-import { agentAppearanceSchema } from "@paperclipai/shared";
+import { agentAppearanceSchema, createAgentHireSchema } from "@paperclipai/shared";
 import { approvals, type Db } from "@paperclipai/db";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { unprocessable } from "../../../errors.js";
@@ -39,16 +39,32 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
       }
       let approval: typeof approvals.$inferSelect | null = null;
       let applied = true;
+      let runner: Awaited<ReturnType<LifecycleEffects["resolveApprovedHireRunner"]>>;
+      async function prepareRunner(payload: Record<string, unknown>) {
+        if (approvalId && typeof target === "string" && payload.agentId !== target) {
+          throw unprocessable("The proposal no longer refers to this agent.");
+        }
+        if (!createAgentHireSchema.shape.setupAgentId.safeParse(payload.agentId).success) throw unprocessable("Expected a valid pending agent ID");
+        const id = typeof target === "string" ? target : typeof payload.agentId === "string" ? payload.agentId : null;
+        const pending = id ? await records.getById(id, companyId) : undefined;
+        if (approvalId || pending?.status === "pending_approval") {
+          runner = await effects.resolveApprovedHireRunner(tx, companyId, payload, pending);
+        }
+      }
       if (approvalId) {
-        const result = await resolveApproval(approvalId, status, userId, note, tx);
+        const result = await resolveApproval(approvalId, status, userId, note, tx,
+          status === "approved" ? row => prepareRunner(row.payload) : undefined);
         approval = result.approval;
         applied = result.applied;
+      } else if (status === "approved") {
+        await prepareRunner({});
       }
       const payload = approval?.payload ?? {};
       let agentId = typeof target === "string" ? target : typeof payload.agentId === "string" ? payload.agentId : null;
       if (applied && status === "approved") {
         if (agentId) {
-          const activated = await records.activatePendingApproval(agentId, approval ? payload : null, approval ? approval.requestedByUserId : userId);
+          const activated = await records.activatePendingApproval(agentId, runner ? { ...payload, ...runner } : approval ? payload : null, approval ? approval.requestedByUserId : userId);
+          if (runner && !activated?.activated) throw unprocessable("The proposed hire is no longer pending.");
           if (!approval) applied = activated?.activated ?? false;
         } else {
           const created = await records.create(companyId, {
@@ -63,6 +79,7 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
               typeof payload.adapterConfig === "object" && payload.adapterConfig !== null
                 ? (payload.adapterConfig as Record<string, unknown>)
                 : {},
+            ...runner,
             budgetMonthlyCents:
               typeof payload.budgetMonthlyCents === "number" ? payload.budgetMonthlyCents : 0,
             metadata:
