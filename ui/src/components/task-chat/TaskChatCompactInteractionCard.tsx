@@ -978,6 +978,16 @@ function ConfirmationCard({
     }
   }
 
+  function renderActions(secondary: ReactNode, primary: ReactNode) {
+    return interaction.canResumeReview === true ? (
+      <div className="mt-3">
+        <ResumeReviewAction interaction={interaction} disabled={working !== null} secondary={secondary} primary={primary} />
+      </div>
+    ) : (
+      <ActionRow>{secondary}{primary}</ActionRow>
+    );
+  }
+
   return (
     <div>
       {isPlanConfirmation && showPlanPreview ? (
@@ -1112,69 +1122,62 @@ function ConfirmationCard({
       ) : null}
       <InteractionActionError message={actionError} />
       {preparingApproval ? <InteractionPreparationNotice /> : null}
-      <ActionRow>
-        {rejecting ? (
-          <>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              disabled={working !== null}
-              onClick={() => {
-                setRejecting(false);
-              }}
-            >
-              Back
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={
-                working !== null ||
-                revisionUploading ||
-                (Boolean(interaction.payload.rejectRequiresReason) &&
-                  !reason.trim()) ||
-                !onRejectInteraction
-              }
-              onClick={() => void resolve("reject")}
-            >
-              {working === "reject" ? (
-                <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
-              ) : null}
-              {interaction.payload.rejectLabel ?? "Reject"}
-            </Button>
-          </>
-        ) : (
-          <>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              disabled={working !== null || !onRejectInteraction}
-              onClick={() =>
-                collectsRejectReason
-                  ? setRejecting(true)
-                  : void resolve("reject")
-              }
-            >
-              {interaction.payload.rejectLabel ?? "Reject"}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={working !== null || preparingApproval || !onAcceptInteraction}
-              onClick={() => void resolve("accept")}
-            >
-              {working === "accept" ? (
-                <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
-              ) : null}
-              {interaction.payload.acceptLabel ?? "Approve"}
-            </Button>
-          </>
-        )}
-      </ActionRow>
-      <ResumeReviewAction interaction={interaction} disabled={working !== null} />
+      {rejecting ? renderActions(
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          disabled={working !== null}
+          onClick={() => {
+            setRejecting(false);
+          }}
+        >
+          Back
+        </Button>,
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={
+            working !== null ||
+            revisionUploading ||
+            (Boolean(interaction.payload.rejectRequiresReason) &&
+              !reason.trim()) ||
+            !onRejectInteraction
+          }
+          onClick={() => void resolve("reject")}
+        >
+          {working === "reject" ? (
+            <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+          ) : null}
+          {interaction.payload.rejectLabel ?? "Reject"}
+        </Button>,
+      ) : renderActions(
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          disabled={working !== null || !onRejectInteraction}
+          onClick={() =>
+            collectsRejectReason
+              ? setRejecting(true)
+              : void resolve("reject")
+          }
+        >
+          {interaction.payload.rejectLabel ?? "Reject"}
+        </Button>,
+        <Button
+          type="button"
+          size="sm"
+          disabled={working !== null || preparingApproval || !onAcceptInteraction}
+          onClick={() => void resolve("accept")}
+        >
+          {working === "accept" ? (
+            <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+          ) : null}
+          {interaction.payload.acceptLabel ?? "Approve"}
+        </Button>,
+      )}
     </div>
   );
 }
@@ -2073,10 +2076,7 @@ export function TaskChatCompactInteractionCard({
     && interaction.kind !== "connection_intent"
     && interaction.kind !== "request_item_verdicts"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization))) {
-    return <>
-      <CoordinatorInteractionReceipt interaction={interaction} />
-      {interaction.kind === "request_confirmation" ? <ResumeReviewAction interaction={interaction} /> : null}
-    </>;
+    return <CoordinatorInteractionReceipt interaction={interaction} />;
   }
 
   if (interaction.kind === "suggest_routine") {
@@ -2120,9 +2120,6 @@ export function TaskChatCompactInteractionCard({
           externalReferences={externalReferences}
           compact
         />
-        {/* The pending body is gone, but its native-review band must remain
-            outside the closed receipt so following log content keeps its space. */}
-        {interaction.kind === "request_confirmation" ? <ResumeReviewAction interaction={interaction} /> : null}
       </>
     );
   }
@@ -2189,8 +2186,6 @@ export function TaskChatCompactInteractionCard({
           draftKey={draftKey}
         />
       )}
-      {interaction.status !== "pending" && interaction.kind === "request_confirmation"
-        ? <ResumeReviewAction interaction={interaction} /> : null}
     </InteractionShell>
   );
 }
