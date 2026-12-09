@@ -10,6 +10,7 @@ All environment variables that Paperclip uses for server configuration.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
+| `PAPERCLIP_SERVER_ROLE` | (unset) | Only read when cross-process work is enabled. `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. When cross-process work is enabled, other values fail startup. See [Split server processes](#split-server-processes). |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
 | `HOST` | `127.0.0.1` | Legacy host override; prefer `PAPERCLIP_BIND` for new setups |
@@ -39,6 +40,47 @@ runs retain their recovery path. The deprecated `enableRunnerPreviewIngress`
 key remains accepted in stored and managed configuration for version-skew
 compatibility, but it has no runtime effect. The setting has no effect on
 legacy adapters or callback bridges.
+
+### Split server processes
+
+For a split server on one machine, use a persistent instance directory (not
+volume-free mode). Point both roles at the same PostgreSQL `DATABASE_URL` and
+instance directory, set `PAPERCLIP_CROSS_PROCESS_WORK=true` on both, and give
+each its own `PORT`. Send public HTTP and WebSocket traffic
+to the `api` process. Keep the `controller` port private (for example, bind it
+with `PAPERCLIP_BIND=loopback`); the controller still serves local Runner
+callbacks on that port. Keep the heartbeat scheduler enabled on controllers.
+The role does not override bind settings or Cloud HTTP and WebSocket admission.
+Without `PAPERCLIP_CROSS_PROCESS_WORK=true`, the role setting is ignored.
+
+API writes wake registered controller queues after commit, including claim
+lease expiry and managed pool changes. A manual plugin trigger returns the ID
+of a pending run. Once a controller claims it, loss of that controller marks
+the run failed with an interrupted-outcome message. It does not replay the
+invocation. A new manual request or a future scheduled occurrence can run.
+
+Import applies execute on the process that accepted the apply request. Restarting a
+peer does not release a live claim. After proven owner loss, verify whether
+the import had effects before retrying. Both import and plugin recovery check
+the recorded boot, OS process identity and PID namespace. An unprovable or
+unstamped execution is not taken over automatically. Use a shared PID space
+as well as a shared instance directory. Drain in-flight work before upgrading
+from a release without claim ownership, or switching cross-process work off.
+
+Size PostgreSQL for the sum of the process budgets, migrations, and other
+clients. For this configuration, budget the following connections per process:
+
+| Source | `api` | `controller` |
+|--------|-------|--------------|
+| Main pool | `DATABASE_POOL_MAX` (default 10) | `DATABASE_POOL_MAX` (default 10) |
+| Private pools (conservative allowance, including file storage) | 9 | 9 |
+| Dedicated locks (including nested and idle connections) | `2 × DATABASE_DEDICATED_CONNECTION_MAX + 4` | `2 × DATABASE_DEDICATED_CONNECTION_MAX + 4` |
+| Notification listeners | 1 shared listener; no durable resource-callback listener | 1 shared listener and up to 1 durable resource-callback listener |
+| Total budget with defaults | 72 | 73 |
+
+These are planning numbers, not hard caps. See
+[Connection pool settings](/deploy/database#connection-pool-settings) for
+admission exceptions and additional connection owners.
 
 ### Webhook-only chat ingress
 
