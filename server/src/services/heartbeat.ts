@@ -2541,19 +2541,36 @@ export function heartbeatService(
           agentId: agent.id,
         })
       ) {
-        try {
-          await timePreparation("issue_checkout", () => issuesSvc.checkout(
-            issueId,
-            agent.id,
-            typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
-            run.id,
-          ));
-          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
-        } catch (error) {
-          if (!isCheckoutConflictError(error)) throw error;
-          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+        const skipRedundantConversationCheckout =
+          agent.adapterType === "paperclip_runner" &&
+          preparedConversation.conversation === true &&
+          context.source === "issue.comment" &&
+          context.conversationMode === true &&
+          context.wakeReason === "issue_commented" &&
+          context.wakeSource === "on_demand" &&
+          context.wakeTriggerDetail === "manual" &&
+          issueContext.status === "in_progress" &&
+          issueContext.assigneeAgentId === agent.id &&
+          issueContext.parentId === null &&
+          issueContext.executionRunId === run.id &&
+          (issueContext.checkoutRunId === null || issueContext.checkoutRunId === run.id);
+        if (skipRedundantConversationCheckout) {
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = issueContext.checkoutRunId === run.id;
+        } else {
+          try {
+            await timePreparation("issue_checkout", () => issuesSvc.checkout(
+              issueId,
+              agent.id,
+              typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
+              run.id,
+            ));
+            context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+          } catch (error) {
+            if (!isCheckoutConflictError(error)) throw error;
+            context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+          }
+          issueContext = await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
         }
-        issueContext = await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
       }
       if (
         issueId &&
