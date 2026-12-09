@@ -32,16 +32,7 @@ published after it. Events that were already queued when access was revoked can
 still be delivered until their set is replaced: at most 100 events or 250 ms of
 output produced before the revocation.
 
-The open pages of one signed-in person can also share one event's reads, so an
-isolated event can cost one set of permission reads for all of that person's
-pages in the company instead of one set per page, and one run binding read for
-every page that delivers it. A page joins a permission read only while it
-is in flight, only for the same event, person and company, and only for an event
-this server process published itself. A finished read is not handed
-to another page, and a joined read is not kept for that page's later events. If
-the shared read fails, each page that joined it makes its own read. Agent-key,
-delegated and cloud-header connections, privacy shadow mode, and servers that
-take their events from the cross-process relay keep one set of reads per page.
+Every connection keeps one set of reads per page.
 
 ## Additive negotiation
 
