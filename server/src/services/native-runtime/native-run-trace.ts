@@ -634,6 +634,7 @@ export function createNativeRunTrace(input: {
     options: {
       parentName?: string;
       attributes?: Record<string, string | number | boolean>;
+      deferRunLog?: boolean;
     } = {},
   ): Promise<T> => {
     const scope = start(name, options);
@@ -646,7 +647,7 @@ export function createNativeRunTrace(input: {
       if (check) annotate(scope, { check });
       throw error;
     } finally {
-      await end(scope, { outcome });
+      await end(scope, { outcome, deferRunLog: options.deferRunLog });
     }
   };
 

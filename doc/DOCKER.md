@@ -59,7 +59,13 @@ image that omits the pack. Rebuild and redeploy from a standard image containing
 the pack if runs fail with `runner_remote_provider_artifact_incompatible`.
 
 Local Docker builds must supply a full `PAPERCLIP_BUILD_COMMIT` to include a
-qualified pack. Unstamped builds remain usable for local adapters and skip pack
+qualified pack. For example, build the production target at the checked-out commit:
+
+```sh
+docker build --target production --build-arg PAPERCLIP_BUILD_COMMIT="$(git rev-parse HEAD)" -t paperclip-local .
+```
+
+Unstamped builds remain usable for local adapters and skip pack
 generation. The pack stays root-owned and readable by remapped runtime UIDs.
 
 The legacy recurring public `-cloud` publisher is retired. Master pushes,

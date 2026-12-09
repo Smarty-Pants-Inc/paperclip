@@ -263,7 +263,7 @@ import {
   type RunnerProcessLaunchSpec,
   type NativeSessionGoalControl,
 } from "../../vendor/paperclip-runner/index.js";
-import { adapterExecutionTargetEnablesSandboxDuplexBridge, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { adapterExecutionTargetEnablesSandboxDuplexBridge, bindPendingAnonymousLaunchers, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
 import { createRunnerAttachmentGrant, runnerAttachmentDownloadUrl } from "./runner-attachment-download.js";
@@ -272,7 +272,7 @@ import { discoverRemoteExecutable, parseRemoteExecutableCandidate } from "./code
 export { parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
-import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
+import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, nativeRunnerRegistrationTrace, resolveRemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import type { Db } from "@paperclipai/db";
 import {
   and,
@@ -1028,6 +1028,33 @@ async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
 }
 
 const warmNativeSessions = new Map<string, WarmNativeSession>();
+// Launch/recovery identifies the OS process; session publication binds that receipt to the
+// authenticated Runner. A controller restart or replacement session never inherits a hint.
+const preparationProcesses = new WeakMap<AdapterExecutionTarget, { check: string; generation: string }>();
+const preparationSessions = new WeakMap<NativeSession, { check: string; generation: string }>();
+function rememberPreparationProcess(target: AdapterExecutionTarget, marker: string, nonce: string, runnerId: string,
+  pid: number, fingerprint?: string) {
+  if (!fingerprint || target.kind !== "remote" || target.transport !== "sandbox" || !target.sandboxLeaseAcquisition?.providerLeaseId) return;
+  const args = [marker, nonce, runnerId, String(pid), fingerprint];
+  const quote = (s: string) => `'${s.replaceAll("'", `'"'"'`)}'`;
+  preparationProcesses.set(target, {
+    check: ["sh", "-c", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, "runner-generation", ...args].map(quote).join(" "),
+    generation: createHash("sha256").update(JSON.stringify([target.providerKey, target.environmentId, target.sandboxLeaseAcquisition.providerLeaseId, ...args])).digest("hex"),
+  });
+}
+export function warmReturnPreparationProcess(target: AdapterExecutionTarget | null | undefined, companyId: string,
+  agentId: string, previousRunId?: string | null) {
+  if (!previousRunId || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask ||
+      target.sandboxLeaseAcquisition?.outcome !== "resumed" || !target.sandboxLeaseAcquisition.providerLeaseId || sandboxProcessRestartKey(target)) return;
+  for (const entry of warmNativeSessions.values()) {
+    if (entry.runId === previousRunId && entry.companyId === companyId && entry.agentId === agentId &&
+        entry.environmentId === target.environmentId && entry.providerLeaseId === target.sandboxLeaseAcquisition.providerLeaseId &&
+        entry.sandboxRunner?.remoteCwd === target.remoteCwd && !entry.released && !entry.closeOnReleaseReason && !entry.controllerDetachedForRestart) {
+      return preparationSessions.get(entry.session);
+    }
+  }
+}
+
 function forgetWarmNativeSession(scope: string, entry: WarmNativeSession) {
   if (warmNativeSessions.get(scope) !== entry) return;
   warmNativeSessions.delete(scope);
@@ -13507,6 +13534,7 @@ async function executePaperclipNativeSessionAttempt(
         else if (remoteWarmRecovery?.releasedSource && !releasedRecoveryOwner) releasedRecoveryOwner = owner;
       },
       beginRetainedRunAttachment: existingWarmSession && reusingReleasedRunner ? beginRetainedRunAttachment(existingWarmSession) : undefined,
+      retainedWarmAttachment: existingWarmSession !== undefined && remoteWarmRecovery === undefined,
       durableEnvironmentLeaseId: durableRunnerBinding?.environmentLeaseId,
       remoteWarmRecovery: remoteWarmRecovery ? (recovery => ({
         ...recovery,
@@ -13717,7 +13745,7 @@ async function executePaperclipNativeSessionAttempt(
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
         let turnBudgetBackend: NativeSessionBackend | undefined;
         let turnAttachmentPrompt = "", turnHandoff = "";
-        const runExecution = async () => {
+        const runExecution = () => nativeRunnerRegistrationTrace.run({ runId: input.execution.binding.runId, trace }, async () => {
           const stateLossCheckpoint = pluginCheckpointRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
@@ -14040,6 +14068,11 @@ async function executePaperclipNativeSessionAttempt(
               if (session && relaunchReleased) relaunchReleased.published = true;
               input.bindAttachmentSession?.(session);
               if (session) {
+                const process = input.runnerExecutionTarget && preparationProcesses.get(input.runnerExecutionTarget);
+                if (process) {
+                  preparationSessions.set(session, process);
+                  bindPendingAnonymousLaunchers(input.runnerExecutionTarget, process);
+                }
                 runnerdBackend?.bindDiagnosticSession?.(session);
                 runnerdBackend?.observeTurnBudgetSession?.(session);
               }
@@ -14330,7 +14363,7 @@ async function executePaperclipNativeSessionAttempt(
               }
             },
           });
-        };
+        });
         let result: Awaited<ReturnType<typeof runExecution>>;
         try {
           result = await trace.run(runnerSessionStartupScope, runExecution);
@@ -17330,6 +17363,7 @@ export async function verifyRemoteRunnerReattachment(input: {
           Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY, Date.now() + 10_000)),
       } : {}) });
   }
+  rememberPreparationProcess(target, identityPath, nonce, runnerInstanceId, processIdentity.pid, expectedStartFingerprint);
   // These checks authorize an attempt to reconnect, not the task itself. The
   // transport still requires authentication against the exact durable PRP key.
   return {
@@ -17851,6 +17885,7 @@ export function createRemoteRunnerProcessLauncher(input: {
         throw new Error("runner_remote_process_identity_unavailable");
       }
       launchedIdentity = { nonce: identityNonce, ...identity };
+      rememberPreparationProcess(input.target, input.processIdentityPath, identityNonce, input.runnerInstanceId, identity.pid, identity.processStartFingerprint);
       child.pid = identity.pid;
       if (pendingSignal) child.kill(pendingSignal);
       await input.onSpawn?.({
@@ -18037,6 +18072,8 @@ export async function createRunnerdBackend(input: {
   relaunchReleased?: { source: DurableRecoveryIdentity; runner: { version: string; digest: string } };
   onPluginTaskOwner?: (owner: ReturnType<typeof createPluginRunnerTaskOwner>) => void;
   beginRetainedRunAttachment?: () => void;
+  /** This run attaches a retained warm session; it opens no session unless that attachment is replaced. */
+  retainedWarmAttachment?: boolean;
   pluginTaskDescription?: PluginTaskDescription;
   onSpawn?: (meta: {
     pid: number;
@@ -20635,11 +20672,19 @@ async function createRunnerdBackendWithinSessionClaim(
     }
     return current.execute(call);
   };
-  if (requiresRemoteProviderPack) {
-    await prepareNativeRemoteRunner({ target, runnerIngressAuthorized: input.runnerIngressAuthorized === true,
-      runnerPublicUrl: input.runnerPublicUrl, runnerCaBundlePath: input.runnerCaBundlePath,
-      runId: input.execution.binding.runId, prepareRemote: prepareRemoteRunner });
-  }
+  // A retained warm session attaches its live Runner through the transport that launched it, which keeps
+  // that launch's verified inputs. This backend reads its own launch inputs only when its transport factory
+  // opens, recovers or replaces a session, so verify them before those calls, not for an attachment.
+  const deferRemoteLaunchInputs = input.retainedWarmAttachment === true && remoteTarget?.transport === "sandbox"
+    && !input.restartRecovery && !input.remoteWarmRecovery && !adoptedProcess && !relaunchesSettledRemoteRunner;
+  let remoteLaunchInputs: Promise<void> | null = null;
+  const prepareRemoteLaunchInputs = () => remoteLaunchInputs ??= prepareNativeRemoteRunner({ target,
+    runnerIngressAuthorized: input.runnerIngressAuthorized === true, runnerPublicUrl: input.runnerPublicUrl,
+    runnerCaBundlePath: input.runnerCaBundlePath, runId: input.execution.binding.runId, prepareRemote: prepareRemoteRunner });
+  const prepareDeferredRemoteLaunchInputs = async () => {
+    if (requiresRemoteProviderPack && deferRemoteLaunchInputs) await prepareRemoteLaunchInputs();
+  };
+  if (requiresRemoteProviderPack && !deferRemoteLaunchInputs) await prepareRemoteLaunchInputs();
   const diagnosticOwner = { companyId: input.execution.binding.companyId,
     runId: input.execution.binding.runId, sessionScope: nativeSessionScopeKey(input.execution) };
   const diagnostics = new NativeSessionDiagnostics(diagnosticOwner, diagnosticOwner,
@@ -21237,6 +21282,7 @@ async function createRunnerdBackendWithinSessionClaim(
     },
     descriptor: () => (replacementBackend ?? backend).descriptor(),
     openSession: async (sessionInput) => {
+      await prepareDeferredRemoteLaunchInputs();
       cursorCloudRuntime?.register();
       try {
         const session = await backend.openSession(sessionInput);
@@ -21246,6 +21292,7 @@ async function createRunnerdBackendWithinSessionClaim(
       } catch (error) { cursorCloudRuntime?.unregister(); throw error; }
     },
     recoverSession: async (snapshot, options) => {
+      await prepareDeferredRemoteLaunchInputs();
       cursorCloudRuntime?.register({ cleanupOnly: true });
       transientResumeProviderStateReadFailure = undefined;
       try {
