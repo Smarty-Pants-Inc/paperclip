@@ -75,7 +75,7 @@ import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
-import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
+import { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
@@ -1134,7 +1134,8 @@ async function startServerWithDatabaseTeardown(
       directDatabaseUrl: deploymentListenUrl, isWarmStandby,
     }) : null;
   const ownsNativeCommands = mayOwnRuns && (deploymentListenUrl !== null || crossProcessWork);
-  const cancellationDelivery = ownsNativeCommands ? registerNativeCancellationDelivery(db as any, deliveryWork) : null;
+  const cancellationDelivery = ownsNativeCommands ? registerNativeCancellationDelivery(db as any, deliveryWork,
+    { personStopRunCancellation: accountingHeartbeat }) : null;
   const runtimeResponseDelivery = ownsNativeCommands ? registerNativeRuntimeResponseDelivery(db as any, deliveryWork) : null;
   const steeringDelivery = mayOwnRuns && crossProcessWork ? registerBoardQueuedCommentSteering(db as any, deliveryWork) : null;
   await deploymentHints?.ready();
@@ -1222,9 +1223,16 @@ async function startServerWithDatabaseTeardown(
   // Records this boot owns are stamped with its boot id; the lease lets a server on
   // another host or container prove this boot gone after it is replaced.
   registerControllerInstanceDb(db as any);
-  const controllerInstanceLeaseWork = mayOwnRuns && controllerInstanceLeaseEnabled()
-    ? registerControllerInstanceLeaseWork(db as any, deliveryWork) : null;
+  // An api process runs import applies under process claims, so with cross-process work it
+  // keeps the lease too, on a coordinator of its own (its shared coordinator runs no work).
+  const leaseCoordinator = mayOwnRuns ? deliveryWork : controllerInstanceLeaseEnabled()
+    ? createDeliveryWorkCoordinator({ owner: db, canRun: () => !isWarmStandby() && !isIdleTaskDrainActive(),
+      canReconcile: () => !isWarmStandby(),
+      onError: (err, queue) => logger.error({ err, queue }, "Controller instance lease work failed") }) : null;
+  const controllerInstanceLeaseWork = leaseCoordinator && controllerInstanceLeaseEnabled()
+    ? registerControllerInstanceLeaseWork(db as any, leaseCoordinator) : null;
   if (controllerInstanceLeaseWork) server.on("close", () => { void controllerInstanceLeaseWork.stop(); });
+  if (leaseCoordinator && leaseCoordinator !== deliveryWork) server.on("close", () => { void leaseCoordinator.stop(); });
 
   // These jobs need not delay readiness, but their writes must finish before
   // an idle report can authorize sleep. Count the whole detached promise.

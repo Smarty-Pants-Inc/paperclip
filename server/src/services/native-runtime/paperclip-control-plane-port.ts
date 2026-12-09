@@ -875,6 +875,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       if (!run || !this.#matchesPersistedBinding(run)) {
         throw new Error("native_result_binding_mismatch");
       }
+      // Across processes another server can cancel the run while this owner is
+      // suspended. Under the run lock, a cancelled run accepts no late result.
+      if (crossProcessWorkEnabled() && run.status === "cancelled") throw new Error("native_result_run_cancelled");
       if (recovery && owner) {
         const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
         await validateNativeRunnerCheckpointOwner(tx, recovery.owner, { ...owner, now: clock.now }, false);

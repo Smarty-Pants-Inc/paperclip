@@ -67,11 +67,26 @@ invocation. A new manual request or a future scheduled occurrence can run.
 
 Import applies execute on the process that accepted the apply request. Restarting a
 peer does not release a live claim. After proven owner loss, verify whether
-the import had effects before retrying. Both import and plugin recovery check
-the recorded boot, OS process identity and PID namespace. An unprovable or
-unstamped execution is not taken over automatically. Use a shared PID space
-as well as a shared instance directory. Drain in-flight work before upgrading
-from a release without claim ownership, or switching cross-process work off.
+the import had effects before retrying. In the owner's PID namespace, import
+and plugin recovery check the recorded OS process identity. Elsewhere, for
+example after a host reboot or a container replacement, they check the owner's
+controller instance lease: an owner that stopped, or that a newer process
+fenced after its lease lapsed, is gone, and a fenced owner can no longer write.
+So an `api` process also keeps the controller instance lease while it holds an
+import, and like a controller it exits if it cannot renew the lease for 60
+seconds while it holds one. An execution whose claim is unprovable is not
+taken over automatically.
+
+An import still applying, or a plugin job still queued or running, without a
+claim was started by a server without cross-process work, which records none.
+A process with cross-process work fails such work as interrupted, without
+replaying it, if the work was last written before that process started:
+imports at startup and when their status is read, plugin jobs when the job is
+next dispatched or triggered. Mixing servers with and without cross-process
+work on one database is unsupported for this reason: such a server's
+in-flight work can be marked interrupted while it still runs. Drain in-flight
+work before upgrading from a release without claim ownership, or switching
+cross-process work on or off.
 
 With cross-process work enabled, the API can send Stop, queued-comment steer,
 answers, and approvals to the controller that owns the native run. Stop and

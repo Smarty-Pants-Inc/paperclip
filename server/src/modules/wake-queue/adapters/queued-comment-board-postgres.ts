@@ -8,8 +8,9 @@ import { accessService } from "../../../services/access.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../../services/activity-log.js";
 import type { createDeliveryWorkCoordinator } from "../../../services/delivery-work-coordinator.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
-import { acknowledgeNativeSteering, assertNativeSteeringOwner, enqueueNativeSteering, readRemoteSteeringDisposition, registerNativeSteeringDelivery, reserveNativeSteering,
+import { acknowledgeNativeSteering, assertNativeSteeringOwner, assertNativeSteeringSettlement, enqueueNativeSteering, readRemoteSteeringDisposition, registerNativeSteeringDelivery, reserveNativeSteering,
   steeringMessageDigest, waitForNativeSteering, type NativeSteeringCommand, type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
+import type { NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
 import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
@@ -468,8 +469,9 @@ async function assertSteeringAccess(tx: IssueQueueTx, issue: IssueRow, authority
   if (!decision.allowed) throw deny();
 }
 
-export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQueueHead?: boolean; command?: NativeSteeringCommand } = {}) {
-  const { command } = options;
+export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQueueHead?: boolean; command?: NativeSteeringCommand;
+  owner?: NativeCommandOwner } = {}) {
+  const { command, owner } = options;
   return {
     async reserveIdentity({ issue, queueId, commentId, targetRunId }) {
       const [wake] = await db.select({ agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload })
@@ -541,6 +543,8 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
           }),
           async acceptAcknowledgement({ identity, turnId, remainingIds }) {
             if (!runScope || !wake) return null;
+            // A late receipt after this controller lost the run is the new owner's to reconcile.
+            if (command && owner) await assertNativeSteeringSettlement(tx, input, owner);
             // PRP event ingestion needs this row to persist its ACK. Re-read and
             // lock it now so concurrent receipts survive the result merge.
             const [acknowledgedRun] = await tx.select().from(heartbeatRuns).where(and(
@@ -628,9 +632,9 @@ export function createBoardQueuedCommentSteering(db: Db) {
   };
 }
 
-async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringCommand) {
+async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringCommand, owner: NativeCommandOwner) {
   const { input } = command;
-  const adapter = createQueuedCommentSteeringAdapter(db, { command });
+  const adapter = createQueuedCommentSteeringAdapter(db, { command, owner });
   const identity = await adapter.reserveIdentity(input);
   let attempted = false;
   try {
@@ -662,9 +666,9 @@ async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringComman
 }
 
 export function registerBoardQueuedCommentSteering(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) {
-  return registerNativeSteeringDelivery(db, coordinator, async command => {
+  return registerNativeSteeringDelivery(db, coordinator, async (command, owner) => {
     try {
-      await deliverBoardSteeringCommand(db, command);
+      await deliverBoardSteeringCommand(db, command, owner);
       return "acknowledged";
     } catch (error) {
       if (error instanceof QueuedCommentMutationForbiddenError || (error instanceof HttpError && error.status === 403)) return "denied";
