@@ -19,10 +19,14 @@ export async function releaseProcessWorkClaim(tx: Db, work: Work, id: string) {
   return Boolean(released);
 }
 
+/**
+ * In the recorded PID space the owner's process decides. Elsewhere (another host, container or
+ * kernel boot) the owner's instance lease decides: a stopped boot, or one fenced after its lease
+ * lapsed past the claim, is gone, and a fenced boot can no longer commit.
+ */
 export async function processWorkOwnerGone(claim: Claim) {
-  const probe = currentProcessProbe();
   const result = await proveOwnerGone({ kind: "local", scope: claim.transferRunId ? "import_apply" : "plugin_job",
     generation: null, host: null, bootId: claim.bootId, pid: claim.pid, processSpace: claim.processSpace,
-    processStartedAt: claim.processStartedAt }, { ...probe, controllerInstance: undefined });
+    processStartedAt: claim.processStartedAt, touchedAt: claim.claimedAt.toISOString() }, currentProcessProbe());
   return result.verdict === "gone";
 }
