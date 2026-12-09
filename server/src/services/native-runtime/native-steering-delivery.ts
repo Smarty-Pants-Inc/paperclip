@@ -7,8 +7,8 @@ import type { AuthorizationActor } from "../authorization.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
-import { holdsNativeCommandLease, notifyNativeCommand, readActiveNativeTurn, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck,
-  type NativeCommandOwner } from "./native-command-delivery.js";
+import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, subscribeNativeCommandOwnerAttachment,
+  waitForNativeCommandAck, type NativeCommandOwner } from "./native-command-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -35,13 +35,15 @@ export function nativeSteeringReserved(result: Record<string, unknown> | null | 
     && command.input.queueId === queueId && command.input.commentId === commentId);
 }
 
-export async function reserveNativeSteering(tx: Tx, command: NativeSteeringCommand) {
+/** The owner's send claim: the caller already holds the coordinator (lockNativeSteeringOwner). */
+export async function reserveNativeSteering(tx: Tx, command: NativeSteeringCommand, owner: NativeCommandOwner) {
   const scope = runScope(command.input);
   const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(scope, eq(heartbeatRuns.status, "running"))).for("no key update");
   const saved = commands(run?.result);
   const current = saved.find(item => sameCommand(item, command.input) && item.attemptId === command.attemptId);
   if (!current || current.state !== "pending") return false;
+  await assertNativeSteeringOwnerLive(tx, command.input, owner);
   if (!current.reserved) await tx.update(heartbeatRuns).set({ resultJson: { ...run.result,
     nativeSteeringCommands: saved.map(item => item === current ? { ...item, reserved: true } : item) } }).where(scope);
   return true;
@@ -115,20 +117,28 @@ export async function acknowledgeNativeSteering(tx: Tx, result: Record<string, u
 
 const liveOwner = (bootId: string) => and(eq(nativeRunFinalizations.controllerBootId, bootId),
   gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`));
+const ownerChanged = () => new Error("native_steering_owner_changed");
+const ownerTarget = (input: SteerQueuedCommentInput, owner: NativeCommandOwner) =>
+  ({ companyId: input.issue.companyId, runId: input.targetRunId, owner });
 
-export async function assertNativeSteeringOwner(db: Pick<Db, "select">, input: SteerQueuedCommentInput) {
-  const { bootId } = await currentNativeControllerIdentity();
-  const [owned] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
-    eq(nativeRunFinalizations.companyId, input.issue.companyId), eq(nativeRunFinalizations.runId, input.targetRunId), liveOwner(bootId),
-  ));
-  if (!owned || !activeNativeExecutionRunIds.has(input.targetRunId)) throw new Error("native_steering_owner_changed");
+/** First in every owner write on a steer (claim, outcome, receipt), before the issue
+ * and run locks. A refusal leaves the command pending for the run's current owner,
+ * which reads any stored provider receipt before it would send again. */
+export async function lockNativeSteeringOwner(tx: Pick<Db, "select">, input: SteerQueuedCommentInput, owner: NativeCommandOwner) {
+  if (!await lockNativeCommandOwner(tx, ownerTarget(input, owner))) throw ownerChanged();
 }
 
-/** Under the settling transaction: this generation still owns the run. Otherwise the
- * command stays pending for the current owner, which reads any provider receipt
- * before it would send again. */
-export async function assertNativeSteeringSettlement(tx: Pick<Db, "select">, input: SteerQueuedCommentInput, owner: NativeCommandOwner) {
-  if (!await holdsNativeCommandLease(tx, input.issue.companyId, input.targetRunId, owner)) throw new Error("native_steering_owner_changed");
+/** The send needs this process's live execution of the run; the database decides ownership. */
+export function assertNativeSteeringSession(input: SteerQueuedCommentInput) {
+  if (!activeNativeExecutionRunIds.has(input.targetRunId)) throw ownerChanged();
+}
+
+export const nativeSteeringAttemptPending = (result: Record<string, unknown> | null | undefined, command: NativeSteeringCommand) =>
+  commands(result).some(saved => sameCommand(saved, command.input) && saved.attemptId === command.attemptId && saved.state === "pending");
+
+/** After the last lock, directly before the write. */
+export async function assertNativeSteeringOwnerLive(tx: Pick<Db, "select">, input: SteerQueuedCommentInput, owner: NativeCommandOwner) {
+  if (!await nativeCommandOwnerLive(tx, ownerTarget(input, owner))) throw ownerChanged();
 }
 
 export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -153,12 +163,13 @@ export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<t
           if (!activeNativeExecutionRunIds.has(command.input.targetRunId)) break;
           const state = await deliver(command, owner);
           await db.transaction(async tx => {
-            await assertNativeSteeringSettlement(tx, command.input, owner);
+            await lockNativeSteeringOwner(tx, command.input, owner);
             const scope = runScope(command.input);
             const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(scope).for("no key update");
             const saved = commands(run?.result);
             const current = saved.find(item => sameCommand(item, command.input) && item.attemptId === command.attemptId);
             if (!current || current.state !== "pending") return;
+            await assertNativeSteeringOwnerLive(tx, command.input, owner);
             await notifyNativeCommand(tx, topic, command.input.targetRunId);
             await tx.update(heartbeatRuns).set({ resultJson: { ...run?.result, nativeSteeringCommands: saved.map(item =>
               item === current ? { ...item, state } : item) } }).where(scope);

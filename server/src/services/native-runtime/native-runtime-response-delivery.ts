@@ -10,7 +10,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { loadConfig } from "../../config.js";
 import { conflict } from "../../errors.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { holdsNativeCommandLease, notifyNativeCommand, subscribeNativeCommandOwnerAttachment } from "./native-command-delivery.js";
+import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, subscribeNativeCommandOwnerAttachment } from "./native-command-delivery.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
@@ -186,12 +186,13 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
         }
         const settled = await db.transaction(async tx => {
           // A late outcome after this controller lost the run stays pending for the current owner.
-          if (crossProcess && !await holdsNativeCommandLease(tx, command.request.companyId, row.id,
-            { bootId: identity.bootId, generation: row.generation ?? -1 })) return false;
+          const owner = { companyId: command.request.companyId, runId: row.id, owner: { bootId: identity.bootId, generation: row.generation ?? -1 } };
+          if (crossProcess && !await lockNativeCommandOwner(tx, owner)) return false;
           const [current] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
             .where(eq(heartbeatRuns.id, row.id)).for("update").limit(1);
           const saved = commands(current?.result ?? null);
           if (saved[key]?.commandId !== command.commandId || saved[key]?.state !== "pending") return;
+          if (crossProcess && !await nativeCommandOwnerLive(tx, owner)) return false;
           await tx.update(heartbeatRuns).set({ resultJson: { ...current.result, nativeRuntimeResponses: {
             ...saved, [key]: { ...saved[key], state, ...(denialReason && { denialReason }), ...(crossProcess ? { sealedResolution: undefined } : {}) },
           } }, updatedAt: new Date() }).where(eq(heartbeatRuns.id, row.id));
