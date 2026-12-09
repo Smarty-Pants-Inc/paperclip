@@ -504,9 +504,12 @@ publishes a plugin revision, including a bundled upgrade at boot, applies its
 plugin migrations and job declarations in the same transaction, and a separate
 migration pool notifies peers like the main pool. A config restart drains jobs
 in that worker before replacing it, without cancelling jobs owned by another
-process. An operator's disable, uninstall or upgrade cancels the plugin's
-unstarted job runs. Resource lifecycle callbacks still use their separate
-durable journal.
+process. A status change applies only while the plugin still has the status it
+was decided on. The change that takes a plugin out of `ready` (a disable, an
+uninstall, an error, an upgrade waiting for approval) cancels the plugin's
+unstarted job runs in that change's own transaction. Scheduled plugin jobs are
+due, and get their next deadline, by the database clock. Resource lifecycle
+callbacks still use their separate durable journal.
 
 Before a newly claimed run acquires an environment lease, the controller can
 start a missing local worker for the selected environment. If an enabled plugin

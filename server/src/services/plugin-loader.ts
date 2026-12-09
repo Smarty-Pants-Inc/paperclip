@@ -2331,17 +2331,11 @@ export function pluginLoader(
         "plugin-loader: unloading single plugin",
       );
 
+      // With cross-process work the status change that takes the plugin out of
+      // `ready` cancels its unstarted job runs in its own transaction; every
+      // process, the operator's included, only detaches here.
       if (localRuntime) {
-        const { jobScheduler } = runtimeServices;
-        await serializeRuntime(pluginId, async () => {
-          await teardownPluginRuntime(pluginId, pluginKey, true, drainJobs);
-          // Only the operator's own process unloads without draining (disable,
-          // uninstall, upgrade, error). That decision ends the plugin's unstarted
-          // job runs for every process; a peer that follows it only detaches.
-          if (!drainJobs) await jobScheduler.unregisterPlugin(pluginId).catch(err => log.warn(
-            { pluginId, err: err instanceof Error ? err.message : String(err) },
-            "plugin-loader: failed to unregister from job scheduler (best-effort)"));
-        });
+        await serializeRuntime(pluginId, () => teardownPluginRuntime(pluginId, pluginKey, true, drainJobs));
       } else await teardownPluginRuntime(pluginId, pluginKey);
 
       log.info(

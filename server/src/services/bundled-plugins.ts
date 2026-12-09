@@ -236,6 +236,7 @@ export interface BundledPluginProvisionerDeps {
       data: { version?: string; manifest?: PaperclipPluginManifestV1; packagePath?: string; status?: "upgrade_pending" },
     ): Promise<unknown>;
     updateStatus(id: string, input: { status: "ready"; lastError: string | null }): Promise<unknown>;
+    updateStatusIf?(id: string, expected: { status: string }, input: { status: "ready"; lastError: string | null }): Promise<unknown>;
   };
   loader: {
     installPlugin(options: { localPath: string }): Promise<{
@@ -398,7 +399,15 @@ async function reenableErroredBundledPlugin(
     "bundled plugin is in error status from a previous activation; re-enabling it for this boot",
   );
   try {
-    await deps.registry.updateStatus(existing.id, { status: "ready", lastError: null });
+    // With cross-process work the reset applies only while the row is still
+    // in `error`: an operator's change made meanwhile (an uninstall) stands.
+    if (crossProcessWorkEnabled() && deps.registry.updateStatusIf) {
+      if (!await deps.registry.updateStatusIf(existing.id, { status: "error" }, { status: "ready", lastError: null })) {
+        deps.logger.info({ pluginId: existing.id, pluginKey: install.pluginKey },
+          "bundled plugin left error status before its boot retry; leaving it as it is");
+        return;
+      }
+    } else await deps.registry.updateStatus(existing.id, { status: "ready", lastError: null });
     deps.logger.info(
       { pluginId: existing.id, pluginKey: install.pluginKey },
       "bundled plugin reset to ready; the startup loader will activate it",
