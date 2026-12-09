@@ -34,7 +34,6 @@ import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
 import { authorizationService } from "../services/authorization.js";
 import { canActorReadWorkspaceOperation, getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
-import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { claimCancellationRequest } from "../services/native-runtime/native-cancellation-request.js";
 
@@ -194,10 +193,11 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
         contextSnapshot: { wakeReason: "heartbeat_timer" },
       },
     ]);
-    await appendHeartbeatRunEvent(db, {
+    await db.insert(heartbeatRunEvents).values({
       companyId,
       runId: privateRunId,
       agentId: ownerAgentId,
+      seq: 1,
       eventType: "output",
       stream: "stdout",
       message: "private@example.test",
@@ -371,9 +371,9 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
   it("resolves a long submitted request through paginated run events only for authorized readers", async () => {
     const fixture = await seedFixture();
     const text = JSON.stringify({ schema: "paperclip.native-model-envelope.v3", task: { prompt: `${"earlier context ".repeat(1500)}current request after 8 KiB` } });
-    await appendHeartbeatRunEvent(db, {
+    await db.insert(heartbeatRunEvents).values({
       companyId: fixture.companyId, runId: fixture.privateRunId, agentId: fixture.ownerAgentId,
-      eventType: "turn.submitted", stream: "system",
+      seq: 2, eventType: "turn.submitted", stream: "system",
       payload: { prpEvent: { turnId: "turn-reference", eventType: "turn.submitted", payload: { text } } },
     });
     const reference = `/api/heartbeat-runs/${fixture.privateRunId}/events`;
@@ -839,8 +839,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const response = await request(app).get(`/api/heartbeat-runs/${fixture.privateRunId}/events`);
     expect(response.status).toBe(200);
     expect(response.body[0].message).toBe("private@example.test");
-    expect(queries.some(query => query.startsWith('select "id", "company_id", "scope_kind", "issue_id", ') &&
-      query.includes('"log_span_index"') && query.includes(' from "heartbeat_runs"'))).toBe(true);
+    expect(queries.some(query => query.startsWith('select "id", "company_id", "scope_kind", "issue_id" from "heartbeat_runs"'))).toBe(true);
     expect(queries.filter(query => query.startsWith("select ")).join("\n")).not.toMatch(/"runner_profile_json"|"stdout_excerpt"/);
     queries.length = 0;
     const [operation] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, fixture.operationId));

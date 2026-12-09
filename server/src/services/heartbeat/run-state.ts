@@ -65,7 +65,7 @@ import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "
 import { isUnsafeSessionWorkspaceCwd } from "../session-workspace-cwd.js";
 import { runContentDeleted, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
-import { mergeRunSpanEvents, runEventPageLimit, runSpanEventSnapshotColumns, type RunSpanEventSnapshot } from "./run-span-events.js";
+import { mergeRunSpanEvents, runEventPageLimit, runSpanEventSnapshotColumns } from "./run-span-events.js";
 
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
   "execution_review_participant_recovery";
@@ -379,10 +379,6 @@ const heartbeatRunReadAccessColumns = {
   scopeKind: heartbeatRuns.scopeKind,
   issueId: heartbeatRuns.issueId,
 } as const;
-
-type HeartbeatRunReadAccess = Pick<typeof heartbeatRuns.$inferSelect, keyof typeof heartbeatRunReadAccessColumns> & {
-  eventSnapshot?: RunSpanEventSnapshot;
-};
 
 const heartbeatRunLogAccessColumns = {
   ...heartbeatRunReadAccessColumns,
@@ -1238,13 +1234,7 @@ export function createHeartbeatRunState(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
-  async function getRunReadAccess(runId: string, includeEventSnapshot = false): Promise<HeartbeatRunReadAccess | null> {
-    if (includeEventSnapshot) {
-      return db.select({ ...heartbeatRunReadAccessColumns, eventSnapshot: runSpanEventSnapshotColumns })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, runId))
-        .then((rows) => rows[0] ?? null);
-    }
+  async function getRunReadAccess(runId: string) {
     return db
       .select(heartbeatRunReadAccessColumns)
       .from(heartbeatRuns)
@@ -2094,9 +2084,15 @@ export function createHeartbeatRunState(db: Db) {
       };
     },
 
-    listEvents: async (runId: string, afterSeq = 0, limit = 200, conversationOnly = false, eventSnapshot?: RunSpanEventSnapshot) => {
-      const snapshot = conversationOnly ? undefined : eventSnapshot;
-      const pageLimit = runEventPageLimit(limit);
+    listEvents: async (runId: string, afterSeq = 0, limit = 200, conversationOnly = false) => {
+      // Callers check run access first. Only a run with a span index has spans
+      // in its S3 log; any other run keeps the plain database read.
+      const snapshot = conversationOnly ? null : await db
+        .select(runSpanEventSnapshotColumns)
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId))
+        .then((rows) => rows[0]?.logSpanIndex != null ? rows[0] : null);
+      const pageLimit = snapshot ? runEventPageLimit(limit) : Math.max(1, Math.min(limit, 1000));
       const readDatabaseEvents = () => db
         .select(conversationOnly ? conversationEventColumns(runId) : getTableColumns(heartbeatRunEvents))
         .from(heartbeatRunEvents)
@@ -2112,7 +2108,7 @@ export function createHeartbeatRunState(db: Db) {
         .orderBy(asc(heartbeatRunEvents.seq))
         .limit(pageLimit);
       let events = await readDatabaseEvents();
-      if (snapshot && snapshot.logSpanIndex !== null && !snapshot.contentDeletedAt) {
+      if (snapshot && !snapshot.contentDeletedAt) {
         events = await mergeRunSpanEvents(snapshot, events, { afterSeq, limit: pageLimit });
         if (events.some(({ id }) => id < 0) && await runContentDeleted(db, snapshot.companyId, runId)) {
           events = await readDatabaseEvents();
@@ -2129,8 +2125,8 @@ export function createHeartbeatRunState(db: Db) {
         gt(heartbeatRuns.nextEventSeq, 1),
         snapshot ? eq(heartbeatRuns.companyId, snapshot.companyId) : undefined,
         snapshot ? eq(heartbeatRuns.nextEventSeq, snapshot.nextEventSeq) : undefined,
-        sql`case when jsonb_typeof(${heartbeatRuns.logSpanIndex}->'ranges') = 'array'
-          then jsonb_array_length(${heartbeatRuns.logSpanIndex}->'ranges') = 0 else true end`,
+        snapshot ? sql`case when jsonb_typeof(${heartbeatRuns.logSpanIndex}->'ranges') = 'array'
+          then jsonb_array_length(${heartbeatRuns.logSpanIndex}->'ranges') = 0 else true end` : undefined,
         notExists(db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
           .where(eq(heartbeatRunEvents.runId, runId))),
       )).limit(1);
