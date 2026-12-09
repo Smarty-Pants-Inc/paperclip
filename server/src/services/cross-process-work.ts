@@ -6,6 +6,7 @@ import {
   receiveDatabaseWorkNotification,
   reconcileDatabaseWorkNotifications,
   registerDatabaseWorkNotificationTopic,
+  shareDatabaseWorkSignals,
 } from "@paperclipai/db/work-signals";
 import { ephemeralServerEnabled } from "./ephemeral-server-mode.js";
 
@@ -22,6 +23,12 @@ export function registerCrossProcessWorkTopic(db: Db, topic: string, options: {
     ...delivery,
     accepts: role => roles.some(allowed => allowed === role),
   });
+}
+
+/** A separate pool (the plugin migration role) commits work that other processes must hear about. */
+export function shareCrossProcessWorkSignals(pool: Db, owner: Db): void {
+  if (!crossProcessWorkEnabled() || pool === owner) return;
+  shareDatabaseWorkSignals(pool, owner);
 }
 
 export function publishCrossProcessWorkBatch(tx: object, topic: string, items: readonly string[]): Promise<void> {
