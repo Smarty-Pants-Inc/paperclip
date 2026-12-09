@@ -463,9 +463,9 @@ part of the migration sequence, and its definition lives outside `schema/` so
 
 Durable delivery queues cross the connection. Any process can publish a queue
 write even if it has no worker for that queue. By default only controllers
-with a registered worker receive it. An explicit topic registration overrides
-that default (including its receipt roles and payload options); other topics
-do not cross. Receipt roles limit consumption, not publication. A batch
+receive it, and it reaches every local worker or observer of that queue. An
+explicit topic registration overrides that default (including its receipt
+roles and payload options); other topics do not cross. Receipt roles limit consumption, not publication. A batch
 publisher can opt in to receiving its own commits through the listener, in
 PostgreSQL commit order. Batches use one notifying statement at outer commit,
 with up to 32 envelopes per topic, each under 8,000 UTF-8 bytes and containing
