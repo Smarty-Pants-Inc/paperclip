@@ -72,7 +72,6 @@ export {
   DATABASE_CONNECTION_FENCED,
   assertDeclaredDatabaseEndpoints,
   controllerBootApplicationName,
-  controllerBootFenceLockKey,
   parseDirectDatabaseEndpoints,
   setDatabaseConnectionFence,
   type DatabaseConnectionFence,
