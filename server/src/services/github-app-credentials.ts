@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { connectionGrants, toolConnections, type Db } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
-import { githubAppJwt, githubBotRequest } from "./chat-github-client.js";
+import { githubAppJwt, githubBotRequest, githubBotRequestOnce } from "./chat-github-client.js";
 import { resolveConnectionGrantSecret } from "./connection-credentials.js";
 
 type Connection = typeof toolConnections.$inferSelect;
@@ -44,15 +44,18 @@ export async function resolveGitHubAppInstallation(db: Db, connection: Connectio
   return installation;
 }
 
+/** Budget for the optional bot lookup, well inside the Git launcher's 10 s per broker request. */
+export const GITHUB_APP_BOT_LOOKUP_MS = 3_000;
 const bots = new Map<string, { userId: string; login: string }>();
-/** The App's bot account (`<slug>[bot]`), which Git commits are attributed to; its user id is fixed per slug. */
+/** The App's bot account (`<slug>[bot]`), which Git commits are attributed to; its user id is fixed per slug.
+ * One request, no retry: authorship never holds up the credential. Only a success is cached. */
 export async function resolveGitHubAppBotIdentity(db: Db, connection: Connection, grant: Grant, token: string) {
   const slug = (await resolveGitHubAppInstallation(db, connection, grant)).app_slug ?? "";
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/i.test(slug)) throw unprocessable("The GitHub App installation is unavailable");
   const key = `${connection.id}:${slug.toLowerCase()}`;
   const cached = bots.get(key);
   if (cached) return cached;
-  const user = await githubBotRequest<{ id?: number; login?: string; type?: string }>(fetch, token, `/users/${encodeURIComponent(`${slug}[bot]`)}`);
+  const user = await githubBotRequestOnce<{ id?: number; login?: string; type?: string }>(fetch, token, `/users/${encodeURIComponent(`${slug}[bot]`)}`, {}, GITHUB_APP_BOT_LOOKUP_MS);
   if (!Number.isSafeInteger(user.id) || user.id! <= 0 || user.type !== "Bot" || user.login?.toLowerCase() !== `${slug}[bot]`.toLowerCase())
     throw unprocessable("The GitHub App bot account is unavailable");
   if (bots.size >= 128) bots.delete(bots.keys().next().value!);
