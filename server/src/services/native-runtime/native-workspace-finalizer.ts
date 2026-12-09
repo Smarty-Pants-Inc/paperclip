@@ -185,12 +185,15 @@ export async function attemptNativeWorkspaceFinalization(input: {
     issueId: bound.issueId,
   });
   // Several servers: the database confirms this attempt where it starts and where it ends, in the
-  // operation's own transaction, with the coordinator and then the run locked, by its clock.
+  // operation's own transaction and before its write, with the coordinator, the issue and then the
+  // run locked (the path's lock order), by its clock.
   const guard = crossProcessWorkEnabled() ? async (tx: Db, step: "start" | "finish") => {
     const [coordinator] = await tx.select({ resultId: nativeRunFinalizations.resultId, phase: nativeRunFinalizations.phase,
       nextAttemptAt: nativeRunFinalizations.nextAttemptAt }).from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.runId, input.runId), eq(nativeRunFinalizations.companyId, bound.companyId),
       eq(nativeRunFinalizations.issueId, bound.issueId))).for("share");
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, bound.issueId), eq(issues.companyId, bound.companyId)))
+      .for("key share");
     const [run] = await tx.select({ owner: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceFinalizationOwner'->>'token'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, bound.companyId))).for("share");
     const [clock] = step === "start" ? await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`) : [];
