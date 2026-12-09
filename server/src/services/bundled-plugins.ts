@@ -244,8 +244,9 @@ export interface BundledPluginProvisionerDeps {
     }>;
     loadManifest(packagePath: string): Promise<PaperclipPluginManifestV1 | null>;
     publishPreparedRevision?(pluginId: string, revision: {
-      manifest: PaperclipPluginManifestV1; packageRoot: string; packagePath?: string;
-    }): Promise<void>;
+      manifest: PaperclipPluginManifestV1; packageRoot: string; packagePath?: string; prepare?: boolean; status?: "upgrade_pending";
+      expected?: { status: string; version: string; manifestJson: unknown; packagePath?: string | null };
+    }): Promise<"published" | "current" | "superseded">;
   };
   lifecycle: {
     load(pluginId: string): Promise<unknown>;
@@ -304,7 +305,7 @@ async function reconcileBundledPluginManifest(
   bundleManifestExists: (localPath: string) => boolean,
   verifiedManifest?: PaperclipPluginManifestV1,
   preservePackagePath = false,
-): Promise<"upgrade_pending" | undefined> {
+): Promise<"upgrade_pending" | "changed" | undefined> {
   try {
     // Managed reinstalls take the install path instead; this branch means the
     // operator's uninstall must be retained, including its status.
@@ -326,14 +327,19 @@ async function reconcileBundledPluginManifest(
     if (bundleManifest.version === existing.version && !rebindPackage && !requiresApproval && !refreshDistribution && !refreshDescriptions) return;
     // With cross-process work every process starts this boot's revision
     // without preparing it, so a revision this boot activates (ready, or
-    // error re-enabled below) is published with its migrations and jobs.
-    if (crossProcessWorkEnabled() && !requiresApproval && (existing.status === "ready" || existing.status === "error")
-      && deps.loader.publishPreparedRevision) {
-      await deps.loader.publishPreparedRevision(existing.id, {
+    // error re-enabled below) is published with its migrations and jobs. The
+    // decision rests on `existing`: under the plugin lock it applies only while
+    // that row is unchanged, and the caller decides again on a changed row.
+    if (crossProcessWorkEnabled() && deps.loader.publishPreparedRevision) {
+      const outcome = await deps.loader.publishPreparedRevision(existing.id, {
         manifest: bundleManifest,
         packageRoot: install.localPath,
+        prepare: !requiresApproval && (existing.status === "ready" || existing.status === "error"),
         ...(rebindPackage ? { packagePath: install.localPath } : {}),
+        ...(requiresApproval ? { status: "upgrade_pending" as const } : {}),
+        expected: { status: existing.status, version: existing.version, manifestJson: existing.manifestJson, packagePath: existing.packagePath },
       });
+      if (outcome === "superseded") return "changed";
     } else await deps.registry.update(existing.id, {
       version: bundleManifest.version,
       manifest: bundleManifest,
@@ -458,7 +464,7 @@ export async function ensureBundledPlugins(
         }
         verifiedManifest = manifest;
       }
-      const existing = await deps.registry.getByKey(install.pluginKey);
+      let existing = await deps.registry.getByKey(install.pluginKey);
       if (existing && (existing.status !== "uninstalled" || !opts.reinstallUninstalled)) {
         // The bundle ships with the release image, so its manifest is the
         // source of truth for a present plugin. Reconcile the persisted
@@ -467,7 +473,14 @@ export async function ensureBundledPlugins(
         // existing install, because the auto-install below skips a present
         // plugin. Distribution entries also replace a legacy/npm package path
         // before loadAll resolves the worker. Configuration and status stay put.
-        const reconciledStatus = await reconcileBundledPluginManifest(existing, install, deps, bundleManifestExists, verifiedManifest, opts.preservePackagePath);
+        let reconciledStatus = await reconcileBundledPluginManifest(existing, install, deps, bundleManifestExists, verifiedManifest, opts.preservePackagePath);
+        // Another process changed the row after it was read: read it again and decide again.
+        for (let attempt = 1; reconciledStatus === "changed" && attempt < 3; attempt++) {
+          const current = await deps.registry.getByKey(install.pluginKey);
+          if (!current) break;
+          existing = current;
+          reconciledStatus = await reconcileBundledPluginManifest(existing, install, deps, bundleManifestExists, verifiedManifest, opts.preservePackagePath);
+        }
         if (reconciledStatus === "upgrade_pending") continue;
         if (existing.status === "error") {
           await reenableErroredBundledPlugin(existing, install, deps);

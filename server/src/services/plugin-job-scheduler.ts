@@ -98,9 +98,11 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   }
 
   // Another process can disable a plugin while this process still runs its
-  // worker, so cross-process dispatch reads the persisted plugin status.
+  // worker, so cross-process admission reads the persisted plugin status. It
+  // locks the plugin row first (plugin, then job, then request): a status
+  // change waits for this decision, and the decision reads the status it holds.
   async function persistedPluginStatus(client: Pick<Db, "select">, pluginId: string) {
-    const [plugin] = await client.select({ status: plugins.status }).from(plugins).where(eq(plugins.id, pluginId));
+    const [plugin] = await client.select({ status: plugins.status }).from(plugins).where(eq(plugins.id, pluginId)).for("share");
     return plugin?.status;
   }
 
@@ -161,6 +163,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     const finishDispatch = localJobDispatches ? trackLocalJobDispatch(job.pluginId) : undefined;
     try {
       const run = await db.transaction(async tx => {
+        const pluginStatus = crossProcessJobs ? await persistedPluginStatus(tx, job.pluginId) : undefined;
         const [current] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, job.id)).for("update");
         if (!current || current.status !== "active" || signal?.aborted || !canRun() || unregistered.has(job.pluginId)
           || !workerManager.isRunning(job.pluginId)) return null;
@@ -171,7 +174,6 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
             eq(pluginJobRuns.id, requestId), eq(pluginJobRuns.jobId, job.id), eq(pluginJobRuns.status, "pending"),
           )).for("update");
           if (!requested) return null;
-          const pluginStatus = await persistedPluginStatus(tx, job.pluginId);
           if (pluginStatus !== "ready") {
             await pluginJobStore(tx).completeRun(requested.id, { status: "cancelled", durationMs: null,
               error: `Plugin is not ready (status: ${pluginStatus ?? "missing"})` });
@@ -181,7 +183,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           await pluginJobStore(tx).markRunning(requested.id);
           return requested;
         }
-        if (claimId && await persistedPluginStatus(tx, job.pluginId) !== "ready") return null;
+        if (claimId && pluginStatus !== "ready") return null;
         const [outstanding] = await tx.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
           eq(pluginJobRuns.jobId, job.id), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
         )).limit(1);
@@ -213,10 +215,12 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   async function enqueueTrigger(jobId: string, trigger: "manual" | "retry"): Promise<TriggerJobResult> {
     await reconcilePluginJobClaims(db, jobId);
     return db.transaction(async tx => {
+      // A job's plugin never changes, so the plugin row can be locked before the job.
+      const [owner] = await tx.select({ pluginId: pluginJobs.pluginId }).from(pluginJobs).where(eq(pluginJobs.id, jobId));
+      const pluginStatus = owner ? await persistedPluginStatus(tx, owner.pluginId) : undefined;
       const [job] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, jobId)).for("update");
       if (!job) throw new Error(`Job not found: ${jobId}`);
       if (job.status !== "active") throw new Error(`Job "${job.jobKey}" is not active (status: ${job.status})`);
-      const pluginStatus = await persistedPluginStatus(tx, job.pluginId);
       if (pluginStatus !== "ready") throw new Error(`Plugin "${job.pluginId}" is not ready (status: ${pluginStatus ?? "missing"})`);
       const [outstanding] = await tx.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
         eq(pluginJobRuns.jobId, jobId), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
