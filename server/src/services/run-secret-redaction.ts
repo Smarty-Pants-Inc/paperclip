@@ -23,8 +23,6 @@ function withoutSqlRunError<T>(value: T): T {
 
 const REGISTRY_KEY = "paperclipSecretRedactions";
 const OUTPUT_SECRET_KEY = "paperclipOutputSecretRedactions";
-// Run log bookkeeping that the server reads itself; no run response carries it.
-const INTERNAL_RUN_LOG_KEYS: ReadonlySet<string> = new Set(["logSpanIndex"]);
 // Project only the registry: run contexts can contain megabytes of prompt data.
 const registrySnapshot = sql`jsonb_build_object('paperclipSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions')`;
 // Only runs with registered values belong to issue redaction history. Ordinary
@@ -77,7 +75,7 @@ export function redactRegisteredSecretValues<T>(input: T, values: string[], cred
   if (!record) return input;
   return Object.fromEntries(
     Object.entries(record)
-      .filter(([key]) => key !== REGISTRY_KEY && key !== OUTPUT_SECRET_KEY && key !== "nativeControllerRecovery" && key !== "nativeTaskSessionPublication" && key !== "legacyProcessSettlement" && !INTERNAL_RUN_LOG_KEYS.has(key))
+      .filter(([key]) => key !== REGISTRY_KEY && key !== OUTPUT_SECRET_KEY && key !== "nativeControllerRecovery" && key !== "nativeTaskSessionPublication" && key !== "legacyProcessSettlement")
       .map(([key, value]) => [key, key === "credentialAccess"
         ? (credentialConnectionName ? { connectionName: redactText(credentialConnectionName, values) } : {})
         : redactRegisteredSecretValues(value, values, credentialConnectionName)]),
