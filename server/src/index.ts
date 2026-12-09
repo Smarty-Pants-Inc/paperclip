@@ -1413,7 +1413,8 @@ async function startServerWithDatabaseTeardown(
       },
     }) : null;
   registerRunStartHandover(runStartHandover);
-  if (crossProcessRunStarts && runStartHandover) void startupTimeline.background("run_dispatch_lease", runStartHandover.begin);
+  const firstDispatchLease = crossProcessRunStarts && runStartHandover
+    ? startupTimeline.background("run_dispatch_lease", runStartHandover.begin) : null;
   const waitForHeartbeatSchedulerIdle = async () => {
     while (heartbeatSchedulerInFlight.size > 0) {
       await Promise.allSettled([...heartbeatSchedulerInFlight]);
@@ -1442,6 +1443,8 @@ async function startServerWithDatabaseTeardown(
       await app.locals.bundledPluginsStartup;
       const { waitForExternalAdapters } = await import("./adapters/registry.js");
       await waitForExternalAdapters();
+      // A shared controller claims nothing before its first dispatch lease; this pass would only be refused.
+      if (firstDispatchLease) await firstDispatchLease;
       if (heartbeatSchedulerStopped || isIdleTaskDrainActive() || isWarmStandby() || readTaskDrain(new Date()) !== null) return;
       const result = await startupHeartbeat.resumeFreshQueuedRunsAtStartup();
       logger.info({ ...result, processUptimeMs: Math.round(process.uptime() * 1000) }, "startup dispatch of queued runs without prior execution complete");
