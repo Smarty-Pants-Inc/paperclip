@@ -493,6 +493,26 @@ Sandbox-provider driver lookup filters plugin manifests by driver key and kind
 in Postgres before returning rows. Install order, status and worker checks still
 select the provider. Each lookup reads current registry state without a cache.
 
+With `PAPERCLIP_CROSS_PROCESS_WORK=true`, both API and controller processes
+reconcile their local plugin workers after registry and company config changes.
+Each process coalesces incoming hints and reads the current registry. On
+reconnect it also checks its active workers so a missed purge stops the local
+worker. Peers use the prepared plugin database namespace; a local startup
+failure does not change the shared registry status. A config restart drains
+jobs in that worker before replacing it, without cancelling jobs owned by
+another process. Resource lifecycle callbacks still use their separate durable
+journal.
+
+Before a newly claimed run acquires an environment lease, the controller can
+start a missing local worker for the selected environment. If an enabled plugin
+is still not ready after the two-second wait, the controller releases the
+claim. The same run returns to the queue without a failed attempt or a Retry.
+All heartbeat queues in the releasing process skip that run while its local
+worker reconciles. If reconciliation fails, a short local backoff applies before
+redispatch. A peer with a ready worker can claim the run in the meantime.
+The plugin receives `agent.run.started` after the worker preflight, not on a
+provisional claim that can be released while the worker starts.
+
 Run-to-issue links authorize through `getRunReadAccess`, which reads only the run
 ID, company ID, scope kind, and issue ID. The existing visibility policy then
 filters linked issues without loading the run's prompt, output, or result.

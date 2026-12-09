@@ -39,6 +39,7 @@ export interface PluginJobScheduler {
   start(coordinator: Coordinator): Promise<void>;
   stop(): Promise<void>;
   registerPlugin(pluginId: string): Promise<void>;
+  detachPlugin?(pluginId: string, drainJobs?: boolean): void | Promise<void>;
   unregisterPlugin(pluginId: string): Promise<void>;
   triggerJob(jobId: string, trigger?: "manual" | "retry"): Promise<TriggerJobResult>;
   tick(signal?: AbortSignal): Promise<void>;
@@ -56,6 +57,21 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   const log = logger.child({ service: "plugin-job-scheduler" });
   const activeJobs = new Set<string>();
   const pendingSettlements = new Map<string, { persist: () => Promise<void>; running?: Promise<void> }>();
+  const localJobDispatches = crossProcessJobs ? new Map<string, Set<Promise<void>>>() : null;
+
+  function trackLocalJobDispatch(pluginId: string) {
+    if (!localJobDispatches) return;
+    const inProgress = localJobDispatches.get(pluginId) ?? new Set<Promise<void>>();
+    localJobDispatches.set(pluginId, inProgress);
+    let resolve!: () => void;
+    const completion = new Promise<void>(done => { resolve = done; });
+    inProgress.add(completion);
+    return () => {
+      inProgress.delete(completion);
+      if (inProgress.size === 0) localJobDispatches.delete(pluginId);
+      resolve();
+    };
+  }
   const inFlight = new Set<Promise<unknown>>();
   const subscriptions = new Map<string, () => void>();
   const unregistered = new Set<string>();
@@ -124,8 +140,10 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       return null;
     }
     if (automatic && activeJobs.size >= maxConcurrentJobs) return null;
+    if (localJobDispatches && unregistered.has(job.pluginId)) return null;
     activeJobs.add(job.id);
     const claimId = crossProcessJobs ? randomUUID() : undefined;
+    const finishDispatch = localJobDispatches ? trackLocalJobDispatch(job.pluginId) : undefined;
     try {
       const run = await db.transaction(async tx => {
         const [current] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, job.id)).for("update");
@@ -155,15 +173,17 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
         return created;
       });
       if (!run) {
+        finishDispatch?.();
         activeJobs.delete(job.id);
         worker?.wake();
         if (!automatic) throw new Error(`Job "${job.jobKey}" is no longer available`);
         return null;
       }
       const completion = track(execute(job, run.id, trigger, claimId));
+      if (finishDispatch) void completion.then(finishDispatch, finishDispatch);
       void completion.catch(err => { log.error({ err, jobId: job.id }, "plugin job settlement deferred"); worker?.wake(); });
       return { runId: run.id, jobId: job.id };
-    } catch (err) { activeJobs.delete(job.id); throw err; }
+    } catch (err) { finishDispatch?.(); activeJobs.delete(job.id); throw err; }
   }
 
   async function enqueueTrigger(jobId: string, trigger: "manual" | "retry"): Promise<TriggerJobResult> {
@@ -244,6 +264,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     return ticking;
   }
 
+  function detachPlugin(pluginId: string) {
+    unregistered.add(pluginId);
+    subscriptions.get(pluginId)?.();
+    subscriptions.delete(pluginId);
+    worker?.wake();
+  }
+
   return {
     async start(coordinator) {
       if (worker) { await worker.ready; return; }
@@ -275,10 +302,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       }
       worker?.wake();
     },
+    detachPlugin(pluginId, drainJobs) {
+      detachPlugin(pluginId);
+      const inProgress = drainJobs ? localJobDispatches?.get(pluginId) : undefined;
+      if (inProgress) return Promise.all(inProgress).then(() => undefined);
+    },
     async unregisterPlugin(pluginId) {
-      unregistered.add(pluginId);
-      subscriptions.get(pluginId)?.(); subscriptions.delete(pluginId);
-      worker?.wake();
+      detachPlugin(pluginId);
       const runs = await db.select().from(pluginJobRuns).where(and(
         eq(pluginJobRuns.pluginId, pluginId), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
       ));

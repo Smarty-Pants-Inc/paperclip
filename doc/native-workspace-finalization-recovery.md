@@ -250,11 +250,22 @@ after commitment. Existing terminal-task dispositions and explicit cancellation
 remain unchanged; this does not recover a source already destroyed by an older
 controller or claim that an unfinished export succeeded.
 
-The controller cannot verify a process on a foreign or unknown host, or orphaned
-copyback children after an abrupt parent death before the success barrier. It surfaces
+The controller cannot verify orphaned host copyback children in another PID
+namespace or on an unknown host. It surfaces
 `native_workspace_finalization_owner_unverified` as board-owned recovery, with no
-automatic provider wake. This is an intentional limit: elapsed time or a missing
-database connection never proves the old copyback process stopped.
+automatic provider wake. Elapsed time or a missing database connection never
+proves the old copyback process stopped.
+
+With `PAPERCLIP_CROSS_PROCESS_WORK=true`, controllers receive scoped wakes for
+workspace finalization and result commit. A controller waits for the recorded
+execution lease and verifies that the previous controller stopped before taking
+its work. For remote workspace snapshots, a stopped or fenced controller boot
+is sufficient across PID namespaces. In the same PID namespace, a dead or
+reused controller PID is sufficient when the saved workspace authority matches
+the run. The snapshot does not copy files into a shared host workspace. The
+advisory lock, exact owner token, and workspace publication checks still apply.
+A host copyback continues to require its own process-group proof. Recovery applies the accepted result; it does not start a
+new provider turn.
 
 **Same-host restart (automatic).** A control-plane restart that kills the
 controller mid-copyback leaves a receipt whose owner can never confirm its own

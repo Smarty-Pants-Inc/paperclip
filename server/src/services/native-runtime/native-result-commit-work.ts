@@ -2,6 +2,7 @@ import { and, asc, eq, exists, gt, not, notInArray, or, sql, type SQL } from "dr
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments, workspaceOperations,
   type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeResultCommitScope } from "../native-result-commit-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
@@ -10,7 +11,9 @@ import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership
 import { finalizeNativeRun, NativeFinalizationDeferredError, recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
-import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
+import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
+import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
+import { foreignNativeFinalizationControllerHeld, liveNativeFinalizationReserved, nativeFinalizationControllerColumns } from "./live-native-finalization.js";
 
 const LIVE_HEARTBEAT_RECHECK_MS = 30_000;
 
@@ -55,11 +58,13 @@ function recoveryContinuationCondition(): SQL {
 
 export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
   function candidates(scope?: NativeResultCommitScope, after?: string) {
-    return db.select({ id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
+    const projection = { id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
       leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
-      recorded: sql<boolean>`${recordedFinalizationErrorCondition(db)}`, agentId: heartbeatRuns.agentId,
-    }).from(nativeRunFinalizations)
+      recorded: sql<boolean>`${recordedFinalizationErrorCondition(db)}`, agentId: heartbeatRuns.agentId };
+    const selected: typeof projection & Partial<typeof nativeFinalizationControllerColumns> =
+      crossProcessWorkEnabled() ? { ...projection, ...nativeFinalizationControllerColumns } : projection;
+    return db.select(selected).from(nativeRunFinalizations)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
         eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId)))
       .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
@@ -106,6 +111,9 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
     // the recheck still finds the run if that notification is lost.
     if (liveNativeFinalizationReserved(current.id)) return { ...due, dueAt: Math.max(due.dueAt, Date.now() + LIVE_HEARTBEAT_RECHECK_MS) };
     if (due.dueAt > Date.now()) return due;
+    if ("controllerBootId" in row && await foreignNativeFinalizationControllerHeld(row)) {
+      return { ...due, dueAt: Date.now() + LIVE_HEARTBEAT_RECHECK_MS };
+    }
     const [run] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, current.id)));
     if (!run) return null;
@@ -113,6 +121,10 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
       // Selected only for recovery's continuation: act only while the wait's own proof still holds.
       const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, current.companyId), eq(issues.id, current.issueId)));
       if (!issue || !(await readNativeSupersededMonitorWait(db, { ...scope, agentId: row.agentId }, issue))) return null;
+    }
+    if (crossProcessWorkEnabled() && hasNativeWorkspaceFinalizationOwner(run.profile)
+      && !await db.transaction(tx => tryLockNativeWorkspaceFinalization(tx as unknown as Db, { companyId: current.companyId, runId: current.id }))) {
+      return { ...due, dueAt: Date.now() + LIVE_HEARTBEAT_RECHECK_MS };
     }
     if (signal?.aborted) throw new Error("Native result commit stopped");
     try {

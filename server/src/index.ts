@@ -2,7 +2,7 @@ import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
-import { processMayOwnRuns } from "./services/server-process-role.js";
+import { assertRunOwnerSchedulerEnabled, processMayOwnRuns } from "./services/server-process-role.js";
 import { registerReattachPhaseWork } from "./services/heartbeat/reattach-phase.js";
 import { serverRunLimit } from "./services/heartbeat/run-slot-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
@@ -79,7 +79,7 @@ import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coo
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
-import { crossProcessWorkEnabled, startCrossProcessWork } from "./services/cross-process-work.js";
+import { crossProcessWorkEnabled, registerCrossProcessWorkTopic, startCrossProcessWork } from "./services/cross-process-work.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
 import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
@@ -348,6 +348,7 @@ async function startServerWithDatabaseTeardown(
   // sentry.ts.
   await sentryReady;
   serverRunLimit();
+  assertRunOwnerSchedulerEnabled();
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) closeProcessRunAdmission();
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
@@ -1104,10 +1105,23 @@ async function startServerWithDatabaseTeardown(
   const crossProcessWork = crossProcessWorkEnabled();
   if (crossProcessWork) {
     const unregisterNativeTopics = registerNativeCommandTopics(db as any);
+    const unregisterQueuedRunDispatch = registerCrossProcessWorkTopic(db as any, DELIVERY_QUEUES.queuedRunDispatch, {
+      roles: ["controller"],
+    });
+    const unregisterAgentTimers = registerCrossProcessWorkTopic(db as any, DELIVERY_QUEUES.agentTimers, { roles: ["controller"] });
+    const unregisterFinalizationTopics = [DELIVERY_QUEUES.nativeWorkspaceFinalization, DELIVERY_QUEUES.nativeResultCommit]
+      .map(topic => registerCrossProcessWorkTopic(db as any, topic, { roles: ["controller"] }));
     const stop = await startCrossProcessWork(db as any,
       process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString, processMayOwnRuns);
     stopCrossProcessWork = async () => {
-      try { await stop(); } finally { unregisterNativeTopics(); }
+      try {
+        await stop();
+      } finally {
+        for (const unregister of unregisterFinalizationTopics) unregister();
+        unregisterAgentTimers();
+        unregisterQueuedRunDispatch();
+        unregisterNativeTopics();
+      }
     };
   }
   const deploymentHints = mayOwnRuns && deploymentListenUrl !== null
@@ -1376,20 +1390,25 @@ async function startServerWithDatabaseTeardown(
   // Deploy overlap: once this server starts runs, an older server still serving
   // leaves new run starts to it (and starts them again if this server stops).
   // Only where servers overlap and hear each other's notifications.
-  const runStartHandover = deploymentListenUrl !== null && controllerInstanceLeaseWork && config.heartbeatSchedulerEnabled
+  const crossProcessRunStarts = crossProcessWork && mayOwnRuns;
+  const volumeFreeRunHandover = deploymentListenUrl !== null && controllerInstanceLeaseWork && config.heartbeatSchedulerEnabled;
+  const runStartHandover = crossProcessRunStarts || volumeFreeRunHandover
     ? createRunStartHandover({
       db: db as any,
       coordinator: deliveryWork,
+      crossProcessWork: crossProcessRunStarts,
       canDispatch: () => !heartbeatSchedulerStopped && !isProcessRunAdmissionClosed() && !isWarmStandby()
         && readTaskDrain(new Date()) === null,
       onResume: () => {
         if (heartbeatSchedulerStopped) return;
         trackHeartbeatSchedulerWork(accountingHeartbeat.resumeQueuedRunsAfterDrain().catch(err => {
-          logger.error({ err }, "failed to resume queued runs after the newer server stopped starting them");
+          logger.error({ err }, crossProcessRunStarts ? "failed to resume queued runs after controller readiness returned"
+            : "failed to resume queued runs after the newer server stopped starting them");
         }));
       },
     }) : null;
   registerRunStartHandover(runStartHandover);
+  if (crossProcessRunStarts && runStartHandover) void startupTimeline.background("run_dispatch_lease", runStartHandover.begin);
   const waitForHeartbeatSchedulerIdle = async () => {
     while (heartbeatSchedulerInFlight.size > 0) {
       await Promise.allSettled([...heartbeatSchedulerInFlight]);
@@ -1983,7 +2002,7 @@ async function startServerWithDatabaseTeardown(
         startupTimeline.mark("queued_run_pass");
         // Queued-run dispatch is running here now: take new run starts over from
         // an older server, then sweep the queue so runs it left start at once.
-        if (runStartHandover && !heartbeatSchedulerStopped) {
+        if (runStartHandover && !crossProcessRunStarts && !heartbeatSchedulerStopped) {
           await runStartHandover.begin()
             .catch(err => logger.warn({ err }, "could not record that this server starts runs; an older server keeps starting them"));
           if (runStartHandover.isHandingOver()) work.wake();
@@ -2120,13 +2139,13 @@ async function startServerWithDatabaseTeardown(
       }
       const scheduled = registerScheduledWork(deliveryWork, {
         retryMs: config.heartbeatSchedulerIntervalMs,
-        tickAgentTimers: async signal => {
-          const result = await heartbeat.tickAgentTimers(new Date(),
-            () => !signal.aborted && readTaskDrain(new Date()) === null && !isWarmStandby() && !heartbeatSchedulerStopped);
+        tickAgentTimers: async (signal, canContinue) => {
+          const result = await heartbeat.tickAgentTimers(new Date(), canContinue ? () => !signal.aborted && canContinue()
+            : () => !signal.aborted && readTaskDrain(new Date()) === null && !isWarmStandby() && !heartbeatSchedulerStopped);
           if (result.enqueued > 0) logger.info({ ...result }, "heartbeat timer tick enqueued runs");
         },
         canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
-        nextAgentTimerAt: () => heartbeat.nextAgentTimerAt(),
+        nextAgentTimerAt: canContinue => canContinue ? heartbeat.nextAgentTimerAt(new Date(), canContinue) : heartbeat.nextAgentTimerAt(),
         nextIssueMonitorAt: () => heartbeat.nextIssueMonitorAt(),
         tickIssueMonitors: signal => heartbeat.tickIssueMonitors(new Date(),
           () => !signal.aborted && !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped),
@@ -2288,7 +2307,7 @@ async function startServerWithDatabaseTeardown(
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
     eventLoopStallMonitor.stop();
     const nativeHandOffStartedAt = Date.now();
-    const nativeHandOff = runStartHandover && handOffNativeRunsForShutdown
+    const nativeHandOff = volumeFreeRunHandover && runStartHandover && handOffNativeRunsForShutdown
       ? handOffNativeRunsForShutdown(signal).then(runIds => {
         logger.info({ signal, runs: runIds.length, durationMs: Date.now() - nativeHandOffStartedAt },
           "handed live native runs to the next server at shutdown start");

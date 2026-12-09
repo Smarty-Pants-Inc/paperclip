@@ -10764,13 +10764,14 @@ export async function closeHeldNativeTurn(runId: string): Promise<boolean> {
 }
 
 /** A person's Stop ends the live turn only: the stock turn interrupt, never cancel (seam 0233). */
-export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number; onlyIfHeldIdle?: boolean }): Promise<{ turnId: string } | "no_turn" | null> {
+export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number; onlyIfHeldIdle?: boolean; expectedTurnId?: string }): Promise<{ turnId: string } | "no_turn" | null> {
   const active = activeNativeSessions.get(input.runId);
   if (!active || active.cancelRequested || !active.session.interrupt) return active ? null : "no_turn";
   const activityVersion = active.holdActivityVersion;
   const snapshot = await active.session.snapshot();
   const turnId = snapshot.activeTurnId ?? null;
   if (!turnId) return "no_turn";
+  if (input.expectedTurnId !== undefined && (turnId !== input.expectedTurnId || activeNativeSessions.get(input.runId) !== active || active.cancelRequested)) return "no_turn";
   const pendingSteering = input.onlyIfHeldIdle && await active.refreshHeldTurnWork?.();
   // The outer PRP turn remains open during the driver's hold. Check logical
   // work again after snapshot, not merely whether that outer turn exists.
@@ -10799,6 +10800,13 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
     if (timeout) clearTimeout(timeout);
   }
   return { turnId };
+}
+
+export async function interruptAttachedPersonTurn(runId: string, expectedTurnId: string) {
+  const active = activeNativeSessions.get(runId);
+  if (!active) return undefined;
+  if (active.providerKind !== "pi_rpc") return null;
+  return interruptNativeTurn({ runId, reason: "person_stop", expectedTurnId });
 }
 
 const nativeCancellationsInFlight = new Map<string, Promise<unknown>>();
