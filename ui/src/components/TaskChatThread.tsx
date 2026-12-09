@@ -1545,6 +1545,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     props.compactHistory && (conversationMode || props.onExpandHistory) && !scrollNavigation.hash,
   );
   const visibleAgentCommentIdsByRun = useMemo(() => indexVisibleAgentCommentIdsByRun(projectedComments), [projectedComments]);
+  const creationRunIds = useMemo(() => new Set([
+    ...taskHandoffs.handoffs.map(handoff => handoff.sourceRunId),
+    ...(props.createdTasks ?? []).map(task => task.createdFrom?.run?.id),
+  ]), [taskHandoffs.handoffs, props.createdTasks]);
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
     if (!deferSavedCompletedTranscripts) return deferred;
@@ -1568,8 +1572,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (hasIndexedVisibleRunAnswer(visibleAgentCommentIdsByRun, run.id, meta?.resultJson)) deferred.add(run.id);
     }
     for (const id of inspectedRunIds) deferred.delete(id);
+    for (const id of creationRunIds) if (id) deferred.delete(id);
     return deferred;
-  }, [inspectedRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
+  }, [inspectedRunIds, creationRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
   const transcriptRuns = useMemo(() => runs.filter(run =>
     !deferredTranscriptRunIds.has(run.id) &&
     !(deferSavedCompletedTranscripts &&
@@ -1578,10 +1583,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useLayoutEffect(() => {
     for (const run of transcriptRuns) requestedTranscripts.current.ids.add(run.id);
   }, [transcriptRuns]);
+  // Creation cards need tool calls and results even on a compact reopen.
   const compactNativeRunIds = useMemo(() => new Set(runs.filter(run =>
-    props.compactHistory && run.runtimeMode === "native" && !inspectedRunIds.has(run.id) &&
-    (!run.createdAt || toMs(run.createdAt) <= openedAt),
-  ).map(run => run.id)), [runs, props.compactHistory, inspectedRunIds, openedAt]);
+    props.compactHistory && run.runtimeMode === "native" && !creationRunIds.has(run.id) &&
+    !inspectedRunIds.has(run.id) && (!run.createdAt || toMs(run.createdAt) <= openedAt),
+  ).map(run => run.id)), [runs, props.compactHistory, creationRunIds, inspectedRunIds, openedAt]);
   const nativeRuns = useMemo(
     () => transcriptRuns.filter(run => run.runtimeMode === "native").map(run => ({
       ...run, conversationOnly: compactNativeRunIds.has(run.id),
@@ -3219,7 +3225,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
         (logErrorsByRun?.has(source.id) || hydratedLogRunIds?.has(source.id));
       const historyLoaded = inspectedRunIds.has(source.id) && (
-        entries.length > 0 || terminalHydratedRunIds.has(source.id) || hydratedLogRunIds?.has(source.id)
+        entries.length > 0 || hydratedLogRunIds?.has(source.id)
       );
       const workHistory = inspectableHistory ? {
         inspect: () => {
@@ -4807,7 +4813,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     startedAtMs={requestStartedAtMs}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
     agentName={requestAgent?.name}
-    state={{ label: "Starting", working: true }}
+    state={{ label: "Getting ready", working: true }}
   /> : null);
 
   const latestRun = runs.reduce<(typeof runs)[number] | undefined>((latest, run) =>

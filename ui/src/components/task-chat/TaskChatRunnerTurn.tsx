@@ -180,7 +180,7 @@ function runnerWaitingLabel({ runId, status, execution, preparationLabel }: Runn
     ? waitingToStart ? WAITING_TO_START_LABEL : "Getting ready"
     : preparationLabel;
   if (execution && execution.phase !== "working") return execution.label;
-  return status === "queued" && runId ? "Queued" : waitingToStart ? WAITING_TO_START_LABEL : status === "queued" ? "Starting…" : null;
+  return status === "queued" && runId ? "Queued" : waitingToStart ? WAITING_TO_START_LABEL : null;
 }
 
 /** A run's queued turn with no named hold, past the startup grace period. */
@@ -415,7 +415,9 @@ export function TaskChatRunnerTurn({
     !terminal && status !== "stopping",
     Boolean(final),
   ));
-  const completedDisclosure = !failed && Boolean(response || savedResponses?.length);
+  // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
+  const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff");
+  const completedDisclosure = !failed && !carriesTaskCards && Boolean(response || savedResponses?.length);
   const compactWorkDisclosure = completedDisclosure && Boolean(workHistory?.label);
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
@@ -440,14 +442,14 @@ export function TaskChatRunnerTurn({
       data-thread-anchor={row.id}
     >
       <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
-      {disclosureRow ? <TaskChatRunnerTimeline
+      {disclosureRow && completedDisclosure ? <TaskChatRunnerTimeline
         turnId={`${turnId}:${row.id}`}
         rows={[row]}
-        completed={completedDisclosure}
+        completed
         history={history}
         renderChild={renderTimelineChild}
-        expanded={compactWorkDisclosure ? workHistoryExpanded : undefined}
-        onExpandedChange={compactWorkDisclosure ? setWorkHistoryExpanded : undefined}
+        expanded={workHistoryExpanded}
+        onExpandedChange={setWorkHistoryExpanded}
       /> : renderTimelineChild(row)}
     </div>;
   };
