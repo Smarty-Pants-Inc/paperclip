@@ -4,6 +4,13 @@ import { currentControllerProcess } from "./controller-process-identity.js";
 import { currentProcessProbe, proveOwnerGone } from "./owner-proof.js";
 
 type Claim = typeof processWorkClaims.$inferSelect;
+
+/**
+ * Every process with cross-process work claims what it executes, so in-progress work without a
+ * claim was started by a server without it. Only work last written before this process started is
+ * adopted (failed as interrupted, never replayed): later claimless work means such a server still runs.
+ */
+export const processStartedAt = new Date(Date.now() - Math.round(process.uptime() * 1000));
 type Work = { transferRunId: string } | { pluginJobRunId: string };
 
 export async function recordProcessWorkClaim(tx: Db, work: Work, id?: string) {

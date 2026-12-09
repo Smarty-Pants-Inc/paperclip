@@ -3,7 +3,7 @@ import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companyTransferRuns, processWorkClaims } from "@paperclipai/db";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { processWorkOwnerGone, recordProcessWorkClaim, releaseProcessWorkClaim } from "./process-work-claims.js";
+import { processStartedAt, processWorkOwnerGone, recordProcessWorkClaim, releaseProcessWorkClaim } from "./process-work-claims.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 // Durable run ledger for chunked company transfers. A run tracks one export
@@ -152,14 +152,28 @@ async function settleClaim(db: Db, runId: string, claimId: string, status: "comp
   });
 }
 
+const INTERRUPTED_APPLY = "apply interrupted by a restart — verify whether the import completed before retrying";
+
 async function recoverOwnedApplies(db: Db, runId?: string) {
   const claims = await db.select({ owner: processWorkClaims, runId: companyTransferRuns.id })
     .from(processWorkClaims).innerJoin(companyTransferRuns, eq(companyTransferRuns.id, processWorkClaims.transferRunId))
     .where(and(eq(companyTransferRuns.status, "applying"), runId ? eq(companyTransferRuns.id, runId) : undefined));
   const recovered: string[] = [];
   for (const { owner, runId: id } of claims) {
-    if (await processWorkOwnerGone(owner) && await settleClaim(db, id, owner.id, "failed",
-      "apply interrupted by a restart — verify whether the import completed before retrying")) recovered.push(id);
+    if (await processWorkOwnerGone(owner) && await settleClaim(db, id, owner.id, "failed", INTERRUPTED_APPLY)) recovered.push(id);
+  }
+  // An apply left without a claim by a server without cross-process work (see processStartedAt).
+  const unclaimed = sql`not exists (select 1 from ${processWorkClaims} where ${processWorkClaims.transferRunId} = ${companyTransferRuns.id})`;
+  const orphans = await db.select({ id: companyTransferRuns.id }).from(companyTransferRuns)
+    .where(and(eq(companyTransferRuns.status, "applying"), lt(companyTransferRuns.updatedAt, processStartedAt), unclaimed,
+      runId ? eq(companyTransferRuns.id, runId) : undefined));
+  for (const { id } of orphans) {
+    const [adopted] = await writeTransferRun(db, id, async tx => tx.update(companyTransferRuns)
+      .set({ status: "failed", error: INTERRUPTED_APPLY, finishedAt: new Date(), updatedAt: new Date() })
+      .where(and(eq(companyTransferRuns.id, id), eq(companyTransferRuns.status, "applying"),
+        lt(companyTransferRuns.updatedAt, processStartedAt), unclaimed))
+      .returning({ id: companyTransferRuns.id }));
+    if (adopted) recovered.push(id);
   }
   return recovered;
 }
