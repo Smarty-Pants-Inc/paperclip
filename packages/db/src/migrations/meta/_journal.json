@@ -3655,6 +3655,13 @@
       "when": 1796727351540,
       "tag": "0523_slimy_chameleon",
       "breakpoints": true
+    },
+    {
+      "idx": 524,
+      "version": "7",
+      "when": 1796730148092,
+      "tag": "0524_even_roxanne_simpson",
+      "breakpoints": true
     }
   ]
 }
