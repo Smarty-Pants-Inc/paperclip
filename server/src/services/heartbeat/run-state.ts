@@ -65,7 +65,7 @@ import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "
 import { isUnsafeSessionWorkspaceCwd } from "../session-workspace-cwd.js";
 import { runContentDeleted, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
-import { mergeRunSpanEvents, runEventPageLimit, runSpanEventSnapshotColumns } from "./run-span-events.js";
+import { mergeRunSpanEvents, runEventPageLimit, runSpanEventSnapshotColumns, type RunSpanEventSnapshot } from "./run-span-events.js";
 
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
   "execution_review_participant_recovery";
@@ -2085,14 +2085,8 @@ export function createHeartbeatRunState(db: Db) {
     },
 
     listEvents: async (runId: string, afterSeq = 0, limit = 200, conversationOnly = false) => {
-      // Callers check run access first. Only a run with a span index has spans
-      // in its S3 log; any other run keeps the plain database read.
-      const snapshot = conversationOnly ? null : await db
-        .select(runSpanEventSnapshotColumns)
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, runId))
-        .then((rows) => rows[0]?.logSpanIndex != null ? rows[0] : null);
-      const pageLimit = snapshot ? runEventPageLimit(limit) : Math.max(1, Math.min(limit, 1000));
+      let snapshot: RunSpanEventSnapshot | null = null;
+      const pageLimit = () => snapshot ? runEventPageLimit(limit) : Math.max(1, Math.min(limit, 1000));
       const readDatabaseEvents = () => db
         .select(conversationOnly ? conversationEventColumns(runId) : getTableColumns(heartbeatRunEvents))
         .from(heartbeatRunEvents)
@@ -2106,10 +2100,43 @@ export function createHeartbeatRunState(db: Db) {
           ),
         )
         .orderBy(asc(heartbeatRunEvents.seq))
-        .limit(pageLimit);
-      let events = await readDatabaseEvents();
+        .limit(pageLimit());
+      let events: Awaited<ReturnType<typeof readDatabaseEvents>>;
+      if (conversationOnly) {
+        events = await readDatabaseEvents();
+      } else {
+        // Callers check run access first. The page read also returns whether the
+        // run has a span index; only such a run has spans in its S3 log, and only
+        // such a run reads its span snapshot and the page again.
+        const columns = getTableColumns(heartbeatRunEvents);
+        const page = db
+          .select(columns)
+          .from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.runId, runId), gt(heartbeatRunEvents.seq, afterSeq)))
+          .orderBy(asc(heartbeatRunEvents.seq))
+          .limit(pageLimit())
+          .as("run_event_page");
+        const pageColumns = Object.fromEntries(
+          Object.keys(columns).map((key) => [key, page[key as keyof typeof columns]]),
+        ) as unknown as typeof columns;
+        const rows = await db
+          .select({ ...pageColumns, spanIndexed: sql<boolean>`${heartbeatRuns.logSpanIndex} is not null` })
+          .from(heartbeatRuns)
+          .leftJoinLateral(page, sql`true`)
+          .where(eq(heartbeatRuns.id, runId))
+          .orderBy(asc(page.seq));
+        events = rows.filter((row) => row.id != null).map(({ spanIndexed: _spanIndexed, ...event }) => event);
+        if (rows[0]?.spanIndexed) {
+          snapshot = await db
+            .select(runSpanEventSnapshotColumns)
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, runId))
+            .then((found) => found[0]?.logSpanIndex != null ? found[0] : null);
+          if (snapshot) events = await readDatabaseEvents();
+        }
+      }
       if (snapshot && !snapshot.contentDeletedAt) {
-        events = await mergeRunSpanEvents(snapshot, events, { afterSeq, limit: pageLimit });
+        events = await mergeRunSpanEvents(snapshot, events, { afterSeq, limit: pageLimit() });
         if (events.some(({ id }) => id < 0) && await runContentDeleted(db, snapshot.companyId, runId)) {
           events = await readDatabaseEvents();
         }
