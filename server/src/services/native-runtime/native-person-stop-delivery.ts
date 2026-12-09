@@ -35,15 +35,26 @@ const scope = (companyId: string, runId: string) => and(eq(heartbeatRuns.company
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const now = () => new Date().toISOString();
 
-/** The run's Stop records live in two arrays beside the mark and are never removed. A Stop written in
- * the earlier form is read as one more record: its interrupt as an attempt, and its mark as the press
- * that made it, a hold when kept as personStopHeld with no interrupt. A press whose outcome that form
- * does not say keeps its mark. */
+/** Each record once, by its id; the first form that holds it wins. */
+function byId<T>(key: "attemptId" | "pressId", ...forms: unknown[]): T[] {
+  const seen = new Set<string>();
+  return forms.flatMap(form => Array.isArray(form) ? form : []).filter(entry => {
+    const id = object(entry)[key];
+    if (typeof id !== "string" || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  }) as T[];
+}
+
+/** The run's Stop records live in two arrays beside the mark and are never removed. Each earlier form
+ * is read as more records: the arrays #468 kept inside the mark, and before them the mark's interrupt
+ * as an attempt and the mark as the press that made it, a hold when kept as personStopHeld with no
+ * interrupt. A press whose outcome that form does not say keeps its mark. */
 function readRecords(result: unknown): Records {
   const run = object(result), held = run.personStopHeld && !(run.personStop as Stop | undefined)?.interrupt ? object(run.personStopHeld) : null;
   const mark = run.personStop && typeof run.personStop === "object" && !Array.isArray(run.personStop) ? run.personStop as Stop : null;
-  const attempts = Array.isArray(run.personStopAttempts) ? run.personStopAttempts as Attempt[] : mark?.interrupt?.attemptId ? [mark.interrupt] : [];
-  const presses = Array.isArray(run.personStopPresses) ? run.personStopPresses as Press[]
+  const attempts = byId<Attempt>("attemptId", run.personStopAttempts, mark?.attempts, mark?.interrupt ? [mark.interrupt] : []);
+  const presses = Array.isArray(run.personStopPresses) || Array.isArray(mark?.presses) ? byId<Press>("pressId", run.personStopPresses, mark?.presses)
     : mark?.requestedAt !== undefined ? [{ pressId: randomUUID(), requestId: null,
       userId: typeof held?.userId === "string" ? held.userId : typeof mark.userId === "string" ? mark.userId : null,
       pressedAt: typeof held?.pressedAt === "string" ? held.pressedAt : mark.requestedAt,
@@ -58,8 +69,12 @@ function keptMark(result: unknown, { mark, attempts, presses }: Records): Stop |
   const live = (attemptId: string | null) => attempts.find(attempt => attempt.attemptId === attemptId)?.state !== "no_turn";
   const holds = presses.length ? presses.some(press => press.target === "hold" ? !press.attemptId || live(press.attemptId)
     : press.target === "turn" && live(press.attemptId)) : attempts.some(attempt => attempt.state !== "no_turn");
-  return holds || object(result).startupCancellation || mark.returned
-    ? { ...mark, ...(attempts.length ? { interrupt: attempts[attempts.length - 1] } : {}) } : null;
+  if (!holds && !object(result).startupCancellation && !mark.returned) return null;
+  // Records #468 kept inside the mark now live in the two arrays, under the same ids.
+  const kept: Stop = { ...mark, ...(attempts.length ? { interrupt: attempts[attempts.length - 1] } : {}) };
+  delete kept.presses;
+  delete kept.attempts;
+  return kept;
 }
 
 async function writeRecords(tx: Tx, companyId: string, runId: string, result: unknown, records: Records) {
@@ -313,11 +328,14 @@ async function bindHeldPersonStop(db: Db, companyId: string, runId: string) {
 export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: string, signal: AbortSignal,
   cancellation?: PersonStopRunCancellation) {
   const result = heartbeatRuns.resultJson;
-  // The earlier form keeps its attempt at personStop.interrupt and a hold as personStopHeld beside the mark.
-  const earlier = (field: "state" | "fallback", value: string) =>
-    sql`(${result} -> 'personStopAttempts' is null and ${result} #>> ${sql.raw(`'{personStop,interrupt,${field}}'`)} = ${value})`;
-  const held = sql<boolean>`${heartbeatRuns.status} = 'running' and (${result} -> 'personStopPresses' @> '[{"target":"hold","attemptId":null}]'::jsonb
-    or (${result} -> 'personStopPresses' is null and ${result} -> 'personStopHeld' is not null
+  // Every form readRecords reads: the two arrays; #468's arrays inside the mark; before them one attempt
+  // at personStop.interrupt and a hold as personStopHeld beside the mark.
+  const has = (path: string, match: unknown) => sql`${result} #> ${sql.raw(`'{${path}}'`)} @> ${JSON.stringify(match)}::jsonb`;
+  const attemptsWith = (match: Record<string, string>) =>
+    or(has("personStopAttempts", [match]), has("personStop,attempts", [match]), has("personStop,interrupt", match));
+  const hold = { target: "hold", attemptId: null };
+  const held = sql<boolean>`${heartbeatRuns.status} = 'running' and (${has("personStopPresses", [hold])} or ${has("personStop,presses", [hold])}
+    or (${result} -> 'personStopPresses' is null and ${result} #> '{personStop,presses}' is null and ${result} -> 'personStopHeld' is not null
       and ${result} #> '{personStop,requestedAt}' is not null and ${result} #> '{personStop,interrupt}' is null))`;
   const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: nativeRunFinalizations.issueId, generation: nativeRunFinalizations.controllerGeneration, held })
@@ -325,8 +343,7 @@ export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: 
       eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId))).where(and(
       inArray(heartbeatRuns.id, runIds), eq(nativeRunFinalizations.controllerBootId, bootId),
       gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
-      or(sql`${result} -> 'personStopAttempts' @> '[{"state":"pending"}]'::jsonb`, earlier("state", "pending"), held,
-        cancellation ? or(sql`${result} -> 'personStopAttempts' @> '[{"fallback":"cancel_run"}]'::jsonb`, earlier("fallback", "cancel_run")) : undefined),
+      or(attemptsWith({ state: "pending" }), held, cancellation ? attemptsWith({ fallback: "cancel_run" }) : undefined),
     ));
   let again = false;
   for (const row of rows) {
