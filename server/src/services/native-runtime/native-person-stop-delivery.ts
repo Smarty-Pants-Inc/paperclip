@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
-import { conflict } from "../../errors.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { returnQueuedStopInput } from "../person-stop-before-turn.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
@@ -25,10 +24,12 @@ const missed = sql`case when ${heartbeatRuns.resultJson}->'startupCancellation' 
   then ${heartbeatRuns.resultJson} - 'personStop'
   else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,interrupt}', ${interrupt()} || jsonb_build_object('state', 'no_turn', 'settledAt', clock_timestamp())) end`;
 
+/** null: the owner could not confirm the interrupt, the routed form of a
+ * failed local interrupt; undefined: still pending. */
 function outcome(command: Interrupt) {
   if (command.state === "acknowledged") return { turnId: command.turnId };
   if (command.state === "no_turn") return "no_turn" as const;
-  if (command.state !== "pending") throw conflict("The controller could not confirm the turn interrupt.");
+  if (command.state !== "pending") return null;
 }
 
 async function createInterrupt(tx: Tx, companyId: string, runId: string, turnId: string) {
@@ -69,7 +70,7 @@ export async function requestPersonStopInterrupt(db: Db, companyId: string, runI
   });
   if (!command) return "no_turn" as const;
   const settled = outcome(command);
-  if (settled) return settled;
+  if (settled !== undefined) return settled;
   const pending = new Error("person_stop_interrupt_pending");
   try {
     return await waitForNativeCommandAck(db, topic, runId, 20_000, () => pending, async () => {
