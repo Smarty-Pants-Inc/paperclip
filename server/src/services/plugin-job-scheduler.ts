@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { pluginJobs, pluginJobRuns, type Db } from "@paperclipai/db";
+import { pluginJobs, pluginJobRuns, plugins, type Db } from "@paperclipai/db";
 import { pluginJobStore, type PluginJobStore } from "./plugin-job-store.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -90,6 +90,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     return tracked;
   }
 
+  // Another process can disable a plugin while this process still runs its
+  // worker, so cross-process dispatch reads the persisted plugin status.
+  async function persistedPluginStatus(client: Pick<Db, "select">, pluginId: string) {
+    const [plugin] = await client.select({ status: plugins.status }).from(plugins).where(eq(plugins.id, pluginId));
+    return plugin?.status;
+  }
+
   async function settle(jobId: string) {
     const entry = pendingSettlements.get(jobId);
     if (!entry) return;
@@ -156,10 +163,17 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
             eq(pluginJobRuns.id, requestId), eq(pluginJobRuns.jobId, job.id), eq(pluginJobRuns.status, "pending"),
           )).for("update");
           if (!requested) return null;
+          const pluginStatus = await persistedPluginStatus(tx, job.pluginId);
+          if (pluginStatus !== "ready") {
+            await pluginJobStore(tx).completeRun(requested.id, { status: "cancelled", durationMs: null,
+              error: `Plugin is not ready (status: ${pluginStatus ?? "missing"})` });
+            return null;
+          }
           await recordProcessWorkClaim(tx as unknown as Db, { pluginJobRunId: requested.id }, claimId);
           await pluginJobStore(tx).markRunning(requested.id);
           return requested;
         }
+        if (claimId && await persistedPluginStatus(tx, job.pluginId) !== "ready") return null;
         const [outstanding] = await tx.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
           eq(pluginJobRuns.jobId, job.id), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
         )).limit(1);
@@ -192,6 +206,8 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       const [job] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, jobId)).for("update");
       if (!job) throw new Error(`Job not found: ${jobId}`);
       if (job.status !== "active") throw new Error(`Job "${job.jobKey}" is not active (status: ${job.status})`);
+      const pluginStatus = await persistedPluginStatus(tx, job.pluginId);
+      if (pluginStatus !== "ready") throw new Error(`Plugin "${job.pluginId}" is not ready (status: ${pluginStatus ?? "missing"})`);
       const [outstanding] = await tx.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
         eq(pluginJobRuns.jobId, jobId), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
       )).limit(1);
@@ -216,12 +232,20 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     }
   }
 
+  async function readyPlugins(jobs: Job[]) {
+    if (jobs.length === 0) return new Set<string>();
+    const rows = await db.select({ id: plugins.id }).from(plugins).where(and(
+      inArray(plugins.id, [...new Set(jobs.map(job => job.pluginId))]), eq(plugins.status, "ready")));
+    return new Set(rows.map(row => row.id));
+  }
+
   async function refresh(signal?: AbortSignal) {
     const settlements = await Promise.allSettled([...pendingSettlements.keys()].map(settle));
     const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.status, "active"));
     const watchingClaims = crossProcessJobs && await reconcilePluginJobClaims(db);
     if (crossProcessJobs) await dispatchRequested(jobs, signal);
-    const runnable = jobs.filter(job => !unregistered.has(job.pluginId) && workerManager.isRunning(job.pluginId)
+    const ready = crossProcessJobs ? await readyPlugins(jobs) : undefined;
+    const runnable = jobs.filter(job => (!ready || ready.has(job.pluginId)) && !unregistered.has(job.pluginId) && workerManager.isRunning(job.pluginId)
       && !activeJobs.has(job.id) && !pendingSettlements.has(job.id) && job.schedule && !validateCron(job.schedule));
     const outstanding = runnable.length === 0 ? [] : await db.select({ jobId: pluginJobRuns.jobId })
       .from(pluginJobRuns).where(and(inArray(pluginJobRuns.jobId, runnable.map(job => job.id)),
