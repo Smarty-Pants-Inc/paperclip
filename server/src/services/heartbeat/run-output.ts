@@ -219,7 +219,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         logStore: writer.store,
         logRef: writer.logRef,
         ...(writer.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
-        ...(writer.store === "s3_segments" || run.logSpanIndex != null ? {
+        ...(spanJournalEnabled || run.logSpanIndex != null ? {
           logSpanIndex: spanJournalEnabled
             ? spanIndexForWriter
             : sql`case when ${heartbeatRuns.logSpanIndex} is not null then ${spanIndexForWriter} else null end`,
