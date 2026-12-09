@@ -6852,7 +6852,9 @@ export function agentRoutes(
       });
     }
 
-    res.status(202).json(run);
+    // The span index is run log bookkeeping, not part of the run response.
+    const { logSpanIndex: _logSpanIndex, ...runResponse } = run;
+    res.status(202).json(runResponse);
   };
 
   router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {
@@ -6977,7 +6979,9 @@ export function agentRoutes(
       });
     }
 
-    res.status(202).json(run);
+    // The span index is run log bookkeeping, not part of the run response.
+    const { logSpanIndex: _logSpanIndex, ...runResponse } = run;
+    res.status(202).json(runResponse);
   });
 
   router.post("/agents/:id/claude-login", async (req, res) => {
