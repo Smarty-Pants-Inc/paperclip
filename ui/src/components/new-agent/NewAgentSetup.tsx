@@ -44,7 +44,7 @@ import { QueryErrorState } from "../QueryView";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
 import { queryKeys } from "@/lib/queryKeys";
-import { cn, agentUrl } from "@/lib/utils";
+import { cn, agentRouteRef, agentUrl } from "@/lib/utils";
 import { getUIAdapter } from "@/adapters";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
 import {
@@ -84,6 +84,8 @@ import {
 import { adapterCuratesModelOrder } from "../../lib/model-utils";
 
 const controlClass = nativeSelectClassName;
+const nativePiEfforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const nativePiLevelKeys = ["piRpcThinkingLevel", "piThinkingLevel", "thinking", "modelReasoningEffort", "reasoningEffort", "effort"];
 const nativeSetupHarnesses: Record<string, string> = {
   codex: "codex_local", claude: "claude_local", opencode: "opencode_local", pi: "pi_local", cursor_cloud: "cursor_cloud",
 };
@@ -222,6 +224,7 @@ function Setup({
   });
   const created =
     (savedAgent.data?.companyId === companyId ? savedAgent.data : null) ?? currentCreated;
+  const nativePi = runner !== "legacy" && (runnerProvider === "pi_rpc" || created?.adapterConfig.provider === "pi_rpc");
   const savedSetupChoice = pendingAgentSetupChoice(created);
   const resumeSavedChoice = savedSetupChoice && (adapterType !== savedSetupChoice.adapterType || runnerProvider !== savedSetupChoice.runnerProvider);
   useEffect(() => {
@@ -366,7 +369,7 @@ function Setup({
   const pendingAntigravity = unreleasedAntigravity && !antigravityCandidate;
   useEffect(() => { if (antigravityCandidate) setModel(current => current || antigravityCandidate.model); }, [antigravityCandidate?.model]);
   const defaultRunner = adapters.data?.find(adapter => adapter.type === adapterType)?.defaultRunner;
-  const efforts = brandType === "pi_local" && (runner === "paperclip" || (runner === "auto" && defaultRunner === "paperclip"))
+  const efforts = nativePi ? nativePiEfforts : brandType === "pi_local" && (runner === "paperclip" || (runner === "auto" && defaultRunner === "paperclip"))
     ? ["off", "low", "high", "max"] : isRunner ? [] : setupEfforts(adapterType, model);
   useEffect(() => {
     const transition = qualificationTransition.current;
@@ -529,6 +532,11 @@ function Setup({
       config.model = model;
       config.env = { ...((saved.env as object) ?? {}), ...((config.env as object) ?? {}) };
     }
+    if (nativePi) {
+      config.provider = "pi_rpc";
+      for (const key of nativePiLevelKeys) delete config[key];
+      if (effort) config.piRpcThinkingLevel = effort;
+    }
     if (!aiBinding && !nextConnection?.aiConnection && hasCredentialField) {
       applySetupCredentialConfig(config, {
         adapterType,
@@ -652,7 +660,15 @@ function Setup({
     const config = agent.adapterConfig;
     if (multiProvider || adapterType === "cursor_cloud") setRunner(agent.adapterType === "paperclip_runner" ? "paperclip" : "legacy");
     setModel(typeof config.model === "string" && config.model ? config.model : antigravityCandidate?.model ?? "");
-    setEffort(String(config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort ?? config.thinkingEffort ?? config.piThinkingLevel ?? config.thinking ?? ""));
+    if (config.provider === "pi_rpc") {
+      // Match setup-only alias handling in resolveNativePiRunnerConfig and piRpcThinking.
+      const savedLevel = nativePiLevelKeys
+        .map(key => config[key]).map(value => typeof value === "string" ? value.trim() : value)
+        .find(value => value != null && value !== "" && value !== "auto");
+      setEffort(savedLevel === "none" ? "off" : typeof savedLevel === "string" && nativePiEfforts.includes(savedLevel) ? savedLevel : "");
+    } else {
+      setEffort(String(config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort ?? config.thinkingEffort ?? config.piThinkingLevel ?? config.thinking ?? ""));
+    }
     setEnvironmentOverride(agent.defaultEnvironmentId ?? "");
     setRepository(typeof config.repoUrl === "string" ? config.repoUrl : "");
     setBranch(typeof config.repoRef === "string" ? config.repoRef : typeof config.repoStartingRef === "string" ? config.repoStartingRef : "");
@@ -696,7 +712,8 @@ function Setup({
       }
       submitted = true;
       const agent = await agentsApi.update(created.id, {
-        adapterType: requestAdapterType, runner, adapterConfig: config,
+        adapterType: requestAdapterType, runner,
+        adapterConfig: nativePi && effort ? { ...config, ...Object.fromEntries(nativePiLevelKeys.slice(1).filter(key => key in created.adapterConfig).map(key => [key, null])) } : config,
         defaultEnvironmentId: nativeCursorCloud ? null : selectedEnvironment || (forced.forced || managedOnly ? environmentId : null),
         runtimeConfig: { ...runtimeConfig, ...(binding ? { aiConnection: binding } : {}) },
         ...(antigravityCandidate ? { metadata: { ...created.metadata, setupAdapterPending: false, setupAdapterChoice: undefined } } : {}),
@@ -845,7 +862,19 @@ function Setup({
       });
       setApiKey("");
       setConnection(null);
-      await cache.cancelQueries({ queryKey: queryKeys.agents.detail(response.agent.id) });
+      const detailKey = queryKeys.agents.detail(response.agent.id);
+      if (nativePi) {
+        const routeKey = queryKeys.agents.detail(agentRouteRef(response.agent));
+        // Refetch warm detail entries from the GET that redacts inline values.
+        await Promise.all([
+          cache.invalidateQueries({ queryKey: detailKey, exact: true }),
+          ...[companyId, null].map(scope => cache.invalidateQueries({
+            queryKey: [...routeKey, scope], exact: true, refetchType: "all",
+          })),
+        ]);
+      } else {
+        await cache.cancelQueries({ queryKey: detailKey });
+      }
       setCreated(response.agent);
       appearanceDraft.clear();
       setScreen("saved");
@@ -853,10 +882,7 @@ function Setup({
         `/agents/new?${new URLSearchParams({ name: response.agent.name, adapterType, runnerProvider, ...(runner !== "auto" ? { runner } : {}), createdAgentId: response.agent.id })}`,
         { replace: true },
       );
-      cache.setQueryData(
-        queryKeys.agents.detail(response.agent.id),
-        response.agent,
-      );
+      if (!nativePi) cache.setQueryData(detailKey, response.agent);
       await Promise.all([
         cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) }),
         cache.invalidateQueries({
@@ -1248,7 +1274,7 @@ function Setup({
                                 onChange={(value) => {
                                   setModel(connectionModels?.resolveModel(value) ?? value);
                                   if (
-                                    effort &&
+                                    !nativePi && effort &&
                                     !setupEfforts(adapterType, value).includes(
                                       effort,
                                     )
@@ -1288,7 +1314,7 @@ function Setup({
                                     resetTest();
                                   }}
                                 >
-                                  <option value="">Auto</option>
+                                  <option value="" disabled={nativePi}>{nativePi ? "Choose a level" : "Auto"}</option>
                                   {efforts.map((value) => (
                                     <option key={value} value={value}>
                                       {value}

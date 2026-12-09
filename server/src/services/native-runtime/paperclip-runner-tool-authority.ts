@@ -257,6 +257,7 @@ type Binding = {
   agentId: string;
   normalizedSessionId?: string;
   pinnedMcpDigest?: string;
+  hireProvider?: string;
   /** Server-owned API origin and storage; never obtained from tool input. */
   apiUrl?: string;
   storage?: StorageService;
@@ -369,9 +370,14 @@ export function taskBridgeApiRequest(tool: string, input: Record<string, any>): 
   return { operationId: operation.operationId, pathParams: { id: input.taskId, ...(input.key ? { key: input.key } : {}) }, ...(body ? { body } : {}) };
 }
 
-function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Binding, "companyId" | "agentId" | "issueId">): RunnerApiCall {
+function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Binding, "companyId" | "agentId" | "issueId" | "hireProvider">): RunnerApiCall {
   const body: Record<string, unknown> = {
-    name: requiredString(input.name), adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
+    name: requiredString(input.name), adapterType: "paperclip_runner",
+    ...(binding.hireProvider === "pi_rpc" ? { adapterConfig: {
+      provider: "pi_rpc", model: input.model ?? null,
+      // The execution alias "none" is not an explicit hire choice.
+      piRpcThinkingLevel: input.reasoningLevel === "none" ? null : input.reasoningLevel ?? null,
+    } } : { inheritRuntimeFrom: "caller" }),
     reportsTo: binding.agentId, sourceIssueId: binding.issueId,
   };
   if (input.role !== undefined) body.role = input.role;
@@ -490,6 +496,13 @@ export class PaperclipRunnerToolAuthority {
               }
             : descriptor.inputSchema,
       }));
+    const hire = definitions.find(tool => tool.name === "hire_agent");
+    if (hire && this.binding.hireProvider !== "pi_rpc") {
+      hire.description = "Create a persistent native Runner teammate with an identity and persona. The teammate reports to the caller and inherits the caller's native runtime; provider, adapter, environment, and credential settings are selected by Paperclip and are never caller-supplied here. Reuse a suitable teammate from list_agents when possible.";
+      const schema = record(hire.inputSchema);
+      const { model, reasoningLevel, ...properties } = record(schema.properties);
+      hire.inputSchema = { ...schema, properties };
+    }
     // Keep the provider session's direct tool catalog stable across ordinary
     // and truncated external-chat turns: Codex thread/resume cannot add tools,
     // so a reader missing at thread/start stays missing. Execution still fails

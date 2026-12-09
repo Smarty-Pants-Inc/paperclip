@@ -1,5 +1,7 @@
-import { sql } from "drizzle-orm";
+import { heartbeatRuns } from "@paperclipai/db";
+import { sql, type SQLWrapper } from "drizzle-orm";
 import type { HeartbeatQueueDependencies } from "./queue.js";
+import { ownerChatRunSql, serverRunLimit } from "./run-slot-admission.js";
 
 export const QUEUED_RUN_STALLED_CODE = "queued_run_stalled";
 export const QUEUED_RUN_STALLED_MESSAGE =
@@ -8,10 +10,17 @@ export const QUEUED_RUN_STALLED_MESSAGE =
 type StalledRunLifecycle = Pick<HeartbeatQueueDependencies,
   "setRunStatusFromLive" | "setWakeupStatus" | "appendRunEvent" | "releaseIssueExecutionAndPromote">;
 
+// Under a server limit another run's start is not an offer to a run the limit holds, so only a run the limit
+// does not hold (an owner Chat turn) can be passed over. The same clause guards detection and cancellation.
+export function stalledRunServerLimitClause(runId: SQLWrapper) {
+  return serverRunLimit() === null ? sql.empty()
+    : sql` and ${runId} in (select ${heartbeatRuns.id} from ${heartbeatRuns} where ${ownerChatRunSql()})`;
+}
+
 export function stalledRunUnchangedCondition(fence: { version: string; attachedWakes: number }) {
   return sql`"heartbeat_runs".xmin::text = ${fence.version}
     and (select count(*)::int from agent_wakeup_requests attached where attached.company_id = "heartbeat_runs".company_id
-      and (attached.run_id = "heartbeat_runs".id or attached.id = "heartbeat_runs".wakeup_request_id)) = ${fence.attachedWakes}`;
+      and (attached.run_id = "heartbeat_runs".id or attached.id = "heartbeat_runs".wakeup_request_id)) = ${fence.attachedWakes}${stalledRunServerLimitClause(sql`"heartbeat_runs".id`)}`;
 }
 
 export function createStalledQueuedRunCancel(lifecycle: StalledRunLifecycle) {

@@ -341,8 +341,8 @@ export function ComposerRunSettingsPicker({
       </button>
       {choices.length ? <div className="mt-3">
         <div className="flex items-center gap-2">
-          <label htmlFor="composer-run-effort" data-testid="selected-effort" className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm">
-            <span className="text-muted-foreground">Reasoning level</span><strong className="font-semibold">{effortLabel}</strong>
+          <label htmlFor="composer-run-effort" className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm">
+            <span className="text-muted-foreground">Reasoning level</span><strong data-testid="selected-effort" className="font-semibold">{effortLabel}</strong>
           </label>
           {fastAvailable ? <button type="button" aria-label="Fast mode" aria-pressed={selected.fast} title="Fast mode" onClick={() => onSettingsChange({ ...selected, fast: !selected.fast })} className={cn("grid size-8 shrink-0 place-items-center rounded-md hover:bg-accent", selected.fast ? "composer-run-settings-accent bg-accent" : "text-muted-foreground")}><Zap className="size-4" /></button> : null}
           <button type="button" aria-label="Reset to agent default" title="Reset to agent default" disabled={!changed} onClick={reset} className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-40"><RotateCcw className="size-4" /></button>

@@ -133,7 +133,7 @@ import {
 import { trackAgentCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { registerAgentProjectAccessRoutes } from "./agent-project-access.js";
-import { inheritNativeRunnerAdapterConfig } from "../services/native-runtime/native-agent-runtime-inheritance.js";
+import { inheritNativeRunnerAdapterConfig, nativeRunnerHireProvider } from "../services/native-runtime/native-agent-runtime-inheritance.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
@@ -333,7 +333,6 @@ import {
 } from "../services/heartbeat-run-privacy.js";
 import {
   PaperclipRunnerProviderProfileError,
-  piRpcThinking,
   resolvePaperclipRunnerNativeProviderInput,
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
@@ -341,7 +340,7 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
-import { validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
+import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -2551,23 +2550,11 @@ export function agentRoutes(
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown> = {},
     requestedConfig: Record<string, unknown> = adapterConfig,
+    setupOnly = false,
   ): Record<string, unknown> {
     const native = adapterType === "paperclip_runner";
     if (native && adapterConfig.provider === "pi_rpc") {
-      const requested = { ...requestedConfig, provider: "pi_rpc" };
-      for (const key of ["piThinkingLevel", "thinking"]) {
-        const value = requestedConfig[key];
-        validatePiReasoningSelection({ adapterType, adapterConfig: { ...requested, piRpcThinkingLevel: value } });
-      }
-      validatePiReasoningSelection({ adapterType, adapterConfig: requested });
-      const level = ["piRpcThinkingLevel", "piThinkingLevel", "thinking", "modelReasoningEffort", "reasoningEffort", "effort"]
-        .map(key => requestedConfig[key]).find(value => value != null && value !== "" && value !== "auto");
-      const { piThinkingLevel, thinking, ...nativeConfig } = adapterConfig;
-      return {
-        ...nativeConfig,
-        piRpcThinkingLevel: piRpcThinking({ ...requested, piRpcThinkingLevel: level }),
-        model: asNonEmptyString(requestedConfig.model) ? requestedConfig.model : "paperclip/claude-opus-5-5",
-      };
+      return normalizePiHireConfig(adapterConfig, requestedConfig, setupOnly);
     }
     const codex = native ? adapterConfig.provider === "codex" : adapterType === "codex_local";
     const claude = native
@@ -4858,17 +4845,16 @@ export function agentRoutes(
       if (hireInput.adapterType !== "paperclip_runner") {
         throw unprocessable("inheritRuntimeFrom=caller requires adapterType=paperclip_runner");
       }
-      const requestedConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
-      const requestedRuntime = (hireInput.runtimeConfig ?? {}) as Record<string, unknown>;
-      if (Object.keys(requestedConfig).length > 0 || Object.keys(requestedRuntime).length > 0 || hireInput.defaultEnvironmentId !== undefined) {
-        throw unprocessable("inheritRuntimeFrom=caller cannot be combined with adapterConfig, runtimeConfig, or defaultEnvironmentId");
-      }
       const caller = await svc.getById(req.actor.agentId);
       if (!caller || caller.companyId !== companyId) {
         throw forbidden("The caller agent is not in this company");
       }
       if (caller.adapterType !== "paperclip_runner") {
         throw unprocessable("The caller must use the paperclip_runner adapter");
+      }
+      if (nativeRunnerHireProvider(caller.adapterConfig) === "pi_rpc") throw piHireChoiceError(["model", "piRpcThinkingLevel"]);
+      if (Object.keys(requestedHireConfig).length || Object.keys(hireInput.runtimeConfig ?? {}).length || hireInput.defaultEnvironmentId !== undefined) {
+        throw unprocessable("inheritRuntimeFrom=caller cannot be combined with adapterConfig, runtimeConfig, or defaultEnvironmentId");
       }
       hireInput.adapterConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
@@ -5252,12 +5238,12 @@ export function agentRoutes(
     let configurationWarnings: AgentConfigurationWarning[] = [];
     createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
     if (createInput.adapterType === "paperclip_runner" && createInput.adapterConfig?.provider === "pi_rpc") {
-      createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
+      createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId));
     }
     await inheritCallerEnvironment(req, companyId, createInput);
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
       pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
-    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
+    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId));
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
@@ -6817,7 +6803,6 @@ export function agentRoutes(
         responsibleUserId: req.actor.type === "agent" ? req.actor.onBehalfOfUserId ?? null : req.actor.userId ?? null,
         actorId: req.actor.type === "agent" ? req.actor.agentId : req.actor.userId,
         forceFreshSession: req.body.forceFreshSession === true,
-        explicitFreshSession: req.body.forceFreshSession === true,
         ...(req.body.reason === "rerun_with_provider_trace" &&
         req.body.debug?.providerTrace === "raw"
           ? { resumeIntent: true }
@@ -6926,7 +6911,6 @@ export function agentRoutes(
     };
     if (body.forceFreshSession === true) {
       contextSnapshot.forceFreshSession = true;
-      contextSnapshot.explicitFreshSession = true;
     }
     if (providerTraceRequested) {
       contextSnapshot.debug = { providerTrace: "raw" };
@@ -7778,7 +7762,8 @@ export function agentRoutes(
       },
     });
 
-    if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation)) {
+    if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation ||
+        (!requestId && existing.status === "failed" && run.status === "failed"))) {
       await logActivity(db, {
         companyId: run.companyId,
         actorType: "user",

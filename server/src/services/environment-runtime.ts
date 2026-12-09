@@ -87,6 +87,8 @@ import {
   runWithRuntimeParent,
   type StartupSpanContext,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
+import { ROOT_CONTEXT, isSpanContextValid, trace, type Context } from "@opentelemetry/api";
+import { isOutsideLiveRunScope } from "./execution-preparation-timing.js";
 import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
@@ -1387,6 +1389,34 @@ const sandboxSnapshotRequalifications = new Map<string, Promise<{ environment: E
 /** A failed re-check answers later runs for the same saved config for this
  * long, so a queue of runs behind a broken snapshot boots one probe, not one each. */
 const FAILED_SANDBOX_REQUALIFICATION_REUSE_MS = 2 * 60_000;
+/** The run-time exec parent recorded for each sandbox lease, replayed around the
+ * lease's release RPC. Routes and services each build their own runtime, and
+ * any of them can win a lease's release, so the entries are shared across all
+ * of them: the runtime that releases a lease finds, and drops, the entry the
+ * executing runtime recorded. Keyed by database lease id. */
+const runExecParentByLeaseId = new Map<string, StartupSpanContext>();
+
+/** The trace identity of a recorded exec parent, and nothing else. The recorded
+ * context reaches the whole run through its trace state, so an entry that
+ * outlives its run keeps only the trace id, span id and flags a later release
+ * RPC needs for its `traceparent`. An untraced or unreadable parent becomes the
+ * empty root context. Reading it never fails a release. */
+function detachExecParent(value: StartupSpanContext): StartupSpanContext {
+  try {
+    const context = value as Context | null;
+    const spanContext = typeof context?.getValue === "function" ? trace.getSpanContext(context) : undefined;
+    if (spanContext && isSpanContextValid(spanContext)) {
+      return trace.setSpanContext(ROOT_CONTEXT, {
+        traceId: spanContext.traceId,
+        spanId: spanContext.spanId,
+        traceFlags: spanContext.traceFlags,
+      });
+    }
+  } catch {
+    // An untraced run's span has no span context to read.
+  }
+  return ROOT_CONTEXT;
+}
 
 function createSandboxEnvironmentDriver(
   db: Db,
@@ -1559,9 +1589,6 @@ function createSandboxEnvironmentDriver(
       return await input.teardown(metadata);
     }
   };
-
-
-  const runExecParentByLeaseId = new Map<string, StartupSpanContext>();
 
   // Run a lease-release RPC under the lease's recorded exec parent context, and
   // then drop the entry — the lease is gone. Under the parent the host mints a
@@ -2327,6 +2354,11 @@ function createSandboxEnvironmentDriver(
               ? reusableLease?.id
               : null,
         });
+        // The successor took the sandbox under a new lease id and the old row was
+        // expired with no release RPC, so nothing else drops the old entry.
+        if (providerLease && reusableLease && recordedLease.id !== reusableLease.id) {
+          runExecParentByLeaseId.delete(reusableLease.id);
+        }
         // Retire the unresumable sandbox only once its replacement, which
         // carries the harness backup, is recorded. A failed creation or a
         // restart before this point leaves it eligible for the next attempt.
@@ -2993,7 +3025,10 @@ function createSandboxEnvironmentDriver(
         // `sandbox.exec` span reads. Keep only a defined context; a local or SSH
         // target with no host trace context yields undefined and stores nothing.
         const execParentContext = activeStep?.parentContext;
-        if (execParentContext !== undefined) {
+        // Record only from a live step of the lease's own run. A callback a kept
+        // session holds from an earlier turn still runs commands under that turn's
+        // lease, in that turn's scope or inside a later run; it must not record.
+        if (execParentContext !== undefined && !isOutsideLiveRunScope(input.lease.heartbeatRunId)) {
           runExecParentByLeaseId.set(input.lease.id, execParentContext);
         }
         // Bypass the persistent session for any command that runs with no active
@@ -4526,6 +4561,11 @@ export function environmentRuntimeService(
             providerResourceDisposition === "keep_running" &&
             leaseSnapshot.leasePolicy === "reuse_by_environment"
           ) {
+            // A lease that stays warm gets no release RPC, so its entry waits for the
+            // idle stop, whose span joins the run's trace through it. The run is
+            // finished: keep the entry's trace identity, not the run.
+            const parent = runExecParentByLeaseId.get(leaseRow.id);
+            if (parent !== undefined) runExecParentByLeaseId.set(leaseRow.id, detachExecParent(parent));
             const lease = await environmentsSvc.releaseLease(
               leaseRow.id,
               "retained",
