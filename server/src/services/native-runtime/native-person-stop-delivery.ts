@@ -125,7 +125,8 @@ async function bindHeldPersonStop(db: Db, companyId: string, runId: string) {
 
 const owns = (tx: Tx, input: Delivery) => tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
   eq(nativeRunFinalizations.runId, input.runId), eq(nativeRunFinalizations.companyId, input.companyId),
-  eq(nativeRunFinalizations.controllerBootId, input.owner.bootId), eq(nativeRunFinalizations.controllerGeneration, input.owner.generation)))
+  eq(nativeRunFinalizations.controllerBootId, input.owner.bootId), eq(nativeRunFinalizations.controllerGeneration, input.owner.generation),
+  gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`)))
   .for("share").then(rows => rows.length > 0);
 type Delivery = { companyId: string; runId: string; issueId: string; agentId: string; command: Interrupt; owner: Owner };
 
