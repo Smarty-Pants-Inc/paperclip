@@ -65,6 +65,7 @@ import {
 import { registerNativeRunnerEvidenceRetentionWork } from "./services/native-runtime/native-runner-evidence-retention-work.js";
 import { gitRestorePointRetentionService, registerGitRestorePointWork } from "./services/git-restore-point-ledger.js";
 import { remoteWorkspaceSnapshotRetentionService, registerRemoteWorkspaceSnapshotRetentionWork } from "./services/remote-workspace-snapshot-retention.js";
+import { startStandardInitialSeed } from "./services/remote-workspace-transport.js";
 import {
   nativeWorkspaceSyncRetentionService,
   registerNativeWorkspaceSyncRetentionWork,
@@ -1793,6 +1794,8 @@ async function startServerWithDatabaseTeardown(
       remoteWorkspaceSnapshotRetentionService(db as any, { storage: storageService }), result => {
         if (result.deleted || result.failed) logger.info(result, "remote workspace snapshot retention");
       });
+    // Opt-in (PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE=created-seed): the known first version of a new empty folder.
+    startStandardInitialSeed();
     if (config.nativeWorkspaceSyncRetentionEnabled) {
       unsubscribeNativeWorkspaceSyncRetention = registerNativeWorkspaceSyncRetentionWork(deliveryWork, nativeWorkspaceSyncRetentionService(db as any, {
         retentionDays: config.nativeWorkspaceSyncRetentionDays,
