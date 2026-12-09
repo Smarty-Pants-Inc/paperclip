@@ -38,6 +38,41 @@ export function normalizePiHireConfig(adapterConfig: Record<string, unknown>, co
   return { ...nativeConfig, piRpcThinkingLevel: resolved };
 }
 
+const PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** An agent that tasks a Pi agent chooses the level itself (smarty-dev#22761). A task override that sets
+ * or clears a Pi level must name one of the levels: "auto", "none", blank and null are refused, because
+ * the run would use medium, or the saved level, which nobody chose for this task. piThinkingLevel and
+ * thinking are refused too: a native Pi task never reads them, so the run would use the saved level.
+ * An override without a level key (none at all, or model only) is unchanged. Pi: a native Pi assignee,
+ * or an override that names Pi (`provider: "pi_rpc"` or a `piRpcThinkingLevel` key, which follows the
+ * task to a later assignee). Agent requests only; the route checks the actor.
+ */
+export function assertAgentPiTaskLevel(
+  assignee: { id?: string; adapterType: string; adapterConfig: unknown } | null,
+  overrides: unknown,
+): void {
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  const saved = parseObject(assignee?.adapterConfig);
+  const pi = (assignee?.adapterType === "paperclip_runner" && saved.provider === "pi_rpc") || config.provider === "pi_rpc";
+  const sent = (key: string) => Object.prototype.hasOwnProperty.call(config, key);
+  const fields = [
+    ...(pi ? ["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort"] : ["piRpcThinkingLevel"])
+      .filter(key => sent(key) && !(typeof config[key] === "string" && PI_LEVELS.includes(config[key] as string))),
+    ...(pi ? ["piThinkingLevel", "thinking"].filter(sent) : []),
+  ];
+  if (!fields.length) return;
+  throw unprocessable(
+    `Choose the Pi reasoning level for this task yourself and send it as assigneeAdapterOverrides.adapterConfig.piRpcThinkingLevel, one of ${PI_LEVELS.join(", ")}, `
+    + `with the provider/model you chose, for example {"assigneeAdapterOverrides":{"adapterConfig":{"model":"<provider/model>","piRpcThinkingLevel":"high"}}}. `
+    + `This request sent ${fields.map(key => `${key}: ${JSON.stringify(config[key] ?? null)}`).join(", ")}, so nothing was saved: `
+    + `"auto", "none", blank and null are not levels, and a Pi task never reads piThinkingLevel or thinking. `
+    + `Read the company skill hiring-models for the models and levels to choose from`
+    + `${assignee?.id ? `; GET /api/agents/${assignee.id} shows this assignee's own saved model and level` : ""}.`,
+    { code: "pi_task_level_required", fields, allowed: PI_LEVELS },
+  );
+}
+
 /** Validate the same effective reasoning selection that the Pi runtime consumes. */
 export function validatePiReasoningSelection(
   agent: { adapterType: string; adapterConfig: unknown },
