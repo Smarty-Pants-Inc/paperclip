@@ -17,7 +17,7 @@ export function isGitHubAppConnection(connection: Pick<Connection, "config">) {
   return connection.config.sourceTemplateKey === "github" && connection.config.connectionMethodKey === "app-installation";
 }
 
-type Installation = { account?: { login?: string }; repository_selection?: "all" | "selected"; suspended_at?: string | null };
+type Installation = { account?: { login?: string }; app_slug?: string; repository_selection?: "all" | "selected"; suspended_at?: string | null };
 const installations = new Map<string, { value: Installation; expiresAt: number }>();
 
 /** Reuse the installation account across selection and minting, not a saved repository snapshot. */
@@ -42,6 +42,23 @@ export async function resolveGitHubAppInstallation(db: Db, connection: Connectio
   if (installations.size >= 128) installations.delete(installations.keys().next().value!);
   installations.set(key, { value: installation, expiresAt: Date.now() + margin });
   return installation;
+}
+
+const bots = new Map<string, { userId: string; login: string }>();
+/** The App's bot account (`<slug>[bot]`), which Git commits are attributed to; its user id is fixed per slug. */
+export async function resolveGitHubAppBotIdentity(db: Db, connection: Connection, grant: Grant, token: string) {
+  const slug = (await resolveGitHubAppInstallation(db, connection, grant)).app_slug ?? "";
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/i.test(slug)) throw unprocessable("The GitHub App installation is unavailable");
+  const key = `${connection.id}:${slug.toLowerCase()}`;
+  const cached = bots.get(key);
+  if (cached) return cached;
+  const user = await githubBotRequest<{ id?: number; login?: string; type?: string }>(fetch, token, `/users/${encodeURIComponent(`${slug}[bot]`)}`);
+  if (!Number.isSafeInteger(user.id) || user.id! <= 0 || user.type !== "Bot" || user.login?.toLowerCase() !== `${slug}[bot]`.toLowerCase())
+    throw unprocessable("The GitHub App bot account is unavailable");
+  if (bots.size >= 128) bots.delete(bots.keys().next().value!);
+  const identity = { userId: String(user.id), login: user.login! };
+  bots.set(key, identity);
+  return identity;
 }
 
 /** Callers select/authorize the grant; stock vault ownership checks also run on cache hits. */
