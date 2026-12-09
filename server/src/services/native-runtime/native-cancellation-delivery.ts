@@ -1,14 +1,14 @@
 import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { durableNativeResponsesEnabled, notifyNativeCommand, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { deliverOwnedPersonStops } from "./native-person-stop-delivery.js";
+import { deliverOwnedPersonStops, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
-import { activeRunOwnerLiveUntil, nativeRunHeldByLivePeerUntil } from "../heartbeat/recovery-run-ownership.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
+import { CONTROLLER_LEASE_FENCE_GRACE_MS } from "../controller-instance-lease.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
@@ -17,12 +17,13 @@ export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNa
  * In volume-free mode, expiry/release authorizes recovery, not a no-op
  * acknowledgement: the remote execution can still be alive while its next
  * controller is attaching.
- * Across processes, only a live controller that claimed the run can
- * acknowledge: this boot, or another boot whose claim lease holds the run and
- * whose controller instance is not fenced, stopped or expired. The Stop intent
- * is committed before this read, and a claim refuses a fresh start under it.
- * Any other run has no owner to wait for, so the accepting process stops it as
- * a single server does, as recovery treats every run of a dead controller. */
+ * Across processes, only a controller that claimed the run can acknowledge:
+ * this boot, or another boot whose controller instance is neither fenced nor
+ * stopped, until its claim lease has been expired for the fence grace. Expiry
+ * alone is not death: a suspended owner can still renew and acknowledge. The
+ * Stop intent is committed before this read, and a claim refuses a fresh start
+ * under it. Any other run has no owner to wait for, so the accepting process
+ * stops it as a single server does. */
 export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string): Promise<boolean> {
   if (!durableNativeResponsesEnabled()) return false;
   const bootId = crossProcessWorkEnabled() ? currentControllerBootId() : null;
@@ -32,7 +33,10 @@ export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string)
     .where(and(eq(nativeRunFinalizations.runId, runId), isNull(nativeRunFinalizations.resultId),
       inArray(heartbeatRuns.status, ["running", "queued"]),
       bootId === null ? undefined : or(eq(nativeRunFinalizations.controllerBootId, bootId),
-        and(sql`${nativeRunHeldByLivePeerUntil()} is not null`, sql`${activeRunOwnerLiveUntil(bootId)} is not null`)))).limit(1);
+        sql`${nativeRunFinalizations.leaseOwner} is not null
+          and ${nativeRunFinalizations.leaseExpiresAt} + (${CONTROLLER_LEASE_FENCE_GRACE_MS} * interval '1 millisecond') > now()
+          and exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${nativeRunFinalizations.controllerBootId}
+            and ${controllerInstances.fencedAt} is null and ${controllerInstances.stoppedAt} is null)`))).limit(1);
   return Boolean(owner);
 }
 
@@ -55,12 +59,13 @@ export function waitForNativeCancellation(db: Db, input: { companyId: string; ru
 
 /** Reconcile only this controller's live executions. Intent lives on the run;
  * no idle scan, new command table, or competing execution claim is introduced. */
-export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) {
-  let heldPersonStopWaiting = false;
+export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  options: { personStopRunCancellation?: PersonStopRunCancellation } = {}) {
+  let personStopRecheck = false;
   const worker = coordinator.register(DELIVERY_QUEUES.nativeCancellation, {
     retryMs: 1000, runDuringDrain: true,
     async run(signal) {
-      heldPersonStopWaiting = false;
+      personStopRecheck = false;
       const ids = [...activeNativeExecutionRunIds];
       if (!ids.length) return;
       const identity = await currentNativeControllerIdentity();
@@ -83,10 +88,11 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
         });
       }
       // A person's Stop interrupts the live turn only; its attempt lives on the run.
-      if (crossProcessWorkEnabled()) heldPersonStopWaiting = await deliverOwnedPersonStops(db, ids, identity.bootId, signal);
+      if (crossProcessWorkEnabled()) personStopRecheck = await deliverOwnedPersonStops(db, ids, identity.bootId, signal, options.personStopRunCancellation);
     },
-    // A held Stop waits for its turn to be published; recheck until it binds.
-    hasPending: async () => heldPersonStopWaiting,
+    // A held Stop waits for its turn to be published, or an owed run cancellation
+    // failed; recheck until it binds or is requested.
+    hasPending: async () => personStopRecheck,
   });
   const unsubscribe = subscribeActiveNativeExecutions(worker.wake);
   const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(worker.wake);

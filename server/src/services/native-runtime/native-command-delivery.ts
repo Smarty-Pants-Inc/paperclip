@@ -1,5 +1,5 @@
-import { heartbeatRunEvents, type Db } from "@paperclipai/db";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { heartbeatRunEvents, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "../cross-process-work.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "../delivery-work-notifications.js";
@@ -14,6 +14,19 @@ export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: st
     sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' is not null`,
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
   return event && activeEvents.includes(event.type) ? event.turnId : null;
+}
+
+export type NativeCommandOwner = { bootId: string; generation: number };
+
+/** A command outcome is recorded only while the controller generation that acted
+ * still holds an unexpired lease on the run. The share lock keeps that true until
+ * the settling transaction commits; take it before the run row. */
+export async function holdsNativeCommandLease(tx: Pick<Db, "select">, companyId: string, runId: string, owner: NativeCommandOwner) {
+  const [held] = await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, companyId),
+    eq(nativeRunFinalizations.controllerBootId, owner.bootId), eq(nativeRunFinalizations.controllerGeneration, owner.generation),
+    gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`))).for("share");
+  return Boolean(held);
 }
 
 export function durableNativeResponsesEnabled(): boolean {

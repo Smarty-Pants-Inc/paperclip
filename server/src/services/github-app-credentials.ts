@@ -3,10 +3,11 @@ import { connectionGrants, toolConnections, type Db } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { githubAppJwt, githubBotRequest } from "./chat-github-client.js";
 import { resolveConnectionGrantSecret } from "./connection-credentials.js";
+import { logger } from "../middleware/logger.js";
 
 type Connection = typeof toolConnections.$inferSelect;
 type Grant = typeof connectionGrants.$inferSelect;
-const cache = new Map<string, { token: string; expiresAt: number }>();
+const cache = new Map<string, { token: string; expiresAt: number; appSlug?: string }>();
 const margin = 5 * 60_000;
 const profiles = {
   read: { contents: "read", pull_requests: "read", issues: "read" },
@@ -17,7 +18,7 @@ export function isGitHubAppConnection(connection: Pick<Connection, "config">) {
   return connection.config.sourceTemplateKey === "github" && connection.config.connectionMethodKey === "app-installation";
 }
 
-type Installation = { account?: { login?: string }; repository_selection?: "all" | "selected"; suspended_at?: string | null };
+type Installation = { account?: { login?: string }; app_slug?: string; repository_selection?: "all" | "selected"; suspended_at?: string | null };
 const installations = new Map<string, { value: Installation; expiresAt: number }>();
 
 /** Reuse the installation account across selection and minting, not a saved repository snapshot. */
@@ -42,6 +43,63 @@ export async function resolveGitHubAppInstallation(db: Db, connection: Connectio
   if (installations.size >= 128) installations.delete(installations.keys().next().value!);
   installations.set(key, { value: installation, expiresAt: Date.now() + margin });
   return installation;
+}
+
+type BotIdentity = { userId: string; login: string };
+type BotEntry = BotIdentity | Promise<BotIdentity | undefined> | { failedUntil: number };
+/** Per connection and App slug, least recently used first. The limit is far above any company's App connections. */
+const bots = new Map<string, BotEntry>();
+const keepBot = (key: string, entry: BotEntry) => {
+  bots.delete(key);
+  bots.set(key, entry);
+  if (bots.size > 4096) bots.delete(bots.keys().next().value!);
+};
+const noBotIdentity = (connectionId: string, error: unknown) => logger.warn({ connectionId, reason: error instanceof Error ? error.message : String(error) },
+  "GitHub App bot identity unavailable; commits use the default author");
+/** The App's bot account (`<slug>[bot]`), which Git commits are attributed to; its user id is fixed per slug.
+ * A miss starts one lookup that later callers share. A success is kept. A definite wrong answer (not a Bot, another
+ * login, a bad id, no such account) is kept 5 minutes; a transient failure (429, 5xx, timeout, network) is not, so the
+ * next operation asks again. Each failure is logged once. The caller waits at most `waitMs` (none without it), then
+ * gets undefined: the default author, never a lost credential. */
+export async function gitHubAppBotIdentity(connectionId: string, appSlug: string | undefined, token: string, waitMs?: number) {
+  const slug = appSlug ?? "";
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/i.test(slug)) return undefined;
+  const key = `${connectionId}:${slug.toLowerCase()}`;
+  let known = bots.get(key);
+  if (known && "failedUntil" in known && known.failedUntil <= Date.now()) known = undefined;
+  if (known) keepBot(key, known);
+  else {
+    // One request, no retry: a 429 or 5xx answers at once instead of holding every waiter for its Retry-After.
+    const lookup: Promise<BotIdentity | undefined> = fetch(`https://api.github.com/users/${encodeURIComponent(`${slug}[bot]`)}`, {
+      redirect: "error", signal: AbortSignal.timeout(10_000),
+      headers: { accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", authorization: `Bearer ${token}` },
+    }).then(async response => {
+      if (!response.ok) await response.body?.cancel();
+      if (!response.ok && response.status !== 404) throw unprocessable(`GitHub rejected this operation (HTTP ${response.status}).`);
+      const user = (response.ok ? await response.json() : {}) as { id?: number; login?: string; type?: string };
+      if (!Number.isSafeInteger(user.id) || user.id! <= 0 || user.type !== "Bot" || user.login?.toLowerCase() !== `${slug}[bot]`.toLowerCase()) {
+        if (bots.get(key) === lookup) keepBot(key, { failedUntil: Date.now() + 5 * 60_000 });
+        throw unprocessable(response.ok ? "The GitHub App bot account is unavailable" : "The GitHub App bot account does not exist (HTTP 404).");
+      }
+      const identity = { userId: String(user.id), login: user.login! };
+      if (bots.get(key) === lookup) keepBot(key, identity);
+      return identity;
+    }).catch((error: unknown) => {
+      if (bots.get(key) === lookup) bots.delete(key);
+      noBotIdentity(connectionId, error);
+      return undefined;
+    });
+    keepBot(key, known = lookup);
+  }
+  if ("failedUntil" in known) return undefined;
+  if (!(known instanceof Promise)) return known;
+  if (waitMs === undefined) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const identity = await Promise.race([known, new Promise<"late">(resolve => { timer = setTimeout(() => resolve("late"), Math.max(0, waitMs)); })])
+    .finally(() => clearTimeout(timer));
+  if (identity !== "late") return identity;
+  noBotIdentity(connectionId, new Error(`The GitHub App bot lookup did not answer within ${Math.max(0, Math.round(waitMs))} ms`));
+  return undefined;
 }
 
 /** Callers select/authorize the grant; stock vault ownership checks also run on cache hits. */
@@ -79,11 +137,12 @@ export async function resolveGitHubAppCredential(db: Db, connection: Connection,
   const minted = await githubBotRequest<{ token?: string; expires_at?: string }>(fetch, jwt, `/app/installations/${config.installationId}/access_tokens`, {
     method: "POST", body: { repositories: repositories.map(repo => repo.split("/")[1]), permissions },
   });
-  const credential = { token: minted.token ?? "", expiresAt: Date.parse(minted.expires_at ?? "") };
+  const credential = { token: minted.token ?? "", expiresAt: Date.parse(minted.expires_at ?? ""), appSlug: installation.app_slug };
   if (!credential.token.trim() || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= Date.now() + margin)
     throw unprocessable("GitHub returned an invalid installation access token");
   for (const [entry, value] of cache) if (value.expiresAt <= Date.now() + margin) cache.delete(entry);
   if (cache.size >= 128) cache.delete(cache.keys().next().value!);
   cache.set(key, credential);
+  void gitHubAppBotIdentity(connection.id, credential.appSlug, credential.token); // warm-up, not awaited
   return credential;
 }

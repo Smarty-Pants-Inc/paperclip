@@ -51,7 +51,7 @@ const { WebSocket, WebSocketServer } = require("ws") as {
   WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
 };
 
-import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { authorizationService, issuePrivacyMode, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { canActorReadCase } from "../services/case-access.js";
 
@@ -266,6 +266,30 @@ export function setupLiveEventsWebSocketServer(
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);
+  // Reads for one event, shared by the sockets delivering it and dropped after
+  // 250 ms. A viewer's permission read is joined only while in flight, by an
+  // identical authorization context: a completed allow is never handed to
+  // another socket, and a joined read is not kept for that socket's later events.
+  // A failed read is not handed on either: each joining socket then makes its own read.
+  const eventReads = new Map<number, LiveDeliveryReads>();
+  function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
+    const own = reads.get(key) as Promise<T> | undefined;
+    if (own) return own;
+    const opened = eventReads.get(event.id);
+    const shared = opened ?? new Map() as LiveDeliveryReads;
+    if (!opened) {
+      eventReads.set(event.id, shared);
+      setTimeout(() => eventReads.delete(event.id), 250).unref();
+    }
+    const sharedKey = viewer ? `${viewer}:${key}` : key;
+    let started = false as boolean;
+    const pending = sharedDeliveryRead(shared, sharedKey, () => {
+      started = true;
+      const ownRead = sharedDeliveryRead(reads, key, read);
+      return viewer ? ownRead.finally(() => shared.delete(sharedKey)) : ownRead;
+    });
+    return started ? pending : pending.catch(() => sharedDeliveryRead(reads, key, read));
+  }
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
 
@@ -288,6 +312,17 @@ export function setupLiveEventsWebSocketServer(
     }
 
     const access = authorizationService(db);
+    const viewer = JSON.stringify([context.actor, context.apiKeyId, context.companyId]);
+    // Only a signed-in page outside privacy shadow mode shares reads with the
+    // person's other pages. Agent-key, delegated, cloud-header and shadow-mode
+    // sockets keep their own reads. Reads are shared only for events this process
+    // published itself: with cross-process live events, another publisher's event
+    // can carry the same id, so every socket then keeps its own reads.
+    const sharesEventReads = !opts.subscribeLiveEvents && context.actor.source === "session";
+    const eventRead = <T,>(reads: LiveDeliveryReads, event: LiveEvent, sharedAs: string | null, key: string, read: () => Promise<T>) =>
+      sharesEventReads && issuePrivacyMode() !== "shadow"
+        ? sharedEventRead(reads, event, sharedAs, key, read)
+        : sharedDeliveryRead(reads, key, read);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
@@ -322,7 +357,7 @@ export function setupLiveEventsWebSocketServer(
         }
         return event;
       }
-      const principalActive = await sharedDeliveryRead(reads, "principal", async () => {
+      const principalActive = await eventRead(reads, event, viewer, "principal", async () => {
         if (context!.apiKeyId) {
           const active = await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
             .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
@@ -342,7 +377,7 @@ export function setupLiveEventsWebSocketServer(
       const runId = typeof payload.runId === "string" ? payload.runId
         : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
       if (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress") {
-        const allowed = await sharedDeliveryRead(reads, "transcript-scope", async () => (await access.decide({
+        const allowed = await eventRead(reads, event, viewer, "transcript-scope", async () => (await access.decide({
           actor: context!.actor, action: "company_scope:read",
           resource: { type: "company", companyId: event.companyId } })).allowed);
         if (!allowed) return null;
@@ -353,7 +388,7 @@ export function setupLiveEventsWebSocketServer(
         readBindings.push({ companyId: event.companyId, scopeKind: "issue", issueId });
       }
       if (runId) {
-        const run = await sharedDeliveryRead(reads, `run:${runId}`, async () => (await db.select({
+        const run = await eventRead(reads, event, null, `run:${runId}`, async () => (await db.select({
           companyId: heartbeatRuns.companyId,
           scopeKind: heartbeatRuns.scopeKind,
           issueId: heartbeatRuns.issueId,
@@ -365,7 +400,7 @@ export function setupLiveEventsWebSocketServer(
         readBindings.push(run);
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
-      if (!(await sharedDeliveryRead(reads, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
+      if (!(await eventRead(reads, event, viewer, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
         (await getHeartbeatRunReadDecisions(db, access, context!.actor, readBindings)).every(Boolean)))) return null;
       if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
         try {

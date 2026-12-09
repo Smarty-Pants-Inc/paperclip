@@ -15,7 +15,8 @@ import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import {
-  adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
+  adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema,
+  remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
   type EnvironmentLease,
 } from "@paperclipai/shared";
@@ -755,6 +756,31 @@ async function settleSaveInvocation(input: { db: Db; workspace: Workspace; runId
     await retireQuiescedSaves(tx, workspace, input.runId, input.epoch, input.location);
     return true;
   });
+}
+
+/**
+ * The final save this run already committed, so a finalizer that resumes after its controller stopped
+ * between that commit and the finalize receipt can record it without the sandbox, which cleanup may
+ * since have destroyed. It holds while the run's saved reference, the workspace's remote authority
+ * (writer released, nothing unsaved) and the committed snapshot name the same epoch and version.
+ */
+export async function committedRemoteWorkspaceFinalSave(db: Db, input: { companyId: string; workspaceId: string; runId: string }) {
+  const [row] = await db.select({ metadata: executionWorkspaces.metadata,
+    reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`, snapshot: executionWorkspaceSnapshots })
+    .from(executionWorkspaces)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, executionWorkspaces.companyId), eq(heartbeatRuns.id, input.runId)))
+    .innerJoin(executionWorkspaceSnapshots, and(eq(executionWorkspaceSnapshots.companyId, executionWorkspaces.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, executionWorkspaces.id),
+      sql`${executionWorkspaceSnapshots.id}::text = ${executionWorkspaces.metadata}#>>'{remoteWorkspace,snapshotId}'`))
+    .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId)));
+  const authority = remoteWorkspaceAuthoritySchema.safeParse(row?.metadata?.remoteWorkspace);
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(row?.reference);
+  if (!row || !authority.success || !reference.success || authority.data.writerRunId !== null || authority.data.dirty
+    || reference.data.state !== "saved" || reference.data.workspaceId !== input.workspaceId
+    || reference.data.epoch !== authority.data.epoch || reference.data.snapshotId !== authority.data.snapshotId
+    || row.snapshot.status !== "committed" || !row.snapshot.sha256) return null;
+  return { snapshotId: row.snapshot.id, generation: row.snapshot.generation, sha256: row.snapshot.sha256,
+    savedAt: row.snapshot.updatedAt.toISOString() };
 }
 
 export async function saveRemoteWorkspace(input: {
