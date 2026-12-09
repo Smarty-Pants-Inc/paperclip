@@ -248,9 +248,10 @@ async function authorizeUpgrade(
   };
 }
 
-// How long a page waits for another page's in-flight read before it reads alone.
-// It leaves at least 4 s of the 5 s pending-work deadline for the page's own read.
-const JOINED_READ_WAIT_MS = 1_000;
+// How long after a page began authorizing an event it relies only on another of the
+// person's pages for an in-flight permission read. After that it also makes its own read.
+// The bound counts the time the page already spent on that event's earlier reads.
+const JOINED_READ_HEDGE_MS = 100;
 
 export function setupLiveEventsWebSocketServer(
   server: HttpServer,
@@ -275,11 +276,16 @@ export function setupLiveEventsWebSocketServer(
   // 250 ms. A viewer's permission read is joined only while in flight, by an
   // identical authorization context: a completed allow is never handed to
   // another socket, and a joined read is not kept for that socket's later events.
-  // A failed read is not handed on either: each joining socket then makes its own read.
-  // So does a socket whose joined read has not finished within JOINED_READ_WAIT_MS:
-  // one stalled read cannot hold other pages to their 5 s pending-work deadline.
+  // A socket that joins a read in flight also makes its own read: at once for a run
+  // binding, which other people's pages share, and for a permission read once
+  // JOINED_READ_HEDGE_MS has passed since it began authorizing the event. The first
+  // read to succeed is used. A failed read never grants: if the shared read fails,
+  // the socket's own read decides. So one stalled read cannot hold another page to
+  // its 5 s pending-work deadline.
   const eventReads = new Map<number, LiveDeliveryReads>();
-  function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
+  const finishedBindings = new WeakSet<Promise<unknown>>();
+  function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string,
+    read: () => Promise<T>, authorizingSince: number) {
     const own = reads.get(key) as Promise<T> | undefined;
     if (own) return own;
     const opened = eventReads.get(event.id);
@@ -293,25 +299,43 @@ export function setupLiveEventsWebSocketServer(
     const pending = sharedDeliveryRead(shared, sharedKey, () => {
       started = true;
       const ownRead = sharedDeliveryRead(reads, key, read);
-      return viewer ? ownRead.finally(() => shared.delete(sharedKey)) : ownRead;
+      if (viewer) return ownRead.finally(() => shared.delete(sharedKey));
+      ownRead.then(() => finishedBindings.add(ownRead), () => undefined);
+      return ownRead;
     });
-    if (started) return pending;
+    // A finished run binding is used as it is; no page waits on it.
+    if (started || finishedBindings.has(pending)) return pending;
     return new Promise<T>((resolve, reject) => {
-      let done = false;
-      const readOwn = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(wait);
-        sharedDeliveryRead(reads, key, read).then(resolve, reject);
-      };
-      const wait = setTimeout(readOwn, JOINED_READ_WAIT_MS);
-      wait.unref?.();
-      pending.then(value => {
-        if (done) return;
-        done = true;
-        clearTimeout(wait);
+      let settled = false, ownStarted = false, sharedFailed = false;
+      let ownFailure: { error: unknown } | undefined;
+      let hedge: ReturnType<typeof setTimeout> | undefined;
+      const succeed = (value: T) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hedge);
         resolve(value);
-      }, readOwn);
+      };
+      const readOwn = () => {
+        if (ownStarted) return;
+        ownStarted = true;
+        clearTimeout(hedge);
+        sharedDeliveryRead(reads, key, read).then(succeed, error => {
+          ownFailure = { error };
+          if (sharedFailed && !settled) { settled = true; reject(error); }
+        });
+      };
+      pending.then(succeed, () => {
+        sharedFailed = true;
+        if (settled) return;
+        if (ownFailure) { settled = true; reject(ownFailure.error); }
+        else readOwn();
+      });
+      const delay = viewer ? authorizingSince + JOINED_READ_HEDGE_MS - Date.now() : 0;
+      if (delay <= 0) readOwn();
+      else {
+        hedge = setTimeout(readOwn, delay);
+        hedge.unref?.();
+      }
     });
   }
   const cleanupByClient = new Map<WsSocket, () => void>();
@@ -343,9 +367,11 @@ export function setupLiveEventsWebSocketServer(
     // published itself: with cross-process live events, another publisher's event
     // can carry the same id, so every socket then keeps its own reads.
     const sharesEventReads = !opts.subscribeLiveEvents && context.actor.source === "session";
+    // Delivery authorizes one event at a time per socket; this is when it began the current one.
+    let authorizingSince = Date.now();
     const eventRead = <T,>(reads: LiveDeliveryReads, event: LiveEvent, sharedAs: string | null, key: string, read: () => Promise<T>) =>
       sharesEventReads && issuePrivacyMode() !== "shadow"
-        ? sharedEventRead(reads, event, sharedAs, key, read)
+        ? sharedEventRead(reads, event, sharedAs, key, read, authorizingSince)
         : sharedDeliveryRead(reads, key, read);
     const canReadCompany = async (companyId: string) => (await access.decide({
       actor: context.actor, action: "company_scope:read", resource: { type: "company", companyId },
@@ -493,6 +519,7 @@ export function setupLiveEventsWebSocketServer(
       return null;
     }
     const delivery = createLiveEventDelivery({ socket, authorize: async (event, reads) => {
+      authorizingSince = Date.now();
       const visible = await visibleEvent(event, reads);
       if (!visible || visible.type !== "heartbeat.run.event") return visible;
       const payload = visible.payload.payload;

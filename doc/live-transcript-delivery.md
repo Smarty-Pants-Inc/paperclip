@@ -34,15 +34,18 @@ output produced before the revocation.
 
 The open pages of one signed-in person can also share one event's reads, so an
 isolated event can cost one set of permission reads for all of that person's
-pages in the company instead of one set per page, and one run binding read for
-every page that delivers it. A page joins a permission read only while it
-is in flight, only for the same event, person and company, and only for an event
-this server process published itself. A finished permission read is not handed
-to another page, and a joined read is not kept for that page's later events. If
-the shared read fails, or has not finished within 1 second, each page that joined
-it makes its own read. Agent-key, delegated and cloud-header connections, privacy
-shadow mode, and servers that take their events from the cross-process relay keep
-one set of reads per page.
+pages in the company instead of one set per page. A finished run binding read
+serves every page that delivers the event within 250 ms. A page joins a
+permission read only while it is in flight, only for the same event, person and
+company, and only for an event this server process published itself. A finished
+permission read is not handed to another page, and a joined read is not kept for
+that page's later events. A page that joins a run binding read still in flight
+also makes its own read at once. A page that joins a permission read makes its
+own read too once 100 ms have passed since it began authorizing the event. The
+first read to succeed is used. A failed read never grants: if the shared read
+fails, the page's own read decides. Agent-key, delegated and cloud-header
+connections, privacy shadow mode, and servers that take their events from the
+cross-process relay keep one set of reads per page.
 
 ## Additive negotiation
 
