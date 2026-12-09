@@ -11,7 +11,7 @@ All environment variables that Paperclip uses for server configuration.
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
 | `PAPERCLIP_SERVER_ROLE` | (unset) | Only read when cross-process work is enabled. `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. When cross-process work is enabled, other values fail startup. See [Split server processes](#split-server-processes). |
-| `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes need a current dispatch lease to claim queued runs. They do not yield to the newest process. They also need the controller instance lease, which lets peers recover a stopped controller's work: with `PAPERCLIP_CONTROLLER_INSTANCE_LEASE=off`, a run-owning process fails startup. For a persistent instance directory, this also enables PostgreSQL work notifications. |
+| `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes need a current dispatch lease to claim queued runs. They do not yield to the newest process. Every process, `api` included, also needs the controller instance lease, which lets peers recover a stopped process's runs and claims: with `PAPERCLIP_CONTROLLER_INSTANCE_LEASE=off`, startup fails. For a persistent instance directory, this also enables PostgreSQL work notifications. |
 | `PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS` | (unset) | Read only when `PAPERCLIP_CROSS_PROCESS_WORK=true`, and then required. Comma-separated `host:port` or `host:port/database` entries naming every database endpoint the server connects to. Each listed endpoint must reach PostgreSQL directly, with no transaction or session pooler. Startup fails when the list is missing or does not name an endpoint in use. On Supabase, list `db.<project-ref>.supabase.co:5432`, never a `*.pooler.supabase.com` host or port 6543. |
 | `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Ignored unless `PAPERCLIP_CROSS_PROCESS_WORK=true`. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. It requires the heartbeat scheduler, the same rule as `PAPERCLIP_SERVER_MAX_RUNNING_RUNS`: a run-owning process with `HEARTBEAT_SCHEDULER_ENABLED=false` refuses to start. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
@@ -74,7 +74,8 @@ controller instance lease: an owner that stopped, or that a newer process
 fenced after its lease lapsed, is gone, and a fenced owner can no longer write.
 So an `api` process also keeps the controller instance lease while it holds an
 import, and like a controller it exits if it cannot renew the lease for 60
-seconds while it holds one. An execution whose claim is unprovable is not
+seconds while it holds one. A claim commits with its process's instance row,
+and a fenced or stopped process cannot claim. An execution whose claim is unprovable is not
 taken over automatically.
 
 An import still applying, or a plugin job still queued or running, without a
