@@ -2139,6 +2139,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   allowDuplicate?: boolean;
   assertCanReuseIssue?: (issue: typeof issues.$inferSelect, tx: Db) => Promise<void>;
   assertCanCreateIssue?: (tx: DbTransaction) => Promise<void>;
+  /** Route check for a new task only: runs in the transaction once the idempotency lookup finds no stored task, before any insert. */
+  assertNewIssueAllowed?: () => Promise<void>;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
 };
 type IssueChildCreateInput = IssueCreateInput & {
@@ -2154,6 +2156,8 @@ type AcceptedPlanDecompositionInput = {
   actorAgentId?: string | null;
   actorUserId?: string | null;
   actorRunId?: string | null;
+  /** Route check for a new claim only: runs in the claim transaction once its lookup finds no claim, before any write. */
+  assertNewClaimAllowed?: () => Promise<void>;
 };
 type AcceptedPlanDocumentInteraction = {
   id: string;
@@ -10039,6 +10043,8 @@ export function issueService(db: Db) {
 
         const now = new Date();
         if (!existing) {
+          // An existing claim with the same request resumes or replays below without it, as a keyed replay does.
+          await data.assertNewClaimAllowed?.();
           const [created] = await tx
             .insert(issuePlanDecompositions)
             .values({
@@ -10351,6 +10357,7 @@ export function issueService(db: Db) {
         allowDuplicate,
         assertCanReuseIssue,
         assertCanCreateIssue,
+        assertNewIssueAllowed,
         onDeduplicated,
         parentDepthPolicy = "flatten",
         expectedParentId,
@@ -10505,6 +10512,8 @@ export function issueService(db: Db) {
             .then((rows) => rows.map((row) => row.issues));
           if (existingIssue) deduplicationReason = "idempotency_key";
         }
+        // Internal callers only, as assertCanCreateIssue: a keyed replay above skips it.
+        if (!existingIssue && typeof assertNewIssueAllowed === "function") await assertNewIssueAllowed();
         if (!existingIssue && deduplicateByTitle) {
           [existingIssue] = await tx
             .select()
