@@ -415,17 +415,12 @@ export function TaskChatRunnerTurn({
     !terminal && status !== "stopping",
     Boolean(final),
   ));
-  const compactWorkDisclosure = !failed && Boolean(final || savedResponses?.length) && Boolean(workHistory?.label);
+  const completedDisclosure = !failed && Boolean(response || savedResponses?.length);
+  const compactWorkDisclosure = completedDisclosure && Boolean(workHistory?.label);
+  const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
-  const renderRow = (row: (typeof timelineRows)[number]) => <div
-    key={`${runId ?? "run"}:${row.id}`}
-    className="min-w-0"
-    data-testid="task-chat-turn-timeline-row"
-    data-timeline-row-id={row.id}
-    data-thread-anchor={row.id}
-  >
-    <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
-    {row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row}
+  const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
+    row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row}
       expanded={compactWorkDisclosure ? workHistoryExpanded : undefined}
       onExpandedChange={compactWorkDisclosure ? setWorkHistoryExpanded : undefined} />
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
@@ -433,8 +428,29 @@ export function TaskChatRunnerTurn({
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
       : row.kind === "marker" ? <TaskChatMarker item={row} />
       : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
-      : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null}
-  </div>;
+      : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null;
+
+  const renderRow = (row: (typeof timelineRows)[number], history?: typeof workHistory) => {
+    const disclosureRow = row.kind === "activity_phase" || row.kind === "subagent_group";
+    return <div
+      key={`${runId ?? "run"}:${row.id}`}
+      className="min-w-0"
+      data-testid="task-chat-turn-timeline-row"
+      data-timeline-row-id={row.id}
+      data-thread-anchor={row.id}
+    >
+      <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
+      {disclosureRow ? <TaskChatRunnerTimeline
+        turnId={`${turnId}:${row.id}`}
+        rows={[row]}
+        completed={completedDisclosure}
+        history={history}
+        renderChild={renderTimelineChild}
+        expanded={compactWorkDisclosure ? workHistoryExpanded : undefined}
+        onExpandedChange={compactWorkDisclosure ? setWorkHistoryExpanded : undefined}
+      /> : renderTimelineChild(row)}
+    </div>;
+  };
   const finalId = response ? readReceipt?.id ?? response.id : undefined;
   const parts: (AnswerGroupPart & { authoredAtMs?: number })[] = [];
   // A newer native final can advance the segment clock while an earlier saved
@@ -450,7 +466,7 @@ export function TaskChatRunnerTurn({
   </> });
   // The compact disclosure can fetch omitted work, but that work must render
   // back through its authored slots, not as one block above the reply.
-  if (compactWorkDisclosure) {
+  if (compactWorkDisclosure && !historyDisclosurePhaseId) {
     parts.push({ key: "inspect-work-history", content: <TaskChatRunnerTimeline
       key={turnId} turnId={turnId} rows={[]} completed history={workHistory} renderChild={() => null}
       expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
@@ -482,7 +498,8 @@ export function TaskChatRunnerTurn({
       // A tool-only fragment must not inherit the phase's earlier prose.
       const fragment = pieces.length === 1 ? row : { ...row, ...piece, interstitial: piece.interstitial, id: `${row.id}:receipt:${index}` };
       const answerId = piece.interstitial && answerFor(piece.interstitial.id) ? piece.interstitial.id : undefined;
-      parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment) });
+      const fragmentHistory = row.id === historyDisclosurePhaseId && index === pieces.length - 1 ? workHistory : undefined;
+      parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment, fragmentHistory) });
     }
   }
   // Earlier saved answers remain in this segment when a newer final arrives.

@@ -3211,12 +3211,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       const handoffs = taskHandoffItems.filter(item => item.handoff.sourceRunId === source.id);
       // A compact open can show the saved answer before it reads this run's activity.
-      const inspectableHistory = sourceIsPaperclipRunner && source.status === "succeeded" &&
-        !sourceYielded && (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
+      const hasFinalTranscript = entries.some(entry => entry.kind === "assistant" &&
+        entry.channel === "final" && !entry.delta && Boolean(entry.text.trim()));
+      const inspectableHistory = sourceIsPaperclipRunner && !sourceYielded &&
+        (source.status === "succeeded" || hasFinalTranscript) &&
+        (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
         (logErrorsByRun?.has(source.id) || hydratedLogRunIds?.has(source.id));
       const historyLoaded = inspectedRunIds.has(source.id) && (
-        (terminalHydratedRunIds.has(source.id) && entries.length > 0) || hydratedLogRunIds?.has(source.id)
+        entries.length > 0 || terminalHydratedRunIds.has(source.id) || hydratedLogRunIds?.has(source.id)
       );
       const workHistory = inspectableHistory ? {
         inspect: () => {
