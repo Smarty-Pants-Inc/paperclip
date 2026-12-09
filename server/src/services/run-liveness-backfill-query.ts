@@ -22,6 +22,7 @@ export function missingRunLivenessCandidatesQuery(db: Db, companyId: string, iss
       error: heartbeatRuns.error,
       errorCode: heartbeatRuns.errorCode,
       continuationAttempt: heartbeatRuns.continuationAttempt,
+      logSpanIndexed: sql<boolean>`${heartbeatRuns.logSpanIndex} is not null`,
     })
     .from(heartbeatRuns)
     .where(

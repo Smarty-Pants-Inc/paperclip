@@ -1,7 +1,7 @@
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { StorageProvider } from "../storage/types.js";
-import type { RunLogStore, RunLogHandle, RunLogBeginInput } from "./run-log-store.js";
+import type { RunLogStore, RunLogHandle, RunLogBeginInput, RunLogPublishedSpanBatch } from "./run-log-store.js";
 import { createObjectByteJournal, ObjectJournalSourcePrefixProofUnavailableError, acquireObjectJournalUpload, trackObjectJournalWriter,
   type ObjectJournalIOPriority, type ObjectJournalWriter } from "./object-byte-journal.js";
 import { MAX_RUN_LOG_RECORD_BYTES } from "./run-log-record-limits.js";
@@ -26,6 +26,7 @@ interface PendingAppend {
   bytes: Buffer;
   sequence: number;
   sourceCursor: number;
+  hasSpanEvents: boolean;
   resolve: (bytes: number) => void;
   reject: (error: unknown) => void;
 }
@@ -34,6 +35,9 @@ interface WriterState {
   writer: ObjectJournalWriter;
   pending: PendingAppend[];
   pendingBytes: number;
+  publishingSpanBytes: number;
+  publishingSpanBatches?: Promise<void>;
+  onSpanBatchesPublished?: RunLogBeginInput["onSpanBatchesPublished"];
   timer?: NodeJS.Timeout;
   flushing?: Promise<void>;
   closed: boolean;
@@ -84,6 +88,38 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       void flush(state).catch(() => undefined);
     }, flushMs);
   }
+  function publishSpanBatches(state: WriterState, batch: PendingAppend[], offset: number): number {
+    const publish = state.onSpanBatchesPublished;
+    if (!publish) return 0;
+    const spans: { offset: number; bytes: Buffer }[] = [];
+    let spanBytes = 0;
+    for (const item of batch) {
+      if (item.hasSpanEvents) {
+        spans.push({ offset, bytes: item.bytes });
+        spanBytes += item.bytes.length;
+      }
+      offset += item.bytes.length;
+    }
+    if (!spans.length) return 0;
+    state.publishingSpanBytes += spanBytes;
+    const finishIdle = beginIdleTrackedWork();
+    const publishing = (state.publishingSpanBatches ?? Promise.resolve())
+      .then(() => publish(spans.map(({ offset, bytes }) => {
+        const { ts, spanEvents } = JSON.parse(bytes.toString("utf8")) as Pick<RunLogPublishedSpanBatch, "ts" | "spanEvents">;
+        return { offset, length: bytes.length, count: spanEvents.length, ts, spanEvents };
+      })))
+      .catch(() => { process.emitWarning("Run log span batch publication callback failed."); })
+      .finally(() => {
+        state.publishingSpanBytes -= spanBytes;
+        state.pendingBytes -= spanBytes;
+        totalPendingBytes -= spanBytes;
+        if (state.publishingSpanBatches === publishing) state.publishingSpanBatches = undefined;
+        capacityChanged();
+        finishIdle();
+      });
+    state.publishingSpanBatches = publishing;
+    return spanBytes;
+  }
   async function flush(state: WriterState): Promise<void> {
     if (state.timer) {
       clearTimeout(state.timer);
@@ -97,8 +133,10 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     if (!state.pending.length) return;
     const batch = state.pending.splice(0);
     const bytes = Buffer.concat(batch.map((p) => p.bytes));
+    const offset = state.writer.head.end;
     state.flushing = (async () => {
       let release: (() => void) | undefined;
+      let published = false;
       try {
         release = await acquireObjectJournalUpload(state.signal);
         state.writer = await state.journal.append(
@@ -128,6 +166,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
             state.coverageEligible = false;
           }
         }
+        published = true;
         for (const item of batch) item.resolve(item.bytes.length);
       } catch (error) {
         state.failure = error;
@@ -138,10 +177,11 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         for (const item of [...batch, ...waiting]) item.reject(error);
         throw error;
       } finally {
-        state.pendingBytes -= bytes.length;
-        totalPendingBytes -= bytes.length;
-        capacityChanged();
         release?.();
+        const spanBytes = published ? publishSpanBatches(state, batch, offset) : 0;
+        state.pendingBytes -= bytes.length - spanBytes;
+        totalPendingBytes -= bytes.length - spanBytes;
+        capacityChanged();
         state.flushing = undefined;
         schedule(state);
       }
@@ -159,6 +199,13 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
   async function admit(state: WriterState, handle: RunLogHandle, event: Parameters<RunLogStore["append"]>[1]) {
     state.signal?.throwIfAborted();
     if (state.failure) throw state.failure;
+    const { spanEvents } = event;
+    if (spanEvents !== undefined) {
+      if (typeof state.onSpanBatchesPublished !== "function")
+        throw new Error("Object run log span batches require a publication callback");
+      if (event.stream !== "system" || event.chunk !== "" || !Array.isArray(spanEvents) || !spanEvents.length)
+        throw new Error("Invalid object run log span batch");
+    }
     const bytes = Buffer.from(
       `${JSON.stringify({
         ts: event.ts,
@@ -166,6 +213,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         stream: event.stream,
         chunk: event.chunk,
         ...(event.seq === undefined ? {} : { seq: event.seq }),
+        ...(spanEvents === undefined ? {} : { spanEvents: [...spanEvents] }),
       })}\n`,
     );
     if (bytes.length > MAX_PENDING_BYTES)
@@ -215,11 +263,12 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           bytes,
           sourceCursor: event.sourceCursor ?? state.writer.head.sourceCursor,
           sequence: event.seq ?? state.writer.head.sequence,
+          hasSpanEvents: spanEvents !== undefined,
           resolve,
           reject,
         }),
       ).finally(finishIdle);
-      if (state.pendingBytes >= segmentBytes) void flush(state).catch(() => undefined);
+      if (state.pendingBytes - state.publishingSpanBytes >= segmentBytes) void flush(state).catch(() => undefined);
       else schedule(state);
       return { committed };
     } finally {
@@ -252,6 +301,8 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         writer,
         pending: [],
         pendingBytes: 0,
+        publishingSpanBytes: 0,
+        onSpanBatchesPublished: input.onSpanBatchesPublished,
         closed: false,
         admitting: new Set(),
         signal: input.signal,
@@ -310,9 +361,13 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       state.closed = true;
       capacityChanged();
       try {
-        await flush(state);
-        await Promise.allSettled([...state.admitting]);
-        await flush(state);
+        try {
+          await flush(state);
+          await Promise.allSettled([...state.admitting]);
+          await flush(state);
+        } finally {
+          await state.publishingSpanBatches;
+        }
         state.writer = await state.journal.close(state.writer, state.signal);
         if (finalizeOptions?.computeDigest === false)
           return { bytes: state.writer.head.end, sha256: null, compressed: false };
@@ -404,7 +459,13 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       await journal(handle.logRef, "background").remove(signal);
     },
     async flushInflightMirrors() {
-      await Promise.all([...writers.values()].map(flush));
+      await Promise.all([...writers.values()].map(async state => {
+        try {
+          await flush(state);
+        } finally {
+          await state.publishingSpanBatches;
+        }
+      }));
     },
   };
 }
