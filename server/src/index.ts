@@ -166,6 +166,7 @@ import {
 import { getOperatorSettingDefaults } from "./services/setting-defaults.js";
 import { setupEnvironmentCustomImageTerminalWebSocketServer } from "./realtime/environment-custom-image-terminal-ws.js";
 import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
+import { registerCrossProcessLiveEvents } from "./realtime/cross-process-live-events.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "./middleware/auth.js";
 import {
   feedbackService,
@@ -771,7 +772,9 @@ async function startServerWithDatabaseTeardown(
   // (after the application services, before the embedded provider stops) and
   // by the fail-loud startup path, so no exit leaves pooled backends behind.
   let stopCrossProcessWork: (() => Promise<void>) | undefined;
+  let stopCrossProcessLiveEvents: (() => Promise<void>) | undefined;
   const closeDatabaseClients = async () => {
+    if (stopCrossProcessLiveEvents) await stopCrossProcessLiveEvents();
     await stopCrossProcessWork?.();
     setSentryRunLinkResolver(null);
     stopRunIntakeStallWatch();
@@ -1096,7 +1099,8 @@ async function startServerWithDatabaseTeardown(
   process.env.PAPERCLIP_API_URL = configuredApiUrl;
 
   const deliveryWork = app.locals.deliveryWork as ReturnType<typeof createDeliveryWorkCoordinator>;
-  if (crossProcessWorkEnabled()) {
+  const crossProcessWork = crossProcessWorkEnabled();
+  if (crossProcessWork) {
     stopCrossProcessWork = await startCrossProcessWork(db as any,
       process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString, processMayOwnRuns);
   }
@@ -1115,9 +1119,15 @@ async function startServerWithDatabaseTeardown(
   setupEnvironmentCustomImageTerminalWebSocketServer(server, db as any, {
     pluginWorkerManager,
   });
+  const crossProcessLiveEvents = crossProcessWork ? registerCrossProcessLiveEvents(db as any) : null;
+  if (crossProcessLiveEvents) {
+    stopCrossProcessLiveEvents = crossProcessLiveEvents.stop;
+    await crossProcessLiveEvents.ready;
+  }
   const liveEventsWebSocketServer = setupLiveEventsWebSocketServer(server, db as any, {
     deploymentMode: config.deploymentMode,
     subscribeInvalidation: deploymentHints?.subscribeCompany,
+    subscribeLiveEvents: crossProcessLiveEvents?.subscribe,
     resolveSessionFromHeaders,
     // Cloud-proxied browsers carry trusted x-paperclip-cloud-* headers instead
     // of a local Better Auth session; without this lane every live-events
