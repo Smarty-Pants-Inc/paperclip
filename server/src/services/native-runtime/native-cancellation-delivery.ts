@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { durableNativeResponsesEnabled, notifyNativeCommand, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
@@ -7,25 +7,32 @@ import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deliverOwnedPersonStops } from "./native-person-stop-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
+import { activeRunOwnerLiveUntil, nativeRunHeldByLivePeerUntil } from "../heartbeat/recovery-run-ownership.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
 
 /** Called only when this process has neither an active handle nor a startup.
- * Expiry/release authorizes recovery, not a no-op acknowledgement: the remote
- * execution can still be alive while its next controller is attaching.
- * Across processes, only a controller that claimed the run can acknowledge.
- * The Stop intent is committed before this read, and a claim refuses a fresh
- * start under that intent. A run that no controller claimed has no owner and
- * never gets one, so the accepting process stops it as a single server does. */
+ * In volume-free mode, expiry/release authorizes recovery, not a no-op
+ * acknowledgement: the remote execution can still be alive while its next
+ * controller is attaching.
+ * Across processes, only a live controller that claimed the run can
+ * acknowledge: this boot, or another boot whose claim lease holds the run and
+ * whose controller instance is not fenced, stopped or expired. The Stop intent
+ * is committed before this read, and a claim refuses a fresh start under it.
+ * Any other run has no owner to wait for, so the accepting process stops it as
+ * a single server does, as recovery treats every run of a dead controller. */
 export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string): Promise<boolean> {
   if (!durableNativeResponsesEnabled()) return false;
+  const bootId = crossProcessWorkEnabled() ? currentControllerBootId() : null;
   const [owner] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
     .where(and(eq(nativeRunFinalizations.runId, runId), isNull(nativeRunFinalizations.resultId),
       inArray(heartbeatRuns.status, ["running", "queued"]),
-      crossProcessWorkEnabled() ? isNotNull(nativeRunFinalizations.controllerBootId) : undefined)).limit(1);
+      bootId === null ? undefined : or(eq(nativeRunFinalizations.controllerBootId, bootId),
+        and(sql`${nativeRunHeldByLivePeerUntil()} is not null`, sql`${activeRunOwnerLiveUntil(bootId)} is not null`)))).limit(1);
   return Boolean(owner);
 }
 
