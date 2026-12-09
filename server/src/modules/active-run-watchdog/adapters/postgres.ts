@@ -24,7 +24,7 @@ import { logActivity } from "../../../services/activity-log.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { settledHeartbeat } from "../../../services/heartbeat/agent-status.js";
-import { activeRunOwnedBy } from "../../../services/heartbeat/recovery-run-ownership.js";
+import { activeRunOwnerLiveUntil, runProcessSignalAllowed } from "../../../services/heartbeat/recovery-run-ownership.js";
 import {
   executeIssuePostCommitActions,
   issueService,
@@ -103,20 +103,25 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
   const recoveryActionsSvc = issueRecoveryActionService(db);
 
   async function findCandidateSilentRuns(input: FindCandidateSilentRunsInput): Promise<RunSnapshot[]> {
-    const rows = await db
-      .select()
-      .from(heartbeatRuns)
-      .where(
-        and(
-          input.companyId ? eq(heartbeatRuns.companyId, input.companyId) : undefined,
-          input.runId ? eq(heartbeatRuns.id, input.runId) : undefined,
-          input.controllerBootId ? activeRunOwnedBy(input.controllerBootId) : undefined,
-          eq(heartbeatRuns.status, "running"),
-          sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.processStartedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${input.suspicionBefore.toISOString()}::timestamptz`,
-        ),
-      )
-      .orderBy(asc(heartbeatRuns.createdAt))
-      .limit(100);
+    const where = and(
+      input.companyId ? eq(heartbeatRuns.companyId, input.companyId) : undefined,
+      input.runId ? eq(heartbeatRuns.id, input.runId) : undefined,
+      input.controllerBootId ? sql`${activeRunOwnerLiveUntil(input.controllerBootId)} is null` : undefined,
+      eq(heartbeatRuns.status, "running"),
+      sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.processStartedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${input.suspicionBefore.toISOString()}::timestamptz`,
+    );
+    // With cross-process work, a controller watching a run no live controller owns signals
+    // its recorded process only when that process is in this controller's PID space.
+    const rows = input.controllerBootId
+      ? (await db.select({ run: heartbeatRuns, signal: runProcessSignalAllowed(input.controllerBootId) })
+        .from(heartbeatRuns).where(where).orderBy(asc(heartbeatRuns.createdAt)).limit(100))
+        .map(({ run, signal }) => signal ? run : { ...run, processPid: null, processGroupId: null })
+      : await db
+        .select()
+        .from(heartbeatRuns)
+        .where(where)
+        .orderBy(asc(heartbeatRuns.createdAt))
+        .limit(100);
 
     let candidates = rows.map(toRunSnapshot);
 
@@ -146,7 +151,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       .select()
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-        controllerBootId ? activeRunOwnedBy(controllerBootId) : undefined))
+        controllerBootId ? sql`${activeRunOwnerLiveUntil(controllerBootId)} is null` : undefined))
       .limit(1);
     return row ? toRunSnapshot(row) : null;
   }
