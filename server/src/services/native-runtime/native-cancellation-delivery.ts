@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { durableNativeResponsesEnabled, notifyNativeCommand, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
@@ -13,14 +13,19 @@ export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNa
 
 /** Called only when this process has neither an active handle nor a startup.
  * Expiry/release authorizes recovery, not a no-op acknowledgement: the remote
- * execution can still be alive while its next controller is attaching. */
+ * execution can still be alive while its next controller is attaching.
+ * Across processes, only a controller that claimed the run can acknowledge.
+ * The Stop intent is committed before this read, and a claim refuses a fresh
+ * start under that intent. A run that no controller claimed has no owner and
+ * never gets one, so the accepting process stops it as a single server does. */
 export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string): Promise<boolean> {
   if (!durableNativeResponsesEnabled()) return false;
   const [owner] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
     .where(and(eq(nativeRunFinalizations.runId, runId), isNull(nativeRunFinalizations.resultId),
-      inArray(heartbeatRuns.status, ["running", "queued"]))).limit(1);
+      inArray(heartbeatRuns.status, ["running", "queued"]),
+      crossProcessWorkEnabled() ? isNotNull(nativeRunFinalizations.controllerBootId) : undefined)).limit(1);
   return Boolean(owner);
 }
 
