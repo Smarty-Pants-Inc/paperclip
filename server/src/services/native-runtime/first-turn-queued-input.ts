@@ -272,7 +272,6 @@ export async function claimFirstTurnQueuedInput(
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
-    const handback = joining.some(wake => wake.payload?.preDispatchInputOnly === true);
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
@@ -283,7 +282,6 @@ export async function claimFirstTurnQueuedInput(
       commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
-    if (handback) taken.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
     const selected = await redact(taken);
     const text = renderFirstTurnQueuedInput(selected);
     // Seal even when nothing joined: later messages wait for the turn boundary.
@@ -296,8 +294,7 @@ export async function claimFirstTurnQueuedInput(
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({
-      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed,
-        ...(handback ? { preDispatchInputHandback: true } : {}) })}::jsonb`,
+      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed })}::jsonb`,
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, run.id));
     return text;

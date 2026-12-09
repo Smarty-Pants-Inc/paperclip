@@ -41,16 +41,29 @@ export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
   companyId: string; issueId: string; runId: string; sourceRunId: string | null;
 }) {
   if (!input.sourceRunId) return;
-  const [continuation] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+  const [continuation] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   if (!continuation || !LIVE_CONTINUATION_STATUSES.includes(continuation.status)) return;
-  const waiting = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+  const waiting = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
+    actorId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"),
     isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`)).for("update");
   const retries = waiting.filter(wake => queuedCommentIdsFromWakePayload(wake.payload).length === 0
     && retrySourceRunId(wake.payload) === input.sourceRunId).map(wake => wake.id);
   if (!retries.length) return;
+  const { readTaskRetryIntent } = await import("./task-retry.js");
+  const retry = waiting.map(wake => ({ wake, intent: readTaskRetryIntent(wake.payload) })).find(({ wake, intent }) =>
+    retries.includes(wake.id) && intent && !intent.initiatedBy && intent.actorId === wake.actorId)?.intent;
+  if (retry) {
+    const questionIds = await personRetryOwedQuestionIds(tx, { ...input, agentId: continuation.agentId,
+      sourceRunId: input.sourceRunId, userId: retry.actorId });
+    if (questionIds.length) await tx.update(heartbeatRuns).set({ contextSnapshot:
+      sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(withQueuedCommentIdsInRunContext({},
+        [...new Set([...queuedCommentIdsFromRunContext(continuation.context),
+          ...(typeof continuation.context?.wakeCommentId === "string" ? [continuation.context.wakeCommentId] : []), ...questionIds])]))}::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "queued")));
+  }
   const now = new Date();
   await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: input.runId, finishedAt: now, updatedAt: now,
     payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ coalescedIntoFreshContinuationRun: input.runId })}::jsonb` })
