@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { CompanySearchIssueSummary, StatusCardUpdate, SummarySlotIssueRef } from "@paperclipai/shared";
+import type {
+  CompanySearchIssueSummary,
+  PatchStatusCard,
+  StatusCardRefreshPolicy,
+  StatusCardUpdate,
+  SummarySlotIssueRef,
+} from "@paperclipai/shared";
 import { AlertTriangle, ChevronDown, ExternalLink, History, Loader2, RefreshCw, Wand2 } from "lucide-react";
 
 import { statusCardsApi, type StatusCardDryRun } from "@/api/statusCards";
@@ -43,6 +49,58 @@ import type { StatusCardView } from "./types";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
+/**
+ * Unsaved Settings edits. A missing key means "not edited": the field shows the
+ * card's live value and Save leaves it out.
+ */
+interface SettingsDraft {
+  title?: string;
+  interest?: string;
+  // "" → the built-in Summarizer; otherwise the id of the override agent.
+  summarizerAgentId?: string;
+  refreshPolicy?: StatusCardRefreshPolicy;
+}
+
+/**
+ * A refresh policy as the server acts on it and the form shows it: the mode and
+ * the settings that mode reads. The form keeps a hidden sub-setting when the
+ * mode changes (Scheduled → Manual still carries intervalMinutes) and the server
+ * stores it, but nothing reads it, so it is not part of the value.
+ */
+function effectivePolicy(policy: StatusCardRefreshPolicy): string {
+  if (policy.mode === "manual") return "manual";
+  const { triggers, activeHours } = policy;
+  return JSON.stringify([
+    policy.mode,
+    policy.mode === "interval"
+      ? [policy.intervalMinutes ?? 15]
+      : [policy.debounceSeconds ?? 60, policy.maxUpdatesPerHour ?? 6],
+    [triggers.statusTransitions, triggers.membershipChanges, triggers.humanComments, triggers.assigneeChanges, triggers.anyUpdate],
+    activeHours ? [activeHours.start, activeHours.end, activeHours.timezone] : null,
+    policy.dailyTokenCap ?? null,
+  ]);
+}
+
+/** The four Settings values as the server would store them: the one comparison Save and the drafts use. */
+function storedSettings(values: Required<SettingsDraft>) {
+  return {
+    title: values.title.trim(),
+    interest: values.interest.trim(),
+    summarizerAgentId: values.summarizerAgentId,
+    refreshPolicy: effectivePolicy(values.refreshPolicy),
+  };
+}
+
+/** A draft lives only while it differs from the card: drop each one the card now matches. */
+function dropStored(fields: SettingsDraft, live: ReturnType<typeof storedSettings>): SettingsDraft {
+  const next = { ...fields };
+  if (next.title !== undefined && next.title.trim() === live.title) delete next.title;
+  if (next.interest !== undefined && next.interest.trim() === live.interest) delete next.interest;
+  if (next.summarizerAgentId === live.summarizerAgentId) delete next.summarizerAgentId;
+  if (next.refreshPolicy && effectivePolicy(next.refreshPolicy) === live.refreshPolicy) delete next.refreshPolicy;
+  return next;
+}
+
 export function StatusCardDetailDrawer({
   card,
   companyId,
@@ -58,12 +116,11 @@ export function StatusCardDetailDrawer({
 }) {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState("summary");
-  const [settings, setSettings] = useState<StatusCardSettingsValue>(defaultSettingsValue());
   // Rename + interest ("query") are edited in Settings alongside the policy.
-  const [title, setTitle] = useState("");
-  const [interest, setInterest] = useState("");
-  // "" → the built-in Summarizer; otherwise the id of the override agent.
-  const [summarizerAgentId, setSummarizerAgentId] = useState("");
+  // Only the person's unsaved edits are kept here; every other field is read
+  // from the card, so a live update never replaces typing and Save never sends
+  // this drawer's older copy of a field over someone else's save.
+  const [settingsDraft, setSettingsDraft] = useState<{ cardId: string; fields: SettingsDraft } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   // A short confirmation after a build/refresh is queued (the state dot + badge
   // also update, but a card that finishes fast can look like "nothing happened").
@@ -73,10 +130,6 @@ export function StatusCardDetailDrawer({
 
   useEffect(() => {
     if (card) {
-      setSettings({ refreshPolicy: card.refreshPolicy });
-      setTitle(card.title ?? "");
-      setInterest(card.interestPrompt);
-      setSummarizerAgentId(card.agentId ?? "");
       setActionError(null);
       setActionNote(null);
       setSelectedRevisionId(null);
@@ -151,21 +204,7 @@ export function StatusCardDetailDrawer({
   });
 
   const saveSettingsMutation = useMutation({
-    mutationFn: () => {
-      const trimmedTitle = title.trim();
-      const trimmedInterest = interest.trim();
-      const interestChanged = trimmedInterest.length > 0 && trimmedInterest !== card!.interestPrompt.trim();
-      return statusCardsApi.patch(card!.id, {
-        // An explicit name pins the title so a recompile won't overwrite it;
-        // clearing it hands naming back to the compiler.
-        title: trimmedTitle || null,
-        titlePinned: trimmedTitle.length > 0,
-        // Editing the card prompt triggers a server-side recompile.
-        ...(interestChanged ? { interestPrompt: trimmedInterest } : {}),
-        agentId: summarizerAgentId || null,
-        refreshPolicy: settings.refreshPolicy,
-      });
-    },
+    mutationFn: (save: { cardId: string; patch: PatchStatusCard }) => statusCardsApi.patch(save.cardId, save.patch),
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       if (!card) return;
@@ -177,7 +216,73 @@ export function StatusCardDetailDrawer({
     onError: (err) => setActionError(describeError(err, { action: "save the settings" }).body),
   });
 
+  // Leaving a card (another card, or closing the drawer) drops its unsaved edits.
+  const cardId = card?.id;
+  useEffect(() => {
+    setSettingsDraft(null);
+  }, [cardId]);
+
+  const live: Required<SettingsDraft> = {
+    title: card?.title ?? "",
+    interest: card?.interestPrompt ?? "",
+    summarizerAgentId: card?.agentId ?? "",
+    refreshPolicy: card?.refreshPolicy ?? defaultSettingsValue().refreshPolicy,
+  };
+  const liveStored = storedSettings(live);
+  const liveKey = JSON.stringify(liveStored);
+  const isSaving = saveSettingsMutation.isPending;
+  // The card is the only record of what is saved, whoever saved it. When its
+  // settings change, or a Save of ours settles, an edit the card now matches is
+  // over and that field follows the card again. Nothing is dropped while a Save
+  // is on its way: the card is about to change, so "same as the card" is judged
+  // once it has landed.
+  useEffect(() => {
+    if (!cardId || isSaving) return;
+    setSettingsDraft((current) =>
+      current?.cardId === cardId ? { cardId, fields: dropStored(current.fields, JSON.parse(liveKey)) } : current,
+    );
+  }, [cardId, liveKey, isSaving]);
+
   if (!card) return null;
+
+  const draft = settingsDraft?.cardId === card.id ? settingsDraft.fields : undefined;
+  // The form shows the unsaved edit where there is one, else the card.
+  const title = draft?.title ?? live.title;
+  const interest = draft?.interest ?? live.interest;
+  const summarizerAgentId = draft?.summarizerAgentId ?? live.summarizerAgentId;
+  const settings: StatusCardSettingsValue = { refreshPolicy: draft?.refreshPolicy ?? live.refreshPolicy };
+
+  const editSettings = <K extends keyof SettingsDraft>(field: K, value: NonNullable<SettingsDraft[K]>) => {
+    // Back at exactly what the card shows is no edit. Text is compared as typed
+    // (a trailing space must stay typeable); a policy by its effective value.
+    const shown = (v: SettingsDraft[keyof SettingsDraft]) => (typeof v === "string" || !v ? v : effectivePolicy(v));
+    const asCard = shown(value) === shown(live[field]);
+    setSettingsDraft((current) => {
+      const fields: SettingsDraft = { ...(current?.cardId === card.id ? current.fields : undefined) };
+      if (asCard && !isSaving) delete fields[field];
+      else fields[field] = value;
+      return { cardId: card.id, fields };
+    });
+  };
+
+  // Save sends exactly where the form differs from the card, compared on the
+  // value the server would store. A field with no edit reads from the card, so
+  // it cannot differ and is never sent.
+  const shownStored = storedSettings({ title, interest, summarizerAgentId, refreshPolicy: settings.refreshPolicy });
+  const settingsPatch: PatchStatusCard = {};
+  if (shownStored.title !== liveStored.title) {
+    // An explicit name pins the title so a recompile won't overwrite it;
+    // clearing it hands naming back to the compiler.
+    settingsPatch.title = shownStored.title || null;
+    settingsPatch.titlePinned = shownStored.title.length > 0;
+  }
+  // Editing the card prompt triggers a server-side recompile.
+  if (shownStored.interest.length > 0 && shownStored.interest !== liveStored.interest) {
+    settingsPatch.interestPrompt = shownStored.interest;
+  }
+  if (shownStored.summarizerAgentId !== liveStored.summarizerAgentId) settingsPatch.agentId = summarizerAgentId || null;
+  if (shownStored.refreshPolicy !== liveStored.refreshPolicy) settingsPatch.refreshPolicy = settings.refreshPolicy;
+  const hasSettingsEdits = Object.keys(settingsPatch).length > 0;
 
   const updates = updatesQuery.data ?? [];
   const latestUpdate = updates[0] ?? null;
@@ -451,7 +556,7 @@ export function StatusCardDetailDrawer({
                 <h3 className="text-sm font-semibold">Card name</h3>
                 <Input
                   value={title}
-                  onChange={(event) => setTitle(event.target.value)}
+                  onChange={(event) => editSettings("title", event.target.value)}
                   placeholder="Auto-named from the query"
                   className="text-sm"
                   aria-label="Card name"
@@ -462,7 +567,7 @@ export function StatusCardDetailDrawer({
                 <h3 className="text-sm font-semibold">What this card watches & reports</h3>
                 <Textarea
                   value={interest}
-                  onChange={(event) => setInterest(event.target.value)}
+                  onChange={(event) => editSettings("interest", event.target.value)}
                   rows={3}
                   className="text-sm"
                   aria-label="What this card watches & reports"
@@ -478,17 +583,20 @@ export function StatusCardDetailDrawer({
                 <SummarizerAgentSelect
                   companyId={card.companyId}
                   value={summarizerAgentId}
-                  onChange={setSummarizerAgentId}
+                  onChange={(agentId) => editSettings("summarizerAgentId", agentId)}
                   enabled={open}
                 />
               </section>
 
-              <StatusCardSettingsForm value={settings} onChange={setSettings} />
+              <StatusCardSettingsForm value={settings} onChange={(next) => editSettings("refreshPolicy", next.refreshPolicy)} />
 
               <QueryDebugSection card={card} />
 
               <div className="flex justify-end border-t border-border pt-4">
-                <Button onClick={() => saveSettingsMutation.mutate()} disabled={saveSettingsMutation.isPending}>
+                <Button
+                  onClick={() => saveSettingsMutation.mutate({ cardId: card.id, patch: settingsPatch })}
+                  disabled={isSaving || !hasSettingsEdits}
+                >
                   {saveSettingsMutation.isPending ? <Loader2 className="animate-spin" /> : null}
                   Save
                 </Button>
