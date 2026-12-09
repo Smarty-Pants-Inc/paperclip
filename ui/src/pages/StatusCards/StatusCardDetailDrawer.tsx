@@ -147,7 +147,6 @@ function CardDrawer({
 
   useEffect(() => {
     if (card) {
-      setActionError(null);
       setActionNote(null);
       setSelectedRevisionId(null);
     }
