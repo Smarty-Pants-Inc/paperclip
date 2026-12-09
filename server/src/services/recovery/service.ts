@@ -15,6 +15,7 @@ import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
+import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
@@ -132,6 +133,8 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -2366,15 +2369,21 @@ export function recoveryService(
     });
 
     if (queued && input.retryOfRunId) {
-      return db
-        .update(heartbeatRuns)
-        .set({
-          retryOfRunId: input.retryOfRunId,
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, queued.id))
-        .returning()
-        .then((rows) => rows[0] ?? queued);
+      const sourceRunId = input.retryOfRunId;
+      return db.transaction(async (tx) => {
+        // The source run's recorded finalization error waits for a new action
+        // path. This run is that path: have the source's finalizer look again.
+        await notifyNativeResultCommit(tx, { companyId: queued.companyId, issueId: input.issueId, runId: sourceRunId });
+        return tx
+          .update(heartbeatRuns)
+          .set({
+            retryOfRunId: sourceRunId,
+            updatedAt: new Date(),
+          })
+          .where(eq(heartbeatRuns.id, queued.id))
+          .returning()
+          .then((rows) => rows[0] ?? queued);
+      });
     }
 
     return queued;
@@ -6847,6 +6856,13 @@ export function recoveryService(
       return { terminalized: false, status: run.status };
     }
 
+    const protectPreparation = crossProcessWorkEnabled() && run.runtimeMode === "native";
+    const preparationDeadline = protectPreparation ? await nativePreparationRetryAt(db, run) : null;
+    if (preparationDeadline) {
+      options?.onDeferredDeadline?.(preparationDeadline.getTime());
+      return { terminalized: false, status: run.status };
+    }
+
     const authority = issueTerminalStatus ? "issue_terminal" : "process_gone";
     const terminalStatus = issueTerminalStatus ?? "interrupted";
     const errorCode = issueTerminalStatus
@@ -6865,6 +6881,9 @@ export function recoveryService(
         eq(heartbeatRuns.status, "running"),
         eq(heartbeatRuns.runtimeMode, run.runtimeMode),
         nativeRunnerOwnershipNotHeldCondition(),
+        protectPreparation
+          ? notExists(selectUnreleasedNativePreparation(tx, run, sql`${heartbeatRuns.controllerProcess}->>'bootId'`))
+          : undefined,
         // Provider exit is expected while the native coordinator resumes a
         // session or copies its completed workspace back. The coordinator
         // owns those retries, including expired leases and future attempts.

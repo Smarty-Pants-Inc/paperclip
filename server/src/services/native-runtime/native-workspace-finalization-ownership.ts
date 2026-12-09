@@ -21,8 +21,11 @@ import {
 } from "./native-restart-recovery.js";
 
 import { currentWorkspaceWorker, requestWorkspaceWorkerStopProof, type WorkspaceWorker, type WorkspaceWorkerStopProof } from "./native-workspace-platform-proof.js";
-import { currentProcessGroupId, proveCopybackOwnerGone, proveLocalWorkspaceOwnerStopped, type LocalWorkspaceOwnerStop } from "./native-workspace-owner-stop-proof.js";
+import { copybackOwnerOnAnotherHost, currentProcessGroupId, proveCopybackOwnerGone, proveLocalWorkspaceOwnerStopped, type LocalWorkspaceOwnerStop } from "./native-workspace-owner-stop-proof.js";
 import { currentDeploymentIdentity, proveOwnerGone } from "../owner-proof.js";
+import { remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { proveControllerInstance } from "../controller-instance-lease.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 
 const OWNER_KEY = "nativeWorkspaceFinalizationOwner";
 
@@ -107,6 +110,7 @@ export function nativeWorkspaceFinalizationOwnerCanUpgrade(profile: Record<strin
  */
 export async function withNativeWorkspaceFinalizationOwnership<T>(
   input: { db: Db; companyId: string; runId: string; retainedRepairActionId?: string; remoteWorkspaceId?: string;
+    recoverAcceptedRemoteSnapshot?: boolean;
     /** The run's own live heartbeat; every other caller yields to it. */
     liveHeartbeat?: boolean },
   action: (ownership: NativeWorkspaceFinalizationOwnership) => Promise<T>,
@@ -198,6 +202,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         let localProof: Extract<LocalWorkspaceOwnerStop, { status: "verified" }>["proof"] | null = null;
         let localStopPending = false;
         let deploymentProof: { reason: "deployment_replaced"; previousDeploymentId: string; worker: WorkspaceWorker } | null = null;
+        let controllerProof: { reason: "controller_stopped" | "controller_fenced" | "pid_dead" | "pid_reused"; previousBootId: string } | null = null;
         const waitReason = () => platformStopPending ? "platform_stop_pending" as const
           : localStopPending ? "local_stop_pending" as const : "owner_unverified" as const;
         if (rawPrior != null) {
@@ -262,18 +267,52 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             && !activeOwnerTokens.has(prior.token);
           if (!platformProof && !deploymentProof && !knownJoinedHere) {
             // Shared prover: the receipt's PID space, or this host for older receipts.
-            if ((await proveCopybackOwnerGone(prior)).verdict !== "gone") return requireStopVerification();
+            const copybackProof = await proveCopybackOwnerGone(prior);
+            const bootProof = copybackProof.reason === "controller_stopped" || copybackProof.reason === "controller_fenced";
+            const canRecoverRemote = input.recoverAcceptedRemoteSnapshot && crossProcessWorkEnabled()
+              && run.profile?.nativeWorkspaceSync == null;
+            const pidProof = canRecoverRemote && prior.hostHash && copybackProof.verdict === "gone"
+              && (copybackProof.reason === "pid_dead" || copybackProof.reason === "pid_reused") ? copybackProof.reason : null;
+            const remoteSnapshot = canRecoverRemote && (pidProof || bootProof || copybackOwnerOnAnotherHost(copybackProof))
+              ? remoteWorkspaceRunReferenceSchema.safeParse(run.profile?.remoteWorkspace) : null;
+            if (remoteSnapshot?.success && prior.controllerBootId && pidProof) {
+              const reference = remoteSnapshot.data;
+              const [workspace] = await input.db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+                eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, reference.workspaceId),
+              )).limit(1);
+              const authority = remoteWorkspaceAuthoritySchema.safeParse(workspace?.metadata?.remoteWorkspace);
+              if (authority.success && authority.data.epoch === reference.epoch
+                && ((authority.data.writerRunId === input.runId && authority.data.location?.leaseId === reference.leaseId)
+                  || (authority.data.writerRunId === null && reference.state === "saved"
+                    && reference.snapshotId && authority.data.snapshotId === reference.snapshotId))) {
+                controllerProof = { reason: pidProof, previousBootId: prior.controllerBootId };
+              }
+            } else if (remoteSnapshot?.success && prior.controllerBootId) {
+              const [attempt] = await input.db.select({ updatedAt: workspaceOperations.updatedAt }).from(workspaceOperations).where(and(
+                eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.heartbeatRunId, input.runId),
+                eq(workspaceOperations.phase, "workspace_finalize"),
+                eq(workspaceOperations.issueId, run.issueId!),
+                eq(workspaceOperations.executionWorkspaceId, remoteSnapshot.data.workspaceId),
+                sql`${workspaceOperations.metadata}#>>'{finalizeOwner,bootId}' = ${prior.controllerBootId}`,
+              )).orderBy(sql`${workspaceOperations.updatedAt} desc`).limit(1);
+              const state = await proveControllerInstance(input.db, prior.controllerBootId, attempt?.updatedAt ?? null);
+              if (state === "stopped" || state === "fenced") {
+                controllerProof = { reason: state === "fenced" ? "controller_fenced" : "controller_stopped", previousBootId: prior.controllerBootId };
+              } else if (state === "live" || state === "grace") return { acquired: false, reason: "busy" } as const;
+            }
+            if (!controllerProof && copybackProof.verdict !== "gone") return requireStopVerification();
             // A dead parent may have orphaned tar/Git children. Only a durable
             // completed-copyback barrier proves they joined; otherwise board proof
             // is required even on the same host. Both callers reuse this barrier.
-            const [completedCopyback] = await input.db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+            const [completedCopyback] = controllerProof ? [] : await input.db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
               eq(workspaceOperations.companyId, input.companyId),
               eq(workspaceOperations.heartbeatRunId, input.runId),
               eq(workspaceOperations.issueId, run.issueId!),
               eq(workspaceOperations.phase, "workspace_finalize"),
               eq(workspaceOperations.status, "succeeded"),
             )).limit(1);
-            if (!completedCopyback) {
+            if (!controllerProof && !completedCopyback) {
+              if (bootProof && crossProcessWorkEnabled()) return requireStopVerification();
               // A restart can kill the controller mid-copyback. It can never
               // confirm its own stop, so prove on this host that it and every
               // copyback child in its process group exited (RC-47).
@@ -302,7 +341,9 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         };
         // A stop proof (platform or local) shows the old worker exited, not that its
         // task is still current. Revalidate after the proof and atomically with the CAS.
-        const claimedRun = platformProof || localProof || deploymentProof ? await input.db.transaction(async tx => {
+        const stopProof = platformProof ? { proof: platformProof } : deploymentProof ? { deploymentProof }
+          : controllerProof ? { controllerProof } : localProof ? { localProof } : null;
+        const claimedRun = stopProof ? await input.db.transaction(async tx => {
           const result = await currentRecoveryResult(tx as unknown as Db);
           if (!result) return null;
           const claimedRun = await claimOwner(tx as unknown as Db);
@@ -317,10 +358,10 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           claimed = false;
           return { acquired: false, reason: "binding_changed" } as const;
         }
-        if ((platformProof || localProof || deploymentProof) && run.issueId) await logActivity(input.db, {
+        if (stopProof && run.issueId) await logActivity(input.db, {
           companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
           action: "issue.workspace_owner_stop_verified", entityType: "issue", entityId: run.issueId,
-          runId: input.runId, details: platformProof ? { proof: platformProof } : deploymentProof ? { deploymentProof } : { localProof },
+          runId: input.runId, details: stopProof,
         });
         if (prior) joinedOwnerTokens.delete(prior.token);
         const ownership: NativeWorkspaceFinalizationOwnership = {
@@ -341,7 +382,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           },
         };
         await ownership.assertHeld();
-        if ((platformProof || localProof || deploymentProof) && run.issueId) await input.db.update(issueRecoveryActions).set({
+        if (stopProof && run.issueId) await input.db.update(issueRecoveryActions).set({
           evidence: sql`jsonb_set(coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb), '{workspaceOwnerRecovery}', '{"state":"resuming"}'::jsonb)`,
           updatedAt: new Date(),
         }).where(and(

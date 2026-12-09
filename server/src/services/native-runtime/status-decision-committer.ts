@@ -2101,7 +2101,7 @@ export async function commitNativeStatusDecision(input: {
         issue.checkoutRunId !== input.runId && await readNativeMonitorDelivery(tx as unknown as Db, input)) {
       throw new NativeStatusRaceError();
     }
-    if (reasonCode === "scheduled_monitor_superseded") {
+    if (reasonCode === "scheduled_monitor_superseded" || input.requireSupersededMonitorWait) {
       const expected = input.requireSupersededMonitorWait;
       let actual: Awaited<ReturnType<typeof readNativeSupersededMonitorWait>> = null;
       try {

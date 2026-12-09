@@ -43,6 +43,7 @@ import type {
   PaperclipPluginManifestV1,
 } from "@paperclipai/shared";
 import { pluginRegistryService } from "./plugin-registry.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { pluginLoader, type PluginLoader } from "./plugin-loader.js";
 import type { PluginWorkerManager, WorkerStartOptions } from "./plugin-worker-manager.js";
 import { badRequest, notFound } from "../errors.js";
@@ -441,13 +442,15 @@ export function pluginLifecycleManager(
   async function deactivatePluginRuntime(
     pluginId: string,
     pluginKey: string,
+    drainJobs = false,
   ): Promise<void> {
     const supportsRuntimeDeactivation =
       typeof pluginLoaderInstance.hasRuntimeServices === "function"
       && typeof pluginLoaderInstance.unloadSingle === "function";
 
     if (supportsRuntimeDeactivation && pluginLoaderInstance.hasRuntimeServices()) {
-      await pluginLoaderInstance.unloadSingle(pluginId, pluginKey);
+      if (drainJobs) await pluginLoaderInstance.unloadSingle(pluginId, pluginKey, true);
+      else await pluginLoaderInstance.unloadSingle(pluginId, pluginKey);
       return;
     }
 
@@ -528,9 +531,10 @@ export function pluginLifecycleManager(
         );
       }
 
-      await deactivatePluginRuntime(pluginId, plugin.pluginKey);
-
+      const synchronizeWorkers = crossProcessWorkEnabled();
+      if (!synchronizeWorkers) await deactivatePluginRuntime(pluginId, plugin.pluginKey);
       const result = await transition(pluginId, "disabled", reason ?? null, plugin);
+      if (synchronizeWorkers) await deactivatePluginRuntime(pluginId, plugin.pluginKey);
       emitDomain("plugin.disabled", {
         pluginId,
         pluginKey: result.pluginKey,
@@ -820,7 +824,7 @@ export function pluginLifecycleManager(
         // Bouncing the worker process alone (`handle.restart()`) leaves plugin
         // schema out of sync with worker code whenever a hot reload adds a new
         // migration, which makes downstream queries fail against missing tables.
-        await deactivatePluginRuntime(pluginId, plugin.pluginKey);
+        await deactivatePluginRuntime(pluginId, plugin.pluginKey, crossProcessWorkEnabled());
         await activateReadyPlugin(pluginId);
         afterConnectorPluginActivated(pluginId, plugin.pluginKey);
       } else {

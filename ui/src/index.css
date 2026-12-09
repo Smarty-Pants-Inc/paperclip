@@ -996,7 +996,6 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   --mobile-badge-padding: 3px;
   --mobile-badge-width: 16px;
   --mobile-badge-radius: 8px;
-  --mobile-badge-left: calc(50% + 2px);
 }
 .dark { --mobile-nav-glass: color-mix(in srgb, var(--muted) 82%, transparent); }
 @media (max-width: 767px) {
@@ -1028,8 +1027,6 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   }
   .mobile-tab-active { background: var(--mobile-tab-active); }
   .mobile-tab-badge {
-    top: 0;
-    left: var(--mobile-badge-left);
     font-size: var(--mobile-badge-font);
     line-height: var(--mobile-badge-line);
     padding: 0 var(--mobile-badge-padding);

@@ -101,7 +101,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
     }
   };
   const owned = await withNativeWorkspaceFinalizationOwnership({
-    db: input.db, companyId: bound.companyId, runId: input.runId,
+    db: input.db, companyId: bound.companyId, runId: input.runId, recoverAcceptedRemoteSnapshot: true,
   }, async (ownership) => {
   // A sweep can be admitted before the live owner publishes a permanent
   // failure or retry delay, then acquire ownership after that owner releases.

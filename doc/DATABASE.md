@@ -425,11 +425,48 @@ PostgreSQL 14+; embedded PostgreSQL uses 18). See the
 The process-local intent survives coordinator replacement, but not process exit.
 Startup scans recover committed queue rows. Independent DB clients, other
 processes, late transactions from an old process, and database failover need an
-explicit ownership/wake protocol; these signals are not cross-process messaging.
+explicit ownership/wake protocol; the process-local signals alone do not cover them.
 Use the same root client for in-process writers. New queue insertion paths must
 register before writing, or they can remain unseen until the next startup or
 another notification. Tests should verify both the producer and its outer
 transaction boundary.
+
+Outside volume-free mode, `PAPERCLIP_CROSS_PROCESS_WORK=true` opts in to one
+PostgreSQL `LISTEN` connection per server process, with no polling queries. It
+uses the runtime database connection string by default. If the runtime uses a
+transaction pooler, set `PAPERCLIP_DATABASE_LISTEN_URL` to a direct PostgreSQL
+connection to the same database. Leave the setting unset for process-local
+behavior. Volume-free mode continues to use its existing overlap listener.
+With the setting on, startup also creates the `process_work_claims` table if it
+is missing, through the migration connection when one is set. The table is not
+part of the migration sequence, and its definition lives outside `schema/` so
+`db:generate` does not emit it.
+
+Durable delivery queues cross the connection. Any process can publish a queue
+write even if it has no worker for that queue. By default only controllers
+with a registered worker receive it. An explicit topic registration overrides
+that default (including its receipt roles and payload options); other topics
+do not cross. Receipt roles limit consumption, not publication. A batch
+publisher can opt in to receiving its own commits through the listener, in
+PostgreSQL commit order. Batches use one notifying statement at outer commit,
+with up to 32 envelopes per topic, each under 8,000 UTF-8 bytes and containing
+items of at most 7,000 JSON-encoded UTF-8 bytes. A batch exceeding either bound
+sends one unscoped wake instead. A listener reconnect or an unscoped wake
+requires consumers to rediscover work from durable state.
+
+An API-only process does not run local delivery workers. Its queue writes
+publish settlement only after commit and do not keep a local XID to reconcile.
+The controller reads the durable queue on notification or reconnect.
+
+With cross-process work enabled, queued-run wakes can name an agent or run.
+Startup, reconnect, and company-wide policy changes still reconcile broadly.
+Agent timer discovery runs on the ready controller with the lowest lease
+creation epoch (boot ID breaks ties). A readiness change triggers fresh
+schedule discovery; the existing database claim still protects each due slot.
+Issue monitors and routine schedules are not part of this election. A process
+that owns runs must keep the heartbeat scheduler on: with the setting enabled,
+it refuses to start with `HEARTBEAT_SCHEDULER_ENABLED=false` unless
+`PAPERCLIP_SERVER_ROLE=api`.
 
 ## Plugin database namespaces
 

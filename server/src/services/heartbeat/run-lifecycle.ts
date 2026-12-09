@@ -112,6 +112,7 @@ import {
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import {
   appendHeartbeatRunEvent,
   appendHeartbeatRunEventBatch,
@@ -222,7 +223,7 @@ import type { recoveryService } from "../recovery/index.js";
 import type { companySkillService } from "../company-skills.js";
 import type { budgetService, BudgetServiceHooks } from "../budgets.js";
 import type { issueTreeControlService } from "../issue-tree-control.js";
-import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
+import { presentStorageFailureMessage, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE } from "../../storage/storage-unavailable.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type RunEvent = AdapterRuntimeEvent & {
@@ -2324,6 +2325,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   ) {
     if (persistedEvent.disposition === "duplicate") return;
     const seq = persistedEvent.row.seq;
+    const rowBacked = crossProcessWorkEnabled() && !(event.eventType === "error"
+      && (input.message === STORAGE_UNAVAILABLE_MESSAGE || input.message === STORAGE_CREDENTIALS_REJECTED_MESSAGE));
 
     publishLiveEvent({
       companyId: run.companyId,
@@ -2346,7 +2349,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         ...(persistedEvent.row.payload?.prpEvent == null ? { transcriptBody: false } : {}),
         payload: input.payload ?? null,
       },
-    });
+    }, rowBacked ? { runEventId: persistedEvent.row.id } : undefined);
     if (progress && isHeartbeatRunRuntimeStatusActive(run.status)) {
       const status = setHeartbeatRunRuntimeStatus({
         companyId: run.companyId,
