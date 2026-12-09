@@ -9,6 +9,8 @@ import {
 } from "@paperclipai/shared";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { logger } from "../middleware/logger.js";
+import { readArchivedRunLogExcerpts } from "./run-log-excerpts.js";
+import { RUN_CONTENT_DELETED_MARKER, runContentDeleted } from "./tool-access/connections/run-session-reset.js";
 
 export const RUN_PLATFORM_DIAGNOSTIC_EVENT_TYPE = "platform.diagnostic";
 export const RUN_PLATFORM_DIAGNOSTIC_SOURCE_PREFIX = "platform-diagnostic:";
@@ -16,7 +18,23 @@ export const RUNTIME_DIAGNOSTICS_CAPABILITY_ENV = "PAPERCLIP_RUNTIME_DIAGNOSTICS
 const STACK_HOST_HEADER = "x-paperclip-cloud-tenant-host";
 const STACK_DIAGNOSTICS_PATH = "/v1/customer-success/stack/diagnostics";
 const MAX_SCAN_TEXT_BYTES = 256 * 1024;
-const DIAGNOSTIC_REPORT_TIMEOUT_MS = 5_000;
+const DIAGNOSTIC_IO_TIMEOUT_MS = 5_000;
+
+export const runDiagnosticArchiveColumns = {
+  logStore: heartbeatRuns.logStore,
+  logRef: heartbeatRuns.logRef,
+  logBytes: heartbeatRuns.logBytes,
+  logSha256: heartbeatRuns.logSha256,
+  logExcerptRef: heartbeatRuns.logExcerptRef,
+  contentDeletedAt: sql<string | null>`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER}`,
+};
+
+type RunDiagnosticRow = typeof heartbeatRuns.$inferSelect;
+export type FinalizedRunDiagnosticsInput = Pick<RunDiagnosticRow, "id" | "companyId" | "agentId" | "status">
+  & Partial<Pick<RunDiagnosticRow,
+    "error" | "stderrExcerpt" | "driverKind" | "finishedAt" | "resultJson"
+    | "logStore" | "logRef" | "logBytes" | "logSha256" | "logExcerptRef"
+  >> & { runtimeMode?: string | null; contentDeletedAt?: string | null };
 
 function collectTextFragments(value: unknown, out: string[], remaining: { bytes: number }): void {
   if (remaining.bytes <= 0 || value == null) return;
@@ -203,7 +221,7 @@ export async function sendRunPlatformDiagnosticsToCloud(
       },
       body: JSON.stringify(payload),
       redirect: "error",
-      signal: AbortSignal.timeout(DIAGNOSTIC_REPORT_TIMEOUT_MS),
+      signal: AbortSignal.timeout(DIAGNOSTIC_IO_TIMEOUT_MS),
     });
     return response.ok;
   } catch (err) {
@@ -261,17 +279,7 @@ export async function listRunPlatformDiagnostics(
  */
 export async function reportFinalizedRunDiagnostics(
   db: Db,
-  run: {
-    id: string;
-    companyId: string;
-    agentId: string;
-    status: string;
-    error?: string | null;
-    stderrExcerpt?: string | null;
-    driverKind?: string | null;
-    runtimeMode?: string | null;
-    finishedAt?: Date | null;
-  },
+  run: FinalizedRunDiagnosticsInput,
   options: { env?: NodeJS.ProcessEnv; fetcher?: typeof fetch } = {},
 ): Promise<RunPlatformDiagnosticCode[]> {
   try {
@@ -279,8 +287,10 @@ export async function reportFinalizedRunDiagnostics(
       run.error === undefined ||
       run.stderrExcerpt === undefined ||
       run.driverKind === undefined ||
-      run.runtimeMode === undefined;
+      run.runtimeMode === undefined ||
+      (run.status === "succeeded" && run.stderrExcerpt == null && run.logExcerptRef === undefined);
 
+    let archive = run;
     let errorText: string | null = run.error ?? null;
     let stderrText: string | null = run.stderrExcerpt ?? null;
     let driverKind: string | null = run.driverKind ?? null;
@@ -293,11 +303,13 @@ export async function reportFinalizedRunDiagnostics(
           stderrExcerpt: heartbeatRuns.stderrExcerpt,
           driverKind: heartbeatRuns.driverKind,
           runtimeMode: heartbeatRuns.runtimeMode,
+          ...runDiagnosticArchiveColumns,
         })
         .from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
         .limit(1);
       if (row) {
+        archive = { ...run, ...row };
         if (run.error === undefined) errorText = row.error;
         if (run.stderrExcerpt === undefined) stderrText = row.stderrExcerpt;
         if (run.driverKind === undefined) driverKind = row.driverKind;
@@ -305,7 +317,27 @@ export async function reportFinalizedRunDiagnostics(
       }
     }
 
-    const detected = detectRunPlatformDiagnostics([errorText ?? "", stderrText ?? ""].join("\n"));
+    const inlineCodes = detectRunPlatformDiagnostics([errorText ?? "", stderrText ?? ""].join("\n"));
+    let archiveCodes: RunPlatformDiagnosticCode[] = [];
+    if (run.status === "succeeded" && stderrText === null && archive.logExcerptRef != null) {
+      try {
+        const excerpts = await readArchivedRunLogExcerpts({
+          ...archive,
+          logStore: archive.logStore ?? null,
+          logRef: archive.logRef ?? null,
+          logBytes: archive.logBytes ?? null,
+          logSha256: archive.logSha256 ?? null,
+        }, { signal: AbortSignal.timeout(DIAGNOSTIC_IO_TIMEOUT_MS) });
+        if (excerpts?.stderrExcerpt) {
+          const codes = detectRunPlatformDiagnostics([errorText ?? "", excerpts.stderrExcerpt].join("\n"))
+            .filter((code) => !inlineCodes.includes(code));
+          if (codes.length && !await runContentDeleted(db, run.companyId, run.id)) archiveCodes = codes;
+        }
+      } catch (err) {
+        logger.warn({ err, runId: run.id }, "archived stderr unavailable for run platform diagnostics");
+      }
+    }
+    const detected = [...inlineCodes, ...archiveCodes];
     const existing = (await listRunPlatformDiagnostics(db, [run.id], run.companyId)).get(run.id) ?? [];
     const combined = [...new Set([...existing, ...detected])].sort();
     if (combined.length === 0) return [];
