@@ -18,7 +18,7 @@ import { WebSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agentApiKeys, agents, authUsers, companies, companyMemberships, createDb,
-  heartbeatRuns, instanceUserRoles, issueAccessGrants, issueComments, issues, projects, type Db,
+  heartbeatRuns, issueAccessGrants, issueComments, issues, projects, type Db,
 } from "@paperclipai/db";
 import type { LiveEvent } from "@paperclipai/shared";
 import * as schema from "@paperclipai/db/schema/index";
@@ -98,36 +98,25 @@ describe("live-event run read boundaries", () => {
     await temporary?.cleanup();
   });
 
-  async function sessionRunFixture(options: { member?: boolean; admin?: boolean; grant?: boolean; secondReason?: boolean } = {}) {
+  async function sessionRunFixture() {
     const companyId = randomUUID(), viewer = randomUUID(), control = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Session live reads", issuePrefix: `SL${companyId.slice(0, 6)}` });
     await db.insert(authUsers).values([viewer, control].map(id => ({
       id, name: "Fixture viewer", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date(),
     })));
-    await db.insert(companyMemberships).values((options.member === false ? [control] : [viewer, control]).map(principalId => ({
+    await db.insert(companyMemberships).values([viewer, control].map(principalId => ({
       companyId, principalType: "user", principalId, membershipRole: "viewer", status: "active",
     })));
-    if (options.admin) await db.insert(instanceUserRoles).values({ userId: viewer, role: "instance_admin" });
     const [project] = await db.insert(projects).values({ companyId, name: "Live project" }).returning({ id: projects.id });
     const [agent] = await db.insert(agents).values({ companyId, name: "Fixture agent", adapterType: "process" }).returning({ id: agents.id });
-    async function createRun(values: Partial<typeof issues.$inferInsert> = {}) {
-      const issueId = randomUUID();
-      await db.insert(issues).values({
-        id: issueId, companyId, title: "Live task", projectId: project.id, responsibleUserId: control, ...values,
-      });
-      const [run] = await db.insert(heartbeatRuns).values({
-        companyId, agentId: agent.id, issueId, scopeKind: "issue", status: "running",
-      }).returning({ id: heartbeatRuns.id });
-      return { runId: run.id, issueId };
-    }
-    const target = await createRun({
-      ...(options.grant ? { visibility: "private" } : {}),
-      ...(options.secondReason ? { assigneeUserId: viewer } : {}),
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Live task", projectId: project.id, responsibleUserId: control,
     });
-    const grantId = randomUUID();
-    if (options.grant) await db.insert(issueAccessGrants).values({
-      id: grantId, issueId: target.issueId, subjectType: "user", subjectId: viewer, source: "explicit",
-    });
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, issueId, scopeKind: "issue", status: "running",
+    }).returning({ id: heartbeatRuns.id });
+    const target = { runId: run.id, issueId };
 
     const server = createServer();
     const wss = setupLiveEventsWebSocketServer(server, db, {
@@ -136,7 +125,6 @@ describe("live-event run read boundaries", () => {
         const userId = headers.get("x-fixture-session");
         return userId === viewer || userId === control ? { user: { id: userId }, session: { id: randomUUID(), userId } } : null;
       },
-      resolveCloudActor: async req => req.headers["x-fixture-cloud"] === viewer ? { userId: viewer, companyIds: [companyId] } : null,
     });
     onTestFinished(async () => {
       await Promise.all([...wss.clients].map(client => {
@@ -166,18 +154,15 @@ describe("live-event run read boundaries", () => {
     }
     const setMembership = (status: "suspended" | "archived") => db.update(companyMemberships).set({ status })
       .where(eq(companyMemberships.principalId, viewer));
-    const demote = () => db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, viewer));
-    const revokeGrant = () => db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grantId));
-    const publish = (type: LiveEvent["type"], runId = target.runId, issueId?: string) => publishLiveEvent({
+    const publish = (type: LiveEvent["type"]) => publishLiveEvent({
       companyId, type, payload: {
-        runId, agentId: agent.id, ...(issueId ? { issueId } : {}),
+        runId: target.runId, agentId: agent.id,
         ...(type === "heartbeat.run.status" ? { status: "running" } : {}),
         ...(type === "heartbeat.run.log" ? { chunk: "fixture transcript" } : {}),
       },
     });
     const publishRun = () => runFrames.map(type => publish(type));
-    return { companyId, viewer, project, agent, target, createRun, connect, connectViewers,
-      setMembership, demote, revokeGrant, publish, publishRun };
+    return { companyId, viewer, connectViewers, setMembership, publishRun };
   }
 
   function expectRunProjections([interested, uninterested, legacy, control]: RunReadClient[],
