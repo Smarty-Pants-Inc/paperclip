@@ -5,7 +5,7 @@ import { durableNativeResponsesEnabled, notifyNativeCommand, subscribeNativeComm
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { deliverOwnedPersonStops } from "./native-person-stop-delivery.js";
+import { deliverOwnedPersonStops, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { activeRunOwnerLiveUntil, nativeRunHeldByLivePeerUntil } from "../heartbeat/recovery-run-ownership.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
@@ -55,12 +55,13 @@ export function waitForNativeCancellation(db: Db, input: { companyId: string; ru
 
 /** Reconcile only this controller's live executions. Intent lives on the run;
  * no idle scan, new command table, or competing execution claim is introduced. */
-export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) {
-  let heldPersonStopWaiting = false;
+export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  options: { personStopRunCancellation?: PersonStopRunCancellation } = {}) {
+  let personStopRecheck = false;
   const worker = coordinator.register(DELIVERY_QUEUES.nativeCancellation, {
     retryMs: 1000, runDuringDrain: true,
     async run(signal) {
-      heldPersonStopWaiting = false;
+      personStopRecheck = false;
       const ids = [...activeNativeExecutionRunIds];
       if (!ids.length) return;
       const identity = await currentNativeControllerIdentity();
@@ -83,10 +84,11 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
         });
       }
       // A person's Stop interrupts the live turn only; its attempt lives on the run.
-      if (crossProcessWorkEnabled()) heldPersonStopWaiting = await deliverOwnedPersonStops(db, ids, identity.bootId, signal);
+      if (crossProcessWorkEnabled()) personStopRecheck = await deliverOwnedPersonStops(db, ids, identity.bootId, signal, options.personStopRunCancellation);
     },
-    // A held Stop waits for its turn to be published; recheck until it binds.
-    hasPending: async () => heldPersonStopWaiting,
+    // A held Stop waits for its turn to be published, or an owed run cancellation
+    // failed; recheck until it binds or is requested.
+    hasPending: async () => personStopRecheck,
   });
   const unsubscribe = subscribeActiveNativeExecutions(worker.wake);
   const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(worker.wake);

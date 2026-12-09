@@ -7708,8 +7708,8 @@ export function agentRoutes(
             if (current?.status === "running" && current.runtimeMode === "native" && asRecord(asRecord(asRecord(current.runnerProfileJson)?.nativeExecutionInput)?.provider)?.kind !== "pi_rpc") { why = "non_pi"; await cancelStoppedRun(); return; }
             if (routed && (current?.runtimeMode === "native" || outcome === "pending")) {
               const sent = await requestPersonStopInterrupt(db, existing.companyId, runId);
-              // As on the press itself: an interrupt the owner cannot confirm stops the run.
-              if (sent === null) { why = "unconfirmed"; await cancelStoppedRun(); return; }
+              // The owner that could not confirm the interrupt cancels the run.
+              if (sent === null) { why = "unconfirmed"; return; }
               if (typeof sent === "object") { await returnQueued(); return; }
               if (sent === "pending" && current?.status === "running") continue;
             }
@@ -7724,7 +7724,8 @@ export function agentRoutes(
         } })().catch(error => logger.warn({ error, runId }, "person Stop turn wait failed")).finally(() => { personStopHolds.delete(runId); logger.info({ runId, why }, "person Stop hold ended"); });
         return;
       }
-      if (landed || finishing?.resultId || outcome === "no_turn") {
+      // Routed, the owner that could not confirm the interrupt cancels the run.
+      if (landed || finishing?.resultId || outcome === "no_turn" || (routed && outcome === null)) {
         // No pending settlement: an already-finished turn is a no-op. Routed, a
         // missed attempt already settled its own mark, and an interrupt still on
         // the mark is a later press's attempt: only an unbound mark goes.
