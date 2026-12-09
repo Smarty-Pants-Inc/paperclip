@@ -3,6 +3,7 @@ import { agentTaskSessions, controllerInstances, heartbeatRuns, nativeRunFinaliz
 import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { deriveTaskKey } from "./run-preparation.js";
 import { shouldResetTaskSessionForWake } from "./run-state.js";
@@ -20,6 +21,9 @@ function maxOwnedRunningRuns(): number | null {
   if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(max) || max > 2_147_483_647) {
     throw new Error("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS must be a positive integer or be left unset");
   }
+  // A run refused for capacity waits for the queued-run dispatch worker, which only the scheduler registers.
+  if (process.env.HEARTBEAT_SCHEDULER_ENABLED === "false" && processMayOwnRuns())
+    throw new Error("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS requires the heartbeat scheduler; enable it or unset the limit.");
   return max;
 }
 
