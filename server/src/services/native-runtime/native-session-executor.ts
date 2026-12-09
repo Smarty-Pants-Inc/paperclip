@@ -10613,7 +10613,8 @@ const piOnly=canonical(manifest.payload.compatibility)===canonical({pi_rpc:manif
 const expectedPackages={acpx:manifest.payload.pins.acpx,"@agentclientprotocol/claude-agent-acp":manifest.payload.pins.claudeAcp,"@agentclientprotocol/codex-acp":manifest.payload.pins.codexAcp,"opencode-ai":manifest.payload.pins.opencode};
 for(const [name,expected] of Object.entries(expectedPackages))if(!(piOnly&&expected===undefined))ok(packageVersion(name)===expected);
 if(!piOnly){const opencode=artifacts.opencodeCommand,versionResult=cp.spawnSync(packPath(opencode.path),["--version"],{encoding:"utf8",timeout:10000});ok(versionResult.status===0&&!versionResult.error&&!versionResult.signal&&versionResult.stdout.trim()===manifest.payload.pins.opencode);}
-const version=process.versions.node.split(".").map(Number),minimum=String(manifest.payload.pins.nodeMinimum).split(".").map(Number);
+const nodeVersionPin=manifest.payload.pins.nodeMinimum;ok(typeof nodeVersionPin==="string"&&/^\\d+\\.\\d+\\.\\d+$/.test(nodeVersionPin));
+const version=process.versions.node.split(".").map(Number),minimum=nodeVersionPin.split(".").map(Number);
 ok(version[0]>minimum[0]||version[0]===minimum[0]&&(version[1]>minimum[1]||version[1]===minimum[1]&&version[2]>=minimum[2]));
 ok(process.platform===manifest.payload.target.platform&&process.arch===manifest.payload.target.architecture);
 const within=(root,target)=>{const rel=path.relative(root,target);ok(rel!==".."&&!rel.startsWith(".."+path.sep)&&!path.isAbsolute(rel));return rel};
