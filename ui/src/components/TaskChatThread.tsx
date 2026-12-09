@@ -141,7 +141,7 @@ import {
   isOutdatedPlanConfirmation,
   isSuppressedThreadInteraction,
 } from "@/components/task-chat/interaction-thread-order";
-import { embedTaskHandoffsAtCreateBoundaries, taskCreationSourceRunId, type TaskCreationAnchors } from "@/components/task-chat/task-creation-order";
+import { embedTaskHandoffsAtCreateBoundaries, orderTaskCreationItems, taskCreationSourceRunId, type TaskCreationAnchors } from "@/components/task-chat/task-creation-order";
 import {
   interactionReplacesComposerSkip,
   shouldHideInteractionCard,
@@ -1544,22 +1544,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const deferSavedCompletedTranscripts = Boolean(
     props.compactHistory && (conversationMode || props.onExpandHistory) && !scrollNavigation.hash,
   );
-  const visibleAgentCommentIdsByRun = useMemo(() => indexVisibleAgentCommentIdsByRun(
-    projectedComments.filter(comment => comment.presentation?.kind !== "system_notice"),
-  ), [projectedComments]);
-  const creationRunIds = useMemo(() => new Set([
-    ...taskHandoffs.handoffs.map(handoff => handoff.sourceRunId),
-    ...(props.createdTasks ?? []).map(task => task.createdFrom?.run?.id),
-  ]), [taskHandoffs.handoffs, props.createdTasks]);
+  const visibleAgentCommentIdsByRun = useMemo(() => indexVisibleAgentCommentIdsByRun(projectedComments), [projectedComments]);
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
     if (!deferSavedCompletedTranscripts) return deferred;
-    // The newest finished reply is what the person just saw: a reload keeps its words (moment 10),
-    // even when its transcript misses the reveal budget (it stops holding the reveal and draws when it lands).
-    const newestSucceededRunId = runs.filter(run => run.status === "succeeded" && run.createdAt)
-      .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt)).at(-1)?.id;
     if (compactTranscriptDeferral) {
-      for (const run of runs) if (slowSettledTranscriptRunIds.has(run.id) && run.id !== newestSucceededRunId) deferred.add(run.id);
+      for (const run of runs) if (slowSettledTranscriptRunIds.has(run.id)) deferred.add(run.id);
     }
     const pendingInteractionRunIds = new Set<string>();
     if (interactions) {
@@ -1570,9 +1560,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     for (const run of runs) {
-      // Native compact history now retains visible tools; a saved body alone
-      // cannot stand in for the turn's activity after reload.
-      if (run.runtimeMode === "native" || run.id === newestSucceededRunId) continue;
       if (requestedTranscripts.current.ids.has(run.id) || run.status !== "succeeded" ||
         !run.createdAt || toMs(run.createdAt) > openedAt) continue;
       const meta = linkedRunMetaById.get(run.id);
@@ -1581,9 +1568,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (hasIndexedVisibleRunAnswer(visibleAgentCommentIdsByRun, run.id, meta?.resultJson)) deferred.add(run.id);
     }
     for (const id of inspectedRunIds) deferred.delete(id);
-    for (const id of creationRunIds) if (id) deferred.delete(id);
     return deferred;
-  }, [inspectedRunIds, creationRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
+  }, [inspectedRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
   const transcriptRuns = useMemo(() => runs.filter(run =>
     !deferredTranscriptRunIds.has(run.id) &&
     !(deferSavedCompletedTranscripts &&
@@ -1592,11 +1578,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useLayoutEffect(() => {
     for (const run of transcriptRuns) requestedTranscripts.current.ids.add(run.id);
   }, [transcriptRuns]);
-  // Creation cards need tool calls and results even on a compact reopen.
   const compactNativeRunIds = useMemo(() => new Set(runs.filter(run =>
-    props.compactHistory && run.runtimeMode === "native" && !creationRunIds.has(run.id) &&
-    !inspectedRunIds.has(run.id) && (!run.createdAt || toMs(run.createdAt) <= openedAt),
-  ).map(run => run.id)), [runs, props.compactHistory, creationRunIds, inspectedRunIds, openedAt]);
+    props.compactHistory && run.runtimeMode === "native" && !inspectedRunIds.has(run.id) &&
+    (!run.createdAt || toMs(run.createdAt) <= openedAt),
+  ).map(run => run.id)), [runs, props.compactHistory, inspectedRunIds, openedAt]);
   const nativeRuns = useMemo(
     () => transcriptRuns.filter(run => run.runtimeMode === "native").map(run => ({
       ...run, conversationOnly: compactNativeRunIds.has(run.id),
@@ -1613,11 +1598,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     terminalHydratedRunIds,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
-  // Read both durable sources, including settled/compact reloads. Native history
-  // existing is not evidence that its content is as recent as the saved log.
-  const logRuns = transcriptRuns;
-  // Native availability restrains repeat reads, never which hydrated logs the
-  // freshness selector can see. A cold load still compares both durable sources.
+  const logRuns = useMemo(() => transcriptRuns.filter(run => {
+    const nativeRun = nativeRuns.find(candidate => candidate.id === run.id);
+    const nativeHistoryEmpty = hydratedNativeRunIds?.has(run.id) && (nativeTranscriptByRun.get(run.id)?.length ?? 0) === 0;
+    const nativeHistoryUnavailable = nativeTranscriptErrorsByRun.has(run.id) || nativeHistoryEmpty;
+    if (nativeRun?.conversationOnly && !nativeHistoryUnavailable) return false;
+    return run.runtimeMode !== "native" || run.status === "running" || run.status === "queued" || nativeHistoryUnavailable;
+  }), [transcriptRuns, nativeRuns, nativeTranscriptErrorsByRun, hydratedNativeRunIds, nativeTranscriptByRun]);
   const settledNativeRunIds = new Set(nativeRuns.filter(run =>
     isTerminalRunStatus(run.status) && terminalHydratedRunIds.has(run.id) &&
     !nativeTranscriptErrorsByRun.has(run.id) && !nativeCatchingUpRunIds?.has(run.id) &&
@@ -3427,9 +3414,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           break;
         }
       }
-      const savedReplySegmentIndex = (sourcePresentationCommentId
-        ? replyPlacementByCommentId.get(sourcePresentationCommentId)?.segmentIndex : undefined)
-        ?? (lastPopulatedSegmentIndex < 0 ? projectedSegments.length - 1 : lastPopulatedSegmentIndex);
+      const replySegmentIndex = deferredAnswer ? projectedSegments.length - 1 : lastPopulatedSegmentIndex;
       // A yielded turn's authored reply renders once, in the segment that
       // contains it: the last segment with an authored final, which is where
       // the whole-run scan found it. A steering anchor can split the turn, so
@@ -3495,7 +3480,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         if (mappedReply) {
           return { ...mappedReply, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
         }
-        if (deferredAnswer && segmentIndex === savedReplySegmentIndex) return sourcePresentationItem;
+        if (deferredAnswer && segmentIndex === projectedSegments.length - 1) return sourcePresentationItem;
         if (openSegments && !final) return undefined;
         const lastSegment = segmentIndex === lastPopulatedSegmentIndex;
         if (final || timelineAnchors.length > 0 || openSegments) {
@@ -3595,7 +3580,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           Number.isFinite(answerStartMs) && Number.isFinite(segmentFinishedMs)
             ? Math.max(0, segmentFinishedMs - answerStartMs)
             : durationMs;
-        const savedReplySegment = sourceIsPaperclipRunner && sourceHasPresentationComment && segmentIndex === savedReplySegmentIndex;
+        const savedReplySegment = sourceIsPaperclipRunner && sourceHasPresentationComment && segmentIndex === replySegmentIndex;
         const segmentWorkHistory = (savedReplySegment || finalResponse) && workHistory ? {
           ...workHistory,
           label: historyLoaded ? undefined : compactWorkLabel(meta?.workPreview,
@@ -3815,9 +3800,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       items: prependIssueBrief(
         attachSettledTurns(
           coalesceSettledTurns(
-            // Embedded cards have exactly one owner. Unanchored receipts
-            // retain their creation time rather than moving behind the reply.
-            out.filter(item => !embeddedHandoffIds.has(item.id)),
+            coordinatorEnabled
+              ? orderTaskCreationItems(out.filter(item => !embeddedHandoffIds.has(item.id)), sourceRunByItemId)
+              : out.filter(item => !embeddedHandoffIds.has(item.id)),
             turnMergeMetaById,
           ),
           turnMergeMetaById,
@@ -4705,10 +4690,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const interruptionStarting = !isTerminalIssueStatus(issueStatus) &&
     ((props.interruption?.state === "working" && !observedRunEnded) || props.interruption?.state === "retry_scheduled");
   const optimisticRunnerStartup =
-    !heldRequestVisible && hasAgentAssignee && (issueStatus !== "blocked" || runnerSubmissionPending) &&
-    (!startupBlocked || requestPending) && !isUserStop(requestRun?.id ?? "") &&
-    (!tailRunId || (requestPending && requestChain.includes(tailRunId))) &&
-    (props.retryPreparing || (interruptionStarting && (runnerPreparing || props.interruption?.state === "retry_scheduled")) || requestPending || runnerSubmissionPending ||
+    hasAgentAssignee &&
+    !startupBlocked &&
+    !tailRunId &&
+    (props.retryPreparing || runnerPreparing ||
       commentItems.some(
         (item) =>
           item.kind === "message" &&
