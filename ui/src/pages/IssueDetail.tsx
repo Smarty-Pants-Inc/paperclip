@@ -3845,6 +3845,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: false, // Observe the thread's existing run window; do not add another poll.
     select: history => (Array.isArray(history) ? history : history.runs).find(run => run.runId === interruptionRunId),
   });
+  const resolvedAfterSuccess =
+    issue?.interruption?.state === "resolved" && issue.interruption.observedRunStatus === "succeeded";
+  // The board's own pending decision stays theirs to take once the run it follows
+  // has succeeded. The task says how that run ended; a stopped run does not qualify.
+  const boardDecisionAfterSuccess = resolvedAfterSuccess && issue?.activeRecoveryAction?.ownerType === "board";
   const { data: queuedMessageWait } = useQuery<IssueQueuedCommentQueue, Error, IssueQueuedCommentQueue["executionWait"]>({
     queryKey: queryKeys.issues.queuedComments(issue?.id ?? issueId ?? ""),
     queryFn: () => issuesApi.getQueuedComments(issue?.id ?? issueId!),
@@ -9062,7 +9067,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   stalledDependencies={issue.stalledDependencies}
                   successfulRunHandoff={issue.successfulRunHandoff ?? null}
                   scheduledRetry={issue.scheduledRetry ?? null}
-                  recoveryAction={issue.interruption?.responsibility === "system" || isPreviousServerStopCause(issue.activeRecoveryAction?.cause) ? null : issue.activeRecoveryAction ?? null}
+                  recoveryAction={
+                    issue.interruption?.responsibility !== "system" || resolvedAfterSuccess
+                      ? issue.activeRecoveryAction ?? null
+                      : null
+                  }
                   onResolveRecoveryAction={handleResolveRecoveryAction}
                   onReissueIsolatedRecoveryAction={
                     handleReissueIsolatedRecoveryAction
@@ -9276,7 +9285,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onTryAgainNoLiveExecutionPath={
                     canResolveBoardRecoveryAction && issue.interruption?.unansweredCommentId && issue.interruption.canRetry
                       ? taskRetry.retry
-                      : issue.status === "blocked" && !issue.interruption && issue.activeRecoveryAction
+                      : issue.status === "blocked" && issue.activeRecoveryAction && (!issue.interruption || boardDecisionAfterSuccess)
                         ? handleTryAgainNoLiveExecutionPath
                         : undefined
                   }
