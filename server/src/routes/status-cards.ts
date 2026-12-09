@@ -217,7 +217,7 @@ export function statusCardRoutes(db: Db, opts: { heartbeat?: IssueAssignmentWake
       ? await enqueueRefresh(req, card.id, true, "restore")
       : null;
     await logMutation(req, card.companyId, "status_card.updated", card.id, {
-      fields: Object.keys(req.body),
+      fields: Object.keys(req.body).filter((field) => field !== "expected"),
       archived: Boolean(updated.archivedAt),
     });
     res.json(withHref(publicCard(compile?.card ?? restore?.card ?? updated), await companyIssuePrefix(card.companyId)));
