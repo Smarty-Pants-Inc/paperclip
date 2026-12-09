@@ -1,0 +1,142 @@
+import { isDeepStrictEqual } from "node:util";
+import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
+import { agents, type Db } from "@paperclipai/db";
+import { agentHarnessType, createAgentHireSchema, supportedEnvironmentDriversForAdapter } from "@paperclipai/shared";
+import { and, eq } from "drizzle-orm";
+import { findServerAdapter } from "../adapters/index.js";
+import { normalizePiHireConfig } from "../adapters/pi-model-selection.js";
+import { HttpError, notFound, unprocessable } from "../errors.js";
+import { isPlainRecord, type AgentHireRecord } from "../lib/agent-records.js";
+import { redactEventPayload } from "../redaction.js";
+import { resolveNewAgentRunnerForCompany, assertRunnerTaskEnvironmentSupportsHarness, resolveNativePiRunnerConfig } from "./agent-runner-selection.js";
+import { adapterSettingsService } from "./adapter-settings.js";
+import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
+import { environmentService } from "./environments.js";
+import { installedNativePiDriverAvailable } from "./native-runtime/remote-provider-pack.js";
+import { checkAgentProtectedEnvironmentKeys } from "./protected-environment-keys.js";
+import { secretService } from "./secrets.js";
+
+type Payload = Record<string, unknown>;
+type Target = Pick<AgentHireRecord, "adapterType" | "adapterConfig" | "defaultEnvironmentId" | "status">;
+const unavailableTarget = () => unprocessable("The proposed hire no longer has a pending agent in this company.");
+
+function couldBePi(payload: Payload, missingTarget: boolean) {
+  const type = payload.adapterType;
+  const config = isPlainRecord(payload.adapterConfig) ? payload.adapterConfig : {};
+  if (type === "pi_local" || config.provider === "pi_rpc" || config.acpxAgent === "pi"
+    || Object.hasOwn(config, "piRpcThinkingLevel") || Object.hasOwn(config, "piThinkingLevel")) return true;
+  // An absent row cannot disambiguate an old partial proposal; a present row supplies its own identity.
+  return missingTarget && (typeof type !== "string" || !type.trim() || (type === "paperclip_runner"
+    && (typeof config.provider !== "string" || !config.provider.trim()
+      || (config.provider === "acpx" && (typeof config.acpxAgent !== "string" || !config.acpxAgent.trim())))));
+}
+
+function assertTarget(payload: Payload, target?: Target | null) {
+  if (target === undefined || target?.status === "pending_approval") return;
+  const snapshot = payload.requestedConfigurationSnapshot;
+  if (couldBePi(payload, target === null) || (isPlainRecord(snapshot) && couldBePi(snapshot, target === null))
+    || (target && couldBePi(target, false))) throw unavailableTarget();
+}
+
+/** A linked hire already has an execution adapter. Only an unlinked Pi card needs initial selection. */
+export async function resolveApprovedHireRunner(db: Db, companyId: string, payload: Payload, target?: Target | null) {
+  assertTarget(payload, target);
+  const adapterType = typeof payload.adapterType === "string" ? payload.adapterType : target?.adapterType ?? "process";
+  const linked = target && adapterType === target.adapterType ? target.adapterConfig : undefined;
+  const supplied = isPlainRecord(payload.adapterConfig) ? payload.adapterConfig : undefined;
+  const requested = linked && (!Object.hasOwn(payload, "adapterConfig") || isDeepStrictEqual(supplied, redactEventPayload(linked)))
+    ? linked : supplied ?? {};
+  const config = { ...requested };
+  if (linked?.provider != null && config.provider === undefined) config.provider = linked.provider;
+  if (config.provider === "acpx" && linked?.provider === "acpx" && config.acpxAgent === undefined) config.acpxAgent = linked.acpxAgent;
+  if (adapterType === "paperclip_runner" && linked?.provider === "pi_rpc" && typeof config.provider !== "string") {
+    throw unprocessable("Expected a runner provider name");
+  }
+  const rawCard = target === undefined && adapterType === "pi_local" && payload.runner !== "legacy";
+  if (!rawCard && !(adapterType === "paperclip_runner" && config.provider === "pi_rpc")) {
+    // Preserve linked Pi identity on partial edits, without applying runner defaults.
+    if (target && agentHarnessType(adapterType, config) === "pi_local") return { adapterType, adapterConfig: config };
+    return;
+  }
+  if (Object.hasOwn(payload, "adapterConfig") && !supplied) throw unprocessable("Expected an adapter configuration object");
+  const placement = createAgentHireSchema.shape.defaultEnvironmentId.safeParse(
+    Object.hasOwn(payload, "defaultEnvironmentId") ? payload.defaultEnvironmentId : target?.defaultEnvironmentId);
+  if (!placement.success) throw unprocessable("Choose a valid environment for this hire.");
+  const defaultEnvironmentId = placement.data;
+  let selected = { adapterType, adapterConfig: config };
+  if (rawCard) {
+    const intent = createAgentHireSchema.shape.runner.safeParse(payload.runner);
+    if (!intent.success) throw unprocessable("Expected auto, paperclip or legacy for runner");
+    try { selected = await resolveNewAgentRunnerForCompany(db, companyId, { ...selected, defaultEnvironmentId, runner: intent.data }); }
+    catch (error) {
+      // The card selector may reject a missing model before the shared choice check can give guidance.
+      if (error instanceof HttpError && isPlainRecord(error.details) && (error.details.code === "pi_thinking_level_invalid"
+        || (error.details.code === "agent_runner_config_incompatible" && Array.isArray(error.details.fields)
+          && error.details.fields.includes("model")))) normalizePiHireConfig(config);
+      throw error;
+    }
+  }
+  if (selected.adapterType === "paperclip_runner" && selected.adapterConfig.provider === "pi_rpc") {
+    selected.adapterConfig = normalizePiHireConfig(selected.adapterConfig, config);
+    // Validate the native profile using the direct hire's projector, without adopting its defaults.
+    resolveNativePiRunnerConfig(selected.adapterConfig);
+    if (!await installedNativePiDriverAvailable().catch(() => false)) throw unprocessable(
+      "The native Pi driver is unavailable. Restore the installed provider pack and retry.", { code: "pi_rpc_driver_unavailable" });
+    if (!findServerAdapter(selected.adapterType) || (await adapterSettingsService(db).getDisabledTypes()).includes(selected.adapterType)) {
+      throw unprocessable("Paperclip Runner is not available on this instance. Enable it or choose another adapter.");
+    }
+    if (Object.hasOwn(config, "promptTemplate") || Object.hasOwn(config, "bootstrapPromptTemplate")) {
+      throw unprocessable("New agents must use instructionsBundle/AGENTS.md instead of a legacy prompt template.");
+    }
+    await assertEnvironmentSelectionForCompany(environmentService(db), companyId, defaultEnvironmentId, {
+      allowedDrivers: supportedEnvironmentDriversForAdapter(selected.adapterType),
+    });
+    await assertRunnerTaskEnvironmentSupportsHarness(db, companyId, { ...selected, defaultEnvironmentId });
+    await checkAgentProtectedEnvironmentKeys(db, selected.adapterConfig, defaultEnvironmentId);
+    selected.adapterConfig = normalizePaperclipRunnerAdapterConfig(selected.adapterType, selected.adapterConfig);
+  }
+  return { ...selected, defaultEnvironmentId };
+}
+
+export async function prepareHireProposal(db: Db, companyId: string, replacement?: Payload, stored?: Payload) {
+  if (stored && replacement && Object.hasOwn(replacement, "agentId") && replacement.agentId !== stored.agentId) {
+    throw unprocessable("The proposal no longer refers to this agent.");
+  }
+  const link = (stored ?? replacement)?.agentId;
+  let target: Target | null | undefined;
+  if (link !== undefined) {
+    if (typeof link !== "string" || !createAgentHireSchema.shape.setupAgentId.safeParse(link).success) throw unprocessable("Expected a valid pending agent ID");
+    const [row] = await db.select({ status: agents.status, adapterType: agents.adapterType,
+      adapterConfig: agents.adapterConfig, defaultEnvironmentId: agents.defaultEnvironmentId }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, link))).for("no key update");
+    target = row ?? null;
+    if (stored) assertTarget(stored, target);
+  }
+  let payload = replacement ?? stored!;
+  if (replacement && stored) {
+    const pi = target && agentHarnessType(target.adapterType, target.adapterConfig) === "pi_local";
+    if (pi || (typeof stored.adapterType === "string" && agentHarnessType(stored.adapterType,
+      isPlainRecord(stored.adapterConfig) ? stored.adapterConfig : {}) === "pi_local")) payload = { ...stored, ...replacement };
+    if (link !== undefined) payload = { ...payload, agentId: link };
+  }
+  if (replacement && payload.adapterType != null && typeof payload.adapterType !== "string") throw unprocessable("Expected an adapter type string");
+  const selected = await resolveApprovedHireRunner(db, companyId, payload, target);
+  if (replacement && link !== undefined && target?.status !== "pending_approval") throw notFound("Pending agent not found");
+  if (selected) {
+    if (target) {
+      // The stored approval may contain the redacted view of the agent. Never copy its private settings into a proposal.
+      if (!replacement || (stored && !Object.hasOwn(replacement, "adapterConfig"))) return payload;
+      if (isPlainRecord(payload.adapterConfig)) {
+        const adapterConfig = isDeepStrictEqual(payload.adapterConfig, redactEventPayload(target.adapterConfig))
+          ? payload.adapterConfig : selected.adapterConfig;
+        payload = { ...payload, adapterType: selected.adapterType, adapterConfig };
+      } else payload = { ...payload, adapterType: selected.adapterType };
+    } else {
+      payload = { ...payload, ...selected, ...(selected.adapterType === "pi_local" ? { runner: "legacy" } : {}) };
+    }
+  }
+  if (!replacement && !selected) return payload;
+  return secretService(db).normalizeHireApprovalPayloadForPersistence(companyId, payload, {
+    strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
+  });
+}
