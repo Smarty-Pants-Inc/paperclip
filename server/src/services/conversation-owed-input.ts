@@ -69,6 +69,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and reply.created_at > person.created_at
             and (answer_run.id is null or answer_run.context_snapshot->>'conversationSessionGeneration' is null
               or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
+            and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
+              answer_run.context_snapshot->>'taskId') = reply.issue_id::text
             and (case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
                 and answer_run.result_json->'continuousReplies' <> '{}'::jsonb then
               exists (select 1 from jsonb_each(answer_run.result_json->'continuousReplies') receipt
