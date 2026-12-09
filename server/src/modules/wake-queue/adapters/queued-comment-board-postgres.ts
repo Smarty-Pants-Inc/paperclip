@@ -638,7 +638,11 @@ async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringComman
       const ack = locked.previousAcknowledgement;
       if (ack.status === "acknowledged" && ack.queueId === input.queueId) return null;
       const selected = await readSteeringTarget(locked, input, body => steeringMessageDigest(body) === command.messageDigest);
-      return await reserveNativeSteering(tx, command) ? selected : null;
+      // Nothing was reserved (the run ended or this attempt settled): that is not a receipt.
+      if (!await reserveNativeSteering(tx, command)) {
+        throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering target is no longer available");
+      }
+      return selected;
     });
     if (message === null) return;
     attempted = true;
