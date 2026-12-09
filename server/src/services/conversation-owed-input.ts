@@ -43,7 +43,7 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
  * has a generation and must not be mistaken for new input. Select the newest
  * eligible person comment before checking its receipts: settling that input
  * must not revive older unmapped comments. */
-export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[]) {
+export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
     input: sql<{ id: string; createdAt: string; awaitingFirstWake: boolean } | null>`(select jsonb_build_object(
@@ -56,6 +56,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
         and coalesce(person.author_type, 'user') = 'user' and person.origin = 'comment'
         and person.deleted_at is null and person.conversation_session_generation is null
         and btrim(person.body) <> '/new'
+        ${through ? sql`and person.created_at <= ${through.toISOString()}::timestamptz` : sql``}
         and (issues.conversation_boundary_comment_id is null or (person.created_at, person.id) >
           (select boundary.created_at, boundary.id from issue_comments boundary
             where boundary.company_id = issues.company_id and boundary.id = issues.conversation_boundary_comment_id))

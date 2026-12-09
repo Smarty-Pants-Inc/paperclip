@@ -14,6 +14,7 @@ import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
+import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
@@ -2356,15 +2357,21 @@ export function recoveryService(
     });
 
     if (queued && input.retryOfRunId) {
-      return db
-        .update(heartbeatRuns)
-        .set({
-          retryOfRunId: input.retryOfRunId,
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, queued.id))
-        .returning()
-        .then((rows) => rows[0] ?? queued);
+      const sourceRunId = input.retryOfRunId;
+      return db.transaction(async (tx) => {
+        // The source run's recorded finalization error waits for a new action
+        // path. This run is that path: have the source's finalizer look again.
+        await notifyNativeResultCommit(tx, { companyId: queued.companyId, issueId: input.issueId, runId: sourceRunId });
+        return tx
+          .update(heartbeatRuns)
+          .set({
+            retryOfRunId: sourceRunId,
+            updatedAt: new Date(),
+          })
+          .where(eq(heartbeatRuns.id, queued.id))
+          .returning()
+          .then((rows) => rows[0] ?? queued);
+      });
     }
 
     return queued;

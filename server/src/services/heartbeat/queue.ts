@@ -1,4 +1,7 @@
 import { hasUnchangedNativeInputRefusal, latestTaskRunIsNativeInputSizeRefusal } from "../native-input-refusal.js";
+import { conversationOwedInputs } from "../conversation-owed-input.js";
+import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
+import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringWake } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
@@ -938,7 +941,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
    * assignment's). Of two queued recovery runs for one task, the newer one stays.
    */
   async function recoveryRunNoLongerNeeded(run: typeof heartbeatRuns.$inferSelect, issueId: string,
-    task: { assigneeAgentId: string | null }) {
+    task: { assigneeAgentId: string | null }, seen?: { finishedTurn?: boolean }) {
     if (run.wakeupRequestId) {
       const [request] = await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId)));
@@ -946,6 +949,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (request?.actor === "user") return false;
     }
     if (task.assigneeAgentId !== run.agentId) return true;
+    const owes = await finishedChatTurnOwes(run, issueId);
+    if (seen) seen.finishedTurn = owes !== null;
+    if (owes === false) return true;
     const recoveryReasons = sql.join([...RECOVERY_WAKE_REASONS].map(reason => sql`${reason}`), sql`, `);
     // The run it recovers is never newer work, whatever the two rows' timestamps say.
     const notOwnRuns = [run.id, run.retryOfRunId, readNonEmptyString(parseObject(run.contextSnapshot).previousRunId)]
@@ -964,6 +970,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       ),
     )).limit(1);
     return Boolean(other);
+  }
+
+  /**
+   * For a run that continues a finished chat turn: whether a person's message
+   * from before that turn finished is still unanswered. Null when the run it
+   * continues is not a finished chat turn. Before a claim the turn publishes
+   * its own reply first; under a claim's lock (`claim`) this only reads.
+   */
+  async function finishedChatTurnOwes(run: typeof heartbeatRuns.$inferSelect, issueId: string, claim?: Db) {
+    const read = claim ?? db;
+    if (!run.retryOfRunId || !(await hasCommittedNativeConversationTurnWait(read, { companyId: run.companyId, issueId,
+      runId: run.retryOfRunId, agentId: run.agentId }))) return null;
+    // A reply that could not be attempted is not a missing answer: ask again under the claim's lock.
+    if (!claim && await recoverCommittedNativeChatResponse(db, { companyId: run.companyId, issueId, runId: run.retryOfRunId })
+      .then(() => false, () => true)) return null;
+    const [turn] = await read.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.retryOfRunId)));
+    return (await conversationOwedInputs(read, run.companyId, [issueId], turn?.finishedAt ?? undefined)).has(issueId);
   }
 
   /** System continuations that only make sense for an open task. */
@@ -1048,6 +1072,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const runContext = parseObject(run.contextSnapshot);
     const systemContinuationReason = readNonEmptyString(runContext.wakeReason);
     const continuedIssueId = readNonEmptyString(runContext.issueId);
+    // For a recovery run judged still needed: whether that answer saw the run it continues as a finished chat turn.
+    let sourceTurnSeen: boolean | null = null;
     if (systemContinuationReason === ONBOARDING_CHAT_GREETING_REASON && !run.startedAt) {
       const [chat] = continuedIssueId ? await db.select().from(issues)
         .where(and(eq(issues.companyId, run.companyId), eq(issues.id, continuedIssueId))) : [];
@@ -1069,9 +1095,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const closedTask = Boolean(target && ["done", "cancelled"].includes(target.status));
       // Dropped quietly: the run is cancelled before it started and its wake is
       // skipped, the same as a continuation whose task closed. Nothing failed.
+      const seen: { finishedTurn?: boolean } = {};
       const outcome = closedTask ? CLOSED_TASK_CONTINUATION
         : target && RECOVERY_WAKE_REASONS.has(systemContinuationReason)
-          && await recoveryRunNoLongerNeeded(run, continuedIssueId, target) ? RECOVERY_NO_LONGER_NEEDED : null;
+          && await recoveryRunNoLongerNeeded(run, continuedIssueId, target, seen) ? RECOVERY_NO_LONGER_NEEDED : null;
+      if (!outcome) sourceTurnSeen = seen.finishedTurn ?? null;
       if (outcome) {
         const closed = await cancelClosedTaskContinuation(run, continuedIssueId, outcome);
         if (closed.kind === "cancelled") {
@@ -1512,6 +1540,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           { ignoreHeldReusableLease: continuesFinishedTurn })) {
           return declined("predecessor_cleanup_pending", previousRunId);
         }
+      }
+      // The source turn can finish, and its reply land, between the answer before
+      // this claim and this lock. Leave the run queued: the next pass asks again.
+      if (sourceTurnSeen !== null && issueId) {
+        const owes = await finishedChatTurnOwes(run, issueId, tx);
+        if (owes === false || (owes && !sourceTurnSeen)) return declined("recovery_source_turn_finished", run.retryOfRunId ?? undefined);
       }
       return { ownsIssue, blocked: false };
     }
