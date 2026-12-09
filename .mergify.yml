@@ -42,9 +42,7 @@ queue_rules:
       - check-success = boat-real-run
   - name: fix-line-full
     max_checks_retries: 1
-    batch_size: 5
-    batch_max_failure_resolution_attempts: null
-    batch_max_wait_time: 30 seconds
+    batch_size: 1
     merge_method: merge
     queue_conditions:
       - base = fix-line
@@ -61,9 +59,7 @@ queue_rules:
     # build it again; the after-landing line-check covers the merged line.
     merge_conditions: []
   - name: fix-line
-    batch_size: 5
-    batch_max_failure_resolution_attempts: null
-    batch_max_wait_time: 30 seconds
+    batch_size: 1
     merge_method: merge
     queue_conditions:
       - base = fix-line
