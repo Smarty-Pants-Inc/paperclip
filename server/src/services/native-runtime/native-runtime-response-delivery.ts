@@ -1,8 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { boardApiKeys, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import type { HarnessRuntimeRequestResolution } from "../../vendor/paperclip-runner/index.js";
+import { HarnessRuntimeRequestResolutionError, type HarnessRuntimeRequestResolution } from "../../vendor/paperclip-runner/index.js";
+import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
+import type { StoredSecretVersionMaterial } from "../../secrets/types.js";
 import { accessService } from "../access.js";
+import { isCurrentCloudOwnerInstanceAdmin, loadCurrentCloudOwnerAuthority } from "../cloud-tenant-authority.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { loadConfig } from "../../config.js";
 import { conflict } from "../../errors.js";
@@ -17,19 +20,29 @@ import { assertNativeRuntimeRequestResolverAuthorized, NativeRuntimeRequestResol
 type ResponseCommand = {
   commandId: string;
   boardKeyId?: string | null;
+  /** Cross-process only: how the submitter signed in (never a secret). */
+  source?: string;
   denialReason?: "native_runtime_response_credential_unknown";
   request: PendingNativeRuntimeRequest;
   actor: NativeRuntimeRequestResolver;
   localImplicit: boolean;
-  resolution: HarnessRuntimeRequestResolution;
+  /** Cross-process commands keep the answer sealed until the owner settles them, then drop it. */
+  resolution?: HarnessRuntimeRequestResolution;
+  sealedResolution?: StoredSecretVersionMaterial;
   fingerprint: string;
-  state: "pending" | "queued" | "obsolete" | "denied";
+  state: "pending" | "queued" | "obsolete" | "denied" | "rejected";
 };
 function commands(result: Record<string, unknown> | null): Record<string, ResponseCommand> {
   const value = result?.nativeRuntimeResponses;
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, ResponseCommand> : {};
 }
 const requestKey = (id: string) => createHash("sha256").update(id).digest("hex");
+// Run readers see the command; a keyed digest keeps replays comparable without revealing the answer.
+const sealedFingerprint = (value: string) =>
+  createHmac("sha256", deriveLocalEncryptedInstanceSecret("native-runtime-response-fingerprint")).update(value).digest("hex");
+/** The provider checks an answer against its own question before sending it. */
+const providerRejected = (error: unknown) => error instanceof HarnessRuntimeRequestResolutionError
+  || (error instanceof Error && (error as { code?: unknown }).code === "invalid_resolution");
 
 /** The run owns these commands just as it owns Stop intent. HTTP admission is
  * durable; the controller lease and canonical request lifecycle own dispatch. */
@@ -38,10 +51,13 @@ export async function enqueueNativeRuntimeResponse(db: Db, input: {
   actor: NativeRuntimeRequestResolver;
   localImplicit: boolean;
   resolution: HarnessRuntimeRequestResolution;
-}, boardKeyId?: string | null) {
+}, boardKeyId?: string | null, source?: string) {
+  const crossProcess = crossProcessWorkEnabled();
   assertNativeRuntimeRequestResolverAuthorized(input.request, input.actor);
   const key = requestKey(input.request.requestId);
-  const fingerprint = JSON.stringify({ request: input.request, userId: input.actor.userId, resolution: input.resolution });
+  const submitted = JSON.stringify({ request: input.request, userId: input.actor.userId, resolution: input.resolution });
+  const fingerprint = crossProcess ? sealedFingerprint(submitted) : submitted;
+  const sealedResolution = crossProcess ? createLocalEncryptedCipher("write").encrypt(JSON.stringify(input.resolution)) : undefined;
   return db.transaction(async tx => {
     await notifyNativeCommand(tx, DELIVERY_QUEUES.nativeRuntimeResponses, input.request.runId);
     const [run] = await tx.select().from(heartbeatRuns).where(and(
@@ -50,7 +66,8 @@ export async function enqueueNativeRuntimeResponse(db: Db, input: {
     if (!run || run.runtimeMode !== "native" || run.status !== "running") throw conflict("This runner session is no longer accepting runtime responses.");
     const existing = commands(run.resultJson);
     const prior = existing[key];
-    if (prior && !(crossProcessWorkEnabled() && prior.state === "denied" && prior.denialReason === "native_runtime_response_credential_unknown")) {
+    // The owner refused or the provider rejected it before sending: a new admission may answer again.
+    if (prior && !(crossProcess && (prior.state === "denied" || prior.state === "rejected"))) {
       if (prior.fingerprint !== fingerprint) throw conflict("A different response was already submitted for this runtime request.");
       if (prior.state === "denied" || prior.state === "obsolete") throw conflict("This runtime request is no longer actionable.");
       return { commandId: prior.commandId };
@@ -62,6 +79,11 @@ export async function enqueueNativeRuntimeResponse(db: Db, input: {
     assertNativeRuntimeRequestResolverAuthorized(pending, input.actor);
     const command: ResponseCommand = { ...input, request: pending, commandId: `native-runtime-response:${randomUUID()}`, fingerprint, state: "pending" };
     if (boardKeyId !== undefined) command.boardKeyId = boardKeyId;
+    if (sealedResolution) {
+      delete command.resolution;
+      command.sealedResolution = sealedResolution;
+      if (source !== undefined) command.source = source;
+    }
     await tx.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, nativeRuntimeResponses: { ...existing, [key]: command } },
       updatedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
     return { commandId: command.commandId };
@@ -88,7 +110,12 @@ async function authorize(db: Db, command: ResponseCommand) {
     }
     adminAllowed = command.actor.isInstanceAdmin && !key.companyId && !key.profile && !key.scopes;
   }
-  const admin = local || (adminAllowed && await access.isInstanceAdmin(command.actor.userId));
+  // A Cloud stack owner's elevation is never a stored role: recheck the current owner policy.
+  const cloudOwner = crossProcessWorkEnabled() && command.source === "cloud_tenant";
+  const admin = local || (adminAllowed && (cloudOwner
+    ? command.actor.isInstanceAdmin && await isCurrentCloudOwnerInstanceAdmin(db, command.actor.userId,
+      await loadCurrentCloudOwnerAuthority(command.actor.userId))
+    : await access.isInstanceAdmin(command.actor.userId)));
   if (!local) {
     const membership = await access.getMembership(command.request.companyId, "user", command.actor.userId);
     if (membership?.status !== "active" || (!admin && membership.membershipRole === "viewer")) {
@@ -107,6 +134,8 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
     async run(signal) {
       const ids = [...activeNativeExecutionRunIds];
       if (!ids.length) return;
+      const crossProcess = crossProcessWorkEnabled();
+      const retries: unknown[] = [];
       const identity = await currentNativeControllerIdentity();
       const rows = await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
         .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(
@@ -120,11 +149,13 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
         let state: ResponseCommand["state"] = "queued";
         let denialReason: ResponseCommand["denialReason"];
         try {
-          if (crossProcessWorkEnabled() && command.boardKeyId === undefined) throw new RuntimeResponseCredentialUnknownError();
+          if (crossProcess && command.boardKeyId === undefined) throw new RuntimeResponseCredentialUnknownError();
+          const resolution: HarnessRuntimeRequestResolution = crossProcess && command.sealedResolution
+            ? JSON.parse(createLocalEncryptedCipher("read").decrypt(command.sealedResolution)) : command.resolution!;
           const { resolveNativeRuntimeRequest, NativeRuntimeRequestResolutionError } = await import("./native-session-executor.js");
           try {
             await resolveNativeRuntimeRequest({ runId: row.id, requestId: command.request.requestId,
-              turnId: command.request.turnId, resolution: command.resolution, commandId: command.commandId,
+              turnId: command.request.turnId, resolution, commandId: command.commandId,
               authorizeBeforeDispatch: async () => { await authorize(db, command); } });
           } catch (error) {
             if (error instanceof NativeRuntimeRequestResolutionError && error.code === "runtime_request_stale_turn") {
@@ -135,7 +166,7 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
             const { pending, actor } = await authorize(db, command);
             const { queueRunnerPrpRuntimeRequestResolution } = await import("../../realtime/runner-prp-ws.js");
             queueRunnerPrpRuntimeRequestResolution({ companyId: pending.companyId, runId: row.id,
-              pendingRequest: pending, actor, resolution: command.resolution, commandId: command.commandId });
+              pendingRequest: pending, actor, resolution, commandId: command.commandId });
           }
         } catch (error) {
           if (error instanceof RuntimeResponseCredentialUnknownError) {
@@ -143,6 +174,9 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
             denialReason = "native_runtime_response_credential_unknown";
           } else if (error instanceof RuntimeResponseObsoleteError) state = "obsolete";
           else if (error instanceof NativeRuntimeRequestResolutionAuthorizationError) state = "denied";
+          else if (crossProcess && providerRejected(error)) state = "rejected";
+          // Retry this command later without holding back the answers after it.
+          else if (crossProcess) { retries.push(error); continue; }
           else throw error; // The concrete pending command remains retryable.
         }
         await db.transaction(async tx => {
@@ -151,10 +185,11 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
           const saved = commands(current?.result ?? null);
           if (saved[key]?.commandId !== command.commandId || saved[key]?.state !== "pending") return;
           await tx.update(heartbeatRuns).set({ resultJson: { ...current.result, nativeRuntimeResponses: {
-            ...saved, [key]: { ...saved[key], state, ...(denialReason && { denialReason }) },
+            ...saved, [key]: { ...saved[key], state, ...(denialReason && { denialReason }), ...(crossProcess ? { sealedResolution: undefined } : {}) },
           } }, updatedAt: new Date() }).where(eq(heartbeatRuns.id, row.id));
         });
       }
+      if (retries.length) throw new AggregateError(retries, "Native runtime response delivery is pending");
     },
     hasPending: async () => false,
   });

@@ -10802,10 +10802,13 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
   return { turnId };
 }
 
-export async function interruptAttachedPersonTurn(runId: string, expectedTurnId: string) {
+/** `claim` records the attempt as sent, under the caller's ownership fence,
+ * only once this session is attached; false means another owner holds it. */
+export async function interruptAttachedPersonTurn(runId: string, expectedTurnId: string, claim: () => Promise<boolean>) {
   const active = activeNativeSessions.get(runId);
   if (!active) return undefined;
   if (active.providerKind !== "pi_rpc") return null;
+  if (!await claim()) return undefined;
   return interruptNativeTurn({ runId, reason: "person_stop", expectedTurnId });
 }
 

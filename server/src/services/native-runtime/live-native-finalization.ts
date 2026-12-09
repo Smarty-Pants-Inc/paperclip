@@ -26,6 +26,9 @@ export const nativeFinalizationControllerColumns = {
   updatedAt: nativeRunFinalizations.updatedAt,
 };
 
+/** Whether another boot's controller is alive (its lease, lease grace or live PID) and so still finishes
+ * this run. An owner this process cannot verify is not held here: as with one process, the copyback
+ * receipt proof, its board confirmation and the coordinator lease decide it. */
 export async function foreignNativeFinalizationControllerHeld(row: Partial<Pick<typeof nativeRunFinalizations.$inferSelect,
   keyof typeof nativeFinalizationControllerColumns>>): Promise<boolean> {
   const { controllerBootId, controllerPid, controllerProcessStartedAt, updatedAt } = row;
@@ -33,7 +36,7 @@ export async function foreignNativeFinalizationControllerHeld(row: Partial<Pick<
   if (!updatedAt || controllerPid === undefined || controllerProcessStartedAt === undefined) return true;
   const stamp = nativeControllerOwnerStamp({ ...row, controllerBootId, controllerPid, controllerProcessStartedAt }, "native_finalization");
   const proof = await proveOwnerGone({ ...stamp, touchedAt: updatedAt.toISOString() });
-  return proof.verdict !== "gone";
+  return proof.verdict === "alive";
 }
 
 /**

@@ -54,7 +54,7 @@ For production, use a hosted provider like [Supabase](https://supabase.com/).
 2. Copy the connection string from Project Settings > Database
 3. Set `DATABASE_URL` in your `.env`
 
-Use the **direct connection** (port 5432) for migrations and the **pooled connection** (port 6543) for the application.
+Use the **direct connection** (`db.<project-ref>.supabase.co:5432`) for migrations and the **pooled connection** (port 6543) for the application. The `*.pooler.supabase.com` host is a pooler on both ports. With `PAPERCLIP_CROSS_PROCESS_WORK=true`, every server connection must use the direct connection, listed in `PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS`.
 
 If your transaction-mode pooler does not support protocol-level named prepared statements, disable them via the environment:
 
@@ -86,7 +86,7 @@ The server opens one postgres.js pool for its own queries (and a second one when
 | `DATABASE_CONNECT_TIMEOUT_SECONDS` | `30` (driver) | Give up on a connection attempt after this long. |
 | `DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS` | `2000` | When the database host name resolves to several addresses, wait this long for one address before trying the next. Node's own default (250 ms) is shorter than one TCP retransmission, so a single dropped packet could fail the connection. `DATABASE_CONNECT_TIMEOUT_SECONDS` still bounds the whole attempt. |
 | `DATABASE_MAX_LIFETIME_SECONDS` | 30–60 min, randomized (driver) | Recycle a pooled connection once it is this old. |
-| `DATABASE_APPLICATION_NAME` | `paperclip:<boot id>` (server main pool) | Value of `application_name` in `pg_stat_activity`. The boot id tells the sessions of each server process apart after a restart. Find Paperclip's backends with `SELECT * FROM pg_stat_activity WHERE application_name LIKE 'paperclip%';` |
+| `DATABASE_APPLICATION_NAME` | `paperclip:<boot id>` (server main pool) | Value of `application_name` in `pg_stat_activity`. The boot id tells the sessions of each server process apart after a restart. With `PAPERCLIP_CROSS_PROCESS_WORK=true`, every pool uses `paperclip:<boot id>` and this setting is ignored. Find Paperclip's backends with `SELECT * FROM pg_stat_activity WHERE application_name LIKE 'paperclip%';` |
 | `DATABASE_DEDICATED_CONNECTION_MAX` | `24` | Dedicated lock connections in use at once per process before new callers wait. Nested callers do not wait. |
 | `DATABASE_DEDICATED_CONNECTION_WAIT_MS` | `30000` | After this wait, a queued caller gets a dedicated connection over the limit. |
 | `DATABASE_PREPARED_STATEMENTS` | Unset | `true` opts parameterized ORM queries into preparation. `false` disables preparation. Use `false` when the pooler does not support named statements. Unset preserves existing behavior. |

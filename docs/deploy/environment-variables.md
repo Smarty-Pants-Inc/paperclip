@@ -11,8 +11,9 @@ All environment variables that Paperclip uses for server configuration.
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
 | `PAPERCLIP_SERVER_ROLE` | (unset) | Only read when cross-process work is enabled. `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. When cross-process work is enabled, other values fail startup. See [Split server processes](#split-server-processes). |
-| `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes need a current dispatch lease to claim queued runs. They do not yield to the newest process. For a persistent instance directory, this also enables PostgreSQL work notifications. |
-| `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Ignored unless `PAPERCLIP_CROSS_PROCESS_WORK=true`. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. |
+| `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes need a current dispatch lease to claim queued runs. They do not yield to the newest process. They also need the controller instance lease, which lets peers recover a stopped controller's work: with `PAPERCLIP_CONTROLLER_INSTANCE_LEASE=off`, a run-owning process fails startup. For a persistent instance directory, this also enables PostgreSQL work notifications. |
+| `PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS` | (unset) | Read only when `PAPERCLIP_CROSS_PROCESS_WORK=true`, and then required. Comma-separated `host:port` or `host:port/database` entries naming every database endpoint the server connects to. Each listed endpoint must reach PostgreSQL directly, with no transaction or session pooler. Startup fails when the list is missing or does not name an endpoint in use. On Supabase, list `db.<project-ref>.supabase.co:5432`, never a `*.pooler.supabase.com` host or port 6543. |
+| `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Ignored unless `PAPERCLIP_CROSS_PROCESS_WORK=true`. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. It requires the heartbeat scheduler, the same rule as `PAPERCLIP_SERVER_MAX_RUNNING_RUNS`: a run-owning process with `HEARTBEAT_SCHEDULER_ENABLED=false` refuses to start. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
 | `HOST` | `127.0.0.1` | Legacy host override; prefer `PAPERCLIP_BIND` for new setups |
@@ -47,7 +48,8 @@ legacy adapters or callback bridges.
 
 For a split server on one machine, use a persistent instance directory (not
 volume-free mode). Point both roles at the same PostgreSQL `DATABASE_URL` and
-instance directory, set `PAPERCLIP_CROSS_PROCESS_WORK=true` on both, and give
+instance directory, set `PAPERCLIP_CROSS_PROCESS_WORK=true` and
+`PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS` on both, and give
 each its own `PORT`. Send public HTTP and WebSocket traffic
 to the `api` process. Keep the `controller` port private (for example, bind it
 with `PAPERCLIP_BIND=loopback`); the controller still serves local Runner
