@@ -65,6 +65,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       triggerDetail: "system", reason: "issue_comment", status: "deferred_issue_execution",
       idempotencyKey: `conversation-comment:${message.id}`, payload: { issueId: issue.id, queuedCommentIds: [message.id] } }).returning();
     expect(await project()).toMatchObject({ state: "working", canRetry: false });
+    expect((await project())?.unansweredCommentId).toBeUndefined();
     expect((await notice()).body).toContain("Paperclip tries again automatically.");
     await db.update(agentWakeupRequests).set({ status: "failed" }).where(eq(agentWakeupRequests.id, wake.id));
     // An operator-waiting ACTIVE resource action with no deadline is not a
@@ -154,6 +155,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect((await conversationOwedInputs(db, companyId, [issue.id])).has(issue.id)).toBe(false);
     const presentation = await taskInterruptionPresentation(db, issue);
     expect(presentation?.canRetry ?? false).toBe(false);
+    expect(presentation?.unansweredCommentId).toBeUndefined();
   });
 
   it("reads classified stages from the latest failed attempt at the current unanswered input", async () => {

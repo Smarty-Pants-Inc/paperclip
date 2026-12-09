@@ -425,6 +425,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     status: string;
     errorCode?: string | null;
     errorSummary?: string | null;
+    failedStage?: string | null;
+    previousSessionUnconfirmed?: boolean;
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
@@ -433,12 +435,15 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
+  const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
+  const connectionFailure = failure && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
+    ? { title: failure.title, body: failure.detail, nextAction: "Press Retry to start it again.", tone: "danger" as const } : null;
   const inputFailure = input.sourceRun?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
     ? { title: nativePromptRefusalTitle(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       body: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       nextAction: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)), tone: "danger" as const }
     : null;
-  const seed = inputFailure ?? (workspaceScan ? {
+  const seed = inputFailure ?? connectionFailure ?? (workspaceScan ? {
     ...workspaceScan,
     body: retriesItself
       ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
@@ -476,7 +481,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     runRows.push(runLinkRow("Source run", input.sourceRun));
     const failureCode = input.sourceRun.errorCode?.trim();
     if (failureCode) runRows.push(keyValueRow("Failure code", failureCode));
-    const failureSummary = inputFailure ? null : input.sourceRun.errorSummary?.trim();
+    const failureSummary = connectionFailure || inputFailure ? null : input.sourceRun.errorSummary?.trim();
     if (failureSummary) runRows.push(keyValueRow("Failure summary", failureSummary));
   }
 

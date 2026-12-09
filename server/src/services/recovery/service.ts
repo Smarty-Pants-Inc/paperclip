@@ -4,6 +4,8 @@ import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-h
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
+import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
+import { readRunFailureStage } from "../run-failure-stage.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
@@ -4515,13 +4517,16 @@ export function recoveryService(
           input.successfulRunHandoffEvidence.missingDisposition,
       });
     }
+    const deliveryOwned = await hasCommittedIssueDeliveryOwner(tx, input.issue.companyId, input.issue.id);
+    const failureStage = input.latestRun?.errorCode === "native_session_interrupted"
+      ? await readRunFailureStage(tx, input.issue.companyId, input.latestRun.id) : undefined;
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: input.notice,
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
       retryOffered,
-      continuesAutomatically: Boolean(input.latestRun) && recoveryAction.kind === STRANDED_KIND
+      continuesAutomatically: deliveryOwned && Boolean(input.latestRun) && recoveryAction.kind === STRANDED_KIND
         && recoveryAction.ownerType === "board" && input.latestRun?.agentId === input.issue.assigneeAgentId
         && strandedRunCauseIsTemporary({
           status: input.latestRun?.status ?? "",
@@ -4544,6 +4549,7 @@ export function recoveryService(
             status: input.latestRun.status,
             errorCode: input.latestRun.errorCode,
             resultJson: parseObject(input.latestRun.resultJson),
+            ...failureStage,
             errorSummary: input.latestRun.error
               ? redactSensitiveText(input.latestRun.error)
               : null,

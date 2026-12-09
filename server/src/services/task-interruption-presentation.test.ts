@@ -235,6 +235,16 @@ describe("classified failure of an unanswered message", () => {
     expect(presentation?.failure?.detail).toContain("defect in the agent's runtime or Paperclip");
     expect(JSON.stringify(presentation)).not.toMatch(/too large|shorten|split|Reduce the request/);
   });
+  it("uses existing stock titles, and a safe fallback for an unmapped classified code", () => {
+    expect(project({ errorCode: "provider_quota" })?.failure).toMatchObject({ code: "provider_quota", title: "Error: usage limit reached" });
+    expect(project({ errorCode: "unmapped_error" })?.failure).toEqual({ code: "unmapped_error",
+      title: "The agent's run failed", detail: "This attempt did not finish. Your message is saved." });
+  });
+  it("does not borrow an old failure or expose one while a delivery owner is working", () => {
+    expect(project({ createdAt: new Date(0) })?.failure).toBeUndefined();
+    expect(projectTaskInterruption(issue, { run: failed, agent, paused: false, approval: false,
+      owedInput: { ...owedInput, deliveryOwner: true } })?.failure).toBeUndefined();
+  });
 });
 
 describe("pending question presentation", () => {
