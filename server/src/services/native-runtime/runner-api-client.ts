@@ -328,7 +328,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   let captured: Awaited<ReturnType<typeof captureRunnerApiResponse>> | undefined;
   let settleCapture: ((completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>) | undefined;
   const controller = new AbortController();
-  const reserveCapture = () => io.reserveResponseCapture?.(!mutation && response.ok
+  const reserveCapture = () => io.reserveResponseCapture?.(!mutation && response?.ok === true
     ? { signal: controller.signal, checkAuthority: io.beforeDispatch } : undefined);
   const failure = (error: unknown) => {
     if (mutation) return { outcome: "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded." };
