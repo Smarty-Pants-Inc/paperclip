@@ -1402,9 +1402,7 @@ async function startServerWithDatabaseTeardown(
       },
     }) : null;
   registerRunStartHandover(runStartHandover);
-  if (crossProcessRunStarts && runStartHandover) {
-    await startupTimeline.precondition("run_dispatch_lease", runStartHandover.begin);
-  }
+  if (crossProcessRunStarts && runStartHandover) void startupTimeline.background("run_dispatch_lease", runStartHandover.begin);
   const waitForHeartbeatSchedulerIdle = async () => {
     while (heartbeatSchedulerInFlight.size > 0) {
       await Promise.allSettled([...heartbeatSchedulerInFlight]);
