@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { redactEventPayload, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { assertNoInitialAgentInteractionPermissions, preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { initializeDurableAgentFiles } from "./agent-file-durability.js";
@@ -114,9 +116,28 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
   }
 }
 
+/** Each placeholder left in an approved value is the pending agent's own value at the same place, where it has one. */
+function withOwnPlaceholderValues(approved: unknown, own: unknown): unknown {
+  if (approved === REDACTED_EVENT_VALUE) return own ?? approved;
+  if (isPlainRecord(approved) && isPlainRecord(own)) {
+    return Object.fromEntries(Object.entries(approved).map(([key, value]) => [key, withOwnPlaceholderValues(value, own[key])]));
+  }
+  if (Array.isArray(approved) && Array.isArray(own)) return approved.map((value, index) => withOwnPlaceholderValues(value, own[index]));
+  return approved;
+}
+
 export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireRecord, approvedPayload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch> {
   const approvedPatch = approvedPayload ? configPatchFromApprovalPayload(approvedPayload) : {};
   const patch = { ...approvedPatch } as AgentConfigurationPatch;
+  // A hire approval stores the redacted view of the pending agent's settings. A value equal to that view is the agent's
+  // own value, and an edited one keeps the agent's own values where it still shows placeholders: an approval never
+  // writes a redaction placeholder over what the agent holds.
+  for (const field of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
+    const own = existing[field];
+    if (!isPlainRecord(patch[field]) || !isPlainRecord(own)) continue;
+    (patch as Record<string, unknown>)[field] = isDeepStrictEqual(patch[field], redactEventPayload(own))
+      ? own : withOwnPlaceholderValues(patch[field], own);
+  }
   const hasApprovedAdapterConfig = Object.prototype.hasOwnProperty.call(patch, "adapterConfig") && isPlainRecord(patch.adapterConfig);
   if (
     Object.prototype.hasOwnProperty.call(patch, "adapterConfig") &&
