@@ -12,7 +12,9 @@ export const runSpanEventSnapshotColumns = {
   logRef: heartbeatRuns.logRef,
   logSpanIndex: heartbeatRuns.logSpanIndex,
   nextEventSeq: heartbeatRuns.nextEventSeq,
-  contentDeletedAt: sql<string | null>`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER}`,
+  // A run without a span index has no archived spans, so it skips the result read.
+  contentDeletedAt: sql<string | null>`case when ${heartbeatRuns.logSpanIndex} is not null
+    then ${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} end`,
 };
 
 export type RunSpanEventSnapshot = Pick<typeof heartbeatRuns.$inferSelect,
