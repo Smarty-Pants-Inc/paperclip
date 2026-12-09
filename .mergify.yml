@@ -1,5 +1,12 @@
 # Merge queue for the fix-line branch only. Its checks are commit statuses posted for each PR head.
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
+#
+# Land first, check after (Dec 9): an ordinary change lands as soon as it builds and passes its own
+# case (size, boat-image, boat-real-run on its head). The review and the full run happen after, on the
+# merged line, with a revert on a red. A change to message delivery, Retry, traces, hiring, secrets or
+# credentials keeps the review before landing: label full-check, or a title or changed file matching the
+# regex below (the same test the two review gates use, plus secrets and credentials). A PR goes to the
+# first rule whose queue_conditions it matches, so the ordinary rule excludes that kind explicitly.
 queue_rules:
   - name: fix-line-solo
     max_checks_retries: 1
@@ -17,7 +24,7 @@ queue_rules:
     merge_conditions:
       - check-success = boat-image
       - check-success = boat-real-run
-  - name: fix-line
+  - name: fix-line-full
     max_checks_retries: 1
     batch_size: 5
     batch_max_failure_resolution_attempts: null
@@ -27,6 +34,10 @@ queue_rules:
       - base = fix-line
       - -draft
       - -label = hold
+      - or:
+          - label = full-check
+          - files ~= (?i)retr|deliver|message|comment|wake|queue|receipt|outbox|follow|steer|stop|trace|span|transcript|hire|hiring|approval|interruption|recovery|conversation|chat|handoff|answer|reply|live-event|secret|credential
+          - title ~= (?i)retr|deliver|message|comment|wake|queue|receipt|outbox|follow|steer|stop|trace|span|transcript|hire|hiring|approval|interruption|recovery|conversation|chat|handoff|answer|reply|live-event|secret|credential
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
@@ -34,6 +45,22 @@ queue_rules:
     merge_conditions:
       - check-success = boat-image
       - check-success = boat-real-run
+  - name: fix-line
+    batch_size: 5
+    batch_max_failure_resolution_attempts: null
+    batch_max_wait_time: 30 seconds
+    merge_method: merge
+    queue_conditions:
+      - base = fix-line
+      - -draft
+      - -label = hold
+      - -label = full-check
+      - -files ~= (?i)retr|deliver|message|comment|wake|queue|receipt|outbox|follow|steer|stop|trace|span|transcript|hire|hiring|approval|interruption|recovery|conversation|chat|handoff|answer|reply|live-event|secret|credential
+      - -title ~= (?i)retr|deliver|message|comment|wake|queue|receipt|outbox|follow|steer|stop|trace|span|transcript|hire|hiring|approval|interruption|recovery|conversation|chat|handoff|answer|reply|live-event|secret|credential
+      - check-success = boat-image
+      - check-success = size
+      - check-success = boat-real-run
+    merge_conditions: []
 priority_rules:
   - name: p0
     conditions:
