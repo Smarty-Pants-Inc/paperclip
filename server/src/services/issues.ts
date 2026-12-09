@@ -8531,7 +8531,7 @@ export function issueService(db: Db) {
         assigneeAdapterOverrides: isCompactProjection ? sql<IssueRow["assigneeAdapterOverrides"]>`null` : issueListSelect.assigneeAdapterOverrides,
         originFingerprint: isCompactProjection ? sql<IssueRow["originFingerprint"]>`''` : issueListSelect.originFingerprint,
         monitorNotes: isCompactProjection ? sql<IssueRow["monitorNotes"]>`null` : issueListSelect.monitorNotes,
-        unblockDescriptor: isCompactProjection ? sql<IssueRow["unblockDescriptor"]>`null` : issueListSelect.unblockDescriptor,
+        unblockDescriptor: issueListSelect.unblockDescriptor,
         displayStatus: options?.omitDisplayStatus
           ? sql<IssueDisplayStatus>`${issues.status}`
           : issueListSelect.displayStatus,
