@@ -957,6 +957,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
+        assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
         buildExecution,

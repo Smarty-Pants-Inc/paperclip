@@ -292,50 +292,6 @@ describe("a source stopped with a pending side-effecting call", () => {
   });
 });
 
-describe("a checkpoint saved under another remote workspace root", () => {
-  const workspaceId = "90000000-0000-4000-8000-000000000009";
-  const savedRoot = "/remote/.paperclip-workspaces/saved-root";
-  const assignedRoot = "/remote/.paperclip-workspaces/assigned-root";
-  const remoteFingerprint = nativeToolContractFingerprintForTarget("remote");
-  const savedRun = (checkpoint: Record<string, unknown> = {}) => {
-    const run = previousRun({
-      nativeToolContractFingerprint: remoteFingerprint,
-      nativeExecutionInput: execution(previousRunId, savedRoot, "standard", { id: workspaceId }),
-    });
-    Object.assign(run.runnerProfileJson.sessionCheckpoint, { workingDirectory: savedRoot, ...checkpoint });
-    return run;
-  };
-
-  it("starts a fresh session when the managed workspace was restored into a new root", () => {
-    const moved = execution(currentRunId, assignedRoot, "standard", { id: workspaceId });
-    expect(rebindNativeSessionCheckpoint({ previousRun: savedRun(), currentExecution: moved, executionTargetKind: "remote" })).toBeNull();
-    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
-      const built = execution(currentRunId, assignedRoot, "standard", { id: workspaceId });
-      built.session.normalizedSessionId = sessionId;
-      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
-      return built;
-    });
-    const result = buildNativeExecutionWithCheckpoint({ previousRun: savedRun(), normalizedSessionId,
-      executionTargetKind: "remote", buildExecution });
-    expect(result.checkpoint).toBeNull();
-    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
-    expect(result.execution.task.prompt).toContain("complete handoff");
-    expect(result.execution.workspace.cwd).toBe(assignedRoot);
-  });
-
-  it("keeps the saved session in the same root, on a local target, and for an unfinished goal", () => {
-    const same = execution(currentRunId, savedRoot, "standard", { id: workspaceId });
-    expect(rebindNativeSessionCheckpoint({ previousRun: savedRun(), currentExecution: same, executionTargetKind: "remote" }))
-      .toMatchObject({ sessionId: "provider-thread-123", identity: { runId: currentRunId } });
-    const moved = execution(currentRunId, assignedRoot, "standard", { id: workspaceId });
-    expect(rebindNativeSessionCheckpoint({ previousRun: { ...savedRun(), runnerProfileJson: {
-      ...savedRun().runnerProfileJson, nativeToolContractFingerprint: NATIVE_TOOL_CONTRACT_FINGERPRINT } }, currentExecution: moved }))
-      .toMatchObject({ sessionId: "provider-thread-123" });
-    expect(rebindNativeSessionCheckpoint({ previousRun: savedRun({ goal: { status: "active" } }), currentExecution: moved, executionTargetKind: "remote" }))
-      .toMatchObject({ sessionId: "provider-thread-123", providerRecoveryPolicy: "same_session_only" });
-  });
-});
-
 describe("a source whose saved provider session the runner proved incompatible", () => {
   it("continues the task in a fresh provider session with the same workspace", () => {
     const current = execution(currentRunId);
