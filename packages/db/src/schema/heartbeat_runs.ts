@@ -89,6 +89,12 @@ export const heartbeatRuns = pgTable(
     sessionIdAfter: text("session_id_after"),
     logStore: text("log_store"),
     logRef: text("log_ref"),
+    logSpanIndex: jsonb("log_span_index").$type<{
+      attemptId: string | null;
+      ranges: Array<{ offset: number; length: number; count: number; firstSeq: number }>;
+      spanCount?: number;
+      latestSpanAt?: string;
+    }>(),
     logBytes: bigint("log_bytes", { mode: "number" }),
     logSha256: text("log_sha256"),
     logCompressed: boolean("log_compressed").notNull().default(false),

@@ -373,6 +373,13 @@ function mergeDesiredSkillEntries(
 }
 
 const RUN_LOG_DEFAULT_LIMIT_BYTES = 256_000;
+
+// Run log bookkeeping that only the server's log readers use. A heartbeat run
+// row sent in a response leaves it out (top-level run fields only).
+function withoutRunLogBookkeeping<T extends object>(run: T) {
+  const { logSpanIndex: _logSpanIndex, ...response } = run as T & { logSpanIndex?: unknown };
+  return response;
+}
 const RUN_LOG_MAX_LIMIT_BYTES = 1024 * 1024;
 
 type RunReadBinding = {
@@ -6852,7 +6859,7 @@ export function agentRoutes(
       });
     }
 
-    res.status(202).json(run);
+    res.status(202).json(withoutRunLogBookkeeping(run));
   };
 
   router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {
@@ -6977,7 +6984,7 @@ export function agentRoutes(
       });
     }
 
-    res.status(202).json(run);
+    res.status(202).json(withoutRunLogBookkeeping(run));
   });
 
   router.post("/agents/:id/claude-login", async (req, res) => {
@@ -7635,7 +7642,7 @@ export function agentRoutes(
       run.companyId,
       run.id,
       redactCurrentUserValue(
-        { ...decoratedRun, execution: await executionProjectionForRun(db, run.companyId, run.id), identityHistory: await listRunIdentityContexts(db, run.companyId, run.id), retryExhaustedReason, outputSilence: await heartbeat.buildRunOutputSilence(run) },
+        { ...withoutRunLogBookkeeping(decoratedRun), execution: await executionProjectionForRun(db, run.companyId, run.id), identityHistory: await listRunIdentityContexts(db, run.companyId, run.id), retryExhaustedReason, outputSilence: await heartbeat.buildRunOutputSilence(run) },
         await getCurrentUserRedactionOptions(),
       ),
       req.actor.type === "board" ? getActorInfo(req).actorId : null,
@@ -7648,7 +7655,7 @@ export function agentRoutes(
     const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
     if (!existing) return;
     if (!(await assertRunReadAllowed(req, res, existing))) return;
-    if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, existing, getActorInfo(req).actorId)); return; }
+    if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId)); return; }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
     // A person's Stop on a live Pi turn ends that turn only (seam 0233). The run then
@@ -7660,7 +7667,7 @@ export function agentRoutes(
     // owns its undelivered input, not its already-recorded terminal status.
     if (!["running", "queued"].includes(existing.status)) {
       const settled = await settleStartupStop();
-      if (settled) { res.json(await runRedactions.redactForRun(settled.companyId, runId, settled, getActorInfo(req).actorId)); return; }
+      if (settled) { res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId)); return; }
     }
     if ((existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc")) {
       // Record before interrupt/dispatch can race Stop; retain it while pre-turn settlement is pending.
@@ -7695,13 +7702,13 @@ export function agentRoutes(
           if (stoppedBeforeTurn.status === "running") await cancelStoppedRun();
           else {
             const settled = (await heartbeat.getRun(runId)) ?? stoppedBeforeTurn;
-            res.json(await runRedactions.redactForRun(settled.companyId, runId, settled, getActorInfo(req).actorId));
+            res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId));
           }
           return;
         }
         if (outcome !== "pending") await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running")));
-        res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, existing, getActorInfo(req).actorId));
+        res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId));
         if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" | "unconfirmed" = "turn";
         void (async () => { for (;;) {
             const current = await heartbeat.getRun(runId);
@@ -7731,7 +7738,7 @@ export function agentRoutes(
         // the mark is a later press's attempt: only an unbound mark goes.
         if (!landed) await mark(false, routed);
         const stopped = (await heartbeat.getRun(runId)) ?? existing;
-        res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, stopped, getActorInfo(req).actorId));
+        res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, withoutRunLogBookkeeping(stopped), getActorInfo(req).actorId));
         return;
       }
     }
@@ -7778,7 +7785,7 @@ export function agentRoutes(
       }
     }
 
-    if (!res.headersSent) res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, run,
+    if (!res.headersSent) res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, withoutRunLogBookkeeping(run),
       getActorInfo(req).actorId) : null);
     }
   });
