@@ -1,4 +1,3 @@
-import { isNativeInputSizeRefusal } from "../native-input-refusal.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
@@ -479,7 +478,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
   const connectionFailure = failure && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
     ? { title: failure.title, body: failure.detail, nextAction: "Press Retry to start it again.", tone: "danger" as const } : null;
-  const inputFailure = isNativeInputSizeRefusal(input.sourceRun?.errorCode)
+  const inputFailure = input.sourceRun?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
     ? { title: nativePromptRefusalTitle(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       body: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       nextAction: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)), tone: "danger" as const }

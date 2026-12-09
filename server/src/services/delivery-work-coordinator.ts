@@ -22,7 +22,9 @@ export function createDeliveryWorkCoordinator(input: {
     const queues = new Set<string>(Object.values(DELIVERY_QUEUES));
     unregisterDefaults = registerDatabaseWorkNotificationDefaults(input.owner, {
       publishes: topic => queues.has(topic),
-      accepts: (topic, role) => role === "controller" && input.enabled !== false && workers.has(topic as DeliveryQueue),
+      // A queue can have workers on another coordinator or direct observers of
+      // this database scope; each reads durable state when it is woken.
+      accepts: (topic, role) => role === "controller" && input.enabled !== false && queues.has(topic),
     });
   }
 

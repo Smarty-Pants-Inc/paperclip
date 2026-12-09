@@ -2,6 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { isCloudManagedInstance } from "./cloud-instance.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { pluginManifestJson } from "./bundled-plugin-package.js";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { assertDistributionManifestCapabilities, readDistributionPluginCatalog, type DistributionPlugin } from "./distribution-plugin-catalog.js";
@@ -241,6 +242,9 @@ export interface BundledPluginProvisionerDeps {
       manifest: { id: string } | null;
     }>;
     loadManifest(packagePath: string): Promise<PaperclipPluginManifestV1 | null>;
+    publishPreparedRevision?(pluginId: string, revision: {
+      manifest: PaperclipPluginManifestV1; packageRoot: string; packagePath?: string;
+    }): Promise<void>;
   };
   lifecycle: {
     load(pluginId: string): Promise<unknown>;
@@ -319,7 +323,17 @@ async function reconcileBundledPluginManifest(
       !isDeepStrictEqual(pluginManifestJson(bundleManifest), pluginManifestJson(existing.manifestJson)) &&
       isDeepStrictEqual(withoutDisplayDescriptions(bundleManifest), withoutDisplayDescriptions(existing.manifestJson));
     if (bundleManifest.version === existing.version && !rebindPackage && !requiresApproval && !refreshDistribution && !refreshDescriptions) return;
-    await deps.registry.update(existing.id, {
+    // With cross-process work every process starts this boot's revision
+    // without preparing it, so a revision this boot activates (ready, or
+    // error re-enabled below) is published with its migrations and jobs.
+    if (crossProcessWorkEnabled() && !requiresApproval && (existing.status === "ready" || existing.status === "error")
+      && deps.loader.publishPreparedRevision) {
+      await deps.loader.publishPreparedRevision(existing.id, {
+        manifest: bundleManifest,
+        packageRoot: install.localPath,
+        ...(rebindPackage ? { packagePath: install.localPath } : {}),
+      });
+    } else await deps.registry.update(existing.id, {
       version: bundleManifest.version,
       manifest: bundleManifest,
       ...(rebindPackage ? { packagePath: install.localPath } : {}),

@@ -226,6 +226,25 @@ import type { issueTreeControlService } from "../issue-tree-control.js";
 import { presentStorageFailureMessage, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE } from "../../storage/storage-unavailable.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
+
+// With cross-process work a claim can still be released while the plugin
+// worker for its environment starts, so plugins hear agent.run.started after
+// that preflight. A run that ends first (a /new reset, an early failure)
+// publishes the held start just before its terminal event.
+let deferredRunStarts: Map<string, HeartbeatRun> | undefined;
+const MAX_DEFERRED_RUN_STARTS = 10_000;
+
+export function deferRunStartPluginEvent(run: HeartbeatRun): void {
+  deferredRunStarts ??= new Map();
+  deferredRunStarts.set(run.id, run);
+  if (deferredRunStarts.size > MAX_DEFERRED_RUN_STARTS) deferredRunStarts.delete(deferredRunStarts.keys().next().value!);
+}
+
+/** Removes the held start; true when the caller now owes the start event. */
+export function takeDeferredRunStart(runId: string): boolean {
+  return deferredRunStarts?.delete(runId) ?? false;
+}
+
 type RunEvent = AdapterRuntimeEvent & {
   retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
 };
@@ -1558,6 +1577,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               ? "agent.run.cancelled"
               : null;
     if (!eventType) return;
+    const heldStart = deferredRunStarts?.get(run.runId);
+    if (heldStart) {
+      deferredRunStarts!.delete(run.runId);
+      if (eventType !== "agent.run.started") publishRunLifecyclePluginEvent(heldStart);
+    }
     publishPluginDomainEvent({
       eventId: randomUUID(),
       eventType,
