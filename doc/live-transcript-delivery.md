@@ -23,10 +23,14 @@ An event never uses a read that began before the event was queued. An event that
 arrives while a read is in flight starts a new set. A set is also replaced after
 250 ms or 100 events, so a large queue or slow per-event work cannot extend it. A failed read is not shared;
 the next event reads again. The set is discarded when the queue empties, so
-decrypted secret values are not retained by an idle connection. A revocation
-applies to the first event published after it. Events that were already queued
-when access was revoked can still be delivered until their set is replaced: at
-most 100 events or 250 ms of output produced before the revocation.
+decrypted secret values are not retained by an idle connection. For signed-in
+session sockets outside privacy shadow mode, each authorization pass uses a fresh
+read scope, separate from the publisher. One `company_scope:read` decision covers
+the company and transcript gates. Task-bound frames use the same single-query
+task check as the live run list. A revocation still applies to the first event
+published after it. Events that were already queued when access was revoked can
+still be delivered until their set is replaced: at most 100 events or 250 ms of
+output produced before the revocation.
 
 The open pages of one signed-in person can also share one event's reads, so an
 isolated event can cost one set of permission reads for all of that person's
