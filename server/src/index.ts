@@ -1008,9 +1008,10 @@ async function startServerWithDatabaseTeardown(
   // A native run whose controller the ownership reconciler proves gone is re-checked here,
   // so a crashed old server's runs end or resume without another server boot.
   if (heartbeat) registerNativeRestartRecheck(runIds => heartbeat.recoverNativeRunsAfterRestart(new Date(), runIds));
+  // An API process never owns runs, whatever its own scheduler setting: its
+  // wake is a durable request that a controller starts.
   const decisionServiceOptions = {
-    wakeOriginAgent: createDecisionWakeOriginAgent(mayOwnRuns
-      ? heartbeat?.wakeup ?? null : config.heartbeatSchedulerEnabled ? accountingHeartbeat.wakeup : null),
+    wakeOriginAgent: createDecisionWakeOriginAgent(mayOwnRuns ? heartbeat?.wakeup ?? null : accountingHeartbeat.wakeup),
   };
   // Managed instances drive bundled plugin auto-install from the managed-config
   // document parsed fail-closed above (`plugins.autoInstall`). Absent env means
