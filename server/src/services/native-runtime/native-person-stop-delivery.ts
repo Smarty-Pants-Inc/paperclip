@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -35,6 +35,12 @@ const scope = (companyId: string, runId: string) => and(eq(heartbeatRuns.company
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const now = () => new Date().toISOString();
 
+/** The id a record written without one is read under: the same in every scan and every process. */
+function derivedId(...parts: string[]) {
+  const hash = createHash("sha256").update(parts.join(":")).digest("hex");
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-${(8 | (parseInt(hash[16], 16) & 3)).toString(16)}${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
 /** Each record once, by its id; the first form that holds it wins. */
 function byId<T>(key: "attemptId" | "pressId", ...forms: unknown[]): T[] {
   const seen = new Set<string>();
@@ -49,16 +55,19 @@ function byId<T>(key: "attemptId" | "pressId", ...forms: unknown[]): T[] {
 /** The run's Stop records live in two arrays beside the mark and are never removed. Each earlier form
  * is read as more records: the arrays #468 kept inside the mark, and before them the mark's interrupt
  * as an attempt and the mark as the press that made it, a hold when kept as personStopHeld with no
- * interrupt. A press whose outcome that form does not say keeps its mark. */
-function readRecords(result: unknown): Records {
+ * interrupt. #361 wrote the interrupt without an id; it is read under one derived from the run and its
+ * turn, and the next write keeps it. A press whose outcome that form does not say keeps its mark. */
+function readRecords(result: unknown, runId: string): Records {
   const run = object(result), held = run.personStopHeld && !(run.personStop as Stop | undefined)?.interrupt ? object(run.personStopHeld) : null;
   const mark = run.personStop && typeof run.personStop === "object" && !Array.isArray(run.personStop) ? run.personStop as Stop : null;
-  const attempts = byId<Attempt>("attemptId", run.personStopAttempts, mark?.attempts, mark?.interrupt ? [mark.interrupt] : []);
+  const interrupt = mark?.interrupt && typeof mark.interrupt.attemptId !== "string" && typeof mark.interrupt.turnId === "string"
+    ? { ...mark.interrupt, attemptId: derivedId("person-stop-attempt", runId, mark.interrupt.turnId) } : mark?.interrupt;
+  const attempts = byId<Attempt>("attemptId", run.personStopAttempts, mark?.attempts, interrupt ? [interrupt] : []);
   const presses = Array.isArray(run.personStopPresses) || Array.isArray(mark?.presses) ? byId<Press>("pressId", run.personStopPresses, mark?.presses)
-    : mark?.requestedAt !== undefined ? [{ pressId: randomUUID(), requestId: null,
+    : mark?.requestedAt !== undefined ? [{ pressId: derivedId("person-stop-press", runId, String(mark.requestedAt)), requestId: null,
       userId: typeof held?.userId === "string" ? held.userId : typeof mark.userId === "string" ? mark.userId : null,
       pressedAt: typeof held?.pressedAt === "string" ? held.pressedAt : mark.requestedAt,
-      target: held ? "hold" as const : "turn" as const, attemptId: mark.interrupt?.attemptId ?? null }] : [];
+      target: held ? "hold" as const : "turn" as const, attemptId: interrupt?.attemptId ?? null }] : [];
   return { mark, attempts, presses };
 }
 
@@ -106,7 +115,7 @@ export async function settleOvertakenPersonStop(tx: Tx, companyId: string, runId
   const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
     resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(scope(companyId, runId)).for("no key update");
   if (!run) return false;
-  const records = readRecords(run.resultJson);
+  const records = readRecords(run.resultJson, runId);
   const missed = await overtaken(tx, run, records.attempts.filter(attempt => !only || attempt.attemptId === only.attemptId));
   if (!missed.size) return false;
   const attempts = records.attempts.map(attempt => missed.has(attempt.attemptId) ? { ...attempt, state: "no_turn" as const, settledAt: now() } : attempt);
@@ -124,7 +133,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update");
     const [run] = await tx.select().from(heartbeatRuns).where(scope(existing.companyId, existing.id)).for("no key update");
     if (!run || run.status !== "running") return { kind: "no_op" };
-    const records = readRecords(run.resultJson), presses = records.presses;
+    const records = readRecords(run.resultJson, run.id), presses = records.presses;
     let attempts = records.attempts;
     const missed = await overtaken(tx, run, attempts);
     attempts = attempts.map(attempt => missed.has(attempt.attemptId) ? { ...attempt, state: "no_turn" as const, settledAt: now() } : attempt);
@@ -147,7 +156,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       // Before the first provider turn, Stop returns the prompt instead of delivering it.
       const settled = await settleStartupStop(tx as unknown as Db, run, { pressedAt: input.pressedAt, userId: input.userId });
       if (settled) {
-        await writeRecords(tx, run.companyId, run.id, settled.resultJson, { mark: readRecords(settled.resultJson).mark, attempts,
+        await writeRecords(tx, run.companyId, run.id, settled.resultJson, { mark: readRecords(settled.resultJson, run.id).mark, attempts,
           presses: [...presses, { ...press, target: "startup", attemptId: null }] });
         if (typeof issueId === "string" && input.userId) await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId,
           agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt });
@@ -182,7 +191,7 @@ export async function answerPersonStop(db: Db, companyId: string, runId: string,
   const pending = new Error("person_stop_interrupt_pending");
   const read = async () => {
     const [row] = await db.select({ result: heartbeatRuns.resultJson, status: heartbeatRuns.status }).from(heartbeatRuns).where(scope(companyId, runId));
-    const own = readRecords(row?.result).attempts.find(attempt => attempt.attemptId === admitted.attemptId && attempt.turnId === admitted.turnId);
+    const own = readRecords(row?.result, runId).attempts.find(attempt => attempt.attemptId === admitted.attemptId && attempt.turnId === admitted.turnId);
     if (own?.state === "unconfirmed" && own.fallback !== "cancel_requested" && row?.status !== "cancelled") return undefined;
     return own ? outcome(own) : "no_turn" as const;
   };
@@ -208,7 +217,7 @@ async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expe
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, target.issueId), eq(issues.companyId, target.companyId))).for("no key update");
     const [run] = await tx.select().from(heartbeatRuns).where(scope(target.companyId, target.runId)).for("no key update");
     if (!run || !(settled?.(run) || owned && await nativeCommandOwnerLive(tx, target))) return null;
-    const records = readRecords(run.resultJson);
+    const records = readRecords(run.resultJson, target.runId);
     const current = records.attempts.find(attempt => attempt.attemptId === attemptId);
     if (!current || !expected(current)) return null;
     const own = records.presses.filter(press => press.attemptId === attemptId), changed = change(current, own);
@@ -293,7 +302,7 @@ async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attemp
 async function bindHeldPersonStop(db: Db, companyId: string, runId: string) {
   return db.transaction(async tx => {
     const [run] = await tx.select().from(heartbeatRuns).where(and(scope(companyId, runId), eq(heartbeatRuns.status, "running"))).for("no key update");
-    const records = readRecords(run?.resultJson), presses = records.presses;
+    const records = readRecords(run?.resultJson, runId), presses = records.presses;
     if (!run || !presses.some(press => press.target === "hold" && !press.attemptId)) return null;
     const [first] = await tx.select({ turnId: sql<string>`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}'` }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started")))
@@ -353,7 +362,7 @@ export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: 
       owner: { bootId, generation: row.generation } };
     if (row.held && await bindHeldPersonStop(db, row.companyId, row.id) === "waiting") again = true;
     const read = async () => readRecords((await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-      .where(scope(row.companyId, row.id)))[0]?.result).attempts;
+      .where(scope(row.companyId, row.id)))[0]?.result, row.id).attempts;
     for (const attempt of await read()) if (attempt.state === "pending") await deliverPersonStopInterrupt(db, target, attempt);
     if (cancellation) for (const attempt of await read()) {
       if (attempt.fallback === "cancel_run" && !await payOwedCancellation(db, cancellation, target, attempt)) again = true;
