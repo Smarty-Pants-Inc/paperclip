@@ -485,6 +485,7 @@ export function setupLiveEventsWebSocketServer(
         return { ...visible, toastEligible };
       },
       onError: err => logger.warn({ err, companyId: context.companyId }, "live event authorization failed"),
+      label: context.actor.type === "board" ? `board:${(context.actor.userId ?? "none").slice(0, 8)}` : context.actor.type,
     });
     const unsubscribe = opts.subscribeLiveEvents
       ? opts.subscribeLiveEvents(context.companyId, delivery.enqueue, delivery.requestResync)
