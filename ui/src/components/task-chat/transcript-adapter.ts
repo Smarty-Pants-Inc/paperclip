@@ -184,7 +184,6 @@ export function splitTranscriptAtAnchors(
   entries: readonly TranscriptEntry[],
   startMs: number,
   rawAnchors: readonly number[],
-  _replySegments?: ReadonlyMap<string, number>,
   anchorCursors?: readonly (number | undefined)[],
 ): TranscriptTimeSegment[] {
   // Callers supply ordered question slots, not unique clock values. Equal

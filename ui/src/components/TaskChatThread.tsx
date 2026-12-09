@@ -2198,13 +2198,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // comments and ACKs arrived may choose a different slot on another device.
   const { continuousReplyPlacements, replyPlacementByCommentId } = useMemo(() => {
     const replyPlacementByCommentId = new Map<string, { segmentIndex: number; atMs: number }>();
-    const placements = new Map<string, { byItem: Map<string, number>; bySegment: Map<number, string[]> }>();
+    const placements = new Map<string, { bySegment: Map<number, string[]> }>();
     const authoredByKey = new Map<string, Extract<TranscriptEntry, { kind: "assistant" }>>();
     const authoredSlotsByRun = new Map<string, Map<string, number>>();
     for (const [runId, entries] of transcriptByRun) {
       const authoredSlots = new Map<string, number>();
       const slots = steeringSlotsByRun.get(runId) ?? [];
-      splitTranscriptAtAnchors(entries, 0, slots.map(slot => slot.readMs), undefined,
+      splitTranscriptAtAnchors(entries, 0, slots.map(slot => slot.readMs),
         slots.map(slot => slot.afterEventSeq)).forEach((segment, index) => {
         for (const entry of segment.entries) if (entry.kind === "assistant" && entry.channel === "final" && entry.itemId) {
           if (!authoredSlots.has(entry.itemId)) authoredSlots.set(entry.itemId, index);
@@ -2220,7 +2220,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const placementForRun = (runId: string) => {
       let placement = placements.get(runId);
       if (!placement) {
-        placement = { byItem: new Map(), bySegment: new Map() };
+        placement = { bySegment: new Map() };
         placements.set(runId, placement);
       }
       return placement;
@@ -2256,7 +2256,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const authoredMs = nativeAnswer ? toMs(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : 0;
       const atMs = authoredMs || (segmentIndex === 0 ? openingMs : (slots[segmentIndex - 1]?.atMs ?? toMs(comment?.createdAt)));
       const placement = placementForRun(runId);
-      if (itemId) placement.byItem.set(itemId, segmentIndex);
       if (comment && atMs !== undefined) {
         const replies = placement.bySegment.get(segmentIndex) ?? [];
         if (!replies.includes(commentId)) replies.push(commentId);
@@ -2308,7 +2307,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       openingSends.length ? Math.min(...openingSends.map(comment => toMs(comment!.serverCreatedAt ?? comment!.createdAt))) : null;
     const slots = steeringSlotsByRun.get(run.id) ?? [];
     const clocks = splitTranscriptAtAnchors(transcriptByRun.get(run.id) ?? [], 0,
-      slots.map(slot => slot.readMs), undefined, slots.map(slot => slot.afterEventSeq)).map((segment, index) => {
+      slots.map(slot => slot.readMs), slots.map(slot => slot.afterEventSeq)).map((segment, index) => {
       const finals = segment.entries.filter(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
       const saved = (continuousReplyPlacements.get(run.id)?.bySegment.get(index) ?? [])
         .map(id => commentsById.get(id)).filter(comment => comment && !comment.deletedAt);
@@ -3370,7 +3369,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         entries,
         startSlotMs,
         timelineAnchors,
-        continuousReplyPlacements.get(source.id)?.byItem,
         steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq),
       );
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
@@ -4018,7 +4016,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailSegments = splitTranscriptAtAnchors(tailRunId ? (transcriptByRun.get(tailRunId) ?? []) : [],
     (paperclipRunnerTail ? openingInputsByRun.get(tailRunId ?? "")?.atMs : undefined) ??
       toMs(linkedRunMetaById.get(tailRunId ?? "")?.startedAt ?? tailRunSource?.createdAt), tailTimelineAnchors,
-    continuousReplyPlacements.get(tailRunId ?? "")?.byItem,
     steeringSlotsByRun.get(tailRunId ?? "")?.map(slot => slot.afterEventSeq));
   const tailSegmentIndex = Math.max(0, tailSegments.findLastIndex((segment, index) =>
     segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(tailRunId ?? "")?.bySegment.has(index)));

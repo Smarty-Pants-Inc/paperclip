@@ -209,8 +209,6 @@ export class CodexHarnessSession
     message: NativeUserMessage;
     /** Set by orchestration only after successful provider-session recovery. */
     continuation?: true;
-    /** Explicit semantic-result repair; ordinary prepared turns never set this. */
-    dispositionOnlyRecovery?: true;
     requestedCollaborationMode?: "default" | "plan";
     /** OpenCode/OpenRouter only. Applies to this turn, never subsequent turns. */
     reasoningMode?: "default" | "disabled";
@@ -223,7 +221,7 @@ export class CodexHarnessSession
     effectiveCollaborationMode: "default" | "plan";
   }> {
     this.assertProtocolIntegrity();
-    if (input.compact === true && (input.reasoningMode !== undefined || this.dispositionOnlyRecoveryAvailable || input.dispositionOnlyRecovery === true)) {
+    if (input.compact === true && (input.reasoningMode !== undefined || this.dispositionOnlyRecoveryAvailable)) {
       throw this.unsupported("context compaction", "compaction cannot combine with reasoning or disposition recovery");
     }
     // A compaction-only run resumes the session without a fresh usage report;
@@ -251,7 +249,7 @@ export class CodexHarnessSession
       );
     }
     const dispositionOnlyRecoveryAvailable = this.dispositionOnlyRecoveryAvailable;
-    const dispositionOnlyRecovery = dispositionOnlyRecoveryAvailable || input.dispositionOnlyRecovery === true;
+    const dispositionOnlyRecovery = dispositionOnlyRecoveryAvailable;
     // A native continuation already carries just new events and the current
     // completion IDs. Do not wrap it in the prior task objective/constraints
     // or re-invoke a skill whose instructions are already in this session.
