@@ -10,7 +10,7 @@ import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizat
 import { settleSupersededNativeWorkspaceFinalizations } from "./native-workspace-finalization-supersession.js";
 import { logger } from "../../middleware/logger.js";
 import fs from "node:fs/promises";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { pluginWorkspaceParamsSchema } from "@paperclipai/plugin-sdk";
 import {
@@ -20,7 +20,7 @@ import {
   nativeRunFinalizations,
   workspaceOperations,
 } from "@paperclipai/db";
-import { workspaceOperationService } from "../workspace-operations.js";
+import { workspaceOperationService, WorkspaceOperationRefused } from "../workspace-operations.js";
 import { inspectManagedGitWorktreeBranch } from "../workspace-runtime.js";
 import { environmentService } from "../environments.js";
 import type { EnvironmentRuntimeService } from "../environment-runtime.js";
@@ -184,7 +184,25 @@ export async function attemptNativeWorkspaceFinalization(input: {
     executionWorkspaceId: workspace?.id ?? null,
     issueId: bound.issueId,
   });
-  const operation = await recorder.recordOperation({
+  // Several servers: the database confirms this attempt where it starts and where it ends, in the
+  // operation's own transaction, with the coordinator and then the run locked, by its clock.
+  const guard = crossProcessWorkEnabled() ? async (tx: Db, step: "start" | "finish") => {
+    const [coordinator] = await tx.select({ resultId: nativeRunFinalizations.resultId, phase: nativeRunFinalizations.phase,
+      nextAttemptAt: nativeRunFinalizations.nextAttemptAt }).from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.runId, input.runId), eq(nativeRunFinalizations.companyId, bound.companyId),
+      eq(nativeRunFinalizations.issueId, bound.issueId))).for("share");
+    const [run] = await tx.select({ owner: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceFinalizationOwner'->>'token'` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, bound.companyId))).for("share");
+    const [clock] = step === "start" ? await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`) : [];
+    const refused = !coordinator || coordinator.resultId !== bound.resultId ? "result_changed"
+      : run?.owner !== ownership.token ? "owner_replaced" : !clock ? null
+      : coordinator.phase === "terminal_failure" ? "terminal_failure"
+      : coordinator.nextAttemptAt && coordinator.nextAttemptAt > new Date(clock.now) ? "retry_not_due" : null;
+    if (refused) throw new WorkspaceOperationRefused(`${step}:${refused}`);
+  } : undefined;
+  let operation: Awaited<ReturnType<typeof recorder.recordOperation>>;
+  try { operation = await recorder.recordOperation({
+    guard,
     phase: "workspace_finalize",
     cwd,
     metadata: {
@@ -394,7 +412,11 @@ export async function attemptNativeWorkspaceFinalization(input: {
         metadata: { observedWorkspacePath: cwd },
       };
     },
-  });
+  }); } catch (error) {
+    // This attempt lost its admission or its owner: it writes nothing more.
+    if (error instanceof WorkspaceOperationRefused) return { kind: "inactive" } as const;
+    throw error;
+  }
   await settleSuperseded(ownership, operation);
   return { kind: "completed", operation } as const;
   });
