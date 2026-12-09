@@ -145,7 +145,7 @@ export async function readRoutineExecutionEnvironmentForLaunch(
   db: Pick<Db, "select">,
   companyId: string,
   issueContext: RoutineExecutionOrigin | null,
-) {
+): Promise<RoutineExecutionEnvironment & { liveRoutineId?: string | null }> {
   const origin = issueContext
     ? (await readRoutineExecutionEnvironmentsForLaunch(db, companyId, [issueContext])).get(issueContext) : undefined;
   return origin ?? { routineId: null, env: null, responsibleUserId: null, liveRoutineId: null };
