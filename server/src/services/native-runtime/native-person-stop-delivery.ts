@@ -20,8 +20,10 @@ type Attempt = { companyId: string; turnId: string; attemptId: string; state: "p
   cancel?: { requestId: string; userId: string | null; admittedBy?: { bootId: string; generation: number } } };
 /** One person's press, with its own id, user, time and request id. A turn press is answered by its own attempt only. */
 type Press = { pressId: string; userId: string | null; pressedAt: string; requestId: string | null;
-  target: "turn" | "hold" | "no_op"; attemptId: string | null };
-type Stop = Record<string, unknown> & { requestedAt?: string; userId?: string | null; presses?: Press[]; attempts?: Attempt[]; interrupt?: Attempt };
+  target: "turn" | "hold" | "no_op" | "startup"; attemptId: string | null };
+/** The run-level mark every reader of a Stop checks; `interrupt` shows the newest attempt. */
+type Stop = Record<string, unknown> & { requestedAt?: string; userId?: string | null; interrupt?: Attempt; returned?: unknown };
+type Records = { mark: Stop | null; attempts: Attempt[]; presses: Press[] };
 type Owned = NativeCommandOwnerTarget & { issueId: string; agentId: string };
 /** The run cancellation a single server's Stop falls back to when its interrupt fails. */
 export type PersonStopRunCancellation = Pick<ReturnType<typeof heartbeatService>, "cancelRun">;
@@ -31,31 +33,40 @@ const topic = DELIVERY_QUEUES.nativeCancellation;
 const endedTurn = ["turn.completed", "turn.failed", "turn.cancelled"];
 const scope = (companyId: string, runId: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId));
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-const readStop = (result: unknown): Stop => object(object(result).personStop) as Stop;
-// A Stop written before presses were recorded keeps its one attempt.
-const attemptsOf = (stop: Stop) => Array.isArray(stop.attempts) ? stop.attempts : stop.interrupt?.attemptId ? [stop.interrupt] : [];
-const pressesOf = (stop: Stop) => Array.isArray(stop.presses) ? stop.presses : [];
 const now = () => new Date().toISOString();
 
-/** The newest attempt stays readable as `interrupt`; no attempt is ever removed from `attempts`. */
-function withRecords(stop: Stop, attempts: Attempt[], presses: Press[]): Stop {
-  return { ...stop, presses, attempts, ...(attempts.length ? { interrupt: attempts[attempts.length - 1] } : {}) };
+/** The run's Stop records live in two arrays beside the mark and are never removed. A Stop written in
+ * the earlier form is read as one more record: its interrupt as an attempt, and its mark as the press
+ * that made it, a hold when kept as personStopHeld with no interrupt. A press whose outcome that form
+ * does not say keeps its mark. */
+function readRecords(result: unknown): Records {
+  const run = object(result), held = run.personStopHeld && !(run.personStop as Stop | undefined)?.interrupt ? object(run.personStopHeld) : null;
+  const mark = run.personStop && typeof run.personStop === "object" && !Array.isArray(run.personStop) ? run.personStop as Stop : null;
+  const attempts = Array.isArray(run.personStopAttempts) ? run.personStopAttempts as Attempt[] : mark?.interrupt?.attemptId ? [mark.interrupt] : [];
+  const presses = Array.isArray(run.personStopPresses) ? run.personStopPresses as Press[]
+    : mark?.requestedAt !== undefined ? [{ pressId: randomUUID(), requestId: null,
+      userId: typeof held?.userId === "string" ? held.userId : typeof mark.userId === "string" ? mark.userId : null,
+      pressedAt: typeof held?.pressedAt === "string" ? held.pressedAt : mark.requestedAt,
+      target: held ? "hold" as const : "turn" as const, attemptId: mark.interrupt?.attemptId ?? null }] : [];
+  return { mark, attempts, presses };
 }
 
 /** The mark stays while a press can still stop, has stopped or owes a cancellation. When every press
  * missed, it goes, as the route's unmark makes a missed Stop a no-op, unless it carries a receipt. */
-function closeMissed(result: unknown, stop: Stop): Stop | null {
-  const attempts = attemptsOf(stop), presses = pressesOf(stop);
+function keptMark(result: unknown, { mark, attempts, presses }: Records): Stop | null {
+  if (!mark) return null;
   const live = (attemptId: string | null) => attempts.find(attempt => attempt.attemptId === attemptId)?.state !== "no_turn";
   const holds = presses.length ? presses.some(press => press.target === "hold" ? !press.attemptId || live(press.attemptId)
     : press.target === "turn" && live(press.attemptId)) : attempts.some(attempt => attempt.state !== "no_turn");
-  return holds || object(result).startupCancellation || stop.returned ? stop : null;
+  return holds || object(result).startupCancellation || mark.returned
+    ? { ...mark, ...(attempts.length ? { interrupt: attempts[attempts.length - 1] } : {}) } : null;
 }
 
-async function writeStop(tx: Tx, companyId: string, runId: string, stop: Stop | null) {
-  await tx.update(heartbeatRuns).set({ resultJson: stop
-    ? sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{personStop}', ${JSON.stringify(stop)}::jsonb)`
-    : sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'personStop'` }).where(scope(companyId, runId));
+async function writeRecords(tx: Tx, companyId: string, runId: string, result: unknown, records: Records) {
+  const mark = keptMark(result, records);
+  await tx.update(heartbeatRuns).set({ resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'personStop') || ${JSON.stringify({
+    personStopPresses: records.presses, personStopAttempts: records.attempts, ...(mark ? { personStop: mark } : {}) })}::jsonb` })
+    .where(scope(companyId, runId));
   await notifyNativeCommand(tx, topic, runId);
 }
 
@@ -80,11 +91,11 @@ export async function settleOvertakenPersonStop(tx: Tx, companyId: string, runId
   const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
     resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(scope(companyId, runId)).for("no key update");
   if (!run) return false;
-  const stop = readStop(run.resultJson), attempts = attemptsOf(stop);
-  const missed = await overtaken(tx, run, attempts.filter(attempt => !only || attempt.attemptId === only.attemptId));
+  const records = readRecords(run.resultJson);
+  const missed = await overtaken(tx, run, records.attempts.filter(attempt => !only || attempt.attemptId === only.attemptId));
   if (!missed.size) return false;
-  const settled = attempts.map(attempt => missed.has(attempt.attemptId) ? { ...attempt, state: "no_turn" as const, settledAt: now() } : attempt);
-  await writeStop(tx, companyId, runId, closeMissed(run.resultJson, withRecords(stop, settled, pressesOf(stop))));
+  const attempts = records.attempts.map(attempt => missed.has(attempt.attemptId) ? { ...attempt, state: "no_turn" as const, settledAt: now() } : attempt);
+  await writeRecords(tx, companyId, runId, run.resultJson, { ...records, attempts });
   return true;
 }
 
@@ -98,18 +109,19 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update");
     const [run] = await tx.select().from(heartbeatRuns).where(scope(existing.companyId, existing.id)).for("no key update");
     if (!run || run.status !== "running") return { kind: "no_op" };
-    let stop = readStop(run.resultJson), attempts = attemptsOf(stop), presses = pressesOf(stop);
+    const records = readRecords(run.resultJson), presses = records.presses;
+    let attempts = records.attempts;
     const missed = await overtaken(tx, run, attempts);
     attempts = attempts.map(attempt => missed.has(attempt.attemptId) ? { ...attempt, state: "no_turn" as const, settledAt: now() } : attempt);
     const press = { pressId: randomUUID(), userId: input.userId, pressedAt: input.pressedAt, requestId: input.requestId };
     // An existing mark keeps its first press, as the route's mark does.
-    const marked = (value: Stop): Stop => value.requestedAt === undefined ? { ...value, requestedAt: input.pressedAt, userId: input.userId } : value;
+    const mark: Stop = records.mark?.requestedAt !== undefined ? records.mark : { ...records.mark, requestedAt: input.pressedAt, userId: input.userId };
     const turnId = run.runtimeMode === "native" ? await readActiveNativeTurn(tx, run.companyId, run.id) : null;
     if (turnId) {
       const joined = attempts.findLast(saved => saved.turnId === turnId && (saved.state === "pending" || saved.state === "acknowledged"));
       const attempt: Attempt = joined ?? { companyId: run.companyId, turnId, attemptId: randomUUID(), state: "pending" };
       if (!joined) attempts = [...attempts, attempt];
-      await writeStop(tx, run.companyId, run.id, withRecords(marked(stop), attempts, [...presses, { ...press, target: "turn", attemptId: attempt.attemptId }]));
+      await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark, attempts, presses: [...presses, { ...press, target: "turn", attemptId: attempt.attemptId }] });
       return { kind: "turn", pressId: press.pressId, attemptId: attempt.attemptId, turnId, state: attempt.state };
     }
     const [ended] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id),
@@ -120,22 +132,21 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       // Before the first provider turn, Stop returns the prompt instead of delivering it.
       const settled = await settleStartupStop(tx as unknown as Db, run, { pressedAt: input.pressedAt, userId: input.userId });
       if (settled) {
+        await writeRecords(tx, run.companyId, run.id, settled.resultJson, { mark: readRecords(settled.resultJson).mark, attempts,
+          presses: [...presses, { ...press, target: "startup", attemptId: null }] });
         if (typeof issueId === "string" && input.userId) await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId,
           agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt });
         return { kind: "startup", run: settled };
       }
       // Dispatch is reserved and no turn is published yet: hold for the first turn.
-      await writeStop(tx, run.companyId, run.id, withRecords(marked(stop), attempts, [...presses, { ...press, target: "hold", attemptId: null }]));
+      await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark, attempts, presses: [...presses, { ...press, target: "hold", attemptId: null }] });
       await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('personStopHeld',
         coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt: input.pressedAt, userId: input.userId })}::jsonb))` })
         .where(scope(run.companyId, run.id));
       return { kind: "hold", pressId: press.pressId };
     }
-    // Between turns or finishing, the press is a no-op, recorded beside a mark that other presses keep.
-    if (missed.size || stop.requestedAt !== undefined) {
-      stop = withRecords(stop, attempts, stop.requestedAt !== undefined ? [...presses, { ...press, target: "no_op", attemptId: null }] : presses);
-      await writeStop(tx, run.companyId, run.id, closeMissed(run.resultJson, stop));
-    }
+    // Between turns or finishing, the press is a no-op. It is recorded, and adds no mark.
+    await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark: records.mark, attempts, presses: [...presses, { ...press, target: "no_op", attemptId: null }] });
     return { kind: "no_op" };
   });
 }
@@ -148,38 +159,46 @@ function outcome(attempt: Attempt) {
   if (attempt.state !== "pending") return null;
 }
 
-/** A turn press is answered from its own attempt only. A missed attempt was settled by removing the mark. */
+/** A turn press is answered from its own attempt only. An unconfirmed attempt answers only once its run
+ * cancellation is recorded (or the run is cancelled): until then the press is pending, not done. */
 export async function answerPersonStop(db: Db, companyId: string, runId: string, admitted: { attemptId: string; turnId: string; state: Attempt["state"] }) {
   const settled = outcome({ ...admitted, companyId });
   if (settled !== undefined) return settled;
   const pending = new Error("person_stop_interrupt_pending");
+  const read = async () => {
+    const [row] = await db.select({ result: heartbeatRuns.resultJson, status: heartbeatRuns.status }).from(heartbeatRuns).where(scope(companyId, runId));
+    const own = readRecords(row?.result).attempts.find(attempt => attempt.attemptId === admitted.attemptId && attempt.turnId === admitted.turnId);
+    if (own?.state === "unconfirmed" && own.fallback !== "cancel_requested" && row?.status !== "cancelled") return undefined;
+    return own ? outcome(own) : "no_turn" as const;
+  };
   try {
-    return await waitForNativeCommandAck(db, topic, runId, 20_000, () => pending, async () => {
-      const [row] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(scope(companyId, runId));
-      const own = attemptsOf(readStop(row?.result)).find(attempt => attempt.attemptId === admitted.attemptId && attempt.turnId === admitted.turnId);
-      return own ? outcome(own) : "no_turn" as const;
-    });
+    return await waitForNativeCommandAck(db, topic, runId, 20_000, () => pending, read);
   } catch (error) {
-    if (error === pending) return "pending" as const;
-    throw error;
+    if (error !== pending) throw error;
+    // The run can be cancelled without a notice on this topic: answer from its last stored state.
+    const last = await read();
+    return last === undefined ? "pending" as const : last;
   }
 }
 
 /** An owner write: coordinator, then issue, then run; the lease after every lock; then one change of
- * the named attempt in its expected state. Refused, it writes nothing and the attempt stays as it is. */
+ * the named attempt in its expected state. Refused, it writes nothing and the attempt stays as it is.
+ * A step whose `settled` fact holds on the locked run, a fact that cannot change back, needs no lease. */
 async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expected: (attempt: Attempt) => boolean,
-  change: (attempt: Attempt, presses: Press[]) => Attempt, after?: (tx: Tx, run: Run, presses: Press[]) => Promise<void>) {
+  change: (attempt: Attempt, presses: Press[]) => Attempt, after?: (tx: Tx, run: Run, presses: Press[]) => Promise<void>,
+  settled?: (run: Run) => boolean) {
   return db.transaction(async tx => {
-    if (!await lockNativeCommandOwner(tx, target)) return null;
+    const owned = await lockNativeCommandOwner(tx, target);
+    if (!owned && !settled) return null;
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, target.issueId), eq(issues.companyId, target.companyId))).for("no key update");
     const [run] = await tx.select().from(heartbeatRuns).where(scope(target.companyId, target.runId)).for("no key update");
-    if (!run || !await nativeCommandOwnerLive(tx, target)) return null;
-    const stop = readStop(run.resultJson), attempts = attemptsOf(stop), presses = pressesOf(stop);
-    const current = attempts.find(attempt => attempt.attemptId === attemptId);
+    if (!run || !(settled?.(run) || owned && await nativeCommandOwnerLive(tx, target))) return null;
+    const records = readRecords(run.resultJson);
+    const current = records.attempts.find(attempt => attempt.attemptId === attemptId);
     if (!current || !expected(current)) return null;
-    const own = presses.filter(press => press.attemptId === attemptId), changed = change(current, own);
-    await writeStop(tx, target.companyId, target.runId, closeMissed(run.resultJson,
-      withRecords(stop, attempts.map(attempt => attempt === current ? changed : attempt), presses)));
+    const own = records.presses.filter(press => press.attemptId === attemptId), changed = change(current, own);
+    await writeRecords(tx, target.companyId, target.runId, run.resultJson,
+      { ...records, attempts: records.attempts.map(attempt => attempt === current ? changed : attempt) });
     await after?.(tx, run, own);
     return changed;
   });
@@ -203,8 +222,10 @@ async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, 
 
 /** The owner carries out the owed cancellation as the route's Stop does. The cancel is admitted by
  * this generation for this exact debt; it is paid only when the run comes back cancelled, or cancelling
- * under the debt's own request id, and the receipt and its audit entry commit together under the owner
- * check. Anything else leaves it owed for a later scan or the next owner, under the same identity. */
+ * under the debt's own request id, and the receipt and its audit entry commit together. They need the
+ * owner check, unless the run is cancelled under this debt's request id with that id's cancel intent:
+ * that cannot change back, and the cancel itself may have released the lease. Anything else leaves it
+ * owed for a later scan or the next owner, under the same identity. */
 async function payOwedCancellation(db: Db, cancellation: PersonStopRunCancellation, target: Owned, attempt: Attempt) {
   const admitted = await changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.fallback === "cancel_run",
     saved => ({ ...saved, cancel: { ...(saved.cancel ?? { requestId: randomUUID(), userId: null }), admittedBy: target.owner } }));
@@ -221,12 +242,11 @@ async function payOwedCancellation(db: Db, cancellation: PersonStopRunCancellati
   const result = object(run?.resultJson);
   if (!run || (run.status !== "cancelled" && object(result.nativeCancellation).intentId !== cancellationIntentId(requestId)
     && object(result.startupCancellation).cancellationRequestId !== requestId)) return false;
-  const paid = run;
-  return Boolean(await changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.fallback === "cancel_run",
-    saved => ({ ...saved, fallback: "cancel_requested" }), async tx => {
+  return Boolean(await changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.fallback === "cancel_run" && saved.cancel?.requestId === requestId,
+    saved => ({ ...saved, fallback: "cancel_requested" }), async (tx, paid) => {
       await logActivity(tx as unknown as Db, { companyId: paid.companyId, actorType: "user", actorId: userId ?? "board",
         action: "heartbeat.cancelled", entityType: "heartbeat_run", entityId: paid.id, details: { agentId: paid.agentId } });
-    }));
+    }, paid => paid.status === "cancelled" && object(object(paid.resultJson).nativeCancellation).intentId === cancellationIntentId(requestId)));
 }
 
 async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attempt) {
@@ -258,22 +278,31 @@ async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attemp
 async function bindHeldPersonStop(db: Db, companyId: string, runId: string) {
   return db.transaction(async tx => {
     const [run] = await tx.select().from(heartbeatRuns).where(and(scope(companyId, runId), eq(heartbeatRuns.status, "running"))).for("no key update");
-    const stop = readStop(run?.resultJson), presses = pressesOf(stop);
+    const records = readRecords(run?.resultJson), presses = records.presses;
     if (!run || !presses.some(press => press.target === "hold" && !press.attemptId)) return null;
     const [first] = await tx.select({ turnId: sql<string>`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}'` }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started")))
       .orderBy(asc(heartbeatRunEvents.seq)).limit(1);
     if (!first) return "waiting" as const;
     const live = await readActiveNativeTurn(tx, companyId, runId);
-    let attempts = attemptsOf(stop), attempt: Attempt | undefined;
+    let attempts = records.attempts, attempt: Attempt | undefined;
     if (live === first.turnId) {
       attempt = attempts.find(saved => saved.turnId === live && saved.state === "pending");
       if (!attempt) attempts = [...attempts, attempt = { companyId, turnId: live, attemptId: randomUUID(), state: "pending" }];
+    } else {
+      // The provider's own record that the first turn was interrupted, for example by an earlier
+      // server's hold: the held Stop landed.
+      const [interrupted] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
+        eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.interrupted"),
+        sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${first.turnId}`)).limit(1);
+      if (interrupted) attempt = attempts.find(saved => saved.turnId === first.turnId && saved.state === "acknowledged");
+      if (interrupted && !attempt) attempts = [...attempts, attempt = { companyId, turnId: first.turnId, attemptId: randomUUID(),
+        state: "acknowledged", settledAt: now() }];
     }
     const bindTo = attempt?.attemptId ?? null;
     const bound = presses.map(press => press.target === "hold" && !press.attemptId
       ? bindTo ? { ...press, attemptId: bindTo } : { ...press, target: "no_op" as const } : press);
-    await writeStop(tx, companyId, runId, closeMissed(run.resultJson, withRecords(stop, attempts, bound)));
+    await writeRecords(tx, companyId, runId, run.resultJson, { mark: records.mark, attempts, presses: bound });
     return attempt ?? null;
   });
 }
@@ -283,16 +312,21 @@ async function bindHeldPersonStop(db: Db, companyId: string, runId: string) {
  * needs another scan. */
 export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: string, signal: AbortSignal,
   cancellation?: PersonStopRunCancellation) {
-  const stop = sql`${heartbeatRuns.resultJson} -> 'personStop'`;
-  const held = sql<boolean>`${heartbeatRuns.status} = 'running' and ${stop} -> 'presses' @> '[{"target":"hold","attemptId":null}]'::jsonb`;
+  const result = heartbeatRuns.resultJson;
+  // The earlier form keeps its attempt at personStop.interrupt and a hold as personStopHeld beside the mark.
+  const earlier = (field: "state" | "fallback", value: string) =>
+    sql`(${result} -> 'personStopAttempts' is null and ${result} #>> ${sql.raw(`'{personStop,interrupt,${field}}'`)} = ${value})`;
+  const held = sql<boolean>`${heartbeatRuns.status} = 'running' and (${result} -> 'personStopPresses' @> '[{"target":"hold","attemptId":null}]'::jsonb
+    or (${result} -> 'personStopPresses' is null and ${result} -> 'personStopHeld' is not null
+      and ${result} #> '{personStop,requestedAt}' is not null and ${result} #> '{personStop,interrupt}' is null))`;
   const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: nativeRunFinalizations.issueId, generation: nativeRunFinalizations.controllerGeneration, held })
     .from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
       eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId))).where(and(
       inArray(heartbeatRuns.id, runIds), eq(nativeRunFinalizations.controllerBootId, bootId),
       gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
-      or(sql`${stop} -> 'attempts' @> '[{"state":"pending"}]'::jsonb`, held,
-        cancellation ? sql`${stop} -> 'attempts' @> '[{"fallback":"cancel_run"}]'::jsonb` : undefined),
+      or(sql`${result} -> 'personStopAttempts' @> '[{"state":"pending"}]'::jsonb`, earlier("state", "pending"), held,
+        cancellation ? or(sql`${result} -> 'personStopAttempts' @> '[{"fallback":"cancel_run"}]'::jsonb`, earlier("fallback", "cancel_run")) : undefined),
     ));
   let again = false;
   for (const row of rows) {
@@ -301,8 +335,8 @@ export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: 
     const target = { companyId: row.companyId, runId: row.id, issueId: row.issueId, agentId: row.agentId,
       owner: { bootId, generation: row.generation } };
     if (row.held && await bindHeldPersonStop(db, row.companyId, row.id) === "waiting") again = true;
-    const read = async () => attemptsOf(readStop((await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-      .where(scope(row.companyId, row.id)))[0]?.result));
+    const read = async () => readRecords((await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(scope(row.companyId, row.id)))[0]?.result).attempts;
     for (const attempt of await read()) if (attempt.state === "pending") await deliverPersonStopInterrupt(db, target, attempt);
     if (cancellation) for (const attempt of await read()) {
       if (attempt.fallback === "cancel_run" && !await payOwedCancellation(db, cancellation, target, attempt)) again = true;

@@ -177,7 +177,9 @@ export function createRunStartHandover(input: {
       on conflict (boot_id) do update set
         dispatching_at = coalesce(controller_instances.dispatching_at, now()),
         dispatch_lease_expires_at = now() + ${interval(t.ttlMs)}
-      where controller_instances.fenced_at is null and controller_instances.stopped_at is null
+      where controller_instances.fenced_at is null and controller_instances.stopped_at is null${shared
+        // Cross-process work: a boot that a prover decided to fence ("closing") renews nothing.
+        ? sql` and controller_instances.fenced_by_epoch is null` : sql``}
       returning exists (select 1 from controller_instances older
         where older.epoch < controller_instances.epoch and older.boot_id <> ${bootId}
           and older.stopped_at is null and older.fenced_at is null
@@ -476,7 +478,7 @@ export async function lockRunControllerReadiness(tx: Pick<Db, "execute">): Promi
   // its lock wait, and a holder that changes nothing gives that select no second look.
   const rows = await tx.execute(sql`
     with controller as (select dispatch_lease_expires_at from controller_instances where boot_id = ${currentControllerBootId()}
-      and dispatching_at is not null and stopped_at is null and fenced_at is null for key share)
+      and dispatching_at is not null and stopped_at is null and fenced_at is null and fenced_by_epoch is null for key share)
     select 1 from controller where dispatch_lease_expires_at > clock_timestamp()`);
   return rows.length > 0;
 }

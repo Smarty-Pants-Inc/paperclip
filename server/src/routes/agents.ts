@@ -7712,7 +7712,8 @@ export function agentRoutes(
         // first turn, or a no-op. The owner works from that record; this process only answers.
         const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
-        // The owner that could not confirm the interrupt (null) cancels the run.
+        // The owner that could not confirm the interrupt cancels the run: the press answers null (200)
+        // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, withoutRunLogBookkeeping(current), getActorInfo(req).actorId));
