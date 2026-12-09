@@ -246,6 +246,27 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
     .catch(error => logger.warn({ err: error }, "controller instance stop record failed"));
 }
 
+/**
+ * Cross-process work: a write that extends a lease held by boot `bootId` calls
+ * this in its own transaction, after the locks of the leased rows. It refuses
+ * when the boot is fenced or stopped; otherwise it extends the boot's own
+ * lease, as the write shows the boot is alive and holds work. A prover's fence
+ * takes the same row lock and re-checks its grace after it, so exactly one
+ * side wins: the fence, and every later lease write of the boot fails; or the
+ * write, and the boot is not fenced. A boot without a record (the instance
+ * lease is off) has nothing a prover could fence.
+ */
+export async function holdControllerInstanceForLeaseWrite(tx: Pick<Db, "execute">, bootId: string): Promise<boolean> {
+  const rows = await tx.execute<{ held: boolean }>(sql`
+    with held as (
+      update controller_instances set renewed_at = clock_timestamp(), lease_expires_at = greatest(lease_expires_at,
+        clock_timestamp() + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval)
+      where boot_id = ${bootId} and fenced_at is null and stopped_at is null
+      returning boot_id)
+    select exists (select 1 from held) or not exists (select 1 from controller_instances where boot_id = ${bootId}) as held`);
+  return (rows as unknown as Array<{ held: boolean }>)[0]?.held === true;
+}
+
 function mayFenceBoot(epoch: number, crossProcess: boolean) {
   const older = sql`${controllerInstances.epoch} < ${epoch}`;
   const self = crossProcess ? readRunControllerReadiness().self : null;
