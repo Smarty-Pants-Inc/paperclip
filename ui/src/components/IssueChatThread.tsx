@@ -1,5 +1,5 @@
 import { createUuid } from "@/lib/uuid";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 import { useCurrentWorkspaceRetry, useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "./WorkspaceBaseRefRecovery";
@@ -10,6 +10,7 @@ import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
+import { ComposerStopButton } from "./task-chat/ComposerStopButton";
 import { ComposerAddMenu, ComposerModeChip } from "./task-chat/ComposerAddMenu";
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./task-chat/TaskChatPausedTakeover";
 import { IssueAssigneePausedNotice } from "./IssueAssigneePausedNotice";
@@ -597,7 +598,7 @@ interface IssueChatThreadProps {
    */
   workModeChanges?: IssueWorkModeChange[];
   liveRuns?: LiveRunForIssue[];
-  activeRun?: ActiveRunForIssue | null;
+  activeRun?: ActiveRunForIssue | LiveRunForIssue | null;
   issueId?: string | null;
   blockedBy?: IssueRelationIssueSummary[];
   /** Company-wide set of issue ids with a live (queued/running) run. */
@@ -1044,14 +1045,26 @@ function commentDateLabel(date: Date | string | undefined): string {
   return formatShortDate(date);
 }
 
+/** Replay content of a chat message's text (see `chatReplayContent`). */
+function messageReplayContent(message: ThreadMessage) {
+  const custom = (message.metadata?.custom ?? {}) as Record<string, unknown>;
+  const commentMetadata = isIssueCommentMetadata(custom.commentMetadata) ? custom.commentMetadata : null;
+  return chatReplayContent({
+    sourceChannel: commentMetadata?.sourceChannel,
+    partial: message.role === "assistant" && message.status?.type === "running",
+  });
+}
+
 const IssueChatTextPart = memo(function IssueChatTextPart({
   text,
   recessed,
   onAccent,
+  replayContent,
 }: {
   text: string;
   recessed?: boolean;
   onAccent?: boolean;
+  replayContent: "customer" | "work";
 }) {
   const { onImageClick, externalReferences, linkCaseReferences } =
     useContext(IssueChatCtx);
@@ -1066,6 +1079,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
   }
   return (
     <WorkspaceFileMarkdownBody
+      replayContent={replayContent}
       className={cn(
         "text-sm leading-6",
         onAccent && "paperclip-markdown-on-accent",
@@ -1879,6 +1893,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
   recessed?: boolean;
   onAccent?: boolean;
 }) {
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {message.content
@@ -1889,6 +1904,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
             text={part.text}
             recessed={recessed}
             onAccent={onAccent}
+            replayContent={replayContent}
           />
         ))}
     </>
@@ -1946,6 +1962,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
     () => groupAssistantParts(message.content),
     [message.content],
   );
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {groupedParts.map((group) => {
@@ -1955,6 +1972,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
               key={`${message.id}:text:${group.index}`}
               text={group.part.text}
               recessed={hasCoT}
+              replayContent={replayContent}
             />
           );
         }
@@ -5033,12 +5051,14 @@ const IssueChatComposer = forwardRef<
     [],
   );
 
+  const canShowStop = Boolean(onStop || stopControl.stopping);
   const showStop =
     !submitting &&
     !attaching &&
     body.trim().length === 0 &&
     composerAttachments.length === 0 &&
-    Boolean(onStop || stopControl.stopping);
+    canShowStop;
+  const showSecondaryStop = canShowStop && !showStop;
 
   async function handleSubmit() {
     if (composerPause) return;
@@ -5743,27 +5763,28 @@ const IssueChatComposer = forwardRef<
         ) : null}
 
         {showStop ? (
-          <Button
-            size="icon-sm"
-            disabled={stopControl.stopping}
-            onClick={() => void stopControl.stop()}
-            aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
-            title="Stop response"
-          >
-            {stopControl.stopping ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-            ) : (
-              <Square className="h-4 w-4 fill-current" aria-hidden />
-            )}
-          </Button>
+          <ComposerStopButton
+            stopping={stopControl.stopping}
+            onStop={() => void stopControl.stop()}
+            variant="primary"
+          />
         ) : (
-          <Button
-            size="sm"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-          >
-            {submitting ? "Posting..." : "Send"}
-          </Button>
+          <>
+            {showSecondaryStop ? (
+              <ComposerStopButton
+                stopping={stopControl.stopping}
+                onStop={() => void stopControl.stop()}
+                variant="secondary"
+              />
+            ) : null}
+            <Button
+              size="sm"
+              disabled={!canSubmit}
+              onClick={() => void handleSubmit()}
+            >
+              {submitting ? "Posting..." : "Send"}
+            </Button>
+          </>
         )}
       </div>
 
@@ -5948,7 +5969,7 @@ export function IssueChatThread({
       deduped.set(activeRun.id, {
         id: activeRun.id,
         status: activeRun.status,
-        runModel: activeRun.runModel,
+        runModel: activeRun.runModel ?? null,
         invocationSource: activeRun.invocationSource,
         triggerDetail: activeRun.triggerDetail,
         contextCommentId: activeRun.contextCommentId,
@@ -6162,9 +6183,12 @@ export function IssueChatThread({
 
   const {
     pending: submissionPending,
+    preparing: runnerPreparing,
+    attemptId: submissionAttemptId,
     takingLonger: submissionTakingLonger,
     begin: beginSubmission,
     reject: rejectSubmission,
+    cancel: cancelSubmission,
     blocked: startupBlocked,
   } = useRunnerSubmission({
     issueId,
@@ -6723,7 +6747,7 @@ export function IssueChatThread({
                     />
                   ))
                 )}
-                {!isRunning && !startupBlocked && issueAssigneeAgentId && (submissionPending || retryPreparing || interruption?.state === "working") ? (
+                {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
                   <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
                     agent={agentMap?.get(issueAssigneeAgentId)}
                     agentName={agentMap?.get(issueAssigneeAgentId)?.name}
@@ -6879,9 +6903,17 @@ export function IssueChatThread({
                 mentions={mentions}
                 agentMap={agentMap}
                 hasActiveRun={!!hasActiveRun}
-                // A run still waiting in line is stoppable too: Stop takes the
-                // task out of the agent's queue before it ever starts.
-                onStop={activeRunIds.size > 0 ? onCancelRun : undefined}
+                // A run still waiting in line or starting after submission is
+                // stoppable too: Stop cancels it before the environment boots.
+                onStop={
+                  (activeRunIds.size > 0 || (submissionPending && !startupBlocked)) && onCancelRun
+                    ? async () => {
+                        const targetedAttemptId = submissionAttemptId;
+                        await onCancelRun();
+                        cancelSubmission(targetedAttemptId);
+                      }
+                    : undefined
+                }
                 stopPending={stopPending}
                 stopScope={stopScope}
                 currentUserId={currentUserId}

@@ -1,18 +1,8 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 5386086603..a1b633d70b 100644
+index 45e4739674..00db3c94e8 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -39,6 +39,9 @@ patchedDependencies:
-   '@discordjs/ws@1.2.3':
-     hash: vbylpnnxt5av2zdnuqmf6hjyjy
-     path: patches/@discordjs__ws@1.2.3.patch
-+  '@mdxeditor/editor@4.2.3':
-+    hash: c5n7gwwh2tjddlbp2cuxvfhfqu
-+    path: patches/@mdxeditor__editor@4.2.3.patch
-   acpx@0.22.0:
-     hash: 7cirnxnu5r6knlf33oxlyqv52u
-     path: patches/acpx@0.22.0.patch
-@@ -46,7 +49,7 @@ patchedDependencies:
+@@ -49,7 +49,7 @@ patchedDependencies:
      hash: 55uhvnotpqyiy37rn3pqpukhei
      path: patches/embedded-postgres@18.1.0-beta.16.patch
    postgres@3.4.9:
@@ -21,7 +11,7 @@ index 5386086603..a1b633d70b 100644
      path: patches/postgres@3.4.9.patch
  
  importers:
-@@ -139,7 +142,7 @@ importers:
+@@ -142,7 +142,7 @@ importers:
          version: 17.4.2
        drizzle-orm:
          specifier: 0.45.2
@@ -30,7 +20,7 @@ index 5386086603..a1b633d70b 100644
        embedded-postgres:
          specifier: ^18.1.0-beta.16
          version: 18.1.0-beta.16(patch_hash=55uhvnotpqyiy37rn3pqpukhei)
-@@ -411,13 +414,13 @@ importers:
+@@ -414,13 +414,13 @@ importers:
          version: link:../shared
        drizzle-orm:
          specifier: ^0.45.2
@@ -46,7 +36,7 @@ index 5386086603..a1b633d70b 100644
      devDependencies:
        '@types/node':
          specifier: ^24.0.0
-@@ -1024,7 +1027,7 @@ importers:
+@@ -1027,7 +1027,7 @@ importers:
          version: 2.2.0(@grpc/grpc-js@1.14.5)(nice-grpc-common@2.0.4)(nice-grpc@2.1.17)
        '@vercel/connect':
          specifier: 2.3.3
@@ -55,7 +45,7 @@ index 5386086603..a1b633d70b 100644
        acorn:
          specifier: 8.18.0
          version: 8.18.0
-@@ -1042,7 +1045,7 @@ importers:
+@@ -1045,7 +1045,7 @@ importers:
          version: 3.0.1(ajv@8.20.0)
        better-auth:
          specifier: 1.7.16
@@ -64,7 +54,7 @@ index 5386086603..a1b633d70b 100644
        chat:
          specifier: 4.39.0
          version: 4.39.0(ai@7.0.130(zod@4.6.7))(zod@4.6.7)
-@@ -1063,7 +1066,7 @@ importers:
+@@ -1066,7 +1066,7 @@ importers:
          version: 17.4.2
        drizzle-orm:
          specifier: ^0.45.2
@@ -73,16 +63,7 @@ index 5386086603..a1b633d70b 100644
        embedded-postgres:
          specifier: ^18.1.0-beta.16
          version: 18.1.0-beta.16(patch_hash=55uhvnotpqyiy37rn3pqpukhei)
-@@ -1242,7 +1245,7 @@ importers:
-         version: 1.2.3
-       '@mdxeditor/editor':
-         specifier: ^4.2.3
--        version: 4.2.3(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)
-+        version: 4.2.3(patch_hash=c5n7gwwh2tjddlbp2cuxvfhfqu)(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)
-       '@paperclipai/adapter-claude-local':
-         specifier: workspace:*
-         version: link:../packages/adapters/claude-local
-@@ -10356,12 +10359,12 @@ snapshots:
+@@ -10360,12 +10360,12 @@ snapshots:
      optionalDependencies:
        '@opentelemetry/api': 1.9.1
  
@@ -97,16 +78,7 @@ index 5386086603..a1b633d70b 100644
  
    '@better-auth/kysely-adapter@1.7.16(@better-auth/core@1.7.16(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.5(zod@4.6.7))(jose@6.2.12)(kysely@0.29.5)(nanostores@1.5.3))(@better-auth/utils@0.5.1)(kysely@0.29.5)':
      dependencies:
-@@ -11785,7 +11788,7 @@ snapshots:
-       '@types/react': 19.2.18
-       react: 19.2.8
- 
--  '@mdxeditor/editor@4.2.3(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)':
-+  '@mdxeditor/editor@4.2.3(patch_hash=c5n7gwwh2tjddlbp2cuxvfhfqu)(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)':
-     dependencies:
-       '@codemirror/commands': 6.11.0
-       '@codemirror/lang-markdown': 6.5.2
-@@ -14313,14 +14316,14 @@ snapshots:
+@@ -14317,14 +14317,14 @@ snapshots:
      dependencies:
        execa: 5.1.1
  
@@ -123,7 +95,7 @@ index 5386086603..a1b633d70b 100644
  
    '@vercel/oidc@3.2.0': {}
  
-@@ -14579,10 +14582,10 @@ snapshots:
+@@ -14583,10 +14583,10 @@ snapshots:
  
    before-after-hook@4.0.0: {}
  
@@ -136,7 +108,7 @@ index 5386086603..a1b633d70b 100644
        '@better-auth/kysely-adapter': 1.7.16(@better-auth/core@1.7.16(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.5(zod@4.6.7))(jose@6.2.12)(kysely@0.29.5)(nanostores@1.5.3))(@better-auth/utils@0.5.1)(kysely@0.29.5)
        '@better-auth/memory-adapter': 1.7.16(@better-auth/core@1.7.16(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.5(zod@4.6.7))(jose@6.2.12)(kysely@0.29.5)(nanostores@1.5.3))(@better-auth/utils@0.5.1)
        '@better-auth/mongo-adapter': 1.7.16(@better-auth/core@1.7.16(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(@opentelemetry/api@1.9.1)(better-call@1.4.5(zod@4.6.7))(jose@6.2.12)(kysely@0.29.5)(nanostores@1.5.3))(@better-auth/utils@0.5.1)
-@@ -14600,7 +14603,7 @@ snapshots:
+@@ -14604,7 +14604,7 @@ snapshots:
        zod: 4.6.7
      optionalDependencies:
        drizzle-kit: 0.31.11
@@ -145,7 +117,7 @@ index 5386086603..a1b633d70b 100644
        pg: 8.18.0
        react: 19.2.8
        react-dom: 19.2.8(react@19.2.8)
-@@ -15195,12 +15198,12 @@ snapshots:
+@@ -15199,12 +15199,12 @@ snapshots:
        esbuild: 0.25.12
        tsx: 4.23.15
  
@@ -160,7 +132,7 @@ index 5386086603..a1b633d70b 100644
  
    dunder-proto@1.0.1:
      dependencies:
-@@ -17113,7 +17116,7 @@ snapshots:
+@@ -17117,7 +17117,7 @@ snapshots:
      dependencies:
        xtend: 4.0.2
  

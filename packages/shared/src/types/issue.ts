@@ -1528,6 +1528,8 @@ export interface AskUserQuestionsAnswer {
 }
 
 export interface AskUserQuestionsResult {
+  /** Public search evidence for the owner of an onboarding chat. */
+  workLookup?: { sources: string | null; name: string; domain: string };
   version: 1;
   outcome?: "skipped" | "withdrawn" | "issue_closed" | "addressee_deleted";
   reason?: string | null;
