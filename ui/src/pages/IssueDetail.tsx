@@ -9283,11 +9283,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }
                   resumeAssigneePending={resumeAssigneeAgent.isPending}
                   onTryAgainNoLiveExecutionPath={
-                    canResolveBoardRecoveryAction && issue.interruption?.unansweredCommentId && issue.interruption.canRetry
-                      ? taskRetry.retry
-                      : issue.status === "blocked" && issue.activeRecoveryAction && (!issue.interruption || boardDecisionAfterSuccess)
-                        ? handleTryAgainNoLiveExecutionPath
-                        : undefined
+                    issue.status === "blocked" && issue.activeRecoveryAction && (!issue.interruption || boardDecisionAfterSuccess)
+                      ? handleTryAgainNoLiveExecutionPath
+                      : undefined
                   }
                   tryAgainNoLiveExecutionPathPending={
                     resolveRecoveryAction.isPending &&
