@@ -7898,9 +7898,11 @@ export function agentRoutes(
         }
         let queued: { commandId: string };
         if (durableNativeResponsesEnabled()) {
+          const crossProcess = crossProcessWorkEnabled();
           queued = await enqueueNativeRuntimeResponse(db, { request: currentPendingRequest,
             actor: resolutionActor, localImplicit: req.actor.source === "local_implicit", resolution },
-            crossProcessWorkEnabled() ? req.actor.source === "board_key" ? req.actor.keyId : null : undefined);
+            crossProcess ? req.actor.source === "board_key" ? req.actor.keyId : null : undefined,
+            crossProcess ? req.actor.source : undefined);
         } else try {
           queued = await resolveNativeRuntimeRequest({
             runId,

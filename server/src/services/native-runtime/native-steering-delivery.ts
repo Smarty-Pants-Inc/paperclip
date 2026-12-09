@@ -86,8 +86,13 @@ export async function enqueueNativeSteering(tx: Tx, input: SteerQueuedCommentInp
   }).from(heartbeatRuns).where(scope).for("no key update");
   const existing = commands(run?.result);
   const prior = existing.findLast(command => sameCommand(command, input));
-  if (prior && (prior.state === "pending" || prior.state === "acknowledged" || (prior.input.revision === input.revision
-    && prior.authority.userId === authority.userId && prior.authority.source === authority.source && prior.authority.keyId === authority.keyId))) {
+  const repeated = prior && prior.input.revision === input.revision && prior.authority.userId === authority.userId
+    && prior.authority.source === authority.source && prior.authority.keyId === authority.keyId;
+  // A turn the provider refused may since have been replaced; only that same turn replays its refusal.
+  const activeTurn = repeated && prior.state === "rejected"
+    ? await readActiveSteeringTurn(tx, input.issue.companyId, input.targetRunId) : undefined;
+  if (prior && (prior.state === "pending" || prior.state === "acknowledged"
+    || (repeated && (prior.state !== "rejected" || prior.turnId === activeTurn)))) {
     await notifyNativeCommand(tx, topic, input.targetRunId);
     return prior.attemptId;
   }
