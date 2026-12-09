@@ -479,6 +479,20 @@ export interface PluginLoadSingleOptions {
   markErrorOnFailure?: boolean;
 }
 
+/** The stored plugin revision a conditional publication was decided on. */
+export interface PluginRevisionSource {
+  status: string;
+  version: string;
+  manifestJson: unknown;
+  packagePath?: string | null;
+}
+
+/** `current`: already published (a replay); `superseded`: the row changed, nothing written. */
+export type PluginRevisionOutcome = "published" | "current" | "superseded";
+
+const sameManifest = (stored: unknown, manifest: unknown) =>
+  isDeepStrictEqual(JSON.parse(JSON.stringify(stored ?? null)), JSON.parse(JSON.stringify(manifest ?? null)));
+
 interface PluginActivateOptions {
   markErrorOnFailure: boolean;
   activationTimeoutRetry?: number;
@@ -701,7 +715,11 @@ export interface PluginLoader {
    */
   publishPreparedRevision(pluginId: string, revision: {
     manifest: PaperclipPluginManifestV1; packageRoot: string; packagePath?: string;
-  }): Promise<void>;
+    /** False for a revision that waits for approval: the operator's enable prepares it. */
+    prepare?: boolean; status?: "upgrade_pending";
+    /** The stored revision the caller decided on; under the plugin lock nothing is written unless it is still current. */
+    expected?: PluginRevisionSource;
+  }): Promise<PluginRevisionOutcome>;
 
   /** Cancel pending activation-timeout retries and await the ones already running. */
   stopActivationTimeoutRecovery(): Promise<void>;
@@ -1589,7 +1607,9 @@ export function pluginLoader(
     }
 
     if (localRuntime) {
-      await prepareAndPublishPluginPackage(plugin.id, plugin.packageName, manifest, packageRoot);
+      const outcome = await prepareAndPublishPluginPackage(plugin.id, plugin.packageName, manifest, packageRoot,
+        { expected: { status: plugin.status, version: plugin.version, manifestJson: plugin.manifestJson } });
+      if (outcome === "superseded") throw new Error(`Plugin ${plugin.pluginKey} changed while its package was read; activation stopped`);
     } else {
       await registry.update(plugin.id, { packageName: plugin.packageName, version: manifest.version, manifest });
     }
@@ -1605,20 +1625,32 @@ export function pluginLoader(
 
   async function prepareAndPublishPluginPackage(
     pluginId: string, packageName: string | undefined, manifest: PaperclipPluginManifestV1, packageRoot: string,
-    packagePath?: string,
-  ) {
-    const installDb = manifest.database ? migrationDb : db;
-    await installDb.transaction(async tx => {
+    options: { packagePath?: string; prepare?: boolean; status?: "upgrade_pending"; expected?: PluginRevisionSource } = {},
+  ): Promise<PluginRevisionOutcome> {
+    const { packagePath, status, expected } = options;
+    const prepare = options.prepare !== false;
+    const installDb = prepare && manifest.database ? migrationDb : db;
+    return installDb.transaction(async tx => {
       const txDb = tx as unknown as Db;
-      // Processes that boot together publish the same revision one at a time.
-      await txDb.execute(sql`select 1 from plugins where id = ${pluginId} for update`);
-      if (manifest.database) {
+      // Processes that boot together publish one at a time, and a publication
+      // decided on an earlier read is made only while that read is still true.
+      const [row] = await txDb.execute(sql`select status, version, manifest_json as "manifestJson",
+        package_path as "packagePath" from plugins where id = ${pluginId} for update`) as unknown as PluginRevisionSource[];
+      if (expected) {
+        if (row && row.version === manifest.version && sameManifest(row.manifestJson, manifest)
+          && (packagePath === undefined || row.packagePath === packagePath) && (status === undefined || row.status === status)) return "current";
+        if (!row || row.status !== expected.status || row.version !== expected.version || !sameManifest(row.manifestJson, expected.manifestJson)
+          || (expected.packagePath !== undefined && row.packagePath !== expected.packagePath)) return "superseded";
+      }
+      if (prepare && manifest.database) {
         await pluginDatabaseService(txDb).applyMigrations(pluginId, manifest, packageRoot, { persistFailure: false });
       }
-      await pluginJobStore(txDb).syncJobDeclarations(pluginId, manifest.jobs ?? []);
+      if (prepare) await pluginJobStore(txDb).syncJobDeclarations(pluginId, manifest.jobs ?? []);
       await pluginRegistryService(txDb).update(pluginId, {
         packageName, version: manifest.version, manifest, ...(packagePath === undefined ? {} : { packagePath }),
+        ...(status === undefined ? {} : { status }),
       });
+      return "published";
     });
   }
 
@@ -2372,8 +2404,8 @@ export function pluginLoader(
     isRuntimeCurrent,
     runtimePluginIds: () => localRuntime ? new Set([...localRuntime.activations.keys(), ...localRuntime.operations.keys()]) : [],
     reconcileRuntime,
-    publishPreparedRevision: (pluginId, revision) =>
-      prepareAndPublishPluginPackage(pluginId, undefined, revision.manifest, revision.packageRoot, revision.packagePath),
+    publishPreparedRevision: (pluginId, { manifest, packageRoot, ...options }) =>
+      prepareAndPublishPluginPackage(pluginId, undefined, manifest, packageRoot, options),
     stopActivationTimeoutRecovery,
 
     async shutdownAll(): Promise<void> {

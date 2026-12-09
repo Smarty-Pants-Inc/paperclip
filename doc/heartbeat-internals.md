@@ -507,9 +507,14 @@ in that worker before replacing it, without cancelling jobs owned by another
 process. A status change applies only while the plugin still has the status it
 was decided on. The change that takes a plugin out of `ready` (a disable, an
 uninstall, an error, an upgrade waiting for approval) cancels the plugin's
-unstarted job runs in that change's own transaction. Scheduled plugin jobs are
-due, and get their next deadline, by the database clock. Resource lifecycle
-callbacks still use their separate durable journal.
+unstarted job runs in that change's own transaction. Job admission and claims
+lock the plugin row, then the job, then the request, so a status change waits
+for a claim that decided on `ready`. A revision published on the strength of an
+earlier read of the plugin row (a bundled upgrade at boot, a manifest refresh
+at activation) is written only while that row is unchanged; a boot reads the
+row again and decides again. Scheduled plugin jobs are due, and get their next
+deadline, by the database clock. Resource lifecycle callbacks still use their
+separate durable journal.
 
 Before a newly claimed run acquires an environment lease, the controller can
 start a missing local worker for the selected environment. If an enabled plugin
