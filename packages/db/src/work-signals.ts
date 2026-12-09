@@ -307,7 +307,10 @@ export function receiveDatabaseWorkNotification(owner: object, payload: string):
   if (value.origin === scope.notificationOrigin && !(scope.receiver && scope.topics?.get(value.topic)?.selfDelivery)) return;
   const hints = value.version === 1 ? receivedHints(value.hints) : undefined;
   if (workSignalDebug.enabled) {
-    workSignalDebug.event(value.topic, "remote_notification", { hints: hints ? JSON.stringify([...hints]) : null });
+    // Batch items are message content, not queue identifiers: describe only their size.
+    workSignalDebug.event(value.topic, "remote_notification", hints && scope.topics?.get(value.topic)?.payload === "batch"
+      ? { items: hints.size, bytes: Buffer.byteLength(payload) }
+      : { hints: hints ? JSON.stringify([...hints]) : null });
   }
   publish(scope, value.topic, "settled", hints);
 }
