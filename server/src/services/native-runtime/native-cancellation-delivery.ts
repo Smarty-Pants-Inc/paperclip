@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { durableNativeResponsesEnabled, notifyNativeCommand, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
@@ -8,22 +8,28 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deliverOwnedPersonStops, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
-import { CONTROLLER_LEASE_FENCE_GRACE_MS } from "../controller-instance-lease.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
+
+/** The run names a controller that can still acknowledge: this boot, or one
+ * that is neither fenced nor stopped. Fenced and stopped cannot change back. */
+export function nativeCancellationOwnerCondition(bootId: string) {
+  return sql`${nativeRunFinalizations.controllerBootId} is not null and (${nativeRunFinalizations.controllerBootId} = ${bootId}
+    or not exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${nativeRunFinalizations.controllerBootId}
+      and (${controllerInstances.fencedAt} is not null or ${controllerInstances.stoppedAt} is not null)))`;
+}
 
 /** Called only when this process has neither an active handle nor a startup.
  * In volume-free mode, expiry/release authorizes recovery, not a no-op
  * acknowledgement: the remote execution can still be alive while its next
  * controller is attaching.
  * Across processes, only a controller that claimed the run can acknowledge:
- * this boot, or another boot whose controller instance is neither fenced nor
- * stopped, until its claim lease has been expired for the fence grace. Expiry
- * alone is not death: a suspended owner can still renew and acknowledge. The
- * Stop intent is committed before this read, and a claim refuses a fresh start
- * under it. Any other run has no owner to wait for, so the accepting process
- * stops it as a single server does. */
+ * this boot, or another boot until it is fenced or stopped. An expired lease
+ * is not death, so the accepting process never acts on one alone: a Stop for
+ * a dead owner's run waits for the fence. The Stop intent is committed before
+ * this read, and a claim refuses a fresh start under it. Any other run has no
+ * owner to wait for, so the accepting process stops it as a single server does. */
 export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string): Promise<boolean> {
   if (!durableNativeResponsesEnabled()) return false;
   const bootId = crossProcessWorkEnabled() ? currentControllerBootId() : null;
@@ -32,11 +38,7 @@ export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string)
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
     .where(and(eq(nativeRunFinalizations.runId, runId), isNull(nativeRunFinalizations.resultId),
       inArray(heartbeatRuns.status, ["running", "queued"]),
-      bootId === null ? undefined : or(eq(nativeRunFinalizations.controllerBootId, bootId),
-        sql`${nativeRunFinalizations.leaseOwner} is not null
-          and ${nativeRunFinalizations.leaseExpiresAt} + (${CONTROLLER_LEASE_FENCE_GRACE_MS} * interval '1 millisecond') > now()
-          and exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${nativeRunFinalizations.controllerBootId}
-            and ${controllerInstances.fencedAt} is null and ${controllerInstances.stoppedAt} is null)`))).limit(1);
+      bootId === null ? undefined : nativeCancellationOwnerCondition(bootId))).limit(1);
   return Boolean(owner);
 }
 
