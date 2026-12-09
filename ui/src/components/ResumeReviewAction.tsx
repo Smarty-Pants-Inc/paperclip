@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { useMutationState, useQueryClient } from "@tanstack/react-query";
 import type { IssueThreadInteraction, RequestConfirmationInteraction } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
@@ -7,9 +7,18 @@ import { queryKeys } from "@/lib/queryKeys";
 import { interactionResolutionErrorMessage } from "@/lib/interaction-resolution-error";
 import { Button } from "@/components/ui/button";
 
-/** Action footer for a pending completion review that the board can resume. */
-export function ResumeReviewAction({ interaction, disabled, secondary, primary }: {
+/** A pending native completion review always uses this one footer, whether or not Resume is available. */
+export function usesNativeReviewFooter(interaction: RequestConfirmationInteraction): boolean {
+  const target = interaction.payload.target;
+  return interaction.status === "pending" && (interaction.canResumeReview === true
+    || (target?.type === "custom" && target.key === "native_completion_review"));
+}
+
+/** Action footer for a pending native completion review. Resume's cell stays reserved while Resume is
+ * unavailable, so the other buttons keep their place and focus when eligibility arrives on a refresh. */
+export function ResumeReviewAction({ interaction, available, disabled, secondary, primary }: {
   interaction: RequestConfirmationInteraction;
+  available: boolean;
   disabled: boolean;
   secondary: ReactNode;
   primary: ReactNode;
@@ -28,11 +37,17 @@ export function ResumeReviewAction({ interaction, disabled, secondary, primary }
       void client.invalidateQueries({ queryKey: ["issues"] });
     },
   });
+  // This footer stays mounted across eligibility changes: a later Stop makes the review resumable again.
+  const wasAvailable = useRef(available);
+  useEffect(() => {
+    if (available && !wasAvailable.current && resume.isSuccess) resume.reset();
+    wasAvailable.current = available;
+  }, [available, resume]);
   return (
     <div className="@container w-full min-w-0">
       <div className="grid grid-cols-2 gap-2 @md:flex @md:justify-end [&>button:last-child]:col-span-2">
         {secondary}
-        <Button type="button" size="sm" variant="outline"
+        {available || pending || resume.isSuccess ? <Button type="button" size="sm" variant="outline" className="@md:w-40"
           disabled={disabled || pending || resume.isSuccess} aria-busy={pending}
           onClick={() => {
             // Cache status changes synchronously in mutate(), before React rerenders:
@@ -41,7 +56,7 @@ export function ResumeReviewAction({ interaction, disabled, secondary, primary }
             resume.mutate();
           }}>
           {pending ? "Resuming review…" : resume.isSuccess ? "Review resumed" : "Resume review"}
-        </Button>
+        </Button> : <span aria-hidden="true" data-resume-review-slot className="@md:w-40" />}
         {primary}
       </div>
       {resume.error ? <p role="alert" className="mt-2 text-sm text-destructive">{interactionResolutionErrorMessage(resume.error)}</p> : null}
