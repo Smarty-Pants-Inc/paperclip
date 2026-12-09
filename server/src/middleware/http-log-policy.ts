@@ -93,6 +93,16 @@ export function isPrivateToolCallHttpRequest(url: string | undefined): boolean {
   return TOOL_CALL_HTTP_PATHS.some((pattern) => pattern.test(pathname));
 }
 
+/**
+ * A status card's instructions are a person's own words, and a refused Save
+ * also names the saved text it started from. Neither belongs in failed-request logs.
+ */
+export function isPrivateStatusCardHttpRequest(url: string | undefined): boolean {
+  if (!url) return false;
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
+  return /^\/api\/(?:companies\/[^/]+\/status-cards|status-cards\/[^/]+)\/?$/i.test(pathname);
+}
+
 /** Destination credentials stay private even on malformed settings requests. */
 export function isPrivateAgentObservabilityHttpRequest(url: string | undefined): boolean {
   if (!url) return false;
