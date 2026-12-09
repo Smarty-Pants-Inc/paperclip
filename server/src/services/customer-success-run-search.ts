@@ -16,8 +16,10 @@ import {
   createRunSecretRedactionRegistry,
   redactRegisteredSecretValues,
 } from "./run-secret-redaction.js";
+import { readArchivedRunLogExcerpts } from "./run-log-excerpts.js";
 import { getRunLogStore, isRunLogStoreType, type RunLogStore } from "./run-log-store.js";
 import { listRunPlatformDiagnostics } from "./run-platform-diagnostics.js";
+import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
 
 const DEFAULT_SEARCH_RUN_LIMIT = 100;
 const MAX_COUNTED_RUNS_IN_WINDOW = 10_000;
@@ -32,6 +34,11 @@ type RunTextRedactor = {
   redactObject: <T>(value: T) => T;
   maxSecretLen: number;
 };
+
+type SearchLogBudget = { bytes: number; deadlineMs: number; now: () => number };
+type RunSearchFields = Pick<typeof schema.heartbeatRuns.$inferSelect,
+  "error" | "errorCode" | "stderrExcerpt" | "stdoutExcerpt"
+>;
 
 function increment(map: Record<string, number>, key: string): void {
   map[key] = (map[key] ?? 0) + 1;
@@ -74,6 +81,35 @@ function extractRedactedExcerpt(
   const prefix = start > 0 ? "…" : "";
   const suffix = end < redacted.length ? "…" : "";
   return `${prefix}${snippet}${suffix}`;
+}
+
+function rawRunSearchFields(run: RunSearchFields): Record<string, unknown> {
+  const sanitizedError = typeof run.error === "string" ? withoutSqlStatementText(run.error) : null;
+  return {
+    ...(sanitizedError ? { error: sanitizedError } : {}),
+    ...(run.errorCode ? { errorCode: run.errorCode } : {}),
+    ...(run.stderrExcerpt ? { stderrExcerpt: run.stderrExcerpt } : {}),
+    ...(run.stdoutExcerpt ? { stdoutExcerpt: run.stdoutExcerpt } : {}),
+  };
+}
+
+function matchRunSearchFields(
+  rawFields: Record<string, unknown>,
+  patterns: readonly string[],
+  caseSensitive: boolean,
+  redactor: RunTextRedactor | null,
+  hits: Map<number, string | undefined>,
+): void {
+  const safeFields = redactEventPayload(redactor ? redactor.redactObject(rawFields) : rawFields);
+  const text = [safeFields?.error, safeFields?.errorCode, safeFields?.stderrExcerpt, safeFields?.stdoutExcerpt]
+    .filter((value): value is string => typeof value === "string" && value.length > 0)
+    .join("\n");
+  for (let i = 0; i < patterns.length; i++) {
+    const pattern = patterns[i]!;
+    if (findLiteralIndex(text, pattern, caseSensitive) >= 0) {
+      hits.set(i, redactor ? extractRedactedExcerpt(text, pattern, caseSensitive, redactor) : undefined);
+    }
+  }
 }
 
 function isStatementTimeoutError(err: unknown): boolean {
@@ -197,6 +233,30 @@ async function readWithDeadline<T>(
   }
 }
 
+async function readSearchRunLogExcerpts(
+  run: Parameters<typeof readArchivedRunLogExcerpts>[0],
+  logStore: Pick<RunLogStore, "read">,
+  budget: SearchLogBudget,
+) {
+  const remainingMs = budget.deadlineMs - budget.now();
+  if (remainingMs <= 0 || budget.bytes <= 0) throw new Error("Search log budget exceeded");
+  const controller = new AbortController();
+  return readWithDeadline(readArchivedRunLogExcerpts(run, {
+    signal: controller.signal,
+    store: {
+      read(handle, opts) {
+        const limit = opts?.limitBytes;
+        if (limit === undefined || !Number.isSafeInteger(limit) || limit <= 0 || limit > budget.bytes ||
+            budget.now() >= budget.deadlineMs) {
+          throw new Error("Search log budget exceeded");
+        }
+        budget.bytes -= limit;
+        return logStore.read(handle, opts);
+      },
+    },
+  }), remainingMs, controller);
+}
+
 async function scanRunLogForPatterns(
   logStore: RunLogStore,
   store: "local_file" | "s3_segments" | "s3_archive",
@@ -205,7 +265,7 @@ async function scanRunLogForPatterns(
   caseSensitive: boolean,
   remainingIndexes: Set<number>,
   redactor: RunTextRedactor | null,
-  budget: { bytes: number; deadlineMs: number; now: () => number },
+  budget: SearchLogBudget,
 ): Promise<{
   matched: Map<number, string | undefined>;
   truncated: boolean;
@@ -374,20 +434,19 @@ export async function searchCustomerSuccessRuns(
   const includeExcerpts = q.includeExcerpts === true;
   const limit = Math.min(MAX_INSPECTION_SEARCH_RUNS, Math.max(1, q.limit ?? DEFAULT_SEARCH_RUN_LIMIT));
 
-  type CandidateRun = {
-    id: string;
-    companyId: string;
-    status: string;
-    driverKind: string | null;
-    runtimeMode: string;
-    error: string | null;
-    errorCode: string | null;
-    stderrExcerpt: string | null;
-    stdoutExcerpt: string | null;
-    logStore: string | null;
-    logRef: string | null;
-    createdAt: Date;
+  type CandidateRun = Pick<typeof schema.heartbeatRuns.$inferSelect,
+    "id" | "companyId" | "agentId" | "status" | "driverKind" | "runtimeMode" | "logStore" |
+    "logRef" | "logBytes" | "logSha256" | "logExcerptRef" | "createdAt"
+  > & RunSearchFields & { contentDeletedAt: string | null };
+
+  const needsArchivedRunFields = (run: CandidateRun) => {
+    const ref = run.logExcerptRef;
+    return ref != null && run.contentDeletedAt == null &&
+      !(typeof ref.attemptId === "string" && ref.attemptId && Object.keys(ref).length === 1 &&
+        Object.hasOwn(ref, "attemptId"));
   };
+  const needsLogScan = (run: CandidateRun, runsWithEvents: Set<string>) =>
+    run.contentDeletedAt == null && (run.runtimeMode !== "native" || !runsWithEvents.has(run.id));
 
   // Phase 1: Bounded DB queries inside a read-only repeatable-read transaction.
   const dbPhase = await db.transaction(
@@ -427,6 +486,7 @@ export async function searchCustomerSuccessRuns(
         .select({
           id: schema.heartbeatRuns.id,
           companyId: schema.heartbeatRuns.companyId,
+          agentId: schema.heartbeatRuns.agentId,
           status: schema.heartbeatRuns.status,
           driverKind: schema.heartbeatRuns.driverKind,
           runtimeMode: schema.heartbeatRuns.runtimeMode,
@@ -436,6 +496,11 @@ export async function searchCustomerSuccessRuns(
           stdoutExcerpt: schema.heartbeatRuns.stdoutExcerpt,
           logStore: schema.heartbeatRuns.logStore,
           logRef: schema.heartbeatRuns.logRef,
+          logBytes: schema.heartbeatRuns.logBytes,
+          logSha256: schema.heartbeatRuns.logSha256,
+          logExcerptRef: schema.heartbeatRuns.logExcerptRef,
+          contentDeletedAt: sql<string | null>`case when ${schema.heartbeatRuns.logExcerptRef} is not null
+            then ${schema.heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} end`,
           createdAt: schema.heartbeatRuns.createdAt,
         })
         .from(schema.heartbeatRuns)
@@ -480,42 +545,15 @@ export async function searchCustomerSuccessRuns(
       const matchedByRun = new Map<string, Map<number, string | undefined>>();
       for (const run of runs) {
         const hits = new Map<number, string | undefined>();
-        const sanitizedError = typeof run.error === "string" ? withoutSqlStatementText(run.error) : null;
-        const rawRunObj: Record<string, unknown> = {
-          ...(sanitizedError ? { error: sanitizedError } : {}),
-          ...(run.errorCode ? { errorCode: run.errorCode } : {}),
-          ...(run.stderrExcerpt ? { stderrExcerpt: run.stderrExcerpt } : {}),
-          ...(run.stdoutExcerpt ? { stdoutExcerpt: run.stdoutExcerpt } : {}),
-        };
-        const redactorForRow =
-          includeExcerpts && Object.keys(rawRunObj).length > 0
-            ? await getRedactor(run.companyId, run.id)
-            : null;
-        const safeRunFields = redactEventPayload(
-          redactorForRow ? redactorForRow.redactObject(rawRunObj) : rawRunObj,
-        );
-        const runFields = [
-          safeRunFields?.error,
-          safeRunFields?.errorCode,
-          safeRunFields?.stderrExcerpt,
-          safeRunFields?.stdoutExcerpt,
-        ]
-          .filter((v): v is string => typeof v === "string" && v.length > 0)
-          .join("\n");
-        if (runFields) {
-          for (let i = 0; i < patterns.length; i++) {
-            const pattern = patterns[i]!;
-            if (findLiteralIndex(runFields, pattern, caseSensitive) >= 0) {
-              hits.set(
-                i,
-                redactorForRow
-                  ? extractRedactedExcerpt(runFields, pattern, caseSensitive, redactorForRow)
-                  : undefined,
-              );
-            }
-          }
-        }
         matchedByRun.set(run.id, hits);
+        const archived = needsArchivedRunFields(run);
+        const rawFields = rawRunSearchFields(archived || run.contentDeletedAt != null
+          ? { ...run, stdoutExcerpt: null, stderrExcerpt: null }
+          : run);
+        const redactor = includeExcerpts && (archived || Object.keys(rawFields).length > 0)
+          ? await getRedactor(run.companyId, run.id)
+          : null;
+        matchRunSearchFields(rawFields, patterns, caseSensitive, redactor, hits);
       }
 
       const eventRunRows = await tx
@@ -530,8 +568,7 @@ export async function searchCustomerSuccessRuns(
       if (includeExcerpts) {
         for (const run of runs) {
           if (!run.logRef || !isRunLogStoreType(run.logStore)) continue;
-          const needsLogScan = run.runtimeMode !== "native" || !runsWithEvents.has(run.id);
-          if (!needsLogScan) continue;
+          if (!needsLogScan(run, runsWithEvents)) continue;
           const hits = matchedByRun.get(run.id)!;
           if (hits.size < patterns.length) {
             await getRedactor(run.companyId, run.id);
@@ -708,32 +745,34 @@ export async function searchCustomerSuccessRuns(
   const logStore = options.logStore ?? getRunLogStore();
   const logBudget = { bytes: MAX_TOTAL_LOG_BYTES, deadlineMs, now };
   for (const run of runs) {
-    if (!run.logRef || !isRunLogStoreType(run.logStore)) continue;
-    const needsLogScan = run.runtimeMode !== "native" || !runsWithEvents.has(run.id);
-    if (!needsLogScan) continue;
-
     const hits = matchedByRun.get(run.id)!;
-    const remaining = new Set<number>();
-    for (let i = 0; i < patterns.length; i++) {
-      if (!hits.has(i)) remaining.add(i);
+    const redactor = includeExcerpts ? (redactorsByRun.get(run.id) ?? null) : null;
+    const runBytes = Math.min(logBudget.bytes, MAX_LOG_BYTES_PER_RUN);
+    const runBudget = { ...logBudget, bytes: runBytes };
+    if (needsArchivedRunFields(run)) {
+      let archived: Awaited<ReturnType<typeof readArchivedRunLogExcerpts>> = null;
+      try {
+        archived = await readSearchRunLogExcerpts(run, logStore, runBudget);
+      } catch {
+        truncated = true;
+      }
+      matchRunSearchFields(rawRunSearchFields({ ...run, ...archived }), patterns, caseSensitive, redactor, hits);
     }
-    if (remaining.size === 0) continue;
 
-    const scanned = await scanRunLogForPatterns(
-      logStore,
-      run.logStore,
-      String(run.logRef),
-      patterns,
-      caseSensitive,
-      remaining,
-      // Fail closed: never use an identity fallback when includeExcerpts is true.
-      includeExcerpts ? (redactorsByRun.get(run.id) ?? null) : null,
-      logBudget,
-    );
-    if (scanned.truncated) truncated = true;
-    for (const [patternIdx, excerpt] of scanned.matched) {
-      hits.set(patternIdx, excerpt);
+    if (needsLogScan(run, runsWithEvents) && run.logRef && isRunLogStoreType(run.logStore)) {
+      const remaining = new Set<number>();
+      for (let i = 0; i < patterns.length; i++) {
+        if (!hits.has(i)) remaining.add(i);
+      }
+      const scanned = await scanRunLogForPatterns(
+        logStore, run.logStore, run.logRef, patterns, caseSensitive, remaining, redactor, runBudget,
+      );
+      if (scanned.truncated) truncated = true;
+      for (const [patternIdx, excerpt] of scanned.matched) {
+        hits.set(patternIdx, excerpt);
+      }
     }
+    logBudget.bytes -= runBytes - runBudget.bytes;
   }
 
   const coOccurrenceCounts = new Map<string, { patterns: string[]; matchedRuns: number }>();
