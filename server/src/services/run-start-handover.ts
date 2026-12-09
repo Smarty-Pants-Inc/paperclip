@@ -68,13 +68,13 @@ const DEFAULT_TIMING = {
 const interval = (ms: number) => sql`${`${ms} milliseconds`}::interval`;
 
 export type RunStartHandover = ReturnType<typeof createRunStartHandover>;
-export type ReadyRunController = { bootId: string; epoch: number; expiresAt: Date; timerWorker: boolean };
+export type ReadyRunController = { bootId: string; epoch: number; expiresAt: Date };
 type RunControllerReadiness = { self: ReadyRunController | null; peers: readonly ReadyRunController[] };
-type ReadinessRow = { bootId: string; epoch: number | string; expiresAt: string | Date; timerWorker: boolean | null };
+type ReadinessRow = { bootId: string; epoch: number | string; expiresAt: string | Date };
 const noReadiness: RunControllerReadiness = { self: null, peers: [] };
 
 function readyController(row: ReadinessRow): ReadyRunController {
-  return { bootId: row.bootId, epoch: Number(row.epoch), expiresAt: new Date(row.expiresAt), timerWorker: row.timerWorker === true };
+  return { bootId: row.bootId, epoch: Number(row.epoch), expiresAt: new Date(row.expiresAt) };
 }
 
 export function createRunStartHandover(input: {
@@ -84,7 +84,6 @@ export function createRunStartHandover(input: {
   /** This server may start runs now (not stopping, draining, or in standby). */
   canDispatch: () => boolean;
   crossProcessWork?: boolean;
-  hasTimerWorker?: () => boolean;
   /** Called when a yielding server starts runs again. */
   onResume?: () => void;
   bootId?: string;
@@ -107,8 +106,7 @@ export function createRunStartHandover(input: {
     }
   }
   function updateReadiness(next: RunControllerReadiness) {
-    const member = (controller: ReadyRunController) => [controller.bootId, controller.timerWorker];
-    const key = ({ self, peers }: RunControllerReadiness) => JSON.stringify([self && member(self), ...peers.map(member)]);
+    const key = ({ self, peers }: RunControllerReadiness) => JSON.stringify([self?.bootId, ...peers.map(peer => peer.bootId)]);
     const changed = key(next) !== key(readiness);
     readiness = next;
     if (changed) notifyReadiness();
@@ -169,24 +167,22 @@ export function createRunStartHandover(input: {
     return writes;
   };
 
-  const timerColumn = shared ? sql`, timer_worker` : undefined;
-  const updateTimer = shared ? sql`, timer_worker = excluded.timer_worker` : undefined;
   async function writeLease(announce: boolean) {
     const [row] = await bounded<ReadinessRow & { olderMayServe: boolean; peers?: ReadinessRow[] }>(sql`
-      insert into controller_instances (boot_id, process_space, pid, lease_expires_at, dispatching_at, dispatch_lease_expires_at${timerColumn})
+      insert into controller_instances (boot_id, process_space, pid, lease_expires_at, dispatching_at, dispatch_lease_expires_at)
       values (${bootId}, ${input.processSpace ?? currentProcessSpaceHash()}, ${input.pid ?? process.pid}, now(), now(),
-        now() + ${interval(t.ttlMs)}${shared ? sql`, ${input.hasTimerWorker?.() === true}` : undefined})
+        now() + ${interval(t.ttlMs)})
       on conflict (boot_id) do update set
         dispatching_at = coalesce(controller_instances.dispatching_at, now()),
-        dispatch_lease_expires_at = now() + ${interval(t.ttlMs)}${updateTimer}
+        dispatch_lease_expires_at = now() + ${interval(t.ttlMs)}
       where controller_instances.fenced_at is null and controller_instances.stopped_at is null
       returning exists (select 1 from controller_instances older
         where older.epoch < controller_instances.epoch and older.boot_id <> ${bootId}
           and older.stopped_at is null and older.fenced_at is null
           and older.lease_expires_at > now() - ${interval(t.olderBootWindowMs)}) as "olderMayServe"
-      ${shared ? sql`, boot_id as "bootId", epoch, dispatch_lease_expires_at as "expiresAt", timer_worker as "timerWorker",
+      ${shared ? sql`, boot_id as "bootId", epoch, dispatch_lease_expires_at as "expiresAt",
         (select jsonb_agg(jsonb_build_object('bootId', peer.boot_id, 'epoch', peer.epoch::text,
-          'expiresAt', peer.dispatch_lease_expires_at, 'timerWorker', peer.timer_worker) order by peer.epoch, peer.boot_id)
+          'expiresAt', peer.dispatch_lease_expires_at) order by peer.epoch, peer.boot_id)
         from controller_instances peer where peer.boot_id <> ${bootId}
           and peer.dispatching_at is not null and peer.dispatch_lease_expires_at > now()
           and peer.stopped_at is null and peer.fenced_at is null) as peers` : sql``}`, t.writeStatementTimeoutMs,

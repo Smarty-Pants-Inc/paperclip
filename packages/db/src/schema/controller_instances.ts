@@ -1,4 +1,4 @@
-import { bigint, bigserial, boolean, index, integer, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
+import { bigint, bigserial, index, integer, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 
 /**
  * One row per server process boot. A live process renews its lease on the
@@ -27,7 +27,6 @@ export const controllerInstances = pgTable(
     dispatchingAt: timestamp("dispatching_at", { withTimezone: true }),
     /** While in the future, an older boot that is still serving leaves new run starts to this boot. */
     dispatchLeaseExpiresAt: timestamp("dispatch_lease_expires_at", { withTimezone: true }),
-    timerWorker: boolean("timer_worker"),
   },
   (table) => ({
     epochIdx: uniqueIndex("controller_instances_epoch_idx").on(table.epoch),

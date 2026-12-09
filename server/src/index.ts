@@ -2,7 +2,7 @@ import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
-import { processMayOwnRuns } from "./services/server-process-role.js";
+import { assertRunOwnerSchedulerEnabled, processMayOwnRuns } from "./services/server-process-role.js";
 import { registerReattachPhaseWork } from "./services/heartbeat/reattach-phase.js";
 import { serverRunLimit } from "./services/heartbeat/run-slot-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
@@ -348,6 +348,7 @@ async function startServerWithDatabaseTeardown(
   // sentry.ts.
   await sentryReady;
   serverRunLimit();
+  assertRunOwnerSchedulerEnabled();
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) closeProcessRunAdmission();
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
@@ -1387,14 +1388,12 @@ async function startServerWithDatabaseTeardown(
   // leaves new run starts to it (and starts them again if this server stops).
   // Only where servers overlap and hear each other's notifications.
   const crossProcessRunStarts = crossProcessWork && mayOwnRuns;
-  let timerWorkerRegistered = false;
   const volumeFreeRunHandover = deploymentListenUrl !== null && controllerInstanceLeaseWork && config.heartbeatSchedulerEnabled;
   const runStartHandover = crossProcessRunStarts || volumeFreeRunHandover
     ? createRunStartHandover({
       db: db as any,
       coordinator: deliveryWork,
       crossProcessWork: crossProcessRunStarts,
-      hasTimerWorker: crossProcessRunStarts ? () => timerWorkerRegistered : undefined,
       canDispatch: () => !heartbeatSchedulerStopped && !isProcessRunAdmissionClosed() && !isWarmStandby()
         && readTaskDrain(new Date()) === null,
       onResume: () => {
@@ -2153,7 +2152,6 @@ async function startServerWithDatabaseTeardown(
           if (result.triggered > 0) logger.info({ ...result }, "routine scheduler tick enqueued runs");
         }),
       });
-      if (crossProcessRunStarts) timerWorkerRegistered = true;
       idleDeadlineOwners.quota = bindIdleDeadlineOwner(scheduled.monitors.reconciliationSnapshot, readIdleQuotaSchedule,
         snapshot => ({ issueWaits: snapshot.issueWaits }));
       trackHeartbeatSchedulerWork(Promise.all([scheduled.timers.ready, scheduled.monitors.ready, scheduled.routines.ready]));

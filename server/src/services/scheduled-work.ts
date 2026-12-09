@@ -77,7 +77,7 @@ export function registerScheduledWork(
 function timerLeadership() {
   const { self, peers } = readRunControllerReadiness();
   if (!self) return "unready";
-  if (!self.timerWorker || peers.some(peer => peer.timerWorker && (peer.epoch < self.epoch
-    || peer.epoch === self.epoch && peer.bootId < self.bootId))) return "standby";
+  if (peers.some(peer => peer.epoch < self.epoch
+    || peer.epoch === self.epoch && peer.bootId < self.bootId)) return "standby";
   return "leader";
 }
