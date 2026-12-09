@@ -1,5 +1,6 @@
 import { classifyNativeWorkspaceFailure } from "./native-workspace-failure.js";
-import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
+import { committedRemoteWorkspaceFinalSave, readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
 import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { inspectPluginWorkspaceForFinalization } from "./native-plugin-workspace-finalization.js";
@@ -198,8 +199,18 @@ export async function attemptNativeWorkspaceFinalization(input: {
       await ownership.assertHeld();
       const remoteAuthority = readRemoteWorkspaceAuthority(workspace?.metadata);
       if (remoteAuthority && workspace) {
+        // A controller can stop after its final save committed and before this receipt, and cleanup
+        // can then destroy the sandbox. That committed save needs no live allocation.
+        const unrecoverable = async () => {
+          const saved = crossProcessWorkEnabled() ? await committedRemoteWorkspaceFinalSave(input.db,
+            { companyId: bound.companyId, workspaceId: workspace.id, runId: input.runId }) : null;
+          if (saved) await ownership.assertHeld();
+          return saved ? { status: "succeeded" as const, exitCode: 0,
+            system: "Native workspace files were already saved to durable storage.\n", metadata: { remoteWorkspace: saved } }
+            : workspaceSyncFailure("workspace_sync_out_unrecoverable");
+        };
         if (!input.environmentRuntime || !remoteAuthority.location) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable");
+          return unrecoverable();
         }
         const location = remoteAuthority.location;
         const environmentsSvc = environmentService(input.db);
@@ -209,14 +220,14 @@ export async function attemptNativeWorkspaceFinalization(input: {
           || lease.heartbeatRunId !== input.runId || lease.executionWorkspaceId !== workspace.id
           || lease.providerLeaseId !== location.providerLeaseId || environment.id !== location.environmentId
           || ["expired", "failed", "pending_cleanup"].includes(lease.status)) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable");
+          return unrecoverable();
         }
         const target = await resolveEnvironmentExecutionTarget({
           db: input.db, companyId: bound.companyId, adapterType: "paperclip_runner",
           environment, leaseId: lease.id, leaseMetadata: lease.metadata, lease,
           environmentRuntime: input.environmentRuntime,
         });
-        if (!target) return workspaceSyncFailure("workspace_sync_out_unrecoverable");
+        if (!target) return unrecoverable();
         try {
           const saved = await saveRemoteWorkspace({
             db: input.db, workspace, runId: input.runId, lease, target,
