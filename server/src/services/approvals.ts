@@ -9,6 +9,8 @@ import { approvalComments, approvals } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
+import { withAccountingTransaction } from "./accounting-transaction.js";
+import { prepareHireProposal } from "./hire-proposal.js";
 
 import { instanceSettingsService } from "./instance-settings.js";
 
@@ -54,12 +56,13 @@ export function approvalRecords(db: Db) {
       return rows[0] ?? null;
     },
 
-    create: (companyId: string, data: Omit<typeof approvals.$inferInsert, "companyId">) =>
-      writeApprovalChange(db, companyId, tx => tx
-        .insert(approvals)
-        .values({ ...data, companyId })
-        .returning()
-        .then((rows) => rows[0])),
+    create: (companyId: string, data: Omit<typeof approvals.$inferInsert, "companyId">, source?: "submitted") => {
+      const insert = (database: Db, payload = data.payload) => writeApprovalChange(database, companyId, tx => tx
+        .insert(approvals).values({ ...data, companyId, payload }).returning().then(rows => rows[0]));
+      if (data.type !== "hire_agent" || !source) return insert(db);
+      return withAccountingTransaction(db, companyId, async tx => insert(tx,
+        await prepareHireProposal(tx, companyId, data.payload)));
+    },
 
     // Cancel an open (pending/revision_requested) approval without a board
     // decision — e.g. when its paired agent is terminated during duplicate
@@ -109,24 +112,18 @@ export function approvalRecords(db: Db) {
 
     resubmit: async (id: string, payload?: Record<string, unknown>) => {
       const existing = await getExistingApproval(id);
-      if (existing.status !== "revision_requested") {
-        throw unprocessable("Only revision requested approvals can be resubmitted");
-      }
-
-      const now = new Date();
-      return writeApprovalChange(db, existing.companyId, tx => tx
-        .update(approvals)
-        .set({
-          status: "pending",
-          payload: payload ?? existing.payload,
-          decisionNote: null,
-          decidedByUserId: null,
-          decidedAt: null,
-          updatedAt: now,
-        })
-        .where(eq(approvals.id, id))
-        .returning()
-        .then((rows) => rows[0]), { approvalId: id });
+      return withAccountingTransaction(db, existing.companyId, async tx => {
+        const [locked] = await tx.select().from(approvals)
+          .where(and(eq(approvals.companyId, existing.companyId), eq(approvals.id, id))).for("update");
+        if (locked?.status !== "revision_requested") throw unprocessable("Only revision requested approvals can be resubmitted");
+        const prepared = locked.type === "hire_agent"
+          ? await prepareHireProposal(tx, locked.companyId, payload, locked.payload) : payload ?? locked.payload;
+        return writeApprovalChange(tx, locked.companyId, database => database.update(approvals)
+          .set({ status: "pending", payload: prepared,
+            decisionNote: null, decidedByUserId: null, decidedAt: null, updatedAt: new Date() })
+          .where(and(eq(approvals.id, id), eq(approvals.status, "revision_requested")))
+          .returning().then(rows => rows[0]), { approvalId: id });
+      });
     },
 
     listComments: async (approvalId: string) => {
