@@ -296,12 +296,13 @@ export interface WorkspaceOperationRecorder {
     /** Publish the running row under a caller-owned admission fence before run starts. */
     admit?: (publish: () => Promise<void>) => Promise<void>;
     /**
-     * Confirms, in the transaction that inserts the running row ("start") and in the one that
-     * writes its outcome ("finish"), that this attempt may still write. It throws
-     * WorkspaceOperationRefused to refuse; the transaction then rolls back. With a guard the
-     * outcome is written only while the row is still running, and a refused outcome is never
-     * replaced by a failure. Only a workspace_finalize operation bound to a run writes in a
-     * transaction, so only it may carry a guard.
+     * Confirms that this attempt may still write, first in the transaction that inserts the
+     * running row ("start") and first in the one that writes its outcome ("finish"), so it takes
+     * its locks before the write takes any. It throws WorkspaceOperationRefused to refuse; the
+     * transaction then rolls back. With a guard the outcome is written only while the row is
+     * still running, and a refused outcome is never replaced by a failure. Only a
+     * workspace_finalize operation bound to a run writes in a transaction, so only it may carry
+     * a guard.
      */
     guard?: (tx: Db, step: "start" | "finish") => Promise<void>;
     run: (reportProgress: (input: {
@@ -698,7 +699,7 @@ export function workspaceOperationService(db: Db) {
                 });
               } else if (recordInput.guard) {
                 const guard = recordInput.guard;
-                await writeState(async database => { await insertRunning(database); await guard(database, "start"); });
+                await writeState(async database => { await guard(database, "start"); await insertRunning(database); });
               } else {
                 await writeState(insertRunning);
               }
@@ -793,10 +794,9 @@ export function workspaceOperationService(db: Db) {
           // A guarded outcome lands only on this attempt while it is still running.
           const settled = recordInput.guard
             ? and(eq(workspaceOperations.id, id), eq(workspaceOperations.status, "running"))! : eq(workspaceOperations.id, id);
-          const finish = async <T>(write: PromiseLike<T>, database: Db) => {
-            const value = await write;
+          const finish = async <T>(database: Db, write: () => PromiseLike<T>) => {
             if (recordInput.guard) await recordInput.guard(database, "finish");
-            return value;
+            return await write();
           };
           try {
             const result = await settle();
@@ -806,7 +806,7 @@ export function workspaceOperationService(db: Db) {
             await append("stderr", result.stderr ?? null);
             const finalized = await logStore.finalize(handle);
             const finishedAt = new Date();
-            const row = await writeState(database => finish(database
+            const row = await writeState(database => finish(database, () => database
               .update(workspaceOperations)
               .set({
                 executionWorkspaceId,
@@ -826,7 +826,7 @@ export function workspaceOperationService(db: Db) {
               })
               .where(settled)
               .returning()
-              .then((rows) => rows[0] ?? null), database));
+              .then((rows) => rows[0] ?? null)));
             if (!row) throw notFound("Workspace operation not found");
             return toWorkspaceOperation(row);
           } catch (error) {
@@ -838,7 +838,7 @@ export function workspaceOperationService(db: Db) {
             // A refused writer writes nothing more; the operation's current owner settles it.
             if (error instanceof WorkspaceOperationRefused) throw error;
             const finishedAt = new Date();
-            await writeState(database => finish(database
+            await writeState(database => finish(database, () => database
               .update(workspaceOperations)
               .set({
                 executionWorkspaceId,
@@ -865,7 +865,7 @@ export function workspaceOperationService(db: Db) {
                 finishedAt,
                 updatedAt: finishedAt,
               })
-              .where(settled), database)).catch(refused => {
+              .where(settled))).catch(refused => {
                 if (!(refused instanceof WorkspaceOperationRefused)) throw refused;
               });
             throw error;

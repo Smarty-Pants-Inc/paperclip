@@ -387,18 +387,20 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       let resultJson: ReturnType<typeof foldResult>;
       if (input.admission) {
         // Lock the run first, then decide on the locked row by the database clock:
-        // the owner the scan saw is unchanged and away (or is this controller),
-        // and the run is still quiet. Only then clean up, inside this exclusion.
+        // the owner and process the scan saw are unchanged and the owner is away
+        // (or is this controller), and the run is still quiet. The process cleanup
+        // is sent only after this fold commits, so no lock is held across it.
         await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, companyId))).for("update");
         const [current] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running"),
           expectedOwner, legacyRunFoldableBy(input.admission.controllerBootId),
+          input.run.processPid === null ? undefined : eq(heartbeatRuns.processPid, input.run.processPid),
           sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.processStartedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})
             <= clock_timestamp() - make_interval(secs => ${input.admission.quietMs / 1000})`,
         ));
         if (!current) return null;
-        resultJson = foldResult(current.resultJson, await input.admission.cleanup());
+        resultJson = foldResult(current.resultJson, { attempted: false, outcome: "after_fold", adapterType: input.admission.adapterType });
       } else {
         resultJson = foldResult(input.run.resultJson, input.cleanup);
       }
@@ -572,6 +574,16 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
 
     if (!transactionResult) return { kind: "stale" };
     const finalizedRun = transactionResult;
+    if (input.admission) {
+      // The fold is committed: send the cleanup for that decided run, then replace
+      // its pending marker with the receipt, only while the marker is still there.
+      const cleanup = await input.admission.cleanup();
+      await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+        '{sourceResolvedWatchdogFold,cleanup}', ${JSON.stringify(cleanup)}::jsonb)` })
+        .where(and(eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.status, finalRunStatus),
+          sql`${heartbeatRuns.resultJson} #>> '{sourceResolvedWatchdogFold,cleanup,outcome}' = 'after_fold'`));
+    }
 
     await executeIssuePostCommitActions(db, postCommitIssueActions);
 
