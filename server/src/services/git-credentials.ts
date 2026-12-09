@@ -12,7 +12,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
+import { gitHubAppBotIdentity, isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
@@ -394,6 +394,10 @@ export function createGitRemoteAuthProvider(
   };
 }
 
+// When the first grant selection of each credential request ran, keyed by the request's context object: the
+// earliest point our code sees a broker request, so the GitHub App bot lookup can fit the launcher's 10 s.
+const selectionStarts = new WeakMap<object, number>();
+
 export async function resolveManagedGitHubIdentitySelection(
   db: Db,
   companyId: string,
@@ -430,6 +434,7 @@ export async function resolveManagedGitHubIdentitySelection(
 
   const activeConnections = githubConnections.filter(connection => connection.enabled && connection.status === "active");
   const connectionsById = new Map(activeConnections.map(connection => [connection.id, connection]));
+  if (!selectionStarts.has(context)) selectionStarts.set(context, Date.now());
   const connectionIds = githubConnections.map((connection) => connection.id);
   const installs = await db.select().from(toolConnectionInstalls).where(and(
     eq(toolConnectionInstalls.companyId, companyId),
@@ -661,10 +666,15 @@ export async function resolveManagedGitHubCredential(
     }
     if (selection.connection && isGitHubAppConnection(selection.connection)) {
       const app = await resolveGitHubAppCredential(db, selection.connection, grant);
+      // The bot is only the commit author: wait for it at most 3 s, and only while the answer still leaves the
+      // launcher's 10 s per broker request 2 s for the steps before and after this one. Then the token goes without it.
+      const waitMs = Math.min(3_000, (selectionStarts.get(context) ?? Date.now()) + 8_000 - Date.now());
+      const githubIdentity = await gitHubAppBotIdentity(grant.connectionId, app.appSlug, app.token, waitMs);
       const current = await resolveManagedGitHubIdentitySelection(db, companyId, context);
       if (current.grant?.id !== grant.id) throw new Error("The GitHub App audience changed during acquisition");
       return { configured: true, identitySource: selection.identitySource, credential: {
         token: app.token, source: "managed_connection" as const, secretName: null, refreshPerOperation: true,
+        githubIdentity,
         identitySource: selection.identitySource, connectionId: grant.connectionId, grantId: grant.id,
       } };
     }
