@@ -10,7 +10,8 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { loadConfig } from "../../config.js";
 import { conflict } from "../../errors.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { holdsNativeCommandLease, notifyNativeCommand, subscribeNativeCommandOwnerAttachment } from "./native-command-delivery.js";
+import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, subscribeNativeCommandOwnerAttachment,
+  type NativeCommandOwner, type NativeCommandOwnerTarget } from "./native-command-delivery.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
@@ -29,6 +30,8 @@ type ResponseCommand = {
   /** Cross-process commands keep the answer sealed until the owner settles them, then drop it. */
   resolution?: HarnessRuntimeRequestResolution;
   sealedResolution?: StoredSecretVersionMaterial;
+  /** Cross-process only: the controller generation that claimed the send. */
+  sentBy?: NativeCommandOwner;
   fingerprint: string;
   state: "pending" | "queued" | "obsolete" | "denied" | "rejected";
 };
@@ -127,6 +130,24 @@ async function authorize(db: Db, command: ResponseCommand) {
 }
 class RuntimeResponseObsoleteError extends Error {}
 class RuntimeResponseCredentialUnknownError extends Error {}
+class RuntimeResponseOwnerChangedError extends Error {}
+
+/** The send claim, after the last credential check and directly before the provider
+ * call: the still-pending command records which controller generation sends it. */
+async function claimNativeRuntimeResponse(db: Db, key: string, command: ResponseCommand, target: NativeCommandOwnerTarget) {
+  const claimed = await db.transaction(async tx => {
+    if (!await lockNativeCommandOwner(tx, target)) return false;
+    const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, target.runId)).for("update").limit(1);
+    const saved = commands(run?.result ?? null);
+    if (saved[key]?.commandId !== command.commandId || saved[key]?.state !== "pending") return false;
+    if (!await nativeCommandOwnerLive(tx, target)) return false;
+    await tx.update(heartbeatRuns).set({ resultJson: { ...run?.result, nativeRuntimeResponses: {
+      ...saved, [key]: { ...saved[key], sentBy: target.owner } } }, updatedAt: new Date() }).where(eq(heartbeatRuns.id, target.runId));
+    return true;
+  });
+  if (!claimed) throw new RuntimeResponseOwnerChangedError("native_runtime_response_owner_changed");
+}
 
 export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) {
   const worker = coordinator.register(DELIVERY_QUEUES.nativeRuntimeResponses, {
@@ -153,6 +174,8 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
         if (command.state !== "pending" || !activeNativeExecutionRunIds.has(row.id)) continue;
         let state: ResponseCommand["state"] = "queued";
         let denialReason: ResponseCommand["denialReason"];
+        const owner = { companyId: command.request.companyId, runId: row.id, owner: { bootId: identity.bootId, generation: row.generation ?? -1 } };
+        const claimSend = async () => { if (crossProcess) await claimNativeRuntimeResponse(db, key, command, owner); };
         try {
           if (crossProcess && command.boardKeyId === undefined) throw new RuntimeResponseCredentialUnknownError();
           const resolution: HarnessRuntimeRequestResolution = crossProcess && command.sealedResolution
@@ -161,7 +184,7 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
           try {
             await resolveNativeRuntimeRequest({ runId: row.id, requestId: command.request.requestId,
               turnId: command.request.turnId, resolution, commandId: command.commandId,
-              authorizeBeforeDispatch: async () => { await authorize(db, command); } });
+              authorizeBeforeDispatch: async () => { await authorize(db, command); await claimSend(); } });
           } catch (error) {
             if (error instanceof NativeRuntimeRequestResolutionError && error.code === "runtime_request_stale_turn") {
               throw new RuntimeResponseObsoleteError();
@@ -169,6 +192,7 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
             if (!(error instanceof NativeRuntimeRequestResolutionError)
               || !["native_session_not_active", "runtime_request_resolution_unsupported"].includes(error.code)) throw error;
             const { pending, actor } = await authorize(db, command);
+            await claimSend();
             const { queueRunnerPrpRuntimeRequestResolution } = await import("../../realtime/runner-prp-ws.js");
             queueRunnerPrpRuntimeRequestResolution({ companyId: pending.companyId, runId: row.id,
               pendingRequest: pending, actor, resolution, commandId: command.commandId });
@@ -186,12 +210,12 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
         }
         const settled = await db.transaction(async tx => {
           // A late outcome after this controller lost the run stays pending for the current owner.
-          if (crossProcess && !await holdsNativeCommandLease(tx, command.request.companyId, row.id,
-            { bootId: identity.bootId, generation: row.generation ?? -1 })) return false;
+          if (crossProcess && !await lockNativeCommandOwner(tx, owner)) return false;
           const [current] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
             .where(eq(heartbeatRuns.id, row.id)).for("update").limit(1);
           const saved = commands(current?.result ?? null);
           if (saved[key]?.commandId !== command.commandId || saved[key]?.state !== "pending") return;
+          if (crossProcess && !await nativeCommandOwnerLive(tx, owner)) return false;
           await tx.update(heartbeatRuns).set({ resultJson: { ...current.result, nativeRuntimeResponses: {
             ...saved, [key]: { ...saved[key], state, ...(denialReason && { denialReason }), ...(crossProcess ? { sealedResolution: undefined } : {}) },
           } }, updatedAt: new Date() }).where(eq(heartbeatRuns.id, row.id));

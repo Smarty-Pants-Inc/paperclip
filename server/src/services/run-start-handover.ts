@@ -472,10 +472,12 @@ export function lockControllerRowForUpdate(bootId: string): SQL {
 }
 
 export async function lockRunControllerReadiness(tx: Pick<Db, "execute">): Promise<boolean> {
+  // Lock the row first, then compare the lease with the clock. A clock read in the locking select can precede
+  // its lock wait, and a holder that changes nothing gives that select no second look.
   const rows = await tx.execute(sql`
-    select 1 from controller_instances where boot_id = ${currentControllerBootId()}
-      and dispatching_at is not null and dispatch_lease_expires_at > clock_timestamp()
-      and stopped_at is null and fenced_at is null for key share`);
+    with controller as (select dispatch_lease_expires_at from controller_instances where boot_id = ${currentControllerBootId()}
+      and dispatching_at is not null and stopped_at is null and fenced_at is null for key share)
+    select 1 from controller where dispatch_lease_expires_at > clock_timestamp()`);
   return rows.length > 0;
 }
 
