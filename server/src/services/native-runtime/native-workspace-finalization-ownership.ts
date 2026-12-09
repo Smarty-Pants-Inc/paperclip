@@ -347,7 +347,10 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             runnerProfileJson: sql`jsonb_set(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb), array[${OWNER_KEY}], ${JSON.stringify(owner)}::jsonb) || ${JSON.stringify(platformProof ? { nativeWorkspaceOwnerStopProof: platformProof } : {})}::jsonb`,
           }).where(and(claimScope, prior
             ? sql`${heartbeatRuns.runnerProfileJson}->${OWNER_KEY} = ${JSON.stringify(rawPrior)}::jsonb`
-            : sql`${heartbeatRuns.runnerProfileJson}->>${OWNER_KEY} is null`
+            : sql`${heartbeatRuns.runnerProfileJson}->>${OWNER_KEY} is null`,
+            // The remote snapshot proof names the run's saved reference: it must still be the run's.
+            controllerProofReference ? sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace' = ${JSON.stringify(run.profile?.remoteWorkspace)}::jsonb
+              and coalesce(${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync', 'null'::jsonb) = 'null'::jsonb` : undefined,
           )).returning({ id: heartbeatRuns.id });
           return claimedRun;
         };
