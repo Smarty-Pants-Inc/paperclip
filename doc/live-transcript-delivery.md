@@ -145,15 +145,26 @@ During normal operation, a busy publisher sends at most one event-batch commit
 per 100 ms, using at most 32 notifications in that commit. Each JSON item is bounded to 7,000 bytes after
 escaping. The receiver reads referenced activity and run-event rows with one
 company-scoped statement per batch when local sockets need those rows. Status
-transitions and other frames without an immutable source travel inline. A frame
+transitions and other frames without an immutable source travel inline. The
+same statement reads each transition's run status, and the receiver drops a
+transition that a later committed one has already replaced, so batches from two
+processes arriving out of order cannot show a stopped run as running again. A frame
 that exceeds one item is split into ordered chunks in the same commit when it
 fits within the batch bound. Socket authorization and redaction still run at
 delivery time.
 
+Each company's events are delivered in order, independently of other companies.
+The batch statement runs read-only with a two-second statement timeout, and at
+most two run at once. A read that fails or times out asks only that batch's
+companies to catch up; another company's later batch does not wait for it.
+
 On orderly shutdown, publishers stop taking new events and flush queued batches
 before closing their database connections. Publishers announce their presence
 every five seconds and announce departure only after a successful flush. A live
-batch also confirms the publisher is present. If an observed publisher stops
+batch also confirms the publisher is present. Presence announcements are not
+admitted work: they do not change the idle-work generation, so a publisher with
+nothing to send cannot invalidate an idle inspection or backup checkpoint.
+Queued publications remain tracked work. If an observed publisher stops
 sending both for 15 seconds without announcing departure, surviving servers
 request catch-up on their next five-second check, even if no event follows the
 loss.
@@ -162,7 +173,9 @@ PostgreSQL notifications are not a durable replay log. After a missed batch,
 listener reconnect, publisher loss, or full delivery queue, the existing socket
 recovery path asks browsers to catch up from authorized reads. Enable this mode
 only with a trusted database: roles that can listen on the database can see
-inline notification payloads.
+inline notification payloads. Server logs never carry them: transport failures
+log only a PostgreSQL or driver error code, and work-signal debugging of these
+topics reports item counts and bytes, not items.
 
 ## Verification
 

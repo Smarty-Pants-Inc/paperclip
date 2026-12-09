@@ -1,4 +1,6 @@
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isWorkspaceGitOperationInProgress, workspaceSaveRestCause } from "./native-workspace-failure.js";
@@ -1643,8 +1645,11 @@ export async function finalizeNativeRun(input: {
   // require a visible recovery action instead of an unbounded wake loop.
   const allowIncompleteContinuation = record(sourceWake?.payload).continuationIdempotencyKey !== "native-completion-incomplete";
   let supersedesAssessmentId: string | null = coordinator.assessmentId;
+  // A routed Stop whose turn ended on its own stopped nothing: settle it from
+  // that evidence before its press mark can hold the task in progress.
+  const stopOvertaken = crossProcessWorkEnabled() && await input.db.transaction(tx => settleOvertakenPersonStop(tx, run.companyId, run.id));
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const savedStop = attempt === 0 ? run.resultJson : await input.db.select({ resultJson: heartbeatRuns.resultJson })
+    const savedStop = attempt === 0 && !stopOvertaken ? run.resultJson : await input.db.select({ resultJson: heartbeatRuns.resultJson })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
       .then(rows => rows[0]?.resultJson ?? run.resultJson);
     const stopRequested = nativeRunHasStopRequest(savedStop);

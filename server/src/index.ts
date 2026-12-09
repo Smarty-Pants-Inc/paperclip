@@ -79,7 +79,7 @@ import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coo
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
-import { crossProcessWorkEnabled, registerCrossProcessWorkTopic, startCrossProcessWork } from "./services/cross-process-work.js";
+import { crossProcessWorkEnabled, registerCrossProcessWorkTopic, shareCrossProcessWorkSignals, startCrossProcessWork } from "./services/cross-process-work.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
 import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
@@ -94,8 +94,8 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 // instrumentationReady before opening DB connections or constructing the
 // HTTP server, so trace coverage does not depend on incidental timing.
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
-import { controllerInstanceLeaseEnabled, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
-  stopControllerInstanceLease } from "./services/controller-instance-lease.js";
+import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
+  registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
 import { setSentryRunLinkResolver } from "./sentry-links.js";
 import { createSentryRunLinkResolver } from "./services/sentry-run-links.js";
@@ -352,6 +352,9 @@ async function startServerWithDatabaseTeardown(
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) closeProcessRunAdmission();
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
+  // Before the first database connection: with cross-process work, every connection is fenced.
+  installControllerConnectionFence([startupConfig.databaseUrl, startupConfig.databaseMigrationUrl,
+    process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim()]);
   if ("deploymentMode" in startupConfig) {
     assertEphemeralServerConfig(startupConfig);
     ensureDecisionSigningSecret();
@@ -558,6 +561,7 @@ async function startServerWithDatabaseTeardown(
 
     db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;
+    shareCrossProcessWorkSignals(pluginMigrationDb, db);
     logger.info("Using external PostgreSQL via DATABASE_URL/config");
     activeDatabaseConnectionString = startupConfig.databaseUrl;
     startupDbInfo = { mode: "external-postgres", connectionString: startupConfig.databaseUrl };
@@ -1005,9 +1009,10 @@ async function startServerWithDatabaseTeardown(
   // A native run whose controller the ownership reconciler proves gone is re-checked here,
   // so a crashed old server's runs end or resume without another server boot.
   if (heartbeat) registerNativeRestartRecheck(runIds => heartbeat.recoverNativeRunsAfterRestart(new Date(), runIds));
+  // An API process never owns runs, whatever its own scheduler setting: its
+  // wake is a durable request that a controller starts.
   const decisionServiceOptions = {
-    wakeOriginAgent: createDecisionWakeOriginAgent(mayOwnRuns
-      ? heartbeat?.wakeup ?? null : config.heartbeatSchedulerEnabled ? accountingHeartbeat.wakeup : null),
+    wakeOriginAgent: createDecisionWakeOriginAgent(mayOwnRuns ? heartbeat?.wakeup ?? null : accountingHeartbeat.wakeup),
   };
   // Managed instances drive bundled plugin auto-install from the managed-config
   // document parsed fail-closed above (`plugins.autoInstall`). Absent env means
@@ -1408,7 +1413,8 @@ async function startServerWithDatabaseTeardown(
       },
     }) : null;
   registerRunStartHandover(runStartHandover);
-  if (crossProcessRunStarts && runStartHandover) void startupTimeline.background("run_dispatch_lease", runStartHandover.begin);
+  const firstDispatchLease = crossProcessRunStarts && runStartHandover
+    ? startupTimeline.background("run_dispatch_lease", runStartHandover.begin) : null;
   const waitForHeartbeatSchedulerIdle = async () => {
     while (heartbeatSchedulerInFlight.size > 0) {
       await Promise.allSettled([...heartbeatSchedulerInFlight]);
@@ -1437,6 +1443,8 @@ async function startServerWithDatabaseTeardown(
       await app.locals.bundledPluginsStartup;
       const { waitForExternalAdapters } = await import("./adapters/registry.js");
       await waitForExternalAdapters();
+      // A shared controller claims nothing before its first dispatch lease; this pass would only be refused.
+      if (firstDispatchLease) await firstDispatchLease;
       if (heartbeatSchedulerStopped || isIdleTaskDrainActive() || isWarmStandby() || readTaskDrain(new Date()) !== null) return;
       const result = await startupHeartbeat.resumeFreshQueuedRunsAtStartup();
       logger.info({ ...result, processUptimeMs: Math.round(process.uptime() * 1000) }, "startup dispatch of queued runs without prior execution complete");

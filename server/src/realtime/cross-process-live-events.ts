@@ -7,7 +7,10 @@ import { registerCrossProcessWorkTopic, publishCrossProcessWorkBatch } from "../
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { subscribeCompanyLivePublications } from "../services/live-events.js";
 import { logger } from "../middleware/logger.js";
-import { liveEventEntry, materializeLiveEvent, MAX_RUN_SOURCE_FLAGS, readLiveEventSourceRows, type LiveEventEntry } from "./live-event-source-rows.js";
+import {
+  liveEventEntry, materializeLiveEvent, MAX_RUN_SOURCE_FLAGS, needsLiveEventSourceRow, readLiveEventSourceRows,
+  supersededRunStatus, type LiveEventEntry, type LiveEventSourceRows,
+} from "./live-event-source-rows.js";
 import {
   encodeLiveEvent, isPositiveInteger, liveEventGap, packLiveEventBatch,
   readLiveEventPacket, unpackLiveEventEntries, type EncodedLiveEvent,
@@ -32,6 +35,16 @@ type Assembly = {
   items: unknown[][];
   bytes: number;
 };
+
+function failure(error: unknown) {
+  for (let cause = error, depth = 0; depth < 4 && cause !== null && typeof cause === "object"; depth++) {
+    const { code } = cause as { code?: unknown };
+    if (typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code)) return { code };
+    cause = (cause as { cause?: unknown }).cause;
+  }
+  const name = error instanceof Error ? error.name : "";
+  return { code: ["Error", "AbortError", "TimeoutError", "SyntaxError", "TypeError", "RangeError"].includes(name) ? name : "unknown" };
+}
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -76,7 +89,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     else for (const packet of items) {
       try { receive(packet); }
       catch (error) {
-        logger.warn({ err: error }, "could not read cross-process live event packet");
+        logger.warn(failure(error), "could not read cross-process live event packet");
         reconnect();
       }
     }
@@ -89,11 +102,14 @@ export function registerCrossProcessLiveEvents(db: Db) {
   let queuedBytes = 0;
   let sequence = 0;
   let nextFlushAt: number | null = null;
-  let nextHeartbeatAt = Date.now();
   let retry: string[] | undefined;
   let stopped = false;
   let stopping: Promise<void> | undefined;
-  let receiving = Promise.resolve();
+  let announcing: Promise<void> | undefined;
+  const lanes = new Map<string, Promise<void>>();
+  const waitingReads: (() => void)[] = [];
+  const noSourceRows: LiveEventSourceRows = new Map();
+  let reads = 0;
   let generation = 0;
   let pendingBytes = 0;
   let assembly: Assembly | undefined;
@@ -134,6 +150,16 @@ export function registerCrossProcessLiveEvents(db: Db) {
     return db.transaction(tx => publishCrossProcessWorkBatch(tx, LIVE_EVENT_PUBLISHERS_TOPIC, [item]));
   }
 
+  function announce() {
+    announcing ??= publishPresence(publisher)
+      .catch(error => { logger.warn(failure(error), "could not announce cross-process live event publisher"); })
+      .finally(() => { announcing = undefined; });
+    return announcing;
+  }
+  const presence = setInterval(announce, PUBLISHER_HEARTBEAT_MS);
+  presence.unref?.();
+  const announced = announce();
+
   async function flush() {
     if (!retry && queue.length) {
       const batch = packLiveEventBatch(publisher, ++sequence, queue);
@@ -150,22 +176,18 @@ export function registerCrossProcessLiveEvents(db: Db) {
   const coordinator = createDeliveryWorkCoordinator({
     owner: db,
     canRun: () => true,
-    onError: error => logger.warn({ err: error }, "could not publish cross-process live events"),
+    onError: error => logger.warn(failure(error), "could not publish cross-process live events"),
   });
   const sender = coordinator.register(DELIVERY_QUEUES.liveEventPublication, {
     retryMs: TICK_MS,
     coalesceMs: TICK_MS,
     async run() {
-      if (Date.now() >= nextHeartbeatAt) {
-        await publishPresence(publisher);
-        nextHeartbeatAt = Date.now() + PUBLISHER_HEARTBEAT_MS;
-      }
       if (nextFlushAt === null || Date.now() < nextFlushAt) return;
       try { await flush(); }
       finally { nextFlushAt = retry || queue.length ? Date.now() + TICK_MS : null; }
     },
     hasPending: async () => false,
-    nextRunAt: () => Math.min(nextHeartbeatAt, nextFlushAt ?? Infinity),
+    nextRunAt: () => nextFlushAt,
   });
 
   function append(event: EncodedLiveEvent) {
@@ -187,36 +209,50 @@ export function registerCrossProcessLiveEvents(db: Db) {
     try {
       append(encodeLiveEvent(liveEventEntry(event, source)) ?? liveEventGap);
     } catch (error) {
-      logger.warn({ err: error }, "could not serialize live event publication");
+      logger.warn(failure(error), "could not serialize live event publication");
       append(liveEventGap);
     }
   });
 
-  async function deliver(items: unknown[][], gap: boolean, epoch: number) {
-    if (epoch !== generation || stopped || !clients.size) return;
-    if (gap) resync();
-    const entries: LiveEventEntry[] = [];
-    const sourceEntries: Extract<LiveEventEntry, ["a" | "r", ...unknown[]]>[] = [];
-    for (const value of unpackLiveEventEntries(items)) {
-      const entry = parseEntry(value);
-      if (entry[0] === "f" && !clients.has(entry[1].companyId)) continue;
-      if (entry[0] === "a" || entry[0] === "r") {
-        if (!clients.has(entry[1])) continue;
-        sourceEntries.push(entry);
-      }
-      entries.push(entry);
+  async function readSourceRows(entries: LiveEventEntry[], epoch: number): Promise<LiveEventSourceRows> {
+    if (reads < 2) reads++;
+    else await new Promise<void>(resolve => waitingReads.push(resolve));
+    try {
+      return epoch === generation && !stopped ? await readLiveEventSourceRows(db, entries) : noSourceRows;
+    } finally {
+      const next = waitingReads.shift();
+      if (next) next();
+      else reads--;
     }
-    const rows = await readLiveEventSourceRows(db, sourceEntries);
-    if (epoch !== generation || stopped) return;
-    for (const entry of entries) {
-      if (entry[0] === "g") { resync(); continue; }
-      const event = entry[0] === "f" ? entry[1] : materializeLiveEvent(entry, rows);
-      if (!event) {
-        if (entry[0] !== "f") resync(entry[1]);
-        continue;
+  }
+
+  function deliver(companyId: string, entries: LiveEventEntry[], rows: Promise<LiveEventSourceRows> | undefined, epoch: number) {
+    const previous = lanes.get(companyId) ?? Promise.resolve();
+    const delivered = previous.then(async () => {
+      if (epoch !== generation || stopped) return;
+      let sourceRows = noSourceRows;
+      if (rows) {
+        try { sourceRows = await rows; }
+        catch {
+          if (epoch === generation) resync(companyId);
+          return;
+        }
+        if (epoch !== generation || stopped) return;
       }
-      for (const listener of clients.get(event.companyId) ?? []) listener.event(event);
-    }
+      for (const entry of entries) {
+        if (entry[0] === "g") { resync(companyId); continue; }
+        const event = entry[0] === "f" ? entry[1] : materializeLiveEvent(entry, sourceRows);
+        if (!event) { resync(companyId); continue; }
+        if (supersededRunStatus(event, sourceRows)) continue;
+        for (const listener of clients.get(companyId) ?? []) listener.event(event);
+      }
+    }).catch(error => {
+      logger.warn(failure(error), "could not deliver cross-process live events");
+      if (epoch === generation) resync(companyId);
+    });
+    lanes.set(companyId, delivered);
+    void delivered.then(() => { if (lanes.get(companyId) === delivered) lanes.delete(companyId); });
+    return delivered;
   }
 
   function receive(payload: string) {
@@ -238,12 +274,31 @@ export function registerCrossProcessLiveEvents(db: Db) {
     seen.delete(publisher);
     seen.set(publisher, sequence);
     const epoch = generation;
-    const gap = previous !== undefined && sequence !== previous + 1;
+    const companies = new Map<string, LiveEventEntry[]>();
+    const add = (companyId: string, entry: LiveEventEntry) => {
+      const list = companies.get(companyId);
+      if (list) list.push(entry);
+      else companies.set(companyId, [entry]);
+    };
+    if (previous !== undefined && sequence !== previous + 1) for (const companyId of clients.keys()) add(companyId, ["g"]);
+    const sourceEntries: LiveEventEntry[] = [];
+    for (const value of unpackLiveEventEntries(items)) {
+      const entry = parseEntry(value);
+      if (entry[0] === "g") {
+        for (const companyId of clients.keys()) add(companyId, entry);
+        continue;
+      }
+      const companyId = entry[0] === "f" ? entry[1].companyId : entry[1];
+      if (!clients.has(companyId)) continue;
+      add(companyId, entry);
+      if (needsLiveEventSourceRow(entry)) sourceEntries.push(entry);
+    }
+    if (!companies.size) return;
+    const rows = sourceEntries.length ? readSourceRows(sourceEntries, epoch) : undefined;
+    void rows?.catch(error => logger.warn(failure(error), "could not read cross-process live event sources"));
     pendingBytes += bytes;
-    receiving = receiving.then(() => deliver(items, gap, epoch)).catch(error => {
-      logger.warn({ err: error }, "could not deliver cross-process live events");
-      if (epoch === generation) resync();
-    }).finally(() => { pendingBytes -= bytes; });
+    void Promise.all(Array.from(companies, ([companyId, list]) => deliver(companyId, list, rows, epoch)))
+      .finally(() => { pendingBytes -= bytes; });
   }
 
   async function stop() {
@@ -253,6 +308,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     stopReceiving();
     stopWatching();
     clearInterval(expiry);
+    clearInterval(presence);
     const deadline = AbortSignal.timeout(SHUTDOWN_FLUSH_MS);
     const expired = new Promise<never>((_, reject) => {
       deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
@@ -260,9 +316,10 @@ export function registerCrossProcessLiveEvents(db: Db) {
     try {
       await Promise.race([coordinator.stop(), expired]);
       while (retry || queue.length) await Promise.race([flush(), expired]);
+      await Promise.race([announcing, expired]);
       await Promise.race([publishPresence(`-${publisher}`), expired]);
     } catch (error) {
-      logger.warn({ err: error }, "could not finish cross-process live event publication");
+      logger.warn(failure(error), "could not finish cross-process live event publication");
     } finally {
       unregisterTopic();
       unregisterPublishers();
@@ -270,7 +327,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
   }
 
   return {
-    ready: sender.ready,
+    ready: Promise.all([sender.ready, announced]).then(() => undefined),
     stop: () => stopping ??= stop(),
     subscribe(companyId: string, event: Client["event"], resync: Client["resync"]) {
       let listeners = clients.get(companyId);

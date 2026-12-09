@@ -258,11 +258,17 @@ proves the old copyback process stopped.
 
 With `PAPERCLIP_CROSS_PROCESS_WORK=true`, controllers receive scoped wakes for
 workspace finalization and result commit. A controller waits for the recorded
-execution lease and verifies that the previous controller stopped before taking
-its work. For remote workspace snapshots, a stopped or fenced controller boot
+execution lease, and for a previous controller that is still alive (its lease,
+lease grace or live PID). A previous controller it cannot verify, such as one in
+another PID namespace with no lease record, is handled as with one process: its
+copyback receipt shows the board confirmation above, and the confirmation for
+that exact owner lets the work continue. For remote workspace snapshots, a stopped or fenced controller boot
 is sufficient across PID namespaces. In the same PID namespace, a dead or
-reused controller PID is sufficient when the saved workspace authority matches
-the run. The snapshot does not copy files into a shared host workspace. The
+reused controller PID is sufficient. Either proof applies only while the run's
+workspace holds the matching remote authority (same epoch, with the run writing
+on its lease, or its saved snapshot); the claim rechecks it under the workspace
+row lock. Without it the receipt waits for the board's confirmation, and a local
+directory is never validated in place of the remote save. The snapshot does not copy files into a shared host workspace. The
 advisory lock, exact owner token, and workspace publication checks still apply.
 A host copyback continues to require its own process-group proof. Recovery applies the accepted result; it does not start a
 new provider turn.

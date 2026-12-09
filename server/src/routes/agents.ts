@@ -84,11 +84,9 @@ import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
-import { activityLog, agentWakeupRequests, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issues as issuesTable, nativeRunFinalizations, projects as projectsTable } from "@paperclipai/db";
-import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
-import { readFirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
-import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments } from "../services/person-stop-before-turn.js";
-import { and, desc, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issues as issuesTable, nativeRunFinalizations, projects as projectsTable } from "@paperclipai/db";
+import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput } from "../services/person-stop-before-turn.js";
+import { and, desc, eq, inArray, not, or, sql } from "drizzle-orm";
 import { sha256Digest } from "../services/feedback-redaction.js";
 import {
   agentSkillSyncSchema,
@@ -7675,29 +7673,12 @@ export function agentRoutes(
             sql`${heartbeatRuns.resultJson}#>'{personStop,returned}' is null`])));
       // Seam 0247: his messages still QUEUED behind this run (never delivered) go back to him with the Stop, beside 0237's.
       const returnQueued = async () => { const issueId = existing.nativeIssueId ?? asRecord(existing.contextSnapshot)?.issueId;
-        if (typeof issueId !== "string" || !req.actor.userId) return;
-        await db.transaction(async (tx) => {
-          await tx.select({ id: issuesTable.id }).from(issuesTable)
-            .where(and(eq(issuesTable.id, issueId), eq(issuesTable.companyId, existing.companyId))).for("no key update");
-          const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
-          const wakes = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, existing.companyId),
-          eq(agentWakeupRequests.agentId, existing.agentId), inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"]),
-          isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(agentWakeupRequests.id).for("update", { skipLocked: true });
-          // A message this run already received (an acknowledged steer) stays in the thread (product rule). One sent after the press is a new message, not returned.
-          const received = Object.keys(asRecord(asRecord(run?.result)?.queuedSteeringAcknowledgements) ?? {}) // stock's first-turn receipt: sealed into its first prompt
-            .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? []);
-          const ids = wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id)), mine = ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
-            .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, req.actor.userId!), isNull(issueComments.deletedAt),
-              sql`${issueComments.createdAt} <= coalesce(${asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : [];
-          if (!mine.length) return;
-          for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
-            const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
-            await tx.update(agentWakeupRequests).set(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
-              : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }
-          await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop,returned}', coalesce(${heartbeatRuns.resultJson}->'personStop'->'returned', '[]'::jsonb) || ${JSON.stringify(mine)}::jsonb)` }).where(eq(heartbeatRuns.id, runId)); }); };
+        const userId = req.actor.userId;
+        if (typeof issueId !== "string" || !userId) return;
+        await db.transaction(tx => returnQueuedStopInput(tx, { id: runId, companyId: existing.companyId, agentId: existing.agentId, issueId }, { userId, pressedAt })); };
       await mark(true);
       const routed = crossProcessWorkEnabled();
-      const outcome = preparing ? "no_turn" : routed ? await requestPersonStopInterrupt(db, existing.companyId, runId)
+      const outcome = preparing ? "no_turn" : routed ? await requestPersonStopInterrupt(db, existing.companyId, runId, { press: true })
         : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       // Attached with no live turn and a result already accepted: the run is finishing, so Stop is a no-op.
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
@@ -7720,12 +7701,14 @@ export function agentRoutes(
         if (outcome !== "pending") await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running")));
         res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, existing, getActorInfo(req).actorId));
-        if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" = "turn";
+        if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" | "unconfirmed" = "turn";
         void (async () => { for (;;) {
             const current = await heartbeat.getRun(runId);
             if (current?.status === "running" && current.runtimeMode === "native" && asRecord(asRecord(asRecord(current.runnerProfileJson)?.nativeExecutionInput)?.provider)?.kind !== "pi_rpc") { why = "non_pi"; await cancelStoppedRun(); return; }
             if (routed && (current?.runtimeMode === "native" || outcome === "pending")) {
               const sent = await requestPersonStopInterrupt(db, existing.companyId, runId);
+              // As on the press itself: an interrupt the owner cannot confirm stops the run.
+              if (sent === null) { why = "unconfirmed"; await cancelStoppedRun(); return; }
               if (typeof sent === "object") { await returnQueued(); return; }
               if (sent === "pending" && current?.status === "running") continue;
             }
@@ -7906,9 +7889,11 @@ export function agentRoutes(
         }
         let queued: { commandId: string };
         if (durableNativeResponsesEnabled()) {
+          const crossProcess = crossProcessWorkEnabled();
           queued = await enqueueNativeRuntimeResponse(db, { request: currentPendingRequest,
             actor: resolutionActor, localImplicit: req.actor.source === "local_implicit", resolution },
-            crossProcessWorkEnabled() ? req.actor.source === "board_key" ? req.actor.keyId : null : undefined);
+            crossProcess ? req.actor.source === "board_key" ? req.actor.keyId : null : undefined,
+            crossProcess ? req.actor.source : undefined);
         } else try {
           queued = await resolveNativeRuntimeRequest({
             runId,
