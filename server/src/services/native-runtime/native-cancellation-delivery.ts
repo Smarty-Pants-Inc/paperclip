@@ -8,6 +8,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deliverOwnedPersonStops, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
+import { CONTROLLER_LEASE_FENCE_GRACE_MS, CONTROLLER_LEASE_TTL_MS, fenceBootWithoutInstanceRow } from "../controller-instance-lease.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
@@ -33,6 +34,7 @@ export function nativeCancellationOwnerCondition(bootId: string) {
 export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string): Promise<boolean> {
   if (!durableNativeResponsesEnabled()) return false;
   const bootId = crossProcessWorkEnabled() ? currentControllerBootId() : null;
+  if (bootId !== null) await fenceUnregisteredClaimOwner(db, runId, bootId);
   const [owner] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
@@ -40,6 +42,28 @@ export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string)
       inArray(heartbeatRuns.status, ["running", "queued"]),
       bootId === null ? undefined : nativeCancellationOwnerCondition(bootId))).limit(1);
   return Boolean(owner);
+}
+
+/** A boot that claimed the run but never registered an instance row can never be fenced by its lease.
+ * Once its claim was last written more than the lease TTL plus the fence grace ago, fence it, so the
+ * owner condition above (and the acknowledgement's re-check under the coordinator lock) rests on a fact
+ * that cannot change back. */
+async function fenceUnregisteredClaimOwner(db: Db, runId: string, bootId: string) {
+  // A row the boot registered itself is judged by its lease; a closing row the helper decided is finished by it.
+  const [claim] = await db.select({ bootId: nativeRunFinalizations.controllerBootId,
+    registered: sql<boolean>`exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${nativeRunFinalizations.controllerBootId}
+      and (${controllerInstances.fencedByEpoch} is null or ${controllerInstances.fencedAt} is not null or ${controllerInstances.stoppedAt} is not null))` })
+    .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1);
+  if (!claim?.bootId || claim.bootId === bootId || claim.registered) return;
+  const owner = claim.bootId;
+  const named = and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.controllerBootId, owner));
+  await fenceBootWithoutInstanceRow(db, owner, async tx => {
+    // Lock the claim first, then read the clock: the claim is untouched past the lease and grace.
+    if (!(await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(named).for("update")).length) return false;
+    return (await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(named,
+      sql`${nativeRunFinalizations.updatedAt} < clock_timestamp()
+        - (${CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS} * interval '1 millisecond')`))).length > 0;
+  });
 }
 
 /** The accepting HTTP server waits for the real owner's audited ACK. Subscribe
