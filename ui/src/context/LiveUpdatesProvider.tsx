@@ -2361,6 +2361,14 @@ function invalidateActivityQueries(
     return;
   }
 
+  if (entityType === "status_card") {
+    // An open Status board shows a written summary or a changed card without a reload.
+    queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(companyId, false) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(companyId, true) });
+    if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.detail(entityId) });
+    return;
+  }
+
   if (entityType === "company" && !action?.startsWith("inbox.") && !action?.startsWith("attention.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
   }
