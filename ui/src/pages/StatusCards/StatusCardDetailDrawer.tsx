@@ -1,11 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { CompanySearchIssueSummary, StatusCardUpdate, SummarySlotIssueRef } from "@paperclipai/shared";
+import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type {
+  CompanySearchIssueSummary,
+  PatchStatusCard,
+  StatusCardRefreshPolicy,
+  StatusCardUpdate,
+  SummarySlotIssueRef,
+} from "@paperclipai/shared";
 import { AlertTriangle, ChevronDown, ExternalLink, History, Loader2, RefreshCw, Wand2 } from "lucide-react";
 
 import { statusCardsApi, type StatusCardDryRun } from "@/api/statusCards";
-import { describeError } from "@/api/errors";
+import { describeError, errorStatus } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { useSummaryDraftStream } from "@/components/useSummaryDraftStream";
@@ -26,11 +32,7 @@ import {
   describeRefreshPolicy,
   STATUS_CARD_LIFECYCLE_PRESENTATION,
 } from "@/lib/status-card-state";
-import {
-  StatusCardSettingsForm,
-  defaultSettingsValue,
-  type StatusCardSettingsValue,
-} from "./StatusCardSettingsForm";
+import { StatusCardSettingsForm } from "./StatusCardSettingsForm";
 import { SummarizerAgentSelect } from "./SummarizerAgentSelect";
 import {
   formatCents,
@@ -43,27 +45,95 @@ import type { StatusCardView } from "./types";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
-export function StatusCardDetailDrawer({
-  card,
-  companyId,
-  open,
-  onOpenChange,
-  initialTab = "summary",
-}: {
+type Policy = StatusCardRefreshPolicy;
+
+/**
+ * A refresh policy as the server acts on it: the mode and only the settings
+ * that mode reads, with the timezone trimmed as the validator trims it. Manual
+ * reads none of them, so a schedule visited and undone is not an edit.
+ */
+function activePolicy(p: Policy) {
+  if (p.mode === "manual") return { mode: p.mode };
+  return {
+    mode: p.mode,
+    triggers: p.triggers,
+    dailyTokenCap: p.dailyTokenCap,
+    activeHours: storedPolicy(p).activeHours,
+    ...(p.mode === "interval"
+      ? { intervalMinutes: p.intervalMinutes }
+      : { debounceSeconds: p.debounceSeconds, maxUpdatesPerHour: p.maxUpdatesPerHour }),
+  };
+}
+const policyKey = (p: Policy) => hashKey([activePolicy(p)]);
+const storedPolicy = (p: Policy) => p.activeHours
+  ? { ...p, activeHours: { ...p.activeHours, timezone: p.activeHours.timezone.trim() } }
+  : p;
+// The validator trims the name and the instructions before they are stored.
+const textKey = (s: string) => s.trim();
+
+/** What a person typed in one field, and the saved value (as stored) the edit started from. */
+type Draft<T> = { raw: T; from: T; submitted?: boolean };
+
+function useField<T>(live: T, key: (v: T) => string, stored: (v: T) => T = v => v) {
+  const [draft, setDraft] = useState<Draft<T>>();
+  const now = hashKey([live]);
+  const [seen, setSeen] = useState(now);
+  const from = draft ? draft.from : live;
+  const changed = !!draft && key(draft.raw) !== key(from);
+  // A later list observation can satisfy an edit. The value already on screen
+  // when the person typed cannot (in particular, undo during a pending Save).
+  if (seen !== now) {
+    setSeen(now);
+    if (draft && (!changed || key(draft.raw) === key(live))) setDraft(undefined);
+  }
+  return {
+    value: draft ? draft.raw : live, from, changed,
+    stale: changed && now !== hashKey([from]),
+    choose: (raw: T) => setDraft({ raw, from: draft?.submitted ? stored(draft.raw) : from }),
+    submit: () => {
+      const sent = { ...draft!, submitted: true };
+      setDraft(sent);
+      return (success: boolean) => setDraft(current => current === sent ? (success ? undefined : draft) : current);
+    },
+    reload: () => setDraft(undefined),
+    overwrite: () => setDraft(draft && { raw: draft.raw, from: live }),
+  };
+}
+
+/** Under a field whose saved value moved while this person was editing it. */
+function OutOfDate({ field, saved }: { field: { stale: boolean; reload(): void; overwrite(): void }; saved?: string }) {
+  if (!field.stale) return null;
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <span>This changed while you were editing. Your draft is kept.{saved ? ` Saved now: ${saved}` : ""}</span>
+      <Button variant="outline" size="sm" onClick={field.reload}>Reload remote</Button>
+      <Button variant="outline" size="sm" onClick={field.overwrite}>Overwrite remote</Button>
+    </div>
+  );
+}
+
+type DrawerProps = {
   card: StatusCardView | null;
   companyId: string | null | undefined;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialTab?: string;
-}) {
+};
+
+// Unsaved Settings belong to one card while its drawer is open.
+export function StatusCardDetailDrawer({ card, ...props }: DrawerProps) {
+  return card && <CardDrawer key={`${card.id}:${props.open}`} {...props} card={card} />;
+}
+
+function CardDrawer({
+  card,
+  companyId,
+  open,
+  onOpenChange,
+  initialTab = "summary",
+}: DrawerProps & { card: StatusCardView }) {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState("summary");
-  const [settings, setSettings] = useState<StatusCardSettingsValue>(defaultSettingsValue());
-  // Rename + interest ("query") are edited in Settings alongside the policy.
-  const [title, setTitle] = useState("");
-  const [interest, setInterest] = useState("");
-  // "" → the built-in Summarizer; otherwise the id of the override agent.
-  const [summarizerAgentId, setSummarizerAgentId] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   // A short confirmation after a build/refresh is queued (the state dot + badge
   // also update, but a card that finishes fast can look like "nothing happened").
@@ -73,11 +143,6 @@ export function StatusCardDetailDrawer({
 
   useEffect(() => {
     if (card) {
-      setSettings({ refreshPolicy: card.refreshPolicy });
-      setTitle(card.title ?? "");
-      setInterest(card.interestPrompt);
-      setSummarizerAgentId(card.agentId ?? "");
-      setActionError(null);
       setActionNote(null);
       setSelectedRevisionId(null);
     }
@@ -116,13 +181,14 @@ export function StatusCardDetailDrawer({
   );
   const draftStream = useSummaryDraftStream(companyId, generatingIssue);
 
-  const invalidateCard = async () => {
-    if (!card) return;
-    await Promise.all([
+  // This component is keyed by card. A late callback still invalidates its own
+  // card, including the archived list from which an archived drawer reads.
+  const invalidateCard = () =>
+    Promise.all([
       queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(card.companyId, false) }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(card.companyId, true) }),
       queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.detail(card.id) }),
     ]);
-  };
 
   const refreshMutation = useMutation({
     mutationFn: () => statusCardsApi.refresh(card!.id),
@@ -151,33 +217,56 @@ export function StatusCardDetailDrawer({
   });
 
   const saveSettingsMutation = useMutation({
-    mutationFn: () => {
-      const trimmedTitle = title.trim();
-      const trimmedInterest = interest.trim();
-      const interestChanged = trimmedInterest.length > 0 && trimmedInterest !== card!.interestPrompt.trim();
-      return statusCardsApi.patch(card!.id, {
-        // An explicit name pins the title so a recompile won't overwrite it;
-        // clearing it hands naming back to the compiler.
-        title: trimmedTitle || null,
-        titlePinned: trimmedTitle.length > 0,
-        // Editing the card prompt triggers a server-side recompile.
-        ...(interestChanged ? { interestPrompt: trimmedInterest } : {}),
-        agentId: summarizerAgentId || null,
-        refreshPolicy: settings.refreshPolicy,
-      });
-    },
+    mutationFn: (patch: PatchStatusCard) => statusCardsApi.patch(card.id, patch),
     onMutate: () => setActionError(null),
-    onSuccess: async () => {
-      if (!card) return;
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(card.companyId, false) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.detail(card.id) }),
-      ]);
+    onSuccess: invalidateCard,
+    onError: async (err) => {
+      // Refused because the card moved: show what it holds now, beside the person's text.
+      if (errorStatus(err) === 409) await invalidateCard();
+      setActionError(describeError(err, { action: "save the settings" }).body);
     },
-    onError: (err) => setActionError(describeError(err, { action: "save the settings" }).body),
   });
 
-  if (!card) return null;
+  // Every field shows the card unless this person has typed in it. Save sends
+  // only this person's edits, each with the saved value it started from.
+  const title = useField(card.title ?? "", textKey, textKey);
+  const interest = useField(card.interestPrompt, textKey, textKey);
+  // "" → the built-in Summarizer; otherwise the id of the override agent.
+  const summarizer = useField(card.agentId ?? "", String);
+  const policy = useField(card.refreshPolicy, policyKey, storedPolicy);
+  const fields = [title, interest, summarizer, policy];
+  const patch: PatchStatusCard = {};
+  const expected: NonNullable<PatchStatusCard["expected"]> = {};
+  if (title.changed) {
+    // An explicit name pins the title so a recompile won't overwrite it;
+    // clearing it hands naming back to the compiler.
+    patch.title = title.value.trim() || null;
+    patch.titlePinned = patch.title !== null;
+    expected.title = title.from || null;
+  }
+  // Editing the card prompt triggers a server-side recompile.
+  if (interest.changed && interest.value.trim()) {
+    patch.interestPrompt = interest.value.trim();
+    expected.interestPrompt = interest.from;
+  }
+  if (summarizer.changed) {
+    patch.agentId = summarizer.value || null;
+    expected.agentId = summarizer.from || null;
+  }
+  if (policy.changed) {
+    patch.refreshPolicy = policy.value;
+    expected.refreshPolicy = policy.from;
+  }
+
+  const saveSettings = () => {
+    const submitted = fields.filter(field => field.changed && (field !== interest || patch.interestPrompt !== undefined))
+      .map(field => field.submit());
+    saveSettingsMutation.mutate(
+      { ...patch, expected },
+      // A refusal changes nothing here: the person's text stays.
+      { onSettled: (_data, error) => submitted.forEach(finish => finish(!error)) },
+    );
+  };
 
   const updates = updatesQuery.data ?? [];
   const latestUpdate = updates[0] ?? null;
@@ -450,23 +539,25 @@ export function StatusCardDetailDrawer({
               <section className="space-y-2">
                 <h3 className="text-sm font-semibold">Card name</h3>
                 <Input
-                  value={title}
-                  onChange={(event) => setTitle(event.target.value)}
+                  value={title.value}
+                  onChange={(event) => title.choose(event.target.value)}
                   placeholder="Auto-named from the query"
                   className="text-sm"
                   aria-label="Card name"
                 />
+                <OutOfDate field={title} saved={card.title ?? undefined} />
               </section>
 
               <section className="space-y-2">
                 <h3 className="text-sm font-semibold">What this card watches & reports</h3>
                 <Textarea
-                  value={interest}
-                  onChange={(event) => setInterest(event.target.value)}
+                  value={interest.value}
+                  onChange={(event) => interest.choose(event.target.value)}
                   rows={3}
                   className="text-sm"
                   aria-label="What this card watches & reports"
                 />
+                <OutOfDate field={interest} saved={card.interestPrompt} />
                 <p className="text-xs text-muted-foreground">
                   This one message drives the whole card: the agent compiles the watch query from it
                   and follows it as the instructions for every update. Editing it rebuilds the card.
@@ -477,18 +568,26 @@ export function StatusCardDetailDrawer({
                 <h3 className="text-sm font-semibold">Agent</h3>
                 <SummarizerAgentSelect
                   companyId={card.companyId}
-                  value={summarizerAgentId}
-                  onChange={setSummarizerAgentId}
+                  value={summarizer.value}
+                  onChange={summarizer.choose}
                   enabled={open}
                 />
+                <OutOfDate field={summarizer} />
               </section>
 
-              <StatusCardSettingsForm value={settings} onChange={setSettings} />
+              <StatusCardSettingsForm
+                value={{ refreshPolicy: policy.value }}
+                onChange={(next) => policy.choose(next.refreshPolicy)}
+              />
+              <OutOfDate field={policy} saved={describeRefreshPolicy(card.refreshPolicy)} />
 
               <QueryDebugSection card={card} />
 
               <div className="flex justify-end border-t border-border pt-4">
-                <Button onClick={() => saveSettingsMutation.mutate()} disabled={saveSettingsMutation.isPending}>
+                <Button
+                  onClick={saveSettings}
+                  disabled={saveSettingsMutation.isPending || fields.some((field) => field.stale) || Object.keys(patch).length === 0}
+                >
                   {saveSettingsMutation.isPending ? <Loader2 className="animate-spin" /> : null}
                   Save
                 </Button>
