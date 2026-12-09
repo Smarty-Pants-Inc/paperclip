@@ -414,6 +414,7 @@ class HarnessNativeSession implements NativeSession {
   #terminal: PrpTerminalState | null = null;
   #explicitlyCancelled = false;
   #stopRequested = false;
+  #providerTurnWaitCancelled = false;
   #protocolIntegrityFailure: NativeSessionProtocolIntegrityError | null = null;
 
   #assertProtocolIntegrity(): void {
@@ -539,6 +540,7 @@ class HarnessNativeSession implements NativeSession {
     this.#terminal = null;
     this.#explicitlyCancelled = false;
     this.#stopRequested = false;
+    this.#providerTurnWaitCancelled = false;
   }
 
   async release(): Promise<DurableRecoveryIdentity | false> {
@@ -632,6 +634,16 @@ class HarnessNativeSession implements NativeSession {
               ? event.payload.requestId
               : null;
           if (requestId) observedPendingInputs.delete(requestId);
+        }
+        if (this.#explicitlyCancelled && event.eventType === "item.completed"
+          && event.payload.status === "provider_turn_wait_ended") {
+          this.#providerTurnWaitCancelled = true;
+          this.#terminal = {
+            schema: "paperclip.prp.terminal.v1",
+            turnTerminalState: "cancelled",
+            runTerminalState: "cancelled",
+            reportedWorkDisposition: "yielded",
+          };
         }
         if (event.eventType === "run.terminal") {
           sawTerminal = true;
@@ -938,7 +950,7 @@ class HarnessNativeSession implements NativeSession {
       pendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
-      ...(snapshot.awaitingProviderTurn === true ? { awaitingProviderTurn: true } : {}),
+      ...(snapshot.awaitingProviderTurn === true && !this.#providerTurnWaitCancelled ? { awaitingProviderTurn: true } : {}),
     };
   }
 
