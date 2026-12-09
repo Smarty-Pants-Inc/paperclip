@@ -93,15 +93,15 @@ For production, use a hosted PostgreSQL provider. [Supabase](https://supabase.co
 
 ### Connection string
 
-Supabase offers two connection modes:
+Supabase offers a direct connection and pooled connections ([Connect to your database](https://supabase.com/docs/guides/database/connecting-to-postgres), read 2026-12-09):
 
-**Direct connection** (port 5432) — use for migrations and one-off scripts:
+**Direct connection** (`db.[PROJECT-REF].supabase.co`, port 5432) — reaches PostgreSQL itself. Use it for migrations and one-off scripts:
 
 ```
-postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
+postgres://postgres:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres
 ```
 
-**Connection pooling via Supavisor** (port 6543) — use for the application:
+**Pooled connections** — the shared pooler (Supavisor) on `aws-0-[REGION].pooler.supabase.com`, port 5432 in session mode and port 6543 in transaction mode, and the dedicated pooler on `db.[PROJECT-REF].supabase.co:6543`. Port 5432 alone does not mean a direct connection:
 
 ```
 postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres
@@ -112,14 +112,14 @@ postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:
 For the application runtime, use a direct PostgreSQL connection unless the database client has explicit prepared-statement configuration for your pooling mode:
 
 ```sh
-DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
+DATABASE_URL=postgres://postgres:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres
 ```
 
 If you later run the app with a pooled runtime URL, set `DATABASE_MIGRATION_URL` to the direct connection URL. Paperclip uses it for startup schema checks/migrations and plugin namespace migrations, while the app continues to use `DATABASE_URL` for runtime queries:
 
 ```sh
 DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres
-DATABASE_MIGRATION_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
+DATABASE_MIGRATION_URL=postgres://postgres:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres
 ```
 
 If your transaction-mode pooler does not support protocol-level named prepared statements, set `DATABASE_PREPARED_STATEMENTS=false`. If your pooler supports them, you can opt in with `DATABASE_PREPARED_STATEMENTS=true`. Check your provider's pooler configuration before you enable this setting. Keep `DATABASE_MIGRATION_URL` on a direct connection. Do not edit database client source files as part of deployment setup.
@@ -127,8 +127,8 @@ If your transaction-mode pooler does not support protocol-level named prepared s
 ### Push the schema
 
 ```sh
-# Use the direct connection (port 5432) for schema changes
-DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@...5432/postgres \
+# Use the direct connection for schema changes
+DATABASE_URL=postgres://postgres:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres \
   pnpm db:migrate
 ```
 
@@ -433,10 +433,29 @@ transaction boundary.
 
 Outside volume-free mode, `PAPERCLIP_CROSS_PROCESS_WORK=true` opts in to one
 PostgreSQL `LISTEN` connection per server process, with no polling queries. It
-uses the runtime database connection string by default. If the runtime uses a
-transaction pooler, set `PAPERCLIP_DATABASE_LISTEN_URL` to a direct PostgreSQL
-connection to the same database. Leave the setting unset for process-local
-behavior. Volume-free mode continues to use its existing overlap listener.
+uses the runtime database connection string by default, or
+`PAPERCLIP_DATABASE_LISTEN_URL` when set. Leave the setting unset for
+process-local behavior. Volume-free mode continues to use its existing overlap
+listener.
+
+With `PAPERCLIP_CROSS_PROCESS_WORK=true`, a server whose boot another server
+fenced can no longer write. Every connection of the process sends
+`application_name` `paperclip:<boot id>`; URL and pool names do not replace
+it. Before its first query, each new physical connection checks its tag and
+backend process ID, takes the boot's shared advisory lock, and is refused once
+the boot is fenced. The server then stops. The fencing server takes the
+boot's exclusive lock, ends every session of this database with the boot's
+exact tag (`pg_terminate_backend` with a timeout), confirms each one has
+exited, and only then publishes the fence. This needs PostgreSQL 14 or later,
+and the same database role on every server, or a role that can signal the
+others (`pg_signal_backend`). `PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS`
+must list every endpoint the server connects to (`DATABASE_URL`,
+`DATABASE_MIGRATION_URL`, `PAPERCLIP_DATABASE_LISTEN_URL`), as `host:port` or
+`host:port/database`. Listing an endpoint states that it reaches PostgreSQL
+directly, with no transaction or session pooler. Startup fails when the list
+is missing or does not name an endpoint. On Supabase, list
+`db.[PROJECT-REF].supabase.co:5432`; never list a `*.pooler.supabase.com`
+host or port 6543. Without the switch the setting is not read.
 With the setting on, startup also creates the `process_work_claims` table if it
 is missing, through the migration connection when one is set. The table is not
 part of the migration sequence, and its definition lives outside `schema/` so

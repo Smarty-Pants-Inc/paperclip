@@ -1,8 +1,17 @@
 diff --git a/cjs/src/connection.js b/cjs/src/connection.js
-index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e42720368 100644
+index 07f6716702ac888215c86ad6e0071aaf55ae519c..f08ee3d4cad21a77ac3a9c070ff27bd81e237e27 100644
 --- a/cjs/src/connection.js
 +++ b/cjs/src/connection.js
-@@ -173,8 +173,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -106,6 +106,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     , nonce = null
+     , query = null
+     , final = null
++    , admission = null
++    , admissionQueue = null
+ 
+   const connection = {
+     queue: queues.closed,
+@@ -173,8 +175,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return write(toBuffer(q))
          && !q.describeFirst
          && !q.cursorFn
@@ -12,7 +21,16 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
      } catch (error) {
        sent.length === 0 && write(Sync)
        errored(error)
-@@ -330,6 +330,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -295,7 +297,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+   /* c8 ignore next 3 */
+   function drain() {
+-    !query && onopen(connection)
++    !admission && !query && onopen(connection)
+   }
+ 
+   function data(x) {
+@@ -330,6 +332,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -21,7 +39,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
    }
  
    async function connect() {
-@@ -351,7 +353,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -351,7 +355,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return socket.connect(options.path)
  
      socket.ssl = ssl
@@ -36,7 +54,16 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
      socket.host = host[hostIndex]
      socket.port = port[hostIndex]
  
-@@ -438,6 +446,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -368,6 +378,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       needsTypes = options.fetch_types
+       statementId = Math.random().toString(36).slice(2)
+       statementCount = 1
++      admission = options.admission ? 'pending' : null
++      admissionQueue = null
+       lifeTimer.start()
+       socket.on('data', data)
+       keep_alive && socket.setKeepAlive && socket.setKeepAlive(true, 1000 * keep_alive)
+@@ -438,6 +450,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      remaining = 0
      incomings = null
      clearImmediate(nextWriteTimer)
@@ -44,7 +71,16 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -451,6 +460,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +460,18 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     socket.removeAllListeners()
+     socket = null
+ 
++    if (admission === 'running') {
++      errored(errorResponse || Errors.connection('CONNECTION_CLOSED', options, socket))
++      admission = admissionQueue = null
++    }
++
+     if (initial)
        return reconnect()
  
      !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
@@ -54,7 +90,36 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -561,7 +573,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,7 +554,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function ReadyForQuery(x) {
+-    if (query) {
++    if (admission === 'running') {
++      const failure = errorResponse
++      query = results = errorResponse = null
++      result = new Result()
++      if (failure)
++        return refuse(failure)
++      if (admissionQueue.length)
++        return admitNext()
++      admission = admissionQueue = null
++    } else if (query) {
+       if (errorResponse) {
+         query.retried
+           ? errored(query.retried)
+@@ -549,6 +579,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+     query = results = errorResponse = null
+     result = new Result()
++
++    if (admission === 'pending')
++      return admit()
++
+     connectTimer.cancel()
+ 
+     if (initial) {
+@@ -561,7 +595,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
        if (needsTypes) {
          initial.reserve && (initial = null)
@@ -63,10 +128,61 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..54ffd321a2c1d2df7ed8bb792af3d92e
        }
  
        initial && !initial.reserve && execute(initial)
+@@ -587,6 +621,41 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+         : onopen(connection)
+   }
+ 
++  // Admission runs before any other query on each new physical connection.
++  // Until it succeeds the connection is not handed out; on failure the
++  // pending work is rejected and the connection closes.
++  function admit() {
++    admission = 'running'
++    try {
++      admissionQueue = [].concat(options.admission.queries(backend.pid))
++      if (!admissionQueue.length)
++        throw Errors.generic('ADMISSION_EMPTY', 'The connection admission has no queries')
++    } catch (error) {
++      return refuse(error)
++    }
++    admitNext()
++  }
++
++  function admitNext() {
++    const q = new Query([admissionQueue.shift()], [], execute, null, { simple: true })
++    q.executed = true
++    q.catch(noop)
++    execute(q)
++  }
++
++  function refuse(error) {
++    admission = 'refused'
++    admissionQueue = null
++    try {
++      errored(error)
++      while (sent.length)
++        queryError(sent.shift(), error)
++    } finally {
++      socket && socket.destroy()
++    }
++    options.admission.onrefused && options.admission.onrefused(error)
++  }
++
+   function CommandComplete(x) {
+     rows = 0
+ 
 diff --git a/cjs/src/index.js b/cjs/src/index.js
-index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb7f922b6d 100644
+index f09c61c7e998f411560b95c9a8e1ed6a97972c11..9fedef98737b6fdb6e6bf86dcf6753a03cb7b5df 100644
 --- a/cjs/src/index.js
 +++ b/cjs/src/index.js
+@@ -205,7 +205,7 @@ function Postgres(a, b) {
+     const c = open.length
+       ? open.shift()
+       : await new Promise((resolve, reject) => {
+-        const query = { reserve: resolve, reject }
++        const query = { reserve: resolve, reject: options.admission ? error => (queries.remove(query), reject(error)) : reject }
+         queries.push(query)
+         closed.length && connect(closed.shift(), query)
+       })
 @@ -216,8 +216,19 @@ function Postgres(a, b) {
        : move(c, reserved)
      c.reserved.release = true
@@ -126,11 +242,12 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..5ae05848b627d4e7b849eb093a3d9ceb
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -493,6 +514,7 @@ function parseOptions(a, b) {
+@@ -493,6 +514,8 @@ function parseOptions(a, b) {
      onclose         : o.onclose,
      onparameter     : o.onparameter,
      socket          : o.socket,
 +    auto_select_family_attempt_timeout: o.auto_select_family_attempt_timeout,
++    admission       : o.admission,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
@@ -163,10 +280,19 @@ index 8438f5da92cf7637d98a33491d75c75b1c817c25..1c9a330fa173ecae84219055368cf630
          xs[index - 1] = undefined
        }
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff725289135 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..cf0c470fdcb86c7adad7eac87c51642f3effebda 100644
 --- a/src/connection.js
 +++ b/src/connection.js
-@@ -173,8 +173,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -106,6 +106,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     , nonce = null
+     , query = null
+     , final = null
++    , admission = null
++    , admissionQueue = null
+ 
+   const connection = {
+     queue: queues.closed,
+@@ -173,8 +175,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return write(toBuffer(q))
          && !q.describeFirst
          && !q.cursorFn
@@ -176,7 +302,16 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
      } catch (error) {
        sent.length === 0 && write(Sync)
        errored(error)
-@@ -330,6 +330,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -295,7 +297,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+   /* c8 ignore next 3 */
+   function drain() {
+-    !query && onopen(connection)
++    !admission && !query && onopen(connection)
+   }
+ 
+   function data(x) {
+@@ -330,6 +332,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -185,7 +320,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
    }
  
    async function connect() {
-@@ -351,7 +353,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -351,7 +355,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        return socket.connect(options.path)
  
      socket.ssl = ssl
@@ -200,7 +335,16 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
      socket.host = host[hostIndex]
      socket.port = port[hostIndex]
  
-@@ -438,6 +446,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -368,6 +378,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       needsTypes = options.fetch_types
+       statementId = Math.random().toString(36).slice(2)
+       statementCount = 1
++      admission = options.admission ? 'pending' : null
++      admissionQueue = null
+       lifeTimer.start()
+       socket.on('data', data)
+       keep_alive && socket.setKeepAlive && socket.setKeepAlive(true, 1000 * keep_alive)
+@@ -438,6 +450,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      remaining = 0
      incomings = null
      clearImmediate(nextWriteTimer)
@@ -208,7 +352,16 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -451,6 +460,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +460,18 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     socket.removeAllListeners()
+     socket = null
+ 
++    if (admission === 'running') {
++      errored(errorResponse || Errors.connection('CONNECTION_CLOSED', options, socket))
++      admission = admissionQueue = null
++    }
++
+     if (initial)
        return reconnect()
  
      !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
@@ -218,7 +371,36 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -561,7 +573,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,7 +554,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function ReadyForQuery(x) {
+-    if (query) {
++    if (admission === 'running') {
++      const failure = errorResponse
++      query = results = errorResponse = null
++      result = new Result()
++      if (failure)
++        return refuse(failure)
++      if (admissionQueue.length)
++        return admitNext()
++      admission = admissionQueue = null
++    } else if (query) {
+       if (errorResponse) {
+         query.retried
+           ? errored(query.retried)
+@@ -549,6 +579,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+     query = results = errorResponse = null
+     result = new Result()
++
++    if (admission === 'pending')
++      return admit()
++
+     connectTimer.cancel()
+ 
+     if (initial) {
+@@ -561,7 +595,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
        if (needsTypes) {
          initial.reserve && (initial = null)
@@ -227,10 +409,61 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a951fee495c704fb7c572c53b5a89ff7
        }
  
        initial && !initial.reserve && execute(initial)
+@@ -587,6 +621,41 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+         : onopen(connection)
+   }
+ 
++  // Admission runs before any other query on each new physical connection.
++  // Until it succeeds the connection is not handed out; on failure the
++  // pending work is rejected and the connection closes.
++  function admit() {
++    admission = 'running'
++    try {
++      admissionQueue = [].concat(options.admission.queries(backend.pid))
++      if (!admissionQueue.length)
++        throw Errors.generic('ADMISSION_EMPTY', 'The connection admission has no queries')
++    } catch (error) {
++      return refuse(error)
++    }
++    admitNext()
++  }
++
++  function admitNext() {
++    const q = new Query([admissionQueue.shift()], [], execute, null, { simple: true })
++    q.executed = true
++    q.catch(noop)
++    execute(q)
++  }
++
++  function refuse(error) {
++    admission = 'refused'
++    admissionQueue = null
++    try {
++      errored(error)
++      while (sent.length)
++        queryError(sent.shift(), error)
++    } finally {
++      socket && socket.destroy()
++    }
++    options.admission.onrefused && options.admission.onrefused(error)
++  }
++
+   function CommandComplete(x) {
+     rows = 0
+ 
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc98a9e6974 100644
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..9ec95926230c3820f47053bd34e9878ebad9e8b1 100644
 --- a/src/index.js
 +++ b/src/index.js
+@@ -205,7 +205,7 @@ function Postgres(a, b) {
+     const c = open.length
+       ? open.shift()
+       : await new Promise((resolve, reject) => {
+-        const query = { reserve: resolve, reject }
++        const query = { reserve: resolve, reject: options.admission ? error => (queries.remove(query), reject(error)) : reject }
+         queries.push(query)
+         closed.length && connect(closed.shift(), query)
+       })
 @@ -216,8 +216,19 @@ function Postgres(a, b) {
        : move(c, reserved)
      c.reserved.release = true
@@ -290,11 +523,12 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..59fcbc0d44e709e86abdf34e47ad6bc9
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -493,6 +514,7 @@ function parseOptions(a, b) {
+@@ -493,6 +514,8 @@ function parseOptions(a, b) {
      onclose         : o.onclose,
      onparameter     : o.onparameter,
      socket          : o.socket,
 +    auto_select_family_attempt_timeout: o.auto_select_family_attempt_timeout,
++    admission       : o.admission,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
