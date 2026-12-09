@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { CompanySearchIssueSummary, StatusCardUpdate, SummarySlotIssueRef } from "@paperclipai/shared";
+import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type {
+  CompanySearchIssueSummary,
+  PatchStatusCard,
+  StatusCardRefreshPolicy,
+  StatusCardUpdate,
+  SummarySlotIssueRef,
+} from "@paperclipai/shared";
 import { AlertTriangle, ChevronDown, ExternalLink, History, Loader2, RefreshCw, Wand2 } from "lucide-react";
 
 import { statusCardsApi, type StatusCardDryRun } from "@/api/statusCards";
@@ -26,11 +32,7 @@ import {
   describeRefreshPolicy,
   STATUS_CARD_LIFECYCLE_PRESENTATION,
 } from "@/lib/status-card-state";
-import {
-  StatusCardSettingsForm,
-  defaultSettingsValue,
-  type StatusCardSettingsValue,
-} from "./StatusCardSettingsForm";
+import { StatusCardSettingsForm } from "./StatusCardSettingsForm";
 import { SummarizerAgentSelect } from "./SummarizerAgentSelect";
 import {
   formatCents,
@@ -43,27 +45,127 @@ import type { StatusCardView } from "./types";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
-export function StatusCardDetailDrawer({
-  card,
-  companyId,
-  open,
-  onOpenChange,
-  initialTab = "summary",
-}: {
+type Policy = StatusCardRefreshPolicy;
+
+// The trigger defaults the validator fills in (packages/shared/src/validators/status-card.ts:21-27, :35).
+const DEFAULT_TRIGGERS: Policy["triggers"] = {
+  statusTransitions: true,
+  membershipChanges: true,
+  humanComments: true,
+  assigneeChanges: true,
+  anyUpdate: false,
+};
+
+/**
+ * A refresh policy as the server stores and acts on it: the mode and only the
+ * settings that mode reads, with the server's defaults filled in and the
+ * timezone trimmed as the validator trims it. Manual reads none of them, so a
+ * schedule visited and undone leaves nothing to send.
+ */
+function activePolicy(p: Policy): Partial<Policy> {
+  if (p.mode === "manual") return { mode: p.mode };
+  return {
+    mode: p.mode,
+    triggers: { ...DEFAULT_TRIGGERS, ...p.triggers },
+    dailyTokenCap: p.dailyTokenCap,
+    activeHours: p.activeHours && { ...p.activeHours, timezone: p.activeHours.timezone.trim() },
+    ...(p.mode === "interval"
+      ? { intervalMinutes: p.intervalMinutes ?? 15 }
+      : { debounceSeconds: p.debounceSeconds ?? 60, maxUpdatesPerHour: p.maxUpdatesPerHour ?? 6 }),
+  };
+}
+const policyKey = (p: Policy) => hashKey([activePolicy(p)]);
+// The validator trims the name and the instructions before they are stored.
+const textKey = (s: string) => s.trim();
+const idKey = (s: string) => s;
+
+/** What a person typed in one field. The object is its generation; `from` is
+ * the stored value it started from (null: typed while that field was being saved). */
+type Cell<T> = { raw: T; from: string | null };
+/** `sent`: the cell a Save took, the value it sent, the card's value at the
+ * click, and whether the server has answered that it stored it. */
+type Choice<T> = { cell?: Cell<T>; sent?: { cell: Cell<T>; key: string; before: string; done?: boolean } };
+
+/**
+ * One Settings field. With no cell it shows the card and is never sent; a cell
+ * is sent only while its stored value differs both from where it started and
+ * from the card. `exact` is false when the card's value is not one chosen here
+ * even if the text matches (an auto-given name is not a pinned rename).
+ */
+function useChoice<T>(live: T, key: (v: T) => string, exact = true) {
+  const [state, setState] = useState<Choice<T>>({});
+  const seen = key(live);
+  function reconcile(c: Cell<T>): Cell<T> | undefined {
+    const wanted = key(c.raw);
+    if (wanted !== c.from && !(wanted === seen && exact)) return c;
+    // Stored, or back where it started. Keep "two " on screen while a person
+    // types "two words"; it can no longer write, and a new card value replaces it.
+    if (wanted === seen && hashKey([c.raw]) !== hashKey([live])) return c.from === seen ? c : { ...c, from: seen };
+    return undefined;
+  }
+  let next = state;
+  const { sent } = state;
+  if (sent && ((seen === sent.key && exact) || (sent.done && seen !== sent.before))) {
+    // The card shows what the Save sent, or has moved on since its answer: that
+    // edit is done (even before the answer), and anything typed since is
+    // measured from it. Until then a pre-write card judges nothing here.
+    const c = state.cell && state.cell.from === null ? { ...state.cell, from: sent.key } : state.cell;
+    next = { cell: c && reconcile(c) };
+  } else if (state.cell && !sent) {
+    const c = reconcile(state.cell);
+    if (c !== state.cell) next = { cell: c };
+  }
+  if (next !== state) setState(next);
+  const { cell } = next;
+  return {
+    value: cell ? cell.raw : live,
+    changed: !!cell && key(cell.raw) !== cell.from && !(key(cell.raw) === seen && exact),
+    choose(raw: T) {
+      setState((s) => {
+        const c = { raw, from: s.sent ? null : s.cell?.from ?? seen };
+        return { ...s, cell: s.sent ? c : reconcile(c) };
+      });
+    },
+    // The Save takes this cell; typing after the click makes a new one.
+    send() {
+      setState((s) => (s.cell ? { ...s, sent: { cell: s.cell, key: key(s.cell.raw), before: seen } } : s));
+    },
+    settle(saved: boolean) {
+      setState((s) => {
+        if (!s.sent) return s;
+        const { cell, sent } = s;
+        // Stored: the sent cell can no longer write; wait for the card to show it.
+        if (saved) return { cell: cell && { ...cell, from: cell === sent.cell ? sent.key : cell.from }, sent: { ...sent, done: true } };
+        // Not stored: the sent edit still stands; later typing starts where it did.
+        return { cell: cell && cell !== sent.cell && cell.from === null ? { ...cell, from: sent.cell.from } : cell };
+      });
+    },
+  };
+}
+
+type DrawerProps = {
   card: StatusCardView | null;
   companyId: string | null | undefined;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialTab?: string;
-}) {
+};
+
+// Unsaved Settings belong to one card while its drawer is open.
+export function StatusCardDetailDrawer({ card, ...props }: DrawerProps) {
+  return card && <CardDrawer key={`${card.id}:${props.open}`} {...props} card={card} />;
+}
+
+function CardDrawer({
+  card,
+  companyId,
+  open,
+  onOpenChange,
+  initialTab = "summary",
+}: DrawerProps & { card: StatusCardView }) {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState("summary");
-  const [settings, setSettings] = useState<StatusCardSettingsValue>(defaultSettingsValue());
-  // Rename + interest ("query") are edited in Settings alongside the policy.
-  const [title, setTitle] = useState("");
-  const [interest, setInterest] = useState("");
-  // "" → the built-in Summarizer; otherwise the id of the override agent.
-  const [summarizerAgentId, setSummarizerAgentId] = useState("");
+  const [saving, setSaving] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   // A short confirmation after a build/refresh is queued (the state dot + badge
   // also update, but a card that finishes fast can look like "nothing happened").
@@ -73,10 +175,6 @@ export function StatusCardDetailDrawer({
 
   useEffect(() => {
     if (card) {
-      setSettings({ refreshPolicy: card.refreshPolicy });
-      setTitle(card.title ?? "");
-      setInterest(card.interestPrompt);
-      setSummarizerAgentId(card.agentId ?? "");
       setActionError(null);
       setActionNote(null);
       setSelectedRevisionId(null);
@@ -151,33 +249,55 @@ export function StatusCardDetailDrawer({
   });
 
   const saveSettingsMutation = useMutation({
-    mutationFn: () => {
-      const trimmedTitle = title.trim();
-      const trimmedInterest = interest.trim();
-      const interestChanged = trimmedInterest.length > 0 && trimmedInterest !== card!.interestPrompt.trim();
-      return statusCardsApi.patch(card!.id, {
-        // An explicit name pins the title so a recompile won't overwrite it;
-        // clearing it hands naming back to the compiler.
-        title: trimmedTitle || null,
-        titlePinned: trimmedTitle.length > 0,
-        // Editing the card prompt triggers a server-side recompile.
-        ...(interestChanged ? { interestPrompt: trimmedInterest } : {}),
-        agentId: summarizerAgentId || null,
-        refreshPolicy: settings.refreshPolicy,
-      });
-    },
+    mutationFn: (save: { id: string; companyId: string; patch: PatchStatusCard }) =>
+      statusCardsApi.patch(save.id, save.patch),
     onMutate: () => setActionError(null),
-    onSuccess: async () => {
-      if (!card) return;
+    onSuccess: async (_card, save) => {
+      // The card this Save was for, even if the drawer has moved on.
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(card.companyId, false) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.detail(card.id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(save.companyId, false) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.detail(save.id) }),
       ]);
     },
     onError: (err) => setActionError(describeError(err, { action: "save the settings" }).body),
   });
 
-  if (!card) return null;
+  // Every field shows the card unless this person has typed in it, and Save
+  // sends only the fields whose own edit the card does not yet store.
+  const title = useChoice(card.title ?? "", textKey, Boolean(card.title?.trim()) === card.titlePinned);
+  const interest = useChoice(card.interestPrompt, textKey);
+  // "" → the built-in Summarizer; otherwise the id of the override agent.
+  const summarizer = useChoice(card.agentId ?? "", idKey);
+  const policy = useChoice(card.refreshPolicy, policyKey);
+  const settings = { title, interestPrompt: interest, agentId: summarizer, refreshPolicy: policy };
+  const settingsPatch: PatchStatusCard = {};
+  if (title.changed) {
+    // An explicit name pins the title so a recompile won't overwrite it;
+    // clearing it hands naming back to the compiler.
+    settingsPatch.title = title.value.trim() || null;
+    settingsPatch.titlePinned = settingsPatch.title !== null;
+  }
+  // Editing the card prompt triggers a server-side recompile.
+  if (interest.changed && interest.value.trim()) settingsPatch.interestPrompt = interest.value.trim();
+  if (summarizer.changed) settingsPatch.agentId = summarizer.value || null;
+  // The chosen mode and its settings, over the card's other saved settings.
+  if (policy.changed) settingsPatch.refreshPolicy = { ...card.refreshPolicy, ...activePolicy(policy.value) };
+
+  const saveSettings = () => {
+    const sent = (Object.keys(settings) as (keyof typeof settings)[])
+      .filter((field) => settingsPatch[field] !== undefined)
+      .map((field) => settings[field]);
+    sent.forEach((field) => field.send());
+    setSaving(true);
+    saveSettingsMutation.mutate(
+      { id: card.id, companyId: card.companyId, patch: settingsPatch },
+      {
+        onSuccess: () => sent.forEach((field) => field.settle(true)),
+        onError: () => sent.forEach((field) => field.settle(false)),
+        onSettled: () => setSaving(false),
+      },
+    );
+  };
 
   const updates = updatesQuery.data ?? [];
   const latestUpdate = updates[0] ?? null;
@@ -450,8 +570,8 @@ export function StatusCardDetailDrawer({
               <section className="space-y-2">
                 <h3 className="text-sm font-semibold">Card name</h3>
                 <Input
-                  value={title}
-                  onChange={(event) => setTitle(event.target.value)}
+                  value={title.value}
+                  onChange={(event) => title.choose(event.target.value)}
                   placeholder="Auto-named from the query"
                   className="text-sm"
                   aria-label="Card name"
@@ -461,8 +581,8 @@ export function StatusCardDetailDrawer({
               <section className="space-y-2">
                 <h3 className="text-sm font-semibold">What this card watches & reports</h3>
                 <Textarea
-                  value={interest}
-                  onChange={(event) => setInterest(event.target.value)}
+                  value={interest.value}
+                  onChange={(event) => interest.choose(event.target.value)}
                   rows={3}
                   className="text-sm"
                   aria-label="What this card watches & reports"
@@ -477,18 +597,21 @@ export function StatusCardDetailDrawer({
                 <h3 className="text-sm font-semibold">Agent</h3>
                 <SummarizerAgentSelect
                   companyId={card.companyId}
-                  value={summarizerAgentId}
-                  onChange={setSummarizerAgentId}
+                  value={summarizer.value}
+                  onChange={summarizer.choose}
                   enabled={open}
                 />
               </section>
 
-              <StatusCardSettingsForm value={settings} onChange={setSettings} />
+              <StatusCardSettingsForm
+                value={{ refreshPolicy: policy.value }}
+                onChange={(next) => policy.choose(next.refreshPolicy)}
+              />
 
               <QueryDebugSection card={card} />
 
               <div className="flex justify-end border-t border-border pt-4">
-                <Button onClick={() => saveSettingsMutation.mutate()} disabled={saveSettingsMutation.isPending}>
+                <Button onClick={saveSettings} disabled={saving || Object.keys(settingsPatch).length === 0}>
                   {saveSettingsMutation.isPending ? <Loader2 className="animate-spin" /> : null}
                   Save
                 </Button>
