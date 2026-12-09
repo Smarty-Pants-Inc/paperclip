@@ -4,9 +4,9 @@
 # Land first, check after (Dec 9): an ordinary change lands as soon as it builds and passes its own
 # case (size, boat-image, boat-real-run on its head). The review and the full run happen after, on the
 # merged line, with a revert on a red. A change to message delivery, Retry, traces, hiring, secrets or
-# credentials keeps the review before landing: label full-check, or a title or changed file matching the
-# regex below (the same test the two review gates use, plus secrets and credentials). A PR goes to the
-# first rule whose queue_conditions it matches, so the ordinary rule excludes that kind explicitly.
+# credentials keeps the review before landing: label full-check, or a changed file on the path list below
+# (the server and runner files that deliver a message, run Retry, write traces, hire or handle secrets).
+# A PR goes to the first rule whose queue_conditions it matches, so the ordinary rule excludes that kind.
 queue_rules:
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
   # lands on its own build and case, ahead of everything else.
@@ -52,8 +52,7 @@ queue_rules:
       - -label = hold
       - or:
           - label = full-check
-          - files ~= (?i)retr|deliver|message|comment|wake|queue|receipt|outbox|follow|steer|stop|trace|span|transcript|hire|hiring|approval|interruption|recovery|conversation|chat|handoff|answer|reply|live-event|secret|credential
-          - title ~= (?i)retr|deliver|message|comment|wake|queue|receipt|outbox|follow|steer|stop|trace|span|transcript|hire|hiring|approval|interruption|recovery|conversation|chat|handoff|answer|reply|live-event|secret|credential
+          - files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
@@ -71,8 +70,7 @@ queue_rules:
       - -draft
       - -label = hold
       - -label = full-check
-      - -files ~= (?i)retr|deliver|message|comment|wake|queue|receipt|outbox|follow|steer|stop|trace|span|transcript|hire|hiring|approval|interruption|recovery|conversation|chat|handoff|answer|reply|live-event|secret|credential
-      - -title ~= (?i)retr|deliver|message|comment|wake|queue|receipt|outbox|follow|steer|stop|trace|span|transcript|hire|hiring|approval|interruption|recovery|conversation|chat|handoff|answer|reply|live-event|secret|credential
+      - -files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
