@@ -3190,19 +3190,34 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         ),
       );
 
-    const [eventStats] = await db
-      .select({
-        count: sql<number>`count(${heartbeatRunEvents.runId}) + ${runSpanCountSql}`.mapWith(Number),
-        latestAt: sql<Date | null>`greatest(max(${heartbeatRunEvents.createdAt}), ${latestRunSpanAtSql})`,
-      })
-      .from(heartbeatRuns)
-      .leftJoin(heartbeatRunEvents, and(
-        eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
-        eq(heartbeatRunEvents.runId, heartbeatRuns.id),
-        notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
-      ))
-      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)))
-      .groupBy(heartbeatRuns.id);
+    // Only a run with a span index has spans in its S3 log to count.
+    const [eventStats] = await (run.logSpanIndex != null
+      ? db
+        .select({
+          count: sql<number>`count(${heartbeatRunEvents.runId}) + ${runSpanCountSql}`.mapWith(Number),
+          latestAt: sql<Date | null>`greatest(max(${heartbeatRunEvents.createdAt}), ${latestRunSpanAtSql})`,
+        })
+        .from(heartbeatRuns)
+        .leftJoin(heartbeatRunEvents, and(
+          eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
+          eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+          notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
+        ))
+        .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)))
+        .groupBy(heartbeatRuns.id)
+      : db
+        .select({
+          count: sql<number>`count(*)::int`,
+          latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt})`,
+        })
+        .from(heartbeatRunEvents)
+        .where(
+          and(
+            eq(heartbeatRunEvents.companyId, run.companyId),
+            eq(heartbeatRunEvents.runId, run.id),
+            notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
+          ),
+        ));
 
     return {
       runStatus: run.status,
