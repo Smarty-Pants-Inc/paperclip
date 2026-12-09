@@ -31,6 +31,7 @@ import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { failedTurnRecoveryOwner, failedTurnSuccessor, isFailedTurnHandoff, loadFailedTurn } from "./failed-turn-handoff.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
+import { AGENT_TERMINATED_STOP_REASON } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
@@ -1766,7 +1767,8 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           const scope = { companyId: run.companyId, issueId: issueRow.id, agentId: run.agentId, sourceRunId: run.id };
           if (issueRow.assigneeUserId || recordedUserStop(turn.run) || hasRecordedUserStopRequest(turn.run)
             || turn.run.resultJson?.reassignmentStopRequested === true
-            || (turn.intent.status === "cancelled" && turn.intent.runId === null && turn.intent.finishedAt)
+            || (turn.intent.status === "cancelled" && turn.intent.runId === null && turn.intent.finishedAt
+              && (turn.intent.error !== AGENT_TERMINATED_STOP_REASON || !(await stockHoldAllowed(tx, run, issueRow))))
             || await failedTurnSuccessor(tx, turn) || (await readChatControlRecoveryStop(tx, scope, true)).kind === "stopped") {
             return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
           }
