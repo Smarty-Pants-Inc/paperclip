@@ -266,18 +266,18 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     handle = writer;
 
     const spanJournalEnabled = spanOptIn && writer.store === "s3_segments";
-    excerptAttemptId = excerptOptIn && writer.store === "s3_segments" ? writer.attemptId : undefined;
+    const archiveAttemptId = excerptOptIn && writer.store === "s3_segments" ? writer.attemptId : undefined;
     outputSeq = writer.initialSequence ?? outputSeq;
     persistedLogBytes = writer.initialBytes ?? persistedLogBytes;
     const spanIndexForWriter = runSpanIndexForWriter(writer.store === "s3_segments" ? writer.attemptId ?? null : null);
-    await db
+    const logStart = db
       .update(heartbeatRuns)
       .set({
         logStore: writer.store,
         logRef: writer.logRef,
         ...(writer.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
-        ...(excerptAttemptId || run.logExcerptRef != null ? {
-          logExcerptRef: excerptAttemptId ? { attemptId: excerptAttemptId } : null,
+        ...(archiveAttemptId || run.logExcerptRef != null ? {
+          logExcerptRef: archiveAttemptId ? { attemptId: archiveAttemptId } : null,
         } : {}),
         ...(spanJournalEnabled || run.logSpanIndex != null ? {
           logSpanIndex: spanJournalEnabled
@@ -286,12 +286,19 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         } : {}),
         updatedAt: new Date(),
       })
-      .where(excerptAttemptId ? and(
+      .where(archiveAttemptId ? and(
         eq(heartbeatRuns.id, runId),
         eq(heartbeatRuns.companyId, run.companyId),
         eq(heartbeatRuns.agentId, run.agentId),
         runLogContentNotDeletedSql,
       ) : eq(heartbeatRuns.id, runId));
+    if (archiveAttemptId) {
+      // This writer owns the excerpt reference only once the row stores its marker.
+      const marked = await logStart.returning({ id: heartbeatRuns.id });
+      excerptAttemptId = marked.length === 1 ? archiveAttemptId : undefined;
+    } else {
+      await logStart;
+    }
 
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const appendIdentityRedactedLog = async (
