@@ -481,6 +481,10 @@ export class NativeControllerDetachedForRestartError extends Error {
   }
 }
 
+// A Pi agent gets its assigned app tools directly while they are this small
+// (a few connections with a handful of tools each, about 8k tokens), and
+// through assigned-tool search above it, where up-front schemas cost too much.
+const PI_DIRECT_ASSIGNED_TOOLS_MAX_BYTES = 32 * 1024;
 const activeNativeSessions = new Map<string, ActiveNativeSession>();
 // Shutdown can race provider startup before onSession publishes its handle.
 const nativeRunsDetachingForRestart = new Map<string, symbol>();
@@ -18394,8 +18398,8 @@ async function createRunnerdBackendWithinSessionClaim(
         bearerToken: assignedMcpToken,
         companyId: input.execution.binding.companyId,
         workMode: input.execution.task.workMode,
-        ...(input.execution.provider.kind === "opencode" || input.execution.provider.kind === "pi_rpc"
-          ? { delivery: "on_demand" as const } : {}),
+        ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const }
+          : input.execution.provider.kind === "pi_rpc" ? { delivery: "on_demand" as const, directMaxBytes: PI_DIRECT_ASSIGNED_TOOLS_MAX_BYTES } : {}),
       }))
       : undefined),
     earlyPluginTaskOwner,

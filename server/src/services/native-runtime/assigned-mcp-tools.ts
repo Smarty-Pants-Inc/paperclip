@@ -439,6 +439,13 @@ export async function createAssignedMcpTools(input: {
   workMode?: WorkMode;
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
+  /**
+   * With on-demand delivery, still declare the assigned tools directly when all
+   * of them together are at most this many bytes. Search finds a tool only when
+   * every query word is in its name or description, so a model that searches by
+   * the app's name finds nothing; a few small tools need no search at all.
+   */
+  directMaxBytes?: number;
 }) {
   const listed = await input.gateway.listToolsForNamedGateway({
     gatewayPublicId: input.gatewayPublicId,
@@ -575,7 +582,9 @@ export async function createAssignedMcpTools(input: {
   const assigned = {
     definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
       const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
-      if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
+      const small = input.directMaxBytes !== undefined
+        && Buffer.byteLength(JSON.stringify(direct), "utf8") <= input.directMaxBytes;
+      if ((input.delivery !== "on_demand" || small) && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
       const compact = structuredClone(ON_DEMAND_TOOLS);
       if (fits && !fits(compact)) throw new Error("assigned_mcp_tool_catalog_capacity_exceeded");
       return compact;
