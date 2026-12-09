@@ -426,12 +426,17 @@ export async function claimDueTimerHeartbeatForAgent(
   now: Date,
   intervalSec: number,
 ) {
-  const dueBefore = new Date(now.getTime() - intervalSec * 1000);
+  // With cross-process work the occurrence is due by the database clock, read in
+  // this guarded update, never by the discovering host's clock.
+  const databaseClock = crossProcessWorkEnabled();
+  const claimedAt = databaseClock ? sql<Date>`clock_timestamp()` : now;
+  const dueBefore = databaseClock ? sql<Date>`clock_timestamp() - make_interval(secs => ${intervalSec})`
+    : new Date(now.getTime() - intervalSec * 1000);
   const claimed = await db.transaction(async tx => {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
     return tx
       .update(agents)
-      .set({ lastHeartbeatAt: now, updatedAt: now })
+      .set({ lastHeartbeatAt: claimedAt, updatedAt: claimedAt })
       .where(and(
         eq(agents.id, agent.id),
         eq(agents.companyId, agent.companyId),
