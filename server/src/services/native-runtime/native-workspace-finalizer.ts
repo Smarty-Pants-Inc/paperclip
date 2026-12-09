@@ -94,7 +94,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
     try {
       await ownership.assertHeld();
       await settleSupersededNativeWorkspaceFinalizations(input.db, {
-        companyId: bound.companyId, runId: input.runId, issueId: bound.issueId, superseding,
+        companyId: bound.companyId, runId: input.runId, issueId: bound.issueId, superseding, ownerToken: ownership.token,
       });
     } catch (error) {
       // Settlement is bookkeeping; it must not change the finalization outcome.

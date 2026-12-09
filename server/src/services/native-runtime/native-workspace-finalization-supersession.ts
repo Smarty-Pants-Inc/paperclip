@@ -1,5 +1,6 @@
 import { and, asc, eq, ne, sql } from "drizzle-orm";
-import { workspaceOperations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, workspaceOperations, type Db } from "@paperclipai/db";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { isNativeWorkspaceFinalizationOperationActive } from "../workspace-operations.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
@@ -23,6 +24,8 @@ export async function settleSupersededNativeWorkspaceFinalizations(db: Db, input
   runId: string;
   issueId: string;
   superseding: { id: string; status: string };
+  /** The settling owner's copyback receipt token. */
+  ownerToken?: string;
 }): Promise<string[]> {
   if (input.superseding.status === "running") return [];
   const candidates = await db.select().from(workspaceOperations).where(and(
@@ -59,7 +62,14 @@ export async function settleSupersededNativeWorkspaceFinalizations(db: Db, input
     const message = "Workspace finalization was interrupted before it finished; "
       + `a later finalization attempt (${input.superseding.id}) ${input.superseding.status}.\n`;
     let publication: ActivityPublication | undefined;
+    // Several servers: this write itself confirms the settling owner, the later terminal attempt
+    // and that the candidate still owes nothing else, and keeps whatever the candidate holds now.
+    const crossProcess = crossProcessWorkEnabled();
     const updated = await db.transaction(async (tx) => {
+      if (crossProcess && !(await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+        sql`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceFinalizationOwner'->>'token' = ${input.ownerToken ?? null}`,
+      )).for("share")).length) return null;
       // Register the wake intent before the write so drain and sleep checks see it.
       await notifyTerminalWorkspaceWork(tx, candidate.executionWorkspaceId
         ? `workspace:${candidate.executionWorkspaceId}` : `issue:${input.issueId}`);
@@ -67,12 +77,21 @@ export async function settleSupersededNativeWorkspaceFinalizations(db: Db, input
         status: "failed",
         finishedAt: now,
         updatedAt: now,
-        stderrExcerpt: `${candidate.stderrExcerpt ?? ""}${message}`.slice(-4096),
-        metadata: { ...metadata, supersededFinalization: provenance },
+        ...(crossProcess ? {
+          stderrExcerpt: sql`right(coalesce(${workspaceOperations.stderrExcerpt}, '') || ${message}, 4096)`,
+          metadata: sql`coalesce(${workspaceOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ supersededFinalization: provenance })}::jsonb`,
+        } : {
+          stderrExcerpt: `${candidate.stderrExcerpt ?? ""}${message}`.slice(-4096),
+          metadata: { ...metadata, supersededFinalization: provenance },
+        }),
       }).where(and(
         eq(workspaceOperations.id, candidate.id),
         eq(workspaceOperations.companyId, input.companyId),
         eq(workspaceOperations.status, "running"),
+        crossProcess ? sql`coalesce(${workspaceOperations.metadata}->>'uncertain', '') <> 'true'
+          and coalesce(${workspaceOperations.metadata}->'saveWork', 'null'::jsonb) = 'null'::jsonb
+          and exists (select 1 from workspace_operations later where later.id = ${input.superseding.id}::uuid
+            and later.status = ${input.superseding.status})` : undefined,
       )).returning({ id: workspaceOperations.id });
       if (!row) return null;
       const activity = await persistActivity(tx as unknown as Db, {
