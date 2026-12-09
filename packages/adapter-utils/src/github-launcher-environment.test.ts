@@ -71,13 +71,13 @@ async function sandbox(layout: string, concurrent?: boolean) {
 }
 
 describe("managed GitHub launcher environment", () => {
-  it("stages the complete remote launcher set in one control command", async () => {
+  it("falls back to one complete launcher batch when no prepared template is present", async () => {
     const fixture = await sandbox("tools with 'quotes'/bin", true);
     const env = await prepareGitHubOperationLaunchers({
       runId: "single-control-stage", target: fixture.target, cwd: fixture.root,
       env: githubBrokerEnvironment({ PATH: fixture.remotePath }, { url: "", token: "" }),
     });
-    expect(fixture.runner.execute).toHaveBeenCalledTimes(1);
+    expect(fixture.runner.execute).toHaveBeenCalledTimes(2);
     expect(fixture.runner.execute.mock.calls[0]![0].bypassSession).toBe(true);
     const result = await fixture.runner.execute({ command: "sh", args: ["-c", "git; gh"], env });
     expect(result.exitCode, result.stderr).toBe(0);
@@ -113,7 +113,7 @@ describe("managed GitHub launcher environment", () => {
     const env = await preparation;
     expect(maximum).toBe(1);
     expect(active).toBe(0);
-    expect(started).toBe(1);
+    expect(started).toBe(2);
     expect(env.PATH).toBe(`${env.PAPERCLIP_GITHUB_LAUNCHER_DIR}:${fixture.remotePath}`);
     const command = await fixture.runner.execute({ command: "bash", args: ["--noprofile", "--norc", "-c", "git; gh"], env });
     expect(command.exitCode, command.stderr).toBe(0);
@@ -135,6 +135,7 @@ describe("managed GitHub launcher environment", () => {
     let settled = false;
     fixture.runner.execute.mockImplementation(async (input) => {
       started += 1;
+      if (started === 1) return execute(input);
       active += 1;
       try {
         await gate;
@@ -147,13 +148,13 @@ describe("managed GitHub launcher environment", () => {
     });
     const outcome = preparation.then(() => { settled = true; return null; }, (error: unknown) => { settled = true; return error; });
     try {
-      await vi.waitFor(() => expect(started).toBe(1));
+      await vi.waitFor(() => expect(started).toBe(2));
       expect(settled).toBe(false);
       expect(active).toBe(1);
     } finally { release(); await outcome; }
     expect(await outcome).toBeInstanceOf(Error);
     expect(String(await outcome)).toContain("stage GitHub operation launcher");
-    expect(started).toBe(1);
+    expect(started).toBe(2);
     expect(active).toBe(0);
     expect(fixture.runner.execute.mock.calls.some(([input]) => input.args?.join(" ").startsWith("chmod 700"))).toBe(false);
   });
@@ -184,7 +185,7 @@ describe("managed GitHub launcher environment", () => {
       cwd: fixture.root, env: { PATH: fixture.remotePath } });
     expect(maximum).toBe(1);
     expect(active).toBe(0);
-    expect(fixture.runner.execute).toHaveBeenCalledTimes(1);
+    expect(fixture.runner.execute).toHaveBeenCalledTimes(2);
   });
 
   it("rejects corrupt batch input before replacing that file or staging later files", async () => {

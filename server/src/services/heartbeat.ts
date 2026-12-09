@@ -3387,6 +3387,10 @@ export function heartbeatService(
           ),
         ),
         hostCredentials: useHostGitHub,
+        // The managed Pi connector does not consume the Codex Runner's Git/network roots.
+        skipExecutionTargetContextProbe: agent.adapterType === "paperclip_runner"
+          && parseObject(agent.adapterConfig).provider === "pi_rpc"
+          && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox",
         // Networking is a controller-owned trust decision, independent of
         // whether GitHub is configured or a credential can be acquired.
         networkAccess:
