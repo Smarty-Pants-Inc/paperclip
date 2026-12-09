@@ -4,7 +4,7 @@ import { unprocessable } from "../errors.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { listGatewayModels } from "../services/gateway-models.js";
 import { parseObject } from "./utils.js";
-import { PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
+import { isUnchosenPiTaskLevel, PI_TASK_LEVEL_KEYS, PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 
 export const PI_MODEL_PROVIDER_REQUIRED = "pi_model_provider_required";
 
@@ -36,6 +36,32 @@ export function normalizePiHireConfig(adapterConfig: Record<string, unknown>, co
   if (fields.length) throw piHireChoiceError(fields, reason);
   const { piThinkingLevel, thinking, ...nativeConfig } = adapterConfig;
   return { ...nativeConfig, piRpcThinkingLevel: resolved };
+}
+
+const PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761): an incomplete request
+ * is sent back with where to look. Callers pass an agent's SUBMITTED override and the agent that will hold
+ * the task. Only for a native Pi assignee (a `pi_rpc` Runner agent; never decided by a tag inside the
+ * override), and only for a level key that the native Pi run reads holding "auto", blank or null: those
+ * choose nothing (the run would use the assignee's own saved level, see projectPaperclipRunnerTaskConfig).
+ * Every other value keeps stock behavior.
+ */
+export function assertAgentPiTaskLevel(
+  assignee: { id?: string; adapterType: string; adapterConfig: unknown } | null,
+  overrides: unknown,
+): void {
+  if (assignee?.adapterType !== "paperclip_runner" || parseObject(assignee.adapterConfig).provider !== "pi_rpc") return;
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  const fields = PI_TASK_LEVEL_KEYS.filter(key => Object.prototype.hasOwnProperty.call(config, key) && isUnchosenPiTaskLevel(config[key]));
+  if (!fields.length) return;
+  throw unprocessable(
+    `Choose the Pi reasoning level for this task yourself and send it as assigneeAdapterOverrides.adapterConfig.piRpcThinkingLevel, one of ${PI_LEVELS.join(", ")}, `
+    + `with the provider/model you chose, for example {"assigneeAdapterOverrides":{"adapterConfig":{"model":"<provider/model>","piRpcThinkingLevel":"high"}}}. `
+    + `This request sent ${fields.map(key => `${key}: ${JSON.stringify(config[key] ?? null)}`).join(", ")}, so nothing was saved: "auto", blank and null choose no level. `
+    + `Read the company skill hiring-models for the models and levels to choose from; GET /api/agents/${assignee.id ?? "{agentId}"} shows this assignee's own saved model and level.`,
+    { code: "pi_task_level_required", fields, allowed: PI_LEVELS },
+  );
 }
 
 /** Validate the same effective reasoning selection that the Pi runtime consumes. */
