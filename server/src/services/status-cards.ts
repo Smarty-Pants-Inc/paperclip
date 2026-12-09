@@ -361,10 +361,25 @@ export function statusCardService(
           }
         : {}),
     };
+    // Write only while every field named in `expected` still holds the value the
+    // edit started from. The check is part of the UPDATE, so of two saves that
+    // started from the same value only one can pass it.
+    const expected = input.expected ?? {};
+    const unchanged = [
+      ...(expected.title !== undefined ? [sql`${statusCards.title} is not distinct from ${expected.title}`] : []),
+      ...(expected.interestPrompt !== undefined ? [eq(statusCards.interestPrompt, expected.interestPrompt)] : []),
+      ...(expected.agentId !== undefined ? [sql`${statusCards.agentId} is not distinct from ${expected.agentId}::uuid`] : []),
+      ...(expected.refreshPolicy !== undefined ? [sql`${statusCards.refreshPolicy} = ${JSON.stringify(expected.refreshPolicy)}::jsonb`] : []),
+    ];
     const next = await mutate(card.companyId, tx => tx.update(statusCards).set({
       ...values,
       ...(archiveChanged && input.archived ? { generatingIssueId: null, pendingChangeHash: null } : {}),
-    }).where(eq(statusCards.id, card.id)).returning().then((rows) => rows[0]!));
+    }).where(and(eq(statusCards.id, card.id), ...unchanged)).returning().then((rows) => {
+      if (!rows[0]) {
+        throw conflict("This card changed while you were editing. Reload the saved settings and apply your changes again.", { code: "status_card_changed" });
+      }
+      return rows[0];
+    }));
     if (archiveChanged && input.archived && card.generatingIssueId) {
       const generationIssue = await db.select().from(issues).where(eq(issues.id, card.generatingIssueId)).then((rows) => rows[0] ?? null);
       if (generationIssue && !TERMINAL_ISSUE_STATUSES.has(generationIssue.status)) {

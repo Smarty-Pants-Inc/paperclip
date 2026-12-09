@@ -166,8 +166,21 @@ export const patchStatusCardSchema = z
     agentId: z.string().guid().nullable().optional(),
     refreshPolicy: statusCardRefreshPolicySchema.optional(),
     archived: z.boolean().optional(),
+    // The saved values an edit started from. The card is written only while
+    // every field named here still holds that value; otherwise nothing is
+    // written and the request is refused with 409.
+    expected: z
+      .object({
+        title: z.string().nullable(),
+        interestPrompt: z.string(),
+        agentId: z.string().guid().nullable(),
+        refreshPolicy: z.record(z.string(), z.unknown()),
+      })
+      .partial()
+      .strict()
+      .optional(),
   })
-  .refine((value) => Object.keys(value).length > 0, "At least one field is required");
+  .refine(({ expected: _expected, ...fields }) => Object.keys(fields).length > 0, "At least one field is required");
 
 export const refreshStatusCardSchema = z.object({
   full: z.boolean().default(false),
