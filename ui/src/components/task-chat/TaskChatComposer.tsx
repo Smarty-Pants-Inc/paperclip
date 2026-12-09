@@ -156,7 +156,7 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
-  deliveryRun?: { id: string; canSteer: boolean };
+  deliveryRun?: { id: string; canSteer: boolean; hasBacklog: boolean };
   onSendChoice?: (requestId: string, delivery: ChatSendDelivery) => void;
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
@@ -929,7 +929,12 @@ export function TaskChatComposer({
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
   const offerDelivery = deliveryRun && !showStop && !queuedEdit && !pause && body.trim() !== "/new" && (body.trim() || attachedRefs.length) ? deliveryRun : undefined;
+  const isMac = /^Mac/.test(navigator.platform);
   const defaultKey = submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter";
+  const queueKey = isMac ? "Ctrl+⌘+Enter" : "Ctrl+Alt+Enter";
+  const interruptKey = isMac ? "Shift+⌘+Enter" : "Ctrl+Shift+Enter";
+  const defaultSendLabel = offerDelivery?.hasBacklog ? "Send, after waiting messages"
+    : offerDelivery && !offerDelivery.canSteer ? "Send, after this reply" : "Send";
   const SendControlGroup = offerDelivery ? "div" : Fragment;
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
@@ -1307,9 +1312,7 @@ export function TaskChatComposer({
       submission.attemptId,
     ] as const;
     try {
-      // A replay can finish saving, but must not repeat an uncertain cancellation.
-      if (request.chatDelivery) onSendChoice?.(submission.attemptId, request.chatDelivery.mode === "interrupt"
-        ? { ...request.chatDelivery, mode: "queue" } : request.chatDelivery);
+      if (request.chatDelivery) onSendChoice?.(submission.attemptId, request.chatDelivery);
       if (request.nativeCommand === "swarm") await onAdd(...args, undefined, "swarm");
       else if (request.runSettings) await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
       else await onAdd(...args);
@@ -1547,14 +1550,18 @@ export function TaskChatComposer({
         // period by key and code because hardware keyboards on iOS can omit
         // `code` for Cmd+Period.
         if (disabled || queuedEdit) return;
-        if (offerDelivery && !sendDisabled && e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.repeat &&
-          !e.nativeEvent.isComposing && e.keyCode !== 229 && !e.getModifierState("AltGraph") &&
-          e.target instanceof HTMLElement && e.target.closest('[contenteditable="true"], textarea') &&
-          !document.querySelector('[data-testid="mention-autocomplete-menu"]') && (e.altKey || submitKey === "enter")) {
-          e.preventDefault();
-          e.stopPropagation();
-          void submit(e.altKey ? "interrupt" : "queue");
-          return;
+        if (offerDelivery && e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 &&
+          !e.getModifierState("AltGraph") && e.target instanceof HTMLElement &&
+          e.target.closest('[contenteditable="true"], textarea')) {
+          const queue = !e.shiftKey && e.ctrlKey && (isMac ? e.metaKey && !e.altKey : e.altKey && !e.metaKey);
+          const interrupt = e.shiftKey && !e.altKey && (isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
+          if (queue || interrupt) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!sendDisabled && !e.repeat && !(interrupt && offerDelivery.hasBacklog) &&
+              !document.querySelector('[data-testid="mention-autocomplete-menu"]')) void submit(interrupt ? "interrupt" : "queue");
+            return;
+          }
         }
         // Lexical otherwise inserts a tab into the draft. In the phone row,
         // forward Tab leaves the field for the selector (or the send/stop
@@ -1896,7 +1903,7 @@ export function TaskChatComposer({
                       ? "Waiting for upload to finish"
                       : uploadFailed
                         ? "Remove the failed attachment to send"
-                        : `${creation?.submitLabel ?? (offerDelivery && !offerDelivery.canSteer ? "Send, after this reply" : "Send")} (${defaultKey})`
+                        : `${creation?.submitLabel ?? defaultSendLabel} (${defaultKey})`
               }
               aria-label={
                 showStop
@@ -1907,7 +1914,7 @@ export function TaskChatComposer({
                     ? queuedEdit.stale
                       ? "Queue as new message"
                       : "Save queued message"
-                    : creation?.submitLabel ?? "Send"
+                    : creation?.submitLabel ?? defaultSendLabel
               }
               aria-busy={submitting}
               className={cn(
@@ -1940,9 +1947,9 @@ export function TaskChatComposer({
               <DropdownMenuContent align="end">
                 {(offerDelivery.canSteer ? [
                   ["steer", "Steer", "After the current tool calls", defaultKey],
-                  ["queue", "Queue", "After this reply finishes", submitKey === "enter" ? "Ctrl/⌘+Enter" : ""],
-                ] : [["queue", "Send, after this reply", "Wait for the current reply to finish", defaultKey]])
-                  .concat([["interrupt", "Interrupt", "Stop this reply and send now", "Ctrl/⌘+Alt+Enter"]])
+                  ["queue", "Queue", "After this reply finishes", queueKey],
+                ] : [["queue", defaultSendLabel, offerDelivery.hasBacklog ? "Keeps the waiting messages in order" : "Wait for the current reply to finish", `${defaultKey} / ${queueKey}`]])
+                  .concat(offerDelivery.hasBacklog ? [] : [["interrupt", "Interrupt", "Stop this reply and send now", interruptKey]])
                   .map(([choice, label, description, shortcut]) => (
                     <DropdownMenuItem key={choice} onSelect={() => void submit(choice as ChatSendMode)} data-testid={`task-chat-send-mode-${choice}`}>
                       <span><span className="block">{label}</span><span className="block text-xs text-muted-foreground">{description}</span></span>

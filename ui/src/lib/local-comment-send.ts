@@ -1,6 +1,17 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { IssueComment } from "@paperclipai/shared";
 import { queryKeys } from "./queryKeys";
+import type { ChatSendDelivery } from "./composer-draft";
+
+// The app's query client survives a chat remount but is not shared across tabs.
+const chatSendChoices = new WeakMap<QueryClient, Map<string, ChatSendDelivery | null>>();
+export function getChatSendChoices(client: QueryClient) {
+  const existing = chatSendChoices.get(client);
+  if (existing) return existing;
+  const choices = new Map<string, ChatSendDelivery | null>();
+  chatSendChoices.set(client, choices);
+  return choices;
+}
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)

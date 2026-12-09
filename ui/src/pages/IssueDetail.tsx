@@ -1378,7 +1378,7 @@ type IssueDetailChatTabProps = {
   ) => Promise<void>;
   onImageUpload: (file: File) => Promise<string>;
   onAttachImage: (file: File) => Promise<IssueAttachment | void>;
-  onInterruptQueued: (runId: string | null) => Promise<IssueQueuedCommentQueue | void>;
+  onInterruptQueued: (runId: string | null, clientRequestId?: string) => Promise<IssueQueuedCommentQueue | void>;
   onRemoveCommentFromCache: (commentId: string) => Promise<void>;
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
@@ -2392,11 +2392,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const hiddenThreadCommentIds = new Set<string>();
     const commentsForThread = [...byId.values()].flatMap((comment): IssueDetailComment[] => {
       const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
-      if (sent) { sentCommentIds.add(comment.id); hiddenQueuedCommentIds.add(comment.id); }
+      const steering = localSteeringPlacements.has(comment.id);
+      if (sent) sentCommentIds.add(comment.id);
+      if (sent || steering) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedCommentIds.has(comment.id)) return [];
-      if (returnedIds.has(comment.id) || (!sent && queuedIds.has(comment.id)) ||
+      if (returnedIds.has(comment.id) || (!sent && !steering && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
-      if (!sent) return [comment];
+      if (!sent) return [steering ? { ...comment, clientStatus: "pending", queueState: undefined } : comment];
       const placement = localInterruptPlacements.get(comment.id);
       return [{ ...comment,
         ...(!comment.consumedByRunId && placement ? {
@@ -2418,7 +2420,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     } : null;
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedCommentIds,
-    consumedQueuedCommentIds, startingCommentIds, localInterruptPlacements, retainedSubmissionId, classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds]);
+    consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId, classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
@@ -2530,7 +2532,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const queuedComment = effectiveQueuedCommentQueue.entries.find(entry => entry.comment.id === commentId)?.comment;
       if (!queuedComment) throw new Error("The queued message is no longer available.");
       setLocalSteeringPlacements(current => new Map(current).set(commentId, { targetRunId, comment: queuedComment }));
-      setConsumedQueuedCommentIds(current => new Set(current).add(commentId));
       try {
         const nextQueue = await issuesApi.steerQueuedComment(
           issueId,
@@ -2541,6 +2542,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             revision,
           },
         );
+        setConsumedQueuedCommentIds(current => new Set(current).add(commentId));
         storeQueuedCommentQueue(nextQueue);
         void Promise.all([
           queryClient.invalidateQueries({
@@ -2551,11 +2553,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           }),
         ]);
       } catch (error) {
-        setConsumedQueuedCommentIds((current) => {
-          const next = new Set(current);
-          next.delete(commentId);
-          return next;
-        });
         setLocalSteeringPlacements((current) => {
           const next = new Map(current);
           next.delete(commentId);
@@ -2586,12 +2583,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   );
 
   const interruptQueuedComments = useCallback(
-    async (runId: string | null) => {
-      const queuedComments = effectiveQueuedCommentQueue?.targetRunId === runId
+    async (runId: string | null, clientRequestId?: string) => {
+      const queuedComments = (effectiveQueuedCommentQueue?.targetRunId === runId
         ? effectiveQueuedCommentQueue.entries.map((entry) => entry.comment)
         : commentsWithRunMeta.filter(
             (comment) => comment.queueState === "queued" && comment.queueTargetRunId === runId,
-          );
+          )).filter(comment => !clientRequestId || comment.clientRequestId === clientRequestId);
       const ids = queuedComments.map((comment) => comment.id);
       const anchorAt = new Date().toISOString();
       setClassicQueuedDeliveryError(null);
@@ -2602,7 +2599,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         return next;
       });
       try {
-        const updatedQueue = await onInterruptQueued(runId);
+        const updatedQueue = await onInterruptQueued(runId, clientRequestId);
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           const remaining = new Set(updatedQueue.entries.map(entry => entry.comment.id));
           setConsumedQueuedCommentIds(current => new Set([...current].filter(id => !remaining.has(id))));
@@ -5983,7 +5980,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
 
   const interruptQueuedComment = useMutation({
-    mutationFn: (runId: string | null) => issuesApi.interruptLatestQueuedComments(issueId!, runId),
+    mutationFn: ({ runId, clientRequestId }: { runId: string | null; clientRequestId?: string }) =>
+      issuesApi.interruptLatestQueuedComments(issueId!, runId, clientRequestId),
     onSuccess: () => {
       invalidateIssueDetail();
       invalidateIssueRunState();
@@ -7343,8 +7341,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [uploadAttachment],
   );
   const handleInterruptQueuedRun = useCallback(
-    async (runId: string | null) => {
-      return interruptQueuedComment.mutateAsync(runId);
+    async (runId: string | null, clientRequestId?: string) => {
+      return interruptQueuedComment.mutateAsync({ runId, clientRequestId });
     },
     [interruptQueuedComment],
   );
@@ -9245,7 +9243,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onCancelQueued={handleCancelQueuedComment}
                   interruptingQueuedRunId={
                     interruptQueuedComment.isPending
-                      ? (interruptQueuedComment.variables ?? null)
+                      ? (interruptQueuedComment.variables?.runId ?? null)
                       : null
                   }
                   pausingWorkRunId={
