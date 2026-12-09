@@ -113,6 +113,7 @@ import { performance } from "node:perf_hooks";
 import { buildProcessLossDiagnostic } from "../process-loss-diagnostics.js";
 import { logActivity, persistActivity } from "../activity-log.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { releaseRuntimeServicesForRun } from "../workspace-runtime.js";
 import { isProcessGroupAlive } from "../local-service-supervisor.js";
@@ -399,6 +400,18 @@ function readNonEmptyString(value: unknown): string | null {
 /** Restart recovery shares the service lifecycle callbacks and execution ownership. */
 export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryDependencies) {
   const runsHandedOffByThisController = new Set<string>();
+  /** Cross-process work only: the wait reason this process last recorded for each run it still waits on. */
+  let recordedNativeWaits: Map<string, string> | undefined;
+  /** A peer's run is rechecked for as long as the peer works on it: record its wait once, and again only on a change. */
+  const repeatsRecordedNativeWait = (disposition: { kind: string; runId: string; reason?: string }) => {
+    // A locked row made no ownership decision.
+    if (disposition.kind === "awaiting_evidence" && disposition.reason === "recovery_rows_busy") return false;
+    const waits = recordedNativeWaits ??= new Map();
+    if (disposition.kind !== "awaiting_evidence") { waits.delete(disposition.runId); return false; }
+    if (waits.get(disposition.runId) === disposition.reason) return true;
+    waits.set(disposition.runId, disposition.reason!);
+    return false;
+  };
   const markHandedOffByThisController = (runId: string) => {
     runsHandedOffByThisController.add(runId);
     markRunHandedOffForShutdown(runId);
@@ -1079,6 +1092,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if ((disposition.kind === "awaiting_evidence" || disposition.kind === "blocked") && disposition.retryAt) {
           scheduleNativeSessionResumeDispatch(disposition.runId, disposition.retryAt, "restart");
         }
+        if (crossProcessWorkEnabled() && repeatsRecordedNativeWait(disposition)) continue;
         // No ownership decision was made for a locked row. Writing an event
         // would wait on that same row and defeat the non-blocking startup scan.
         if (disposition.kind === "awaiting_evidence" && disposition.reason === "recovery_rows_busy") continue;
@@ -1087,6 +1101,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         // audit write cannot stop the rest of the batch.
         const auditFailed = (error: unknown) => {
           logger.warn({ err: error, runId: disposition.runId }, "failed to record native restart recovery transition");
+          // Not recorded: the next recheck records it again.
+          if (crossProcessWorkEnabled()) recordedNativeWaits?.delete(disposition.runId);
           return null;
         };
         const run = await getRun(disposition.runId).catch(auditFailed);
@@ -1139,6 +1155,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                 : {}),
             },
           }).catch(auditFailed);
+        }
+      }
+      if (crossProcessWorkEnabled() && recordedNativeWaits) {
+        // A run this pass found nothing for has left recovery: this process no longer waits on it.
+        const decided = new Set(dispositions.map(entry => entry.runId));
+        for (const runId of runIds ?? [...recordedNativeWaits.keys()]) {
+          if (!decided.has(runId)) recordedNativeWaits.delete(runId);
         }
       }
       for (const claim of claims) {
