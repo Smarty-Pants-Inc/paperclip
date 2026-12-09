@@ -28,6 +28,10 @@ repeating the failed step. A Retry never silently drops the agent's work:
   before the current server process started. Operations with no run, of
   another run, or started in the current process still block reuse. Its Git status must still be readable from
   that directory itself. Workspace-export failures keep their repair path.
+- Under remote workspace storage, the Retry continues the task's own remote
+  workspace at its next epoch when the stopped run's record names it, it was
+  created for this task with no shared project workspace behind it, it is open,
+  and it has a committed save. Preparation restores the last committed save.
 - Otherwise the Retry continues in a fresh isolated attempt seeded from
   committed files. The previous directory is retained unmodified. The retried
   run's continuation context names it in `priorWorkspace`: its path, branch

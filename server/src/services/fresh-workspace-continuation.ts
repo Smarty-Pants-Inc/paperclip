@@ -143,6 +143,26 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
       adapterExecutionControls.has(input.source.id) ||
       (input.source.controllerLeaseExpiresAt && input.source.controllerLeaseExpiresAt > new Date())) return keepFresh("source_not_settled");
   if (sourceNeedsWorkspaceRepair(input.cause, input.source.resultJson)) return keepFresh("workspace_repair_required");
+  // Remote storage: Retry continues the task's own workspace at its next epoch, as a
+  // person's message does. Reservation fences the ended writer and refuses a live or
+  // unsettled one; preparation restores the last committed save. A shared_workspace
+  // row with no project workspace belongs to one task.
+  const [remote] = await db.select({ workspace: executionWorkspaces,
+    reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'` }).from(issues)
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId),
+      eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.id, input.source.id),
+      eq(heartbeatRuns.agentId, input.agentId)))
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId))).limit(1);
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(remote?.reference);
+  if (remote && reference.success) {
+    const { workspace } = remote;
+    if (!readRemoteWorkspaceAuthority(workspace.metadata)?.snapshotId) return keepFresh("remote_workspace_has_no_save");
+    if (reference.data.workspaceId !== workspace.id || workspace.sourceIssueId !== input.issueId
+      || (workspace.mode === "shared_workspace" && workspace.projectWorkspaceId)
+      || !reusableWorkspaceStatuses.includes(workspace.status)) return keepFresh("remote_workspace_not_task_owned");
+    return { id: workspace.id, cwd: workspace.cwd };
+  }
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.source.id),
   ));
