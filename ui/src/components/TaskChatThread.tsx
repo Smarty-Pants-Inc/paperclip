@@ -4828,22 +4828,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   });
   const requestStopped = latestRun && isUserStop(latestRun.id) && latestUserComment &&
     toMs(latestUserComment.createdAt) <= toMs(linkedRunMetaById.get(latestRun.id)?.finishedAt ?? latestRun.createdAt);
-  // The backend's saved-input receipt beats inferred transcript answers and
-  // resource-only recovery. It names the exact current-session person message.
-  const owedMessage = props.interruption?.state === "failed" && props.interruption.canRetry &&
-    props.interruption.unansweredCommentId === latestUserComment?.id;
-  const blockedChat = conversationMode && (issueStatus === "blocked" || (owedMessage && !isTerminalIssueStatus(issueStatus))) && latestUserComment &&
-    latestUserComment.body.trim() !== "/new" && !requestStopped && (owedMessage || (!requestAnswered && !savedAnswer)) &&
-    (owedMessage || (!failureNoticeIds.has(requestRun?.id ?? "") && !failureNoticeIds.has(latestRun?.id ?? ""))) &&
+  // A resolved projection is silent, not evidence that this saved question was answered.
+  const blockedChat = conversationMode && issueStatus === "blocked" && latestUserComment &&
+    latestUserComment.body.trim() !== "/new" && !requestStopped && !requestAnswered && !savedAnswer &&
+    !failureNoticeIds.has(requestRun?.id ?? "") && !failureNoticeIds.has(latestRun?.id ?? "") &&
     !liveRun && !runs.some(run => ["queued", "running", "scheduled_retry"].includes(terminalStatuses.get(run.id) ?? run.status)) &&
     !props.retryPreparing && !props.scheduledRetry && !composerPause &&
     !interactions?.some(interaction => interaction.status === "pending") &&
-    (owedMessage || !props.interruption || props.interruption.state === "resolved");
-  const blockedRetry = !retryAllowed ? undefined : blockedChat && owedMessage ? onTryAgainNoLiveExecutionPath
-    : blockedChat && canRetryFailedRun
-      ? onTryAgainNoLiveExecutionPath ?? (latestRun && ["failed", "timed_out"].includes(latestRunStatus ?? "") &&
-        linkedRunMetaById.get(latestRun.id)?.errorCode !== "native_session_cleanup_quarantined"
-        ? () => retryFailedRunHandler!(latestRun.id) : undefined) : undefined;
+    (!props.interruption || props.interruption.state === "resolved");
+  const blockedRetry = !retryAllowed ? undefined : blockedChat && canRetryFailedRun
+    ? onTryAgainNoLiveExecutionPath ?? (latestRun && ["failed", "timed_out"].includes(latestRunStatus ?? "") &&
+      linkedRunMetaById.get(latestRun.id)?.errorCode !== "native_session_cleanup_quarantined"
+      ? () => retryFailedRunHandler!(latestRun.id) : undefined) : undefined;
   // Only the run named by the projection owns its words, measurement and Stop
   // evidence. Independently fetched run windows may already contain a newer run;
   // missing identity must never borrow that run's facts.
