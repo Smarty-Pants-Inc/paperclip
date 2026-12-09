@@ -137,11 +137,12 @@ export function createFoldSourceResolvedRun(deps: FoldSourceResolvedRunDeps) {
       now: input.now,
     };
     let cleanup: RunProcessCleanupOutcome | undefined;
-    // With cross-process work the writer admits the cleanup only after it has locked
-    // the run and found, by the database clock, its owner unchanged and still away.
+    // With cross-process work the writer sends the cleanup only after its fold has
+    // committed: the run locked and found, by the database clock, still its owner's
+    // to settle (owner unchanged and away), and settled in that same transaction.
     const outcome = input.admission
       ? await deps.writer.foldSourceResolvedRun(input.run.companyId, { ...fold, admission: { ...input.admission,
-        expectedOwnerBootId: input.run.controllerBootId ?? null,
+        expectedOwnerBootId: input.run.controllerBootId ?? null, adapterType: input.runningAgentAdapterType,
         cleanup: async () => (cleanup = await deps.processController.cleanupRunProcess(processRun)) } })
       : await deps.writer.foldSourceResolvedRun(input.run.companyId, { ...fold,
         cleanup: cleanup = await deps.processController.cleanupRunProcess(processRun) });

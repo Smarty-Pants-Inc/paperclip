@@ -81,7 +81,8 @@ export type RunProcessMetadata = {
 export type RunProcessCleanupOutcome =
   | {
       attempted: false;
-      outcome: "skipped_non_local_adapter" | "no_process_metadata" | "not_running";
+      /** `after_fold`: a cross-process fold committed and sends the cleanup next; its receipt replaces this. */
+      outcome: "skipped_non_local_adapter" | "no_process_metadata" | "not_running" | "after_fold";
       adapterType: string;
       pid?: number | null;
       processGroupId?: number | null;
@@ -116,12 +117,14 @@ export type FoldSourceResolvedRunInput = {
  * With cross-process work the fold locks the run and, by the database clock,
  * finds this controller its owner, or the owner the scan saw unchanged with its
  * lease lapsed and no longer a live controller, and the run quiet for `quietMs`.
- * Only then is `cleanup` run, inside that transaction.
+ * Only after that fold commits is `cleanup` run; its receipt is then recorded
+ * on the folded run.
  */
 export type FoldAdmission = {
   controllerBootId: string;
   expectedOwnerBootId: string | null;
   quietMs: number;
+  adapterType: string;
   cleanup(): Promise<RunProcessCleanupOutcome>;
 };
 
