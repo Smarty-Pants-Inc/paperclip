@@ -70,18 +70,28 @@ export function StatusCardDetailDrawer({
   const [actionNote, setActionNote] = useState<string | null>(null);
   // null → show the latest summary; otherwise a historical update id.
   const [selectedRevisionId, setSelectedRevisionId] = useState<string | null>(null);
+  // Set by any Settings edit. A live update of the same card (a new summary,
+  // say) then keeps the unsaved values; opening another card or a successful
+  // save clears it and the fields reload from the card.
+  const [settingsDirty, setSettingsDirty] = useState(false);
 
   useEffect(() => {
     if (card) {
+      setActionError(null);
+      setActionNote(null);
+      setSelectedRevisionId(null);
+      setSettingsDirty(false);
+    }
+  }, [card?.id]);
+
+  useEffect(() => {
+    if (card && !settingsDirty) {
       setSettings({ refreshPolicy: card.refreshPolicy });
       setTitle(card.title ?? "");
       setInterest(card.interestPrompt);
       setSummarizerAgentId(card.agentId ?? "");
-      setActionError(null);
-      setActionNote(null);
-      setSelectedRevisionId(null);
     }
-  }, [card]);
+  }, [card, settingsDirty]);
 
   // Open to the requested tab (e.g. "Query debug" on the tile deep-links to
   // Settings) whenever the drawer (re)opens.
@@ -173,6 +183,7 @@ export function StatusCardDetailDrawer({
         queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(card.companyId, false) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.detail(card.id) }),
       ]);
+      setSettingsDirty(false);
     },
     onError: (err) => setActionError(describeError(err, { action: "save the settings" }).body),
   });
@@ -451,7 +462,10 @@ export function StatusCardDetailDrawer({
                 <h3 className="text-sm font-semibold">Card name</h3>
                 <Input
                   value={title}
-                  onChange={(event) => setTitle(event.target.value)}
+                  onChange={(event) => {
+                    setTitle(event.target.value);
+                    setSettingsDirty(true);
+                  }}
                   placeholder="Auto-named from the query"
                   className="text-sm"
                   aria-label="Card name"
@@ -462,7 +476,10 @@ export function StatusCardDetailDrawer({
                 <h3 className="text-sm font-semibold">What this card watches & reports</h3>
                 <Textarea
                   value={interest}
-                  onChange={(event) => setInterest(event.target.value)}
+                  onChange={(event) => {
+                    setInterest(event.target.value);
+                    setSettingsDirty(true);
+                  }}
                   rows={3}
                   className="text-sm"
                   aria-label="What this card watches & reports"
@@ -478,12 +495,21 @@ export function StatusCardDetailDrawer({
                 <SummarizerAgentSelect
                   companyId={card.companyId}
                   value={summarizerAgentId}
-                  onChange={setSummarizerAgentId}
+                  onChange={(id) => {
+                    setSummarizerAgentId(id);
+                    setSettingsDirty(true);
+                  }}
                   enabled={open}
                 />
               </section>
 
-              <StatusCardSettingsForm value={settings} onChange={setSettings} />
+              <StatusCardSettingsForm
+                value={settings}
+                onChange={(next) => {
+                  setSettings(next);
+                  setSettingsDirty(true);
+                }}
+              />
 
               <QueryDebugSection card={card} />
 
