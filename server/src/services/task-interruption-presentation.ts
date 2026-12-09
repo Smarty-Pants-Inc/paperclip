@@ -274,13 +274,6 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
       presentation = { ...(presentation ?? { intentId: null, responsibility: "system", userAction: null,
         sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null, nextRetryAt: null }),
         state: presentation?.state === "retry_scheduled" ? "retry_scheduled" : "working", canRetry: false };
-    } else if (!presentation?.retryWait && !input.ownerStopRequired) {
-      // Settled files, an attempted turn and a future eligibility check do not
-      // answer the person or commit another delivery. Hand responsibility back.
-      presentation = { intentId: null, responsibility: "system", state: "failed",
-        canRetry: Boolean(input.run && input.run.agentId === issue.assigneeAgentId),
-        userAction: null, nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [],
-        observedRunId: input.run?.id ?? null, unansweredCommentId: owed.commentId };
     }
   }
   if (input.question && !["done", "cancelled"].includes(issue.status) && !["running", "queued"].includes(input.run?.status ?? "")
@@ -292,7 +285,7 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     presentation = { ...presentation, canRetry: false };
   // An unchanged retry cannot make the same known input smaller. Carry a
   // classified, safe reason even though ordinary failures attach it only when
-  // retryable; never let the owed-input fallback re-offer Retry for this code.
+  // retryable; never offer Retry for this code.
   if (presentation?.state === "failed" && input.run?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND)
     return { ...presentation, canRetry: false, failure: classifiedRunFailure(input.run) };
   if (presentation?.state === "failed" && presentation.canRetry) {
@@ -679,6 +672,8 @@ export async function taskInterruptionPresentations(
         sql`${chatActions.status} in ('issued', 'processing', 'failed', 'cancelled')`))
       .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, ids),
         sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+        // Pre-dispatch handback saves input for the next run; it does not request one.
+        sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
         sql`${agentWakeupRequests.requestedByActorType} = 'user'`))
       .orderBy(wakeIssue, isRetryWait, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id))),
     agentIds.length ? db.select({ id: agents.id, status: agents.status, pauseReason: agents.pauseReason }).from(agents)
@@ -932,8 +927,7 @@ export async function taskInterruptionPresentations(
       cleanupSettling: cleanupSettling.has(issue.id),
     }, now);
     // A successfully completed attempt is no longer an interruption. Preserve
-    // resolved Stop/settled-work states; owed-input failures are decided above,
-    // so success without an answer stays failed.
+    // resolved Stop/settled-work states.
     result.set(issue.id, presentation?.state === "resolved" && facts.run?.status === "succeeded" ? null : presentation);
     const run = facts.run;
     const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
