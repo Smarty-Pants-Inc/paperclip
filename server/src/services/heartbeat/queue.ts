@@ -4153,6 +4153,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'retry_failed_run'`,
             )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
             if (previousRetry) return { kind: "replayed" as const, run: previousRetry };
+            if (!opts.taskRetryRequestId && !durableRequest) {
+              const turn = await loadFailedTurn(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: opts.failedRunId });
+              const successor = turn && turn.run.id === opts.failedRunId ? await failedTurnSuccessor(tx as unknown as Db, turn) : null;
+              if (turn && successor?.own === true && (turn.intent.runId === null || turn.intent.runId === successor.id))
+                return { kind: "durable" as const, receipt: { runId: successor.id } };
+            }
           }
 
           let reconciledSourceRunId: string | null = null;
@@ -5945,6 +5951,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return "deferred";
   }
 
+  // Serialize a no-run ordinary result with release's yield. Before claim, never disturb another dispatcher.
+  async function vetoOrdinaryEnd(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], key: FailedTurnKey, claimedAt?: Date) {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, key.companyId), eq(issues.id, key.issueId))).for("update");
+    if (!await loadFailedTurn(tx as unknown as Db, { ...key, skipUnmarkedInterrupts: true })) return false;
+    if (claimedAt) await tx.update(agentWakeupRequests).set({ status: "queued", claimedAt: null, updatedAt: new Date() }).where(and(
+      eq(agentWakeupRequests.id, key.intentId), eq(agentWakeupRequests.status, "claimed"), eq(agentWakeupRequests.claimedAt, claimedAt), isNull(agentWakeupRequests.runId)));
+    return true;
+  }
+
   type NativeStatusWakeDispatchInput = {
     companyId?: string;
     limit?: number;
@@ -6009,7 +6024,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ? { companyId: candidate.companyId, agentId: candidate.agentId, issueId, intentId: candidate.id } : undefined;
       // Classify known ordinary sources early; a live sample only carries the key to admission.
       const turn = key && await loadFailedTurn(db, { ...key, skipUnmarkedInterrupts: true });
-      const failedTurn: FailedTurnAttempt | undefined = key && turn
+      let vetoed = false;
+      let failedTurn: FailedTurnAttempt | undefined = key && turn
         ? { ...key, claimedAt: now } : undefined;
       const dispatchActorId = `native-status-wake-dispatch:${candidate.id}`;
       const existingDispatch = await db
@@ -6040,6 +6056,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ? "coalesced"
             : existingDispatch.status;
         await db.transaction(async tx => {
+          if (key && existingDispatch.status === "skipped" && existingDispatch.finishedAt && !existingDispatch.runId && (vetoed = await vetoOrdinaryEnd(tx, key))) return;
           await notifyChatRunMilestones(tx, { companyId: candidate.companyId, issueId: issueId ?? undefined });
           await tx
             .update(agentWakeupRequests)
@@ -6060,6 +6077,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               ),
             );
         });
+        if (vetoed) { deferred++; continue; }
         recovered += 1;
         continue;
       }
@@ -6095,6 +6113,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         )
         .returning({ id: agentWakeupRequests.id });
       if (claimed.length === 0) continue;
+      if (key && !failedTurn && await loadFailedTurn(db, { ...key, skipUnmarkedInterrupts: true })) failedTurn = { ...key, claimedAt: now };
 
       const scopeKey = !failedTurn && issueId
         ? `${candidate.companyId}:${candidate.agentId}:${issueId}:${readNativeReviewAssignmentContext(wakeContext)?.nativeReviewInteractionId ?? ""}`
@@ -6104,6 +6123,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : null;
       if (priorDelivery) {
         await db.transaction(async tx => {
+          if (key && !priorDelivery.runId && (vetoed = await vetoOrdinaryEnd(tx, key, now))) return;
           await notifyChatRunMilestones(tx, { companyId: candidate.companyId, issueId: issueId ?? undefined });
           await tx
             .update(agentWakeupRequests)
@@ -6116,6 +6136,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             })
             .where(eq(agentWakeupRequests.id, candidate.id));
         });
+        if (vetoed) { deferred++; continue; }
         recovered += 1;
         continue;
       }
@@ -6234,6 +6255,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // provenance and would otherwise run once before the dispatch receipt).
         const deliveredStatus = delivered?.status ?? "queued";
         await db.transaction(async tx => {
+          if (key && !wakeRun && delivered?.finishedAt && !delivered.runId && (vetoed = await vetoOrdinaryEnd(tx, key, now))) return;
           await notifyChatRunMilestones(tx, { companyId: candidate.companyId, issueId: issueId ?? undefined });
           await tx
             .update(agentWakeupRequests)
@@ -6252,6 +6274,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .where(eq(agentWakeupRequests.id, candidate.id));
         });
 
+        if (vetoed) { deferred++; continue; }
         if (scopeKey) {
           deliveredByIssueScope.set(scopeKey, {
             runId: wakeRun?.id ?? delivered?.runId ?? null,
