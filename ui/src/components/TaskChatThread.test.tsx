@@ -6827,7 +6827,6 @@ describe("TaskChatThread composer execution controls", () => {
     const onStop = vi.fn(async () => {});
     const booting = {
       id: "booting-run",
-      runModel: null,
       status: "running",
       runtimeMode: "native" as const,
       startupStage: "starting_environment" as const,

@@ -408,7 +408,16 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     && ["working", "retry_scheduled"].includes(presentation.state) ? recoveryStepText[presentation.recoveryStep] : null;
   const seconds = Math.ceil((Date.parse(presentation?.nextRetryAt ?? "") - Date.now()) / 1000);
   const retryIn = seconds > 0 ? `Trying again in ${seconds > 60 ? `${Math.ceil(seconds / 60)}m` : `${seconds}s`}…` : "Trying again…";
-  if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") return null;
+  if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") {
+    const questionReminder = `Respond to the pending question to continue.${canRetry && presentation.canRetry ? ` ${retryAlternative}` : ""}`;
+    return statusCopy(questionReminder, <div role="status" data-testid="task-execution-waiting" className={cn(compact
+      ? "flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"
+      : "flex items-center justify-between gap-2 rounded-lg bg-destructive/10 p-4 text-sm text-foreground", className)}>
+      {!compact ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" /> : null}
+      <span>{questionReminder}</span>
+      {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+    </div>);
+  }
   if (!optimistic && !presentation?.retryWait && presentation?.providerFailure && ["failed", "retry_scheduled", "waiting_for_user"].includes(presentation.state)) {
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.

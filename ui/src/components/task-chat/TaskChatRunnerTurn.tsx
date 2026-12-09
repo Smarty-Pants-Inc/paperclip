@@ -2,6 +2,7 @@ import { groupImageResources } from "./image-resources";
 import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerLookup, useTaskChatAnswerBoundary, useTaskChatRunItemPlacement, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
+import { useTaskChatExpansion } from "./expansion-state";
 import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
@@ -175,7 +176,9 @@ function runnerWaitingLabel({ runId, status, execution, preparationLabel }: Runn
   if (status === "stopping") return "Stopping…";
   if (isTerminalRunStatus(status)) return null;
   if (execution && (execution.cause || !["working", "reconnecting", "queued"].includes(execution.phase))) return execution.label;
-  if (preparationLabel) return preparationLabel === "Starting…" && waitingToStart ? WAITING_TO_START_LABEL : preparationLabel;
+  if (preparationLabel) return preparationLabel === "Starting…"
+    ? waitingToStart ? WAITING_TO_START_LABEL : "Getting ready"
+    : preparationLabel;
   if (execution && execution.phase !== "working") return execution.label;
   return status === "queued" && runId ? "Queued" : waitingToStart ? WAITING_TO_START_LABEL : status === "queued" ? "Starting…" : null;
 }
@@ -333,6 +336,7 @@ export function TaskChatRunnerTurn({
     decision: TaskChatRuntimeRequestDecision,
   ) => void | Promise<void>;
 }) {
+  const [workHistoryExpanded, setWorkHistoryExpanded] = useTaskChatExpansion(`${turnId}:work`, false);
   const answerFor = useTaskChatAnswerLookup();
   const dockRunId = useTaskChatSessionRun();
   const placeWorkAt = useTaskChatRunItemPlacement(runId, true);
@@ -411,6 +415,7 @@ export function TaskChatRunnerTurn({
     !terminal && status !== "stopping",
     Boolean(final),
   ));
+  const compactWorkDisclosure = !failed && Boolean(final || savedResponses?.length) && Boolean(workHistory?.label);
 
   const renderRow = (row: (typeof timelineRows)[number]) => <div
     key={`${runId ?? "run"}:${row.id}`}
@@ -420,7 +425,9 @@ export function TaskChatRunnerTurn({
     data-thread-anchor={row.id}
   >
     <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
-    {row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row} />
+    {row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row}
+      expanded={compactWorkDisclosure ? workHistoryExpanded : undefined}
+      onExpandedChange={compactWorkDisclosure ? setWorkHistoryExpanded : undefined} />
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
@@ -443,9 +450,10 @@ export function TaskChatRunnerTurn({
   </> });
   // The compact disclosure can fetch omitted work, but that work must render
   // back through its authored slots, not as one block above the reply.
-  if (workHistory?.label && !failed && (final || savedResponses?.length)) {
+  if (compactWorkDisclosure) {
     parts.push({ key: "inspect-work-history", content: <TaskChatRunnerTimeline
-      key={turnId} turnId={turnId} rows={[]} completed history={workHistory} renderChild={() => null} /> });
+      key={turnId} turnId={turnId} rows={[]} completed history={workHistory} renderChild={() => null}
+      expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
   }
   for (const row of timelineRows) {
     if (row.kind !== "activity_phase") {

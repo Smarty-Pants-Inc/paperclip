@@ -60,8 +60,6 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
-  routineRevisions,
-  routineRuns,
   toolMcpGateways,
   toolMcpGatewayTokens,
   toolCatalogEntries,
@@ -124,7 +122,7 @@ import {
   isUuidLike,
 } from "@paperclipai/shared";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
-import { mergeExecutionEnv, readRoutineExecutionEnvironment } from "../execution-environment-bindings.js";
+import { mergeExecutionEnv, readRoutineExecutionEnvironment, readRoutineExecutionEnvironmentForLaunch } from "../execution-environment-bindings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
@@ -3197,33 +3195,18 @@ export function createHeartbeatRunPreparation(db: Db) {
     companyId: string,
     issueContext: Parameters<typeof readRoutineExecutionEnvironment>[2],
     reader: Pick<Db, "select"> = db,
-  ): Promise<{
-    routineId: string | null;
-    liveRoutineId?: string | null;
-    env: NonNullable<RoutineRevisionSnapshotV1["routine"]["env"]> | null;
-    responsibleUserId: string | null;
-  }> {
+  ) {
     const routine = await readRoutineExecutionEnvironment(reader, companyId, issueContext);
-    const result = { ...routine, env: routine.env ?? null, liveRoutineId: routine.routineId };
-    if (!routine.routineId || !issueContext?.originRunId) return result;
+    return { ...routine, env: routine.env ?? null };
+  }
 
-    // The shared reader resolves the values, including deleted-secret repair.
-    // Only a live routine is fenced against later saves; a pinned revision is not.
-    const [pinned] = await reader.select({ id: routineRevisions.id })
-      .from(routineRuns)
-      .innerJoin(routineRevisions, and(
-        eq(routineRevisions.id, routineRuns.routineRevisionId),
-        eq(routineRevisions.companyId, routineRuns.companyId),
-        eq(routineRevisions.routineId, routineRuns.routineId),
-      ))
-      .where(and(
-        eq(routineRuns.companyId, companyId),
-        eq(routineRuns.routineId, routine.routineId),
-        eq(routineRuns.id, issueContext.originRunId),
-        sql`${routineRevisions.snapshot}->'version' = '1'::jsonb`,
-      ))
-      .limit(1);
-    return pinned ? { ...result, liveRoutineId: null } : result;
+  async function getRoutineEnvForExecutionIssueWithFence(
+    companyId: string,
+    issueContext: Parameters<typeof readRoutineExecutionEnvironment>[2],
+    reader: Pick<Db, "select"> = db,
+  ) {
+    const routine = await readRoutineExecutionEnvironmentForLaunch(reader, companyId, issueContext);
+    return { ...routine, env: routine.env ?? null };
   }
 
   async function resolveCompanyDefaultResponsibleUserId(companyId: string, reader: Pick<Db, "select"> = db) {
@@ -3452,6 +3435,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     getIssueExecutionContext,
     getPinnedSkillTestContext,
     getRoutineEnvForExecutionIssue,
+    getRoutineEnvForExecutionIssueWithFence,
     resolveResponsibleUserIdForRunSeed,
     resolveResponsibleUserIdForRun,
     resolveResponsibleUserIdForRunContext,

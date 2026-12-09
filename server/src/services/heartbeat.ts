@@ -947,6 +947,7 @@ export function heartbeatService(
     getIssueExecutionContext,
     getPinnedSkillTestContext,
     getRoutineEnvForExecutionIssue,
+    getRoutineEnvForExecutionIssueWithFence,
     resolveResponsibleUserIdForRunSeed,
     resolveResponsibleUserIdForRun,
     resolveResponsibleUserIdForRunContext,
@@ -2674,7 +2675,7 @@ export function heartbeatService(
       } else {
         delete context.acceptedPlanWakeRouting;
       }
-      const routineEnvContext = await timePreparation("routine_environment", () => getRoutineEnvForExecutionIssue(
+      const routineEnvContext = await timePreparation("routine_environment", () => getRoutineEnvForExecutionIssueWithFence(
         agent.companyId,
         issueContext,
       ));

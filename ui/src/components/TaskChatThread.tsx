@@ -3583,7 +3583,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const savedReplySegment = sourceIsPaperclipRunner && sourceHasPresentationComment && segmentIndex === replySegmentIndex;
         const segmentWorkHistory = (savedReplySegment || finalResponse) && workHistory ? {
           ...workHistory,
-          label: historyLoaded ? undefined : compactWorkLabel(meta?.workPreview,
+          label: compactWorkLabel(meta?.workPreview,
             segmentIndex === 0 ? -Infinity : segment.startMs, projectedSegments[segmentIndex + 1]?.segment.startMs),
         } : undefined;
         const continuedAfterSteering = sourceIsPaperclipRunner && segmentIndex > 0 &&
@@ -4688,7 +4688,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // its way: draw the working sign with the server's own words, not a blank.
   const heldRequestVisible = isRequestHeld(queuedMessageQueue, latestUserComment?.id) && !composerPause;
   const interruptionStarting = !isTerminalIssueStatus(issueStatus) &&
-    ((props.interruption?.state === "working" && !observedRunEnded) || props.interruption?.state === "retry_scheduled");
+    ((props.interruption?.state === "working" && (!observedRunEnded || Boolean(props.interruption.recoveryStep))) ||
+      props.interruption?.state === "retry_scheduled");
   const optimisticRunnerStartup =
     hasAgentAssignee &&
     !startupBlocked &&
@@ -5179,10 +5180,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const transcriptHistoryPending = pendingTranscriptRuns.length > 0;
   // Only these may stop holding the reveal after the budget. See
   // selectBudgetedTranscriptRuns for the live, steered and settled rules.
-  // Finished native turns are visible history, not deferrable diagnostics.
-  // Wait for their own records; a newer success must never evict their activity.
-  const budgetedTranscriptRuns = selectBudgetedTranscriptRuns(pendingTranscriptRuns.filter(run =>
-    run.runtimeMode !== "native" || !isTerminalRunStatus(run.status)), {
+  const budgetedTranscriptRuns = selectBudgetedTranscriptRuns(pendingTranscriptRuns, {
     compactDeferral: compactTranscriptDeferral,
     hasTimelineAnchors: (run) => ((isNativePaperclipRunnerRun(run)
       ? steeringAnchorsByRun.get(run.id)

@@ -609,14 +609,21 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
 export function TaskChatRunnerActivityGroup(props: {
   item: TaskChatActivityPhaseItem;
   defaultExpanded?: boolean;
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }) {
   const inline = useInlineReasoning();
-  const { item } = props;
-  if (!inline) return <FoldedActivityGroup {...props} />;
+  const { item, expanded, onExpandedChange, ...foldProps } = props;
+  const foldedProps = {
+    ...foldProps,
+    controlledExpanded: expanded,
+    onExpandedChange,
+  };
+  if (!inline) return <FoldedActivityGroup {...foldedProps} item={item} />;
   // Keep the inline tree's shape when the first reasoning line arrives: same wrapper, same key as flush() gives.
   if (!item.items.some(activity => activity.kind === "thinking" && activity.lines.some(line => line.trim()))) {
     const id = `${item.id}:${item.items[0]?.id ?? "commentary"}`;
-    return <div className="flex min-w-0 flex-col gap-2"><FoldedActivityGroup key={id} {...props} item={{ ...item, id }} /></div>;
+    return <div className="flex min-w-0 flex-col gap-2"><FoldedActivityGroup key={id} {...foldedProps} item={{ ...item, id }} /></div>;
   }
   const rows: ReactNode[] = [];
   let pending: Activity[] = [];
@@ -624,7 +631,7 @@ export function TaskChatRunnerActivityGroup(props: {
   const flush = () => {
     if (!pending.length && !interstitial) return;
     const id = `${item.id}:${pending[0]?.id ?? "commentary"}`;
-    rows.push(<FoldedActivityGroup key={id} {...props} item={{ ...item, id, interstitial, items: pending,
+    rows.push(<FoldedActivityGroup key={id} {...foldedProps} item={{ ...item, id, interstitial, items: pending,
       active: item.active && pending.at(-1) === item.items.at(-1) }} />);
     pending = [];
     interstitial = undefined;
@@ -696,14 +703,23 @@ export function CompletedActivityLabel({ icon: Icon, label, title = label }: {
 function FoldedActivityGroup({
   item,
   defaultExpanded = false,
+  controlledExpanded,
+  onExpandedChange,
 }: {
   item: TaskChatActivityPhaseItem;
   defaultExpanded?: boolean;
+  controlledExpanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }) {
-  const [expanded, setExpanded] = useTaskChatExpansion(
+  const [localExpanded, setLocalExpanded] = useTaskChatExpansion(
     item.id,
     defaultExpanded,
   );
+  const expanded = controlledExpanded ?? localExpanded;
+  const setExpanded = (value: boolean) => {
+    if (controlledExpanded !== undefined) onExpandedChange?.(value);
+    else setLocalExpanded(value);
+  };
   const historyId = useId();
   const dockRunId = useTaskChatSessionRun();
   const activities = item.items.filter(

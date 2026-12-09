@@ -34,14 +34,21 @@ export function compactWorkLabel(marks: readonly import("@/api/activity").RunWor
 }
 
 /** Live and saved replies share one fold. Plans, files and requests keep their slots. */
-export function TaskChatRunnerTimeline({ turnId, rows, completed, history, renderChild }: {
+export function TaskChatRunnerTimeline({ turnId, rows, completed, history, renderChild, expanded: controlledExpanded, onExpandedChange }: {
   turnId: string;
   rows: readonly TaskChatTurnChildItem[];
   completed: boolean;
   history?: TaskChatTurnItem["workHistory"];
   renderChild: (row: TaskChatTurnChildItem) => ReactNode;
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }) {
-  const [expanded, setExpanded] = useTaskChatExpansion(`${turnId}:work`, false);
+  const [localExpanded, setLocalExpanded] = useTaskChatExpansion(`${turnId}:work`, false);
+  const expanded = controlledExpanded ?? localExpanded;
+  const updateExpanded = (value: boolean) => {
+    if (controlledExpanded !== undefined) onExpandedChange?.(value);
+    else setLocalExpanded(value);
+  };
   const controls = useId();
   const phases = rows.filter(row => row.kind === "activity_phase");
   const activities = phases.flatMap(phase => phase.items);
@@ -58,7 +65,7 @@ export function TaskChatRunnerTimeline({ turnId, rows, completed, history, rende
     <div className="flex min-w-0 flex-col gap-2" data-testid="task-chat-turn-timeline" data-work-disclosure={fold ? "" : undefined}>
       {fold && <ActivityDisclosureButton expanded={expanded} controls={controls} onToggle={() => {
         if (!expanded) history?.inspect();
-        setExpanded(!expanded);
+        updateExpanded(!expanded);
       }}>
         <CompletedActivityLabel icon={Terminal} label={label!} />
       </ActivityDisclosureButton>}

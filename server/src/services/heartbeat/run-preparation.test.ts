@@ -31,10 +31,6 @@ function databaseWithResults(...results: unknown[][]) {
         joinScopes.push(dialect.sqlToQuery(condition).params);
         return query;
       },
-      innerJoin: (_table: unknown, condition: SQL) => {
-        joinScopes.push(dialect.sqlToQuery(condition).params);
-        return query;
-      },
       where: (condition: SQL) => {
         scopes.push(dialect.sqlToQuery(condition).params);
         return query;
@@ -95,35 +91,15 @@ describe("heartbeat run preparation module", () => {
       runResponsibleUserId: "run-owner",
       revisionResponsibleUserId: "revision-owner",
       snapshot: { version: 1, routine: { env: { PINNED_FLAG: "original" }, responsibleUserId: "snapshot-owner" } },
-    }], [{ id: "revision-one" }]);
+    }]);
     const result = await createHeartbeatRunPreparation(database.db).getRoutineEnvForExecutionIssue(
       "company-one",
       { originKind: "routine_execution", originId: "routine-one", originRunId: "routine-run-one" },
     );
-    expect(result).toEqual({ routineId: "routine-one", liveRoutineId: null, env: { PINNED_FLAG: "original" }, responsibleUserId: "run-owner" });
-    expect(database.scopes).toEqual([["company-one", "routine-one"], ["company-one", "routine-one", "routine-run-one"]]);
-    expect(database.joinScopes).toEqual([["company-one", "routine-run-one"], ["company-one"], []]);
-    expect(database.select).toHaveBeenCalledTimes(2);
-  });
-
-  it("keeps an unpinned routine live and reads through the admission reader", async () => {
-    const pool = databaseWithResults();
-    const transaction = databaseWithResults([{
-      routineId: "routine-one",
-      env: { LIVE_FLAG: "current" },
-      responsibleUserId: "routine-owner",
-      runId: "routine-run-one",
-      runResponsibleUserId: null,
-      snapshot: null,
-    }], []);
-    const result = await createHeartbeatRunPreparation(pool.db).getRoutineEnvForExecutionIssue(
-      "company-one",
-      { originKind: "routine_execution", originId: "routine-one", originRunId: "routine-run-one" },
-      transaction.db,
-    );
-    expect(result).toEqual({ routineId: "routine-one", liveRoutineId: "routine-one", env: { LIVE_FLAG: "current" }, responsibleUserId: "routine-owner" });
-    expect(transaction.select).toHaveBeenCalledTimes(2);
-    expect(pool.select).not.toHaveBeenCalled();
+    expect(result).toEqual({ routineId: "routine-one", env: { PINNED_FLAG: "original" }, responsibleUserId: "run-owner" });
+    expect(database.scopes).toEqual([["company-one", "routine-one"]]);
+    expect(database.joinScopes).toEqual([["company-one", "routine-run-one"], ["company-one"]]);
+    expect(database.select).toHaveBeenCalledOnce();
   });
 
   it("uses the latest wake comment's author even when query rows arrive out of order", async () => {

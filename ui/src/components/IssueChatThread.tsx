@@ -5969,7 +5969,7 @@ export function IssueChatThread({
       deduped.set(activeRun.id, {
         id: activeRun.id,
         status: activeRun.status,
-        runModel: activeRun.runModel,
+        runModel: activeRun.runModel ?? null,
         invocationSource: activeRun.invocationSource,
         triggerDetail: activeRun.triggerDetail,
         contextCommentId: activeRun.contextCommentId,
