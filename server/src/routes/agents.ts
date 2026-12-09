@@ -7701,12 +7701,14 @@ export function agentRoutes(
         if (outcome !== "pending") await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running")));
         res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, existing, getActorInfo(req).actorId));
-        if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" = "turn";
+        if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" | "unconfirmed" = "turn";
         void (async () => { for (;;) {
             const current = await heartbeat.getRun(runId);
             if (current?.status === "running" && current.runtimeMode === "native" && asRecord(asRecord(asRecord(current.runnerProfileJson)?.nativeExecutionInput)?.provider)?.kind !== "pi_rpc") { why = "non_pi"; await cancelStoppedRun(); return; }
             if (routed && (current?.runtimeMode === "native" || outcome === "pending")) {
               const sent = await requestPersonStopInterrupt(db, existing.companyId, runId);
+              // As on the press itself: an interrupt the owner cannot confirm stops the run.
+              if (sent === null) { why = "unconfirmed"; await cancelStoppedRun(); return; }
               if (typeof sent === "object") { await returnQueued(); return; }
               if (sent === "pending" && current?.status === "running") continue;
             }
