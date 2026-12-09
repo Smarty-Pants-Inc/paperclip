@@ -379,7 +379,8 @@ const RUN_LOG_DEFAULT_LIMIT_BYTES = 256_000;
 // Run log bookkeeping that only the server's log readers use. A heartbeat run
 // row sent in a response leaves it out (top-level run fields only).
 function withoutRunLogBookkeeping<T extends object>(run: T) {
-  const { logSpanIndex: _logSpanIndex, ...response } = run as T & { logSpanIndex?: unknown };
+  const { logSpanIndex: _logSpanIndex, logExcerptRef: _logExcerptRef, ...response } =
+    run as T & { logSpanIndex?: unknown; logExcerptRef?: unknown };
   return response;
 }
 const RUN_LOG_MAX_LIMIT_BYTES = 1024 * 1024;
