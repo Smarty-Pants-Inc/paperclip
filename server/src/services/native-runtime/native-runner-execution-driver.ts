@@ -1,5 +1,6 @@
 import { markReattachAuthenticated } from "../heartbeat/run-admission.js";
 import { existsSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { resolvePaperclipRunnerTransport, type PaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
 import type { RunnerExecutionDriver } from "../../vendor/paperclip-runner/index.js";
@@ -42,13 +43,25 @@ export interface NativeRunnerExecutionDriverInput {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }
 
-async function measureNativeRunnerSpan<T>(
-  trace: NativeRunTrace | undefined,
-  name: string,
-  fn: () => Promise<T>,
-  options: { parentName?: string } = {},
-): Promise<T> {
-  return trace ? trace.measure(name, fn, options) : fn();
+// A held Runner outlives the run that constructed its driver. Pass the calling
+// run's trace across attach without changing Runner protocol or route ownership.
+export const nativeRunnerRegistrationTrace = new AsyncLocalStorage<{ runId: string; trace: NativeRunTrace }>();
+const deferredRegistrationRows = new Set([
+  "runner.checkpoint.register", "runner.transport.connect", "runner.artifact.prepare", "runner.ingress.acquire",
+  "runner.transport.selected", "runner.transport.activation", "runner.ingress.wait_for_process", "runner.transport.ready", "runner.prp.authenticate",
+]);
+function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: RunnerIdentity) {
+  const active = nativeRunnerRegistrationTrace.getStore();
+  const retained = active !== undefined && active.runId === identity?.runId && active.runId !== input.binding.runId;
+  const trace = retained ? active.trace : input.trace;
+  return {
+    measure<T>(name: string, work: () => Promise<T>, options: { parentName?: string } = {}) {
+      return trace ? trace.measure(name, work, { ...options, deferRunLog: retained && deferredRegistrationRows.has(name) }) : work();
+    },
+    record(span: Parameters<NativeRunTrace["record"]>[0]) {
+      return trace?.record(span, { deferRunLog: retained && deferredRegistrationRows.has(span.name) });
+    },
+  };
 }
 
 /**
@@ -121,7 +134,8 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
     controlPlaneRegistration: async (authority, attachmentIdentity) => {
       guardNativeTurnCommands(authority);
       input.onFinalGuardInstalled?.();
-      await measureNativeRunnerSpan(input.trace, "runner.checkpoint.register", async () => {
+      const timing = registrationTiming(input, attachmentIdentity);
+      await timing.measure("runner.checkpoint.register", async () => {
         await input.beforeConnect?.(attachmentIdentity, authority);
         if (input.controllerPersistence && input.binding.issueId) {
           await nativeRunnerCheckpointRegistration({ ...input.controllerPersistence,
@@ -129,13 +143,12 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           })(authority, attachmentIdentity);
         }
       }, { parentName: "runner.session.startup" });
-      return measureNativeRunnerSpan(
-        input.trace,
+      return timing.measure(
         "runner.transport.connect",
         async () => {
           if (input.target.kind === "local") {
             const selectedAtMs = Date.now();
-            await input.trace?.record({
+            await timing.record({
               name: "runner.transport.selected",
               parentName: "runner.transport.connect",
               startedAtMs: selectedAtMs,
@@ -149,8 +162,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               "stderr",
               "[paperclip-runner] transport mode=local_loopback state=connecting\n",
             );
-            const registration = await measureNativeRunnerSpan(
-              input.trace,
+            const registration = await timing.measure(
               "runner.prp.route.register",
               () =>
                 registerRunnerPrpAuthority({
@@ -175,27 +187,23 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           let transport: PaperclipRunnerTransport;
           if (requiredMode === "dial_wss") {
             // Validate eligibility before staging any artifact.
-            transport = await measureNativeRunnerSpan(
-              input.trace,
+            transport = await timing.measure(
               "runner.transport.resolve",
               () => resolveOutboundTransport({ ...input, runId: attachmentIdentity?.runId ?? input.binding.runId }),
             );
-            await measureNativeRunnerSpan(
-              input.trace,
+            await timing.measure(
               "runner.artifact.prepare",
               () => input.prepareRemote!(requiredMode),
             );
           } else {
-            await measureNativeRunnerSpan(
-              input.trace,
+            await timing.measure(
               "runner.artifact.prepare",
               () => input.prepareRemote!(requiredMode),
             );
             // Provider endpoint acquisition happens only after runnerd is staged
             // and its listener capability has been verified.
             try {
-              transport = await measureNativeRunnerSpan(
-                input.trace,
+              transport = await timing.measure(
                 "runner.ingress.acquire",
                 () =>
                   resolvePaperclipRunnerTransport({
@@ -215,7 +223,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           }
 
           const selectedAtMs = Date.now();
-          await input.trace?.record({
+          await timing.record({
             name: "runner.transport.selected",
             parentName: "runner.transport.connect",
             startedAtMs: selectedAtMs,
@@ -238,8 +246,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             const caBundlePath = transport.caBundlePath && input.mapCaBundle
               ? await input.mapCaBundle(transport.caBundlePath)
               : transport.caBundlePath;
-            const inbound = await measureNativeRunnerSpan(
-              input.trace,
+            const inbound = await timing.measure(
               "runner.prp.route.register",
               () =>
                 registerRunnerPrpAuthority({
@@ -282,12 +289,10 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               listenPath: transport.listenPath,
             },
             activate: () => {
-              activation = measureNativeRunnerSpan(
-                input.trace,
+              activation = timing.measure(
                 "runner.transport.activation",
                 async () => {
-                  await measureNativeRunnerSpan(
-                    input.trace,
+                  await timing.measure(
                     "runner.ingress.wait_for_process",
                     () => input.processStarted!,
                   );
@@ -313,15 +318,13 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               void activation.catch(() => undefined);
             },
             ready: async () => {
-              await measureNativeRunnerSpan(
-                input.trace,
+              await timing.measure(
                 "runner.transport.ready",
                 async () => {
                   await activation;
                   if (!outbound)
                     throw new Error("runner_ingress_unavailable");
-                  await measureNativeRunnerSpan(
-                    input.trace,
+                  await timing.measure(
                     "runner.prp.authenticate",
                     () => outbound!.ready,
                   );
