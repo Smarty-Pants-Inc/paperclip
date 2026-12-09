@@ -10,7 +10,7 @@ import {
   currentControllerBootId, currentProcessSpaceHash, onControllerStamp,
 } from "./controller-process-identity.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { readRunControllerReadiness } from "./run-start-handover.js";
+import { lockControllerRowForUpdate, readRunControllerReadiness } from "./run-start-handover.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { setControllerLeaseQuiesce, subscribeIdleWorkSettled } from "./task-admission.js";
@@ -276,8 +276,10 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
   if (current) { current.stopped = true; current.unsubscribe(); }
   state = null;
   if (!db || current?.epoch == null) return;
+  const bootId = currentControllerBootId();
   await db.update(controllerInstances).set({ stoppedAt: sql`now()` })
-    .where(eq(controllerInstances.bootId, currentControllerBootId()))
+    .where(crossProcessWorkEnabled() ? and(eq(controllerInstances.bootId, bootId), lockControllerRowForUpdate(bootId))
+      : eq(controllerInstances.bootId, bootId))
     .catch(error => logger.warn({ err: error }, "controller instance stop record failed"));
 }
 
