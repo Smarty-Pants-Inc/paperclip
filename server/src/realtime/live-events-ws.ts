@@ -248,6 +248,10 @@ async function authorizeUpgrade(
   };
 }
 
+// How long a page waits for another page's in-flight read before it reads alone.
+// It leaves at least 4 s of the 5 s pending-work deadline for the page's own read.
+const JOINED_READ_WAIT_MS = 1_000;
+
 export function setupLiveEventsWebSocketServer(
   server: HttpServer,
   db: Db,
@@ -272,6 +276,8 @@ export function setupLiveEventsWebSocketServer(
   // identical authorization context: a completed allow is never handed to
   // another socket, and a joined read is not kept for that socket's later events.
   // A failed read is not handed on either: each joining socket then makes its own read.
+  // So does a socket whose joined read has not finished within JOINED_READ_WAIT_MS:
+  // one stalled read cannot hold other pages to their 5 s pending-work deadline.
   const eventReads = new Map<number, LiveDeliveryReads>();
   function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
     const own = reads.get(key) as Promise<T> | undefined;
@@ -289,7 +295,24 @@ export function setupLiveEventsWebSocketServer(
       const ownRead = sharedDeliveryRead(reads, key, read);
       return viewer ? ownRead.finally(() => shared.delete(sharedKey)) : ownRead;
     });
-    return started ? pending : pending.catch(() => sharedDeliveryRead(reads, key, read));
+    if (started) return pending;
+    return new Promise<T>((resolve, reject) => {
+      let done = false;
+      const readOwn = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(wait);
+        sharedDeliveryRead(reads, key, read).then(resolve, reject);
+      };
+      const wait = setTimeout(readOwn, JOINED_READ_WAIT_MS);
+      wait.unref?.();
+      pending.then(value => {
+        if (done) return;
+        done = true;
+        clearTimeout(wait);
+        resolve(value);
+      }, readOwn);
+    });
   }
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
