@@ -74,9 +74,19 @@ controller instance lease: an owner that stopped, or that a newer process
 fenced after its lease lapsed, is gone, and a fenced owner can no longer write.
 So an `api` process also keeps the controller instance lease while it holds an
 import, and like a controller it exits if it cannot renew the lease for 60
-seconds while it holds one. An unprovable or unstamped execution is not taken
-over automatically. Drain in-flight work before upgrading
-from a release without claim ownership, or switching cross-process work off.
+seconds while it holds one. An execution whose claim is unprovable is not
+taken over automatically.
+
+An import still applying, or a plugin job still queued or running, without a
+claim was started by a server without cross-process work, which records none.
+A process with cross-process work fails such work as interrupted, without
+replaying it, if the work was last written before that process started:
+imports at startup and when their status is read, plugin jobs when the job is
+next dispatched or triggered. Mixing servers with and without cross-process
+work on one database is unsupported for this reason: such a server's
+in-flight work can be marked interrupted while it still runs. Drain in-flight
+work before upgrading from a release without claim ownership, or switching
+cross-process work on or off.
 
 With cross-process work enabled, the API can send Stop, queued-comment steer,
 answers, and approvals to the controller that owns the native run. Stop and
