@@ -765,6 +765,12 @@ const producerAccountingProjectionFields = [
   "costUsd", "costUsdExact", "cacheAdjustedCostUsd", "costStatus", "pricingProvenance", "budgetExposure",
 ];
 
+/** Only a run's accounting fields and ledger scope: what a run whose content was deleted may still record. */
+export function runUsageAccountingFields(usage: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(usage).filter(([key]) =>
+    key === "ledgerScope" || (producerAccountingProjectionFields as readonly string[]).includes(key)));
+}
+
 export function preserveAcceptedRunUsageProjectionSql(patch: Record<string, unknown>) {
   const fields = sql.join(producerAccountingProjectionFields.map(field => sql`${field}`), sql`, `);
   return sql`case when ${heartbeatRuns.usageJson}->>'accountingReceiptOwner' = 'native_producer'
