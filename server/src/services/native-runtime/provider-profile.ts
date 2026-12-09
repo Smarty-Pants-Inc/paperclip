@@ -266,7 +266,7 @@ export function projectPaperclipRunnerTaskConfig(
   managedModel?: string,
 ): Record<string, unknown> {
   const base = asRecord(agentConfig);
-  const task = asRecord(taskOverrides);
+  const task = backend === "pi_rpc" ? withoutUnchosenPiTaskLevels(asRecord(taskOverrides)) : asRecord(taskOverrides);
   if (backend === "pi_rpc") piRpcThinking(task);
   const config = { ...base };
   // The server resolves a connection's model namespace after task overrides.
@@ -291,6 +291,21 @@ export function projectPaperclipRunnerTaskConfig(
   if (effortKey !== undefined) config[grok ? "reasoningEffort" : "modelReasoningEffort"] = task[effortKey];
   if (backend === "pi_rpc" && isPresentPiReasoning(task.piRpcThinkingLevel)) config.piRpcThinkingLevel = task.piRpcThinkingLevel;
   return config;
+}
+
+/** The task-override keys a native Pi run reads its level from. */
+export const PI_TASK_LEVEL_KEYS = ["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort"] as const;
+
+/** "auto", blank or null as a task level is nobody's choice (smarty-dev#22761). "none" is a level: off. */
+export function isUnchosenPiTaskLevel(value: unknown): boolean {
+  return value === undefined || value === null || value === "auto" || (typeof value === "string" && value.trim() === "");
+}
+
+/** A native Pi task level nobody chose counts as absent, so the assignee's own saved level applies, as with
+ * a model-only override. Before this, "auto" or a blank/null legacy alias ran at medium (smarty-dev#22761). */
+function withoutUnchosenPiTaskLevels(task: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(task).filter(([key, value]) =>
+    !((PI_TASK_LEVEL_KEYS as readonly string[]).includes(key) && isUnchosenPiTaskLevel(value))));
 }
 
 function isPresentPiReasoning(value: unknown): boolean {
