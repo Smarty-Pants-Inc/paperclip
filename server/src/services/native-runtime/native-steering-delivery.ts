@@ -7,7 +7,8 @@ import type { AuthorizationActor } from "../authorization.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
-import { notifyNativeCommand, readActiveNativeTurn, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
+import { holdsNativeCommandLease, notifyNativeCommand, readActiveNativeTurn, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck,
+  type NativeCommandOwner } from "./native-command-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -123,27 +124,36 @@ export async function assertNativeSteeringOwner(db: Pick<Db, "select">, input: S
   if (!owned || !activeNativeExecutionRunIds.has(input.targetRunId)) throw new Error("native_steering_owner_changed");
 }
 
+/** Under the settling transaction: this generation still owns the run. Otherwise the
+ * command stays pending for the current owner, which reads any provider receipt
+ * before it would send again. */
+export async function assertNativeSteeringSettlement(tx: Pick<Db, "select">, input: SteerQueuedCommentInput, owner: NativeCommandOwner) {
+  if (!await holdsNativeCommandLease(tx, input.issue.companyId, input.targetRunId, owner)) throw new Error("native_steering_owner_changed");
+}
+
 export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  deliver: (command: NativeSteeringCommand) => Promise<Exclude<NativeSteeringCommand["state"], "pending">>) {
+  deliver: (command: NativeSteeringCommand, owner: NativeCommandOwner) => Promise<Exclude<NativeSteeringCommand["state"], "pending">>) {
   const worker = coordinator.register(topic, {
     retryMs: 1000, runDuringDrain: true,
     async run(signal) {
       const ids = [...activeNativeExecutionRunIds];
       if (!ids.length) return;
       const { bootId } = await currentNativeControllerIdentity();
-      const rows = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      const rows = await db.select({ result: heartbeatRuns.resultJson, generation: nativeRunFinalizations.controllerGeneration }).from(heartbeatRuns)
         .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
           eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId))).where(and(
           inArray(heartbeatRuns.id, ids), liveOwner(bootId),
           sql`${heartbeatRuns.resultJson}->'nativeSteeringCommands' @> '[{"state":"pending"}]'::jsonb`,
         ));
       const deliveries = await Promise.allSettled(rows.map(async row => {
+        const owner = { bootId, generation: row.generation };
         for (const command of commands(row.result)) {
           signal.throwIfAborted();
           if (command.state !== "pending") continue;
           if (!activeNativeExecutionRunIds.has(command.input.targetRunId)) break;
-          const state = await deliver(command);
+          const state = await deliver(command, owner);
           await db.transaction(async tx => {
+            await assertNativeSteeringSettlement(tx, command.input, owner);
             const scope = runScope(command.input);
             const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(scope).for("no key update");
             const saved = commands(run?.result);

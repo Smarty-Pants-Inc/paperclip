@@ -10,7 +10,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { loadConfig } from "../../config.js";
 import { conflict } from "../../errors.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { notifyNativeCommand, subscribeNativeCommandOwnerAttachment } from "./native-command-delivery.js";
+import { holdsNativeCommandLease, notifyNativeCommand, subscribeNativeCommandOwnerAttachment } from "./native-command-delivery.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
@@ -137,12 +137,17 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
       const crossProcess = crossProcessWorkEnabled();
       const retries: unknown[] = [];
       const identity = await currentNativeControllerIdentity();
-      const rows = await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-        .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(
-          inArray(heartbeatRuns.id, ids), eq(nativeRunFinalizations.controllerBootId, identity.bootId),
-          gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
-          sql`${heartbeatRuns.resultJson} ? 'nativeRuntimeResponses'`,
-        ));
+      const owned = and(
+        inArray(heartbeatRuns.id, ids), eq(nativeRunFinalizations.controllerBootId, identity.bootId),
+        gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
+        sql`${heartbeatRuns.resultJson} ? 'nativeRuntimeResponses'`,
+      );
+      // Cross-process settlement rechecks the generation that dispatched.
+      const rows: { id: string; result: (typeof heartbeatRuns.$inferSelect)["resultJson"]; generation?: number }[] = crossProcess
+        ? await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson, generation: nativeRunFinalizations.controllerGeneration })
+          .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(owned)
+        : await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+          .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(owned);
       for (const row of rows) for (const [key, command] of Object.entries(commands(row.result))) {
         signal.throwIfAborted();
         if (command.state !== "pending" || !activeNativeExecutionRunIds.has(row.id)) continue;
@@ -179,7 +184,10 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
           else if (crossProcess) { retries.push(error); continue; }
           else throw error; // The concrete pending command remains retryable.
         }
-        await db.transaction(async tx => {
+        const settled = await db.transaction(async tx => {
+          // A late outcome after this controller lost the run stays pending for the current owner.
+          if (crossProcess && !await holdsNativeCommandLease(tx, command.request.companyId, row.id,
+            { bootId: identity.bootId, generation: row.generation ?? -1 })) return false;
           const [current] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
             .where(eq(heartbeatRuns.id, row.id)).for("update").limit(1);
           const saved = commands(current?.result ?? null);
@@ -188,6 +196,7 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
             ...saved, [key]: { ...saved[key], state, ...(denialReason && { denialReason }), ...(crossProcess ? { sealedResolution: undefined } : {}) },
           } }, updatedAt: new Date() }).where(eq(heartbeatRuns.id, row.id));
         });
+        if (settled === false) retries.push(new Error("native_runtime_response_owner_changed"));
       }
       if (retries.length) throw new AggregateError(retries, "Native runtime response delivery is pending");
     },
