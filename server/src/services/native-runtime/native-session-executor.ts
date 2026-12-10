@@ -866,6 +866,22 @@ const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
 export const WARM_IDLE_CLOSE_RETRY_MS = 5_000;
 export const WARM_IDLE_CLOSE_MAX_RETRIES = 3;
 
+/** The server's own backup-path failure codes. No other failure text is logged by the close paths below. */
+const WARM_CLOSE_FAILURE_CODES = new Set([
+  "native_harness_archive_invalid", "native_harness_backup_entry_limit", "native_harness_backup_size_mismatch",
+  "native_harness_backup_source_changed", "native_harness_backup_unsupported_entry", "native_harness_storage_owner_missing",
+  "native_harness_storage_size_mismatch", "native_harness_storage_owner_superseded", "native_runner_checkpoint_owner_lost",
+]);
+
+/** A close failure for a log line: an allowlisted code and the recovery stage and reason, never its text
+ * (which can carry paths or provider output). */
+export function warmCloseFailureFields(error: unknown): { failureCode: string; closeStage: string | null; closeReason: string | null } {
+  const remote = readRemoteRunnerRecoveryError(error);
+  const message = error instanceof Error ? error.message : "";
+  return { failureCode: WARM_CLOSE_FAILURE_CODES.has(message) ? message : "unknown",
+    closeStage: remote?.stage ?? null, closeReason: remote?.reason ?? null };
+}
+
 export function describeWarmCloseFailure(error: unknown): string {
   const describe = (value: unknown): string => {
     if (value instanceof AggregateError) return [value.message, ...value.errors.map(describe)].join("; ");
@@ -1315,6 +1331,14 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   } };
 }
 
+/** Whether a host-held warm session lives on this sandbox, so a stop of it owes that session's close first. */
+export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; providerLeaseId: string }): boolean {
+  for (const entry of warmNativeSessions.values()) {
+    if (warmSessionMatchesCloseScope(entry, input)) return true;
+  }
+  return false;
+}
+
 /**
  * Close idle native sessions before an operator destroys their remote
  * environment. A warm runner owns a long-lived sandbox command stream, so the
@@ -1524,6 +1548,8 @@ async function closeIdleWarmNativeSessions(input: {
   let busy = 0;
   let failed = 0;
   const failures: WarmNativeSessionCloseFailure[] = [];
+  // What the warning logs: no failure text (the returned `failures` keep it for callers).
+  const failureLogs: Array<Record<string, unknown>> = [];
   const retryIdleCloseAfterSweep: [string, WarmNativeSession][] = [];
   const closeEntry = async (sessionId: string, entry: WarmNativeSession, detach: boolean) => {
     if (entry.busy || entry.preparingRunId || executingRunnerdSessionScopes.has(sessionId)
@@ -1561,7 +1587,7 @@ async function closeIdleWarmNativeSessions(input: {
         if (!detach && await warmCloseFailureProvesOwnerGone(entry, error, input.db ?? entry.sandboxLeaseDb,
           input.forceStopUnsettled !== false)) {
           logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
-            providerLeaseId: entry.providerLeaseId ?? null, reason: input.reason, closeFailure: describeWarmCloseFailure(error) },
+            providerLeaseId: entry.providerLeaseId ?? null, reason: input.reason, ...warmCloseFailureFields(error) },
           "warm native session's Runner or sandbox is gone; released its owner");
           forgetWarmNativeSession(sessionId, entry);
           closed += 1;
@@ -1577,6 +1603,9 @@ async function closeIdleWarmNativeSessions(input: {
         failures.push({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
           providerLeaseId: entry.providerLeaseId ?? null,
           reason: `${detach ? "released Runner detach failed" : "close failed"}: ${describeWarmCloseFailure(error)}${forced}` });
+        failureLogs.push({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
+          providerLeaseId: entry.providerLeaseId ?? null, detach, forcedStopFailed: forcedStopFailure !== undefined,
+          ...warmCloseFailureFields(error) });
       } finally {
         entry.busy = false;
         if (closingWarmNativeSessions.get(sessionId) === closing) {
@@ -1653,7 +1682,7 @@ async function closeIdleWarmNativeSessions(input: {
     await Promise.allSettled(activeCloses);
     input.abort?.removeEventListener("abort", reportUnreached);
   }
-  if (failures.length > 0) logger.warn({ reason: input.reason, failures }, "idle warm native sessions did not close");
+  if (failures.length > 0) logger.warn({ reason: input.reason, failures: failureLogs }, "idle warm native sessions did not close");
   for (const [sessionId, entry] of retryIdleCloseAfterSweep) armWarmIdleCloseRetry(sessionId, entry);
   return { closed, busy, failed, failures };
 }
@@ -9806,7 +9835,7 @@ function armWarmNativeSessionIdleTimer(
           return;
         }
         logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
-          providerLeaseId: current.providerLeaseId ?? null, closeFailure: describeWarmCloseFailure(error),
+          providerLeaseId: current.providerLeaseId ?? null, ...warmCloseFailureFields(error),
           closeAttempt: (current.idleCloseRetries ?? 0) + 1 },
         released ? "idle warm native session detach failed" : "idle warm native session close failed");
         if (released) return;
