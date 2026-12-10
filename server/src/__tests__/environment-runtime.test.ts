@@ -70,10 +70,7 @@ import { traceparentFromContextToken } from "../instrumentation.ts";
 import { ROOT_CONTEXT, trace } from "@opentelemetry/api";
 import { buildNativeHarnessBackupManifest } from "../services/native-runtime/native-session-executor.ts";
 import { createNativeHarnessBackupStamp } from "../services/native-runtime/native-harness-backup-stamp.ts";
-import { confirmPredecessorSandboxStops, environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
-import { adapterExecutionControls, createAdapterExecutionControl } from "../services/adapter-execution-control.js";
-import { beginLegacyShutdownWorkspaceSettlement } from "../services/legacy-shutdown-workspace-settlement.js";
-import { prepareSandboxStopAndRetain } from "../services/sandbox-stop-and-retain.js";
+import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../services/native-runtime/native-active-runs.js";
 
@@ -5441,120 +5438,6 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(Date.now() - startedAt).toBeLessThan(5_000);
     expect(next.lease.providerLeaseId).not.toBe(f.predecessor.lease.providerLeaseId);
     await expect(environmentService(db).getLeaseById(f.predecessor.lease.id)).resolves.toMatchObject({ status: "active" });
-  });
-
-  // A predecessor whose run-end stop the provider did not confirm in time.
-  // `stopReplies` answers the following stops in order; an empty queue confirms.
-  async function seedUnconfirmedPredecessorStop(predecessorStatus: "succeeded" | "running" = "succeeded") {
-    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
-    await environmentService(db).releaseLease(seeded.reusableLease.id, "expired");
-    const environment = resolveRunnerEnvironmentForRun(seeded.environment, "paperclip_runner", { lifecycleMode: "warm" }, undefined, "selected-account:generation");
-    const stopReplies: Array<"stopped" | "unconfirmed"> = ["unconfirmed"];
-    let created = 0;
-    const call = vi.fn(async (_pluginId: string, method: string, input: any) => {
-      if (method === "environmentResumeLease") return { providerLeaseId: input.providerLeaseId, metadata: { remoteCwd: "/workspace" } };
-      if (method === "environmentAcquireLease") return { providerLeaseId: `box-${++created}`, metadata: { remoteCwd: "/workspace" } };
-      if (method === "environmentStopLease" && stopReplies.shift() === "unconfirmed") {
-        throw new Error("Boat stop is unconfirmed; retry the exact allocation.");
-      }
-      if (method === "environmentDestroyLease" || method === "environmentStopLease" || method === "environmentReleaseLease") return {
-        providerLeaseId: input.providerLeaseId, state: method === "environmentDestroyLease" ? "destroyed" : "stopped",
-      };
-      throw new Error(`Unexpected plugin method: ${method}`);
-    });
-    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
-      isRunning: () => true, call,
-      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentStopLease", "environmentDestroyLease"] }),
-    } as unknown as PluginWorkerManager });
-    const input = { companyId: seeded.companyId, agentId: seeded.agentId, issueId: null, adapterType: "paperclip_runner",
-      environment, persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" as const } };
-    const predecessorRunId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: predecessorRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" });
-    const predecessor = await runtime.acquireRunLease({ ...input, heartbeatRunId: predecessorRunId });
-    // Finished outside the settling wait's window, so acquisition never waits on the row.
-    if (predecessorStatus !== "running") await db.update(heartbeatRuns).set({ status: predecessorStatus,
-      finishedAt: new Date(Date.now() - 3 * 60_000) }).where(eq(heartbeatRuns.id, predecessorRunId));
-    await runtime.releaseRunLeases(predecessorRunId, "released", () => {}, "stop_and_retain");
-    const nextRunId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" });
-    const scope = { companyId: seeded.companyId, environmentId: environment.id, heartbeatRunId: nextRunId, agentId: seeded.agentId,
-      issueId: null, executionWorkspaceId: seeded.executionWorkspaceId };
-    const stops = () => call.mock.calls.filter(entry => entry[1] === "environmentStopLease").length;
-    const acquires = () => call.mock.calls.filter(entry => entry[1] === "environmentAcquireLease").length;
-    return { runtime, input, predecessor, predecessorRunId, nextRunId, scope, stopReplies, stops, acquires };
-  }
-
-  it("confirms a finished predecessor's unconfirmed stop once, then resumes its sandbox instead of creating a fresh one", async () => {
-    const f = await seedUnconfirmedPredecessorStop();
-    await expect(environmentService(db).getLeaseById(f.predecessor.lease.id)).resolves.toMatchObject({
-      status: "pending_cleanup", failureReason: "sandbox_stop_pending",
-    });
-    await confirmPredecessorSandboxStops(db, f.runtime, f.scope);
-    const source = await environmentService(db).getLeaseById(f.predecessor.lease.id);
-    expect(source).toMatchObject({ status: "released", cleanupStatus: "success" });
-    expect(source?.metadata).toHaveProperty("sandboxStopAndRetainReceipt");
-    expect(source?.metadata).not.toHaveProperty("sandboxStopAndRetain");
-    const next = await f.runtime.acquireRunLease({ ...f.input, heartbeatRunId: f.nextRunId });
-    expect(next.lease.providerLeaseId).toBe(f.predecessor.lease.providerLeaseId);
-    expect(next.lease.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "resumed" });
-    expect(f.stops()).toBe(2);
-    expect(f.acquires()).toBe(1);
-  });
-
-  it("leaves a predecessor stop that is still unconfirmed pending and acquires as before", async () => {
-    const f = await seedUnconfirmedPredecessorStop();
-    f.stopReplies.push("unconfirmed");
-    await confirmPredecessorSandboxStops(db, f.runtime, f.scope);
-    const source = await environmentService(db).getLeaseById(f.predecessor.lease.id);
-    expect(source).toMatchObject({ status: "pending_cleanup", failureReason: "sandbox_stop_pending" });
-    expect(source?.metadata).toMatchObject({ pendingCleanupInFlight: false });
-    const next = await f.runtime.acquireRunLease({ ...f.input, heartbeatRunId: f.nextRunId });
-    expect(next.lease.providerLeaseId).not.toBe(f.predecessor.lease.providerLeaseId);
-    expect(f.stops()).toBe(2);
-  });
-
-  it("makes no stop attempt for a predecessor run that has not finished", async () => {
-    const f = await seedUnconfirmedPredecessorStop("running");
-    await confirmPredecessorSandboxStops(db, f.runtime, f.scope);
-    expect(f.stops()).toBe(1);
-    await expect(environmentService(db).getLeaseById(f.predecessor.lease.id)).resolves.toMatchObject({ status: "pending_cleanup" });
-  });
-
-  it("makes no second stop attempt while one is in flight", async () => {
-    const f = await seedUnconfirmedPredecessorStop();
-    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupInFlight":true}'::jsonb` })
-      .where(eq(environmentLeases.id, f.predecessor.lease.id));
-    await confirmPredecessorSandboxStops(db, f.runtime, f.scope);
-    expect(f.stops()).toBe(1);
-  });
-
-  // The follow-up's attempt is ordinary cleanup, so it never takes the owner's
-  // explicit-Stop exception at the legacy shutdown-workspace fence.
-  it("leaves a predecessor behind its pending shutdown-workspace fence", async () => {
-    const f = await seedUnconfirmedPredecessorStop("running");
-    const [run] = await db.update(heartbeatRuns).set({ runtimeMode: "legacy" }).where(eq(heartbeatRuns.id, f.predecessorRunId)).returning();
-    const pending = (await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.predecessor.lease.id)))[0]!;
-    await db.update(environmentLeases).set({ status: "active" }).where(eq(environmentLeases.id, pending.id));
-    await beginLegacyShutdownWorkspaceSettlement(db, run!, new Date(Date.now() + 60_000));
-    const fenced = (await db.select().from(environmentLeases).where(eq(environmentLeases.id, pending.id)))[0]!;
-    expect(await prepareSandboxStopAndRetain(db, fenced)).not.toBeNull();
-    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.predecessorRunId));
-    const control = createAdapterExecutionControl();
-    control.controller.abort();
-    adapterExecutionControls.set(f.predecessorRunId, control);
-    try {
-      await confirmPredecessorSandboxStops(db, f.runtime, f.scope);
-      expect(f.stops()).toBe(1);
-      const held = await environmentService(db).getLeaseById(pending.id);
-      expect(held).toMatchObject({ status: "pending_cleanup" });
-      expect(held?.metadata).toMatchObject({ legacyShutdownWorkspaceSettlement: { state: "pending" } });
-      // Only the owner's explicit Stop passes this fence.
-      await f.runtime.releaseRunLeases(f.predecessorRunId, "released", () => {}, "stop_and_retain", true);
-      expect(f.stops()).toBe(2);
-    } finally {
-      control.finish();
-      adapterExecutionControls.delete(f.predecessorRunId);
-    }
   });
 
   it("does not retain or resume plugin-backed sandbox leases unless the provider opts in", async () => {

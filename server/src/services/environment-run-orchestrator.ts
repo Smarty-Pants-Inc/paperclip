@@ -19,7 +19,7 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  */
 
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, type RemoteRecoveryLeaseMismatchField } from "./native-runtime/remote-recovery-lease-mismatch.js";
@@ -176,10 +176,13 @@ function formatProvisionFailureDetail(result: {
  * only after the stop call's deadline. Its lease then stays `pending_cleanup`
  * until the cleanup sweep's next attempt, minutes later, and the next run in
  * that scope gets a new sandbox and refuses the session's backup
- * (`backup_without_reusable_lease`). Make that run's next stop-only attempt
- * now, through the ordinary run-end release. A confirmed stop leaves the lease
- * released with its receipt, and acquisition resumes it as usual. A stop that
- * is still unconfirmed leaves the lease, and acquisition, as before.
+ * (`backup_without_reusable_lease`). When the scope's newest reusable lease is
+ * such a stop, make its run's next stop-only attempt now, through the ordinary
+ * run-end release. A confirmed stop leaves the lease released with its receipt,
+ * and acquisition resumes it as usual. A stop that is still unconfirmed leaves
+ * the lease, and acquisition, as before. An older pending stop is left to the
+ * sweep: the sandbox of the scope's last run is the one to resume, and a
+ * confirmation would rank the older sandbox above it.
  */
 export async function confirmPredecessorSandboxStops(
   db: Db,
@@ -194,39 +197,39 @@ export async function confirmPredecessorSandboxStops(
   },
 ): Promise<void> {
   if (!input.executionWorkspaceId && !input.issueId) return;
-  const rows = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
+  const [newest] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata,
+    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
       eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .where(and(
       eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.environmentId, input.environmentId),
       eq(environmentLeases.leasePolicy, "reuse_by_environment"),
-      eq(environmentLeases.status, "pending_cleanup"),
-      sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_STOP_AND_RETAIN_KEY}`,
-      sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
       ne(environmentLeases.heartbeatRunId, input.heartbeatRunId),
       input.executionWorkspaceId
         ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
         : and(isNull(environmentLeases.executionWorkspaceId), eq(environmentLeases.issueId, input.issueId!)),
       sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
-      inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
-    ));
-  for (const runId of new Set(rows.map(row => row.runId))) {
-    if (!runId) continue;
-    // The run-end release acts on every lease the run still holds. Leave a run
-    // with an active lease to its own release.
-    const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-      eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, runId),
-      eq(environmentLeases.status, "active"))).limit(1);
-    if (active) continue;
-    const released = await environmentRuntime.releaseRunLeases(runId, "released", (leaseId) => {
-      logger.info({ leaseId, predecessorRunId: runId, runId: input.heartbeatRunId },
-        "predecessor sandbox stop is still unconfirmed; acquiring as before");
-    }, "stop_and_retain");
-    for (const record of released) {
-      logger.info({ leaseId: record.lease.id, predecessorRunId: runId, runId: input.heartbeatRunId },
-        "confirmed the predecessor's sandbox stop before acquiring");
-    }
+    ))
+    .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.createdAt))
+    .limit(1);
+  const runId = newest?.runId;
+  if (!runId || newest.status !== "pending_cleanup" || !Object.hasOwn(newest.metadata ?? {}, SANDBOX_STOP_AND_RETAIN_KEY)
+    || newest.metadata?.pendingCleanupInFlight === true
+    || !["succeeded", "failed", "cancelled", "timed_out"].includes(newest.runStatus)) return;
+  // The run-end release acts on every lease the run still holds. Leave a run
+  // with an active lease to its own release.
+  const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, runId),
+    eq(environmentLeases.status, "active"))).limit(1);
+  if (active) return;
+  const released = await environmentRuntime.releaseRunLeases(runId, "released", (leaseId) => {
+    logger.info({ leaseId, predecessorRunId: runId, runId: input.heartbeatRunId },
+      "predecessor sandbox stop is still unconfirmed; acquiring as before");
+  }, "stop_and_retain");
+  for (const record of released) {
+    logger.info({ leaseId: record.lease.id, predecessorRunId: runId, runId: input.heartbeatRunId },
+      "confirmed the predecessor's sandbox stop before acquiring");
   }
 }
 
@@ -434,7 +437,8 @@ export function environmentRunOrchestrator(
       }
     }
 
-    if (environment.driver === "sandbox" && !input.reattachRemoteLease && !input.recoverPluginTask) {
+    if (environment.driver === "sandbox" && environment.config.reuseLease === true
+      && !input.reattachRemoteLease && !input.recoverPluginTask) {
       try {
         await confirmPredecessorSandboxStops(db, environmentRuntime, {
           companyId: input.companyId, environmentId: environment.id, heartbeatRunId: input.heartbeatRunId,
