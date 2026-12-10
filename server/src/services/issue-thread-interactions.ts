@@ -17,7 +17,7 @@ import { projectGitHubInteractionErrors } from "./tool-access/github-action-erro
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
-import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { leftNativeReviewerCondition } from "./native-runtime/native-review-round.js";
 import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
@@ -3128,7 +3128,7 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.companyId, issueContext.companyId),
             eq(issueThreadInteractions.issueId, issueContext.id),
             ne(issueThreadInteractions.id, lockedCurrent.id),
-            activeIssueInteractionCondition(),
+            sql`not ${leftNativeReviewerCondition()}`,
             or(
               eq(issueThreadInteractions.status, "pending"),
               and(

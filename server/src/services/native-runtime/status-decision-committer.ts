@@ -8,6 +8,7 @@ import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { forbidden, HttpError } from "../../errors.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
+import { withoutLeftNativeReviewers } from "./native-review-round.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
@@ -2327,6 +2328,8 @@ export async function commitNativeStatusDecision(input: {
       });
     }
     if (renewedReview) input = { ...input, decision: renewedReview.decision };
+    // A reviewer that left a review round of this task (a person's dismissal, or a withdrawal) is never asked again here.
+    if (input.decision.statusAction === "in_review") input = { ...input, decision: await withoutLeftNativeReviewers(tx as unknown as Db, input) };
     let externalChatReviewPresentation = null;
     if (
       reasonCode === "governed_response_waiting" &&

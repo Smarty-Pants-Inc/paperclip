@@ -14,48 +14,65 @@ const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const PIN_ACTION = "issue.native_review_pinned";
 
-/** The worker's work products as they are now: one hash of the values that say what each product is, per product made by a run
- * of the worker and not backed by a file (a file is judged by its own bytes). Status, review state, the primary flag, health,
- * trust and timestamps are not part of it. */
-async function workerProductPin(tx: Db, input: { companyId: string; issueId: string; agentId: string }) {
+/** The worker's submission as it is now, pinned whole: each document by the hash of the worker's latest revision of it, each
+ * file the worker attached by its SHA-256 (as a set, so the same bytes again change nothing), and each work product made by a run
+ * of the worker by the values that say what it is. Status, review state, the primary flag, health, trust and timestamps are not
+ * part of it. Never the plan, a document the product writes itself (the continuation summary) or derives from a file (an
+ * artifact review document: the file decides). Who woke the run does not matter: only what is recorded. */
+async function workerSubmissionPin(tx: Db, input: { companyId: string; issueId: string; agentId: string }) {
+  const workerRuns = sql`(select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${input.companyId}::uuid
+    and ${heartbeatRuns.agentId} = ${input.agentId}::uuid)`;
+  const documents = await tx.selectDistinctOn([issueDocuments.key], { key: issueDocuments.key, body: documentRevisions.body })
+    .from(documentRevisions).innerJoin(issueDocuments, and(eq(issueDocuments.documentId, documentRevisions.documentId),
+      eq(issueDocuments.companyId, documentRevisions.companyId))).where(and(
+      eq(documentRevisions.companyId, input.companyId), eq(issueDocuments.issueId, input.issueId),
+      sql`${issueDocuments.key} <> 'plan'`, sql`${issueDocuments.key} not in (${sql.join(SYSTEM_ISSUE_DOCUMENT_KEYS.map(key => sql`${key}`), sql`, `)})`,
+      sql`${issueDocuments.key} not like ${`${ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX}%`}`,
+      sql`(${documentRevisions.createdByAgentId} = ${input.agentId}::uuid or ${documentRevisions.createdByRunId} in ${workerRuns})`))
+    .orderBy(issueDocuments.key, desc(documentRevisions.revisionNumber));
+  const files = await tx.selectDistinct({ sha256: assets.sha256 }).from(issueAttachments)
+    .innerJoin(assets, eq(assets.id, issueAttachments.assetId)).where(and(
+      eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, input.issueId),
+      sql`(${issueAttachments.originatingRunId} in ${workerRuns} or ${assets.createdByAgentId} = ${input.agentId}::uuid)`));
   const products = await tx.select({ id: issueWorkProducts.id, type: issueWorkProducts.type, provider: issueWorkProducts.provider,
     externalId: issueWorkProducts.externalId, title: issueWorkProducts.title, url: issueWorkProducts.url, summary: issueWorkProducts.summary,
-    metadata: issueWorkProducts.metadata }).from(issueWorkProducts)
-    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issueWorkProducts.createdByRunId)).where(and(
-      eq(issueWorkProducts.companyId, input.companyId), eq(issueWorkProducts.issueId, input.issueId), eq(heartbeatRuns.agentId, input.agentId),
-      sql`not coalesce(${issueWorkProducts.metadata} ? 'attachmentId', false)`));
-  return Object.fromEntries(products.map(({ id, ...values }) => [id, nativeSha256(values)])) as Record<string, string>;
+    metadata: issueWorkProducts.metadata }).from(issueWorkProducts).where(and(
+      eq(issueWorkProducts.companyId, input.companyId), eq(issueWorkProducts.issueId, input.issueId),
+      sql`${issueWorkProducts.createdByRunId} in ${workerRuns}`, sql`not coalesce(${issueWorkProducts.metadata} ? 'attachmentId', false)`));
+  return {
+    documents: Object.fromEntries(documents.map(({ key, body }) => [key, nativeSha256(body)])),
+    files: files.map(file => file.sha256).sort(),
+    products: Object.fromEntries(products.map(({ id, ...values }) => [id, nativeSha256(values)])),
+  };
 }
 
-/** A decision that asks for review pins the worker's work products as they are, in one activity row with no publication. A later
- * settle compares them with the pin: a product added, removed or changed is a new submission. Documents and files need no pin:
- * their revisions and bytes are kept and compared directly. */
+/** A decision that asks for review pins the worker's whole submission as the round opens, in one activity row with no
+ * publication. A later settle compares the submission with the pin: anything added, changed or removed is a new submission. */
 export async function pinNativeReviewSubmission(tx: Db, input: { companyId: string; issueId: string; decisionId: string; agentId: string | null }) {
   if (!input.agentId) return;
   await persistActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "native-status-committer", action: PIN_ACTION,
     entityType: "issue", entityId: input.issueId, details: { decisionId: input.decisionId,
-      products: await workerProductPin(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId }) } });
+      submission: await workerSubmissionPin(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId }) } });
 }
 
 // A later in-review decision by the assigned worker that names its own pending
 // agent-addressed completion review card as the gate. Built on the renewal core
 // of paperclipai/paperclip#21044 (head 6c86930), with one rule in front of it:
 //  - KEEP, only when nothing is new: the card is still bound to the task's last
-//    decision, the worker has recorded no new document revision or attachment
-//    since it was raised (the same bytes again do not count), its work products
-//    are as the asking decision pinned them, and this run filed no report (it
-//    yielded, or it is the continuation an accept in this round made). The
-//    decision is saved as a preserve, so the task's version and last decision do
-//    not move, and the card, its text and its one wake stay exactly as they are.
-//    An accept already given stays.
-//  - RENEW: the worker submitted something new (a recorded submission or a
-//    report of its own); or the card is no longer bound (the task left review
-//    and came back, or an earlier decision moved past it) and this run asks for
-//    the review again. The pending cards of the round are retired and each
-//    reviewer who still has a live or answered card is asked again on the new
-//    decision, with the new report only. No verdict and no old report carries
-//    over. A reviewer whose card a person dismissed or anyone withdrew is not
-//    asked again; a person's stop of a review run ends that run only.
+//    decision, the worker's submission is as the asking decision pinned it (the
+//    same bytes again do not count), and this run filed no report (it yielded,
+//    or it is the continuation an accept in this round made). The decision is
+//    saved as a preserve, so the task's version and last decision do not move,
+//    and the card, its text, its one wake and the verdicts already given stand.
+//  - RENEW: something new was submitted (anything added, changed or removed
+//    since the pin, or a report of the worker's own); or the card is no longer
+//    bound (the task left review and came back, or an earlier decision moved
+//    past it) and this run asks for the review again. The new round asks every
+//    reviewer still in the old round and everyone the new report asks for, a
+//    person included, with the new report only. Every pending card of the old
+//    round is retired, and old verdicts close nothing. A reviewer whose card a
+//    person dismissed or anyone withdrew has left and is never asked again; a
+//    person's stop of a review run ends that run only.
 // A round with any person-addressed card, and a card that is no longer bound with
 // nothing new and no new ask, are left as they are.
 export async function prepareNativeReviewRenewal(tx: Db, input: {
@@ -103,33 +120,14 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
   // Still bound: the task never left review and the card's decision is its last one, at the version that decision projected.
   const bound = input.issueStatus === "in_review" && source.id === input.issueLastStatusDecisionId &&
     Number(record(source.decisionJson).projectedStatusVersion) === input.issueStatusVersion;
-  const raised = sql`(select card.created_at from ${issueThreadInteractions} card where card.id = ${gate.id}::uuid)`;
-  // A new identifiable submission: a document revision or attachment the worker recorded after the card, or a work product of
-  // the worker's added, removed or changed since the asking decision pinned them (a card with no pin reads as an empty pin).
-  // Never the plan, a document the product writes itself (the continuation summary) or derives from a file (an artifact
-  // review document: the file decides). The same bytes saved again (an unchanged body, a file already on the task) are not one.
-  const [submitted] = await tx.execute(sql`
-    select 1 from ${documentRevisions} revision inner join ${issueDocuments} document
-        on document.document_id = revision.document_id and document.company_id = revision.company_id
-      where revision.company_id = ${input.companyId}::uuid and document.issue_id = ${input.issueId}::uuid and document.key <> 'plan'
-        and document.key not in (${sql.join(SYSTEM_ISSUE_DOCUMENT_KEYS.map(key => sql`${key}`), sql`, `)})
-        and document.key not like ${`${ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX}%`}
-        and revision.created_by_agent_id = ${input.agentId}::uuid and revision.created_at > ${raised}
-        and revision.body is distinct from (select prior.body from ${documentRevisions} prior
-          where prior.document_id = revision.document_id and prior.revision_number = revision.revision_number - 1)
-    union all select 1 from ${issueAttachments} attachment inner join ${heartbeatRuns} run on run.id = attachment.originating_run_id
-        inner join ${assets} asset on asset.id = attachment.asset_id
-      where attachment.company_id = ${input.companyId}::uuid and attachment.issue_id = ${input.issueId}::uuid
-        and run.agent_id = ${input.agentId}::uuid and attachment.created_at > ${raised}
-        and not exists (select 1 from ${issueAttachments} earlier inner join ${assets} same on same.id = earlier.asset_id
-          where earlier.issue_id = attachment.issue_id and earlier.created_at <= ${raised} and same.sha256 = asset.sha256)
-    limit 1`);
+  // A new submission: the worker's submission differs from what the asking decision pinned (a card with no pin reads as an
+  // empty pin, so anything recorded renews it once).
   const [pin] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, input.companyId),
     eq(activityLog.entityId, input.issueId), eq(activityLog.action, PIN_ACTION), sql`${activityLog.details}->>'decisionId' = ${source.id}`))
     .orderBy(desc(activityLog.createdAt)).limit(1);
-  const pinned = record(record(pin?.details).products);
-  const products = Object.entries(await workerProductPin(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId }));
-  const recorded = Boolean(submitted) || products.length !== Object.keys(pinned).length || products.some(([id, hash]) => pinned[id] !== hash);
+  const pinned = record(record(pin?.details).submission);
+  const recorded = nativeSha256(await workerSubmissionPin(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId }))
+    !== nativeSha256({ documents: record(pinned.documents), files: Array.isArray(pinned.files) ? pinned.files : [], products: record(pinned.products) });
   // Stock skips the worker's own notice of this gate (it wakes no run); neither path saves it.
   const effects = input.decision.effects.filter(candidate => !(candidate.kind === "notify_owner" && candidate.reason === "governed_gate_pending"));
   // A report the worker files is a new submission, so its reviewers judge the latest report. The one exception is the
@@ -148,20 +146,32 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
   // Broken continuity alone is not a submission: without something new or a new ask for one of these reviewers, stock's hold stays.
   if (!bound && !recorded && !newReport && !requests.some(request => request.ownerClass === "agent" &&
       rows.some(row => row.interaction.addresseeAgentId === request.targetAgentId))) return null;
-  const asked = rows.map(row => row.interaction).filter(interaction => interaction.status === "accepted" ||
-    interaction.status === "rejected" || (interaction.status === "pending" && !interaction.dismissedAt));
+  // The new round: every reviewer still in the old round (a reviewer a person dismissed, or anyone withdrew, has left it), plus
+  // every reviewer the new report asks for, a person included. A reviewer that left any round of this task is dropped again
+  // where the committer binds reviewers. Old verdicts close nothing; every pending card of the old round is retired.
+  const asked = rows.map(row => row.interaction).filter(interaction => !interaction.dismissedAt &&
+    (interaction.status === "accepted" || interaction.status === "rejected" || interaction.status === "pending"));
+  const kind = recorded || newReport ? "resubmit" : "renew";
   const reviewers: NativeStatusEffect[] = asked.map(interaction => {
     const request = requests.find(candidate => candidate.ownerClass === "agent" && candidate.targetAgentId === interaction.addresseeAgentId);
     return {
       // "renew" re-asks the same submission and inherits its spent repair; "resubmit" is a new submission.
-      kind: "bind_reviewer", requestKey: `${recorded || newReport ? "resubmit" : "renew"}:${interaction.id}`,
+      kind: "bind_reviewer", requestKey: `${kind}:${interaction.id}`,
       prompt: typeof request?.summary === "string" && request.summary.trim()
         ? request.summary.slice(0, 1_000) : "Review the latest submitted work on this task.",
       detailsMarkdown: report?.slice(0, 20_000) ?? null,
       ownerAgentId: interaction.addresseeAgentId, ownerUserId: null,
     };
   });
-  return { interactions: asked, decision: { ...input.decision,
+  requests.forEach((request, index) => {
+    const agentId = request.ownerClass === "agent" && typeof request.targetAgentId === "string" ? request.targetAgentId : null;
+    if (agentId && asked.some(interaction => interaction.addresseeAgentId === agentId)) return;
+    if (request.ownerClass === "agent" && !agentId) return;
+    reviewers.push({ kind: "bind_reviewer", requestKey: `${kind}:ask-${index}`,
+      prompt: typeof request.summary === "string" && request.summary.trim() ? request.summary.slice(0, 1_000) : "Review the latest submitted work on this task.",
+      detailsMarkdown: report?.slice(0, 20_000) ?? null, ownerAgentId: agentId, ownerUserId: null });
+  });
+  return { interactions: rows.map(row => row.interaction), decision: { ...input.decision,
     effects: effects.flatMap(candidate => candidate === effect ? reviewers : [candidate]) } };
 }
 
