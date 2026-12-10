@@ -7,6 +7,7 @@ import {
   activityLog, completionContracts, nativeRunFinalizations, nativeRunResults, type Db,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { activityService } from "../services/activity.js";
 import { budgetService, computeObservedSpend, flushBudgetEvaluationWork, recheckAdmittedRunBudgetReadOnly } from "../services/budgets.js";
 import { accountRunCost, readCostAccountingWork, reconcileRunCosts } from "../services/run-cost-accounting.js";
 import { persistUsageReceipt, type UsageReceiptEnvelope } from "../services/usage-receipts.js";
@@ -317,6 +318,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(summary).toMatchObject({ accountingUsageLost: lost, pricingComplete: !lost, unpricedEventCount: unpriced ? 1 : 0 });
     expect(await costs.issueTreeSummary(companyId, issue.id)).toMatchObject({ ...tokens, accountingUsageLost: lost,
       costCentsExact: summary.spendCentsExact });
+
+    const projectedRuns = await activityService(db).runsForIssue(companyId, issue.id, null, undefined, undefined,
+      { skipLivenessBackfill: true });
+    expect(projectedRuns).toMatchObject([{ runId, status: "succeeded",
+      usageJson: { ...tokens, ...(providerCostUsd === undefined ? {} : { costUsd: providerCostUsd }) } }]);
+    const projectedUsage = projectedRuns[0].usageJson;
+    expect(projectedUsage).not.toHaveProperty("pricingProvenance");
+    expect(projectedUsage).not.toHaveProperty("accountingReceiptReady");
+    if (lost) expect(projectedUsage).toHaveProperty("accountingUsageLost", true);
+    else expect(projectedUsage).not.toHaveProperty("accountingUsageLost");
+
     if (rateCard) {
       expect(charges[0].costCents).toBeGreaterThan(0);
       return;

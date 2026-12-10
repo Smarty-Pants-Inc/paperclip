@@ -963,7 +963,8 @@ included charge belongs to a flagged run. The company summary also sets
 `pricingComplete: false`. The flag does not change measured tokens or money.
 Run metrics and cost views, including Task Activity's direct-run and sub-task
 Cost Summary, show “Additional usage unknown”. A zero measured subtotal with
-missing usage also shows the warning.
+missing usage also shows the warning. `GET /api/issues/:issueId/runs` includes
+only the boolean qualifier, not receipt evidence, in its usage summary.
 
 Under `unpricedUsagePolicy: "block"`, an unpriced charge whose run has this typed
 flag blocks admission and new reservations. This includes typed lost-on-restore
