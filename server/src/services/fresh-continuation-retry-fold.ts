@@ -48,7 +48,18 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   // that proof (the turn never started). Otherwise it takes neither, as before.
   const handed = input.automatic ? [...(source.held.length ? queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }) : []),
     ...source.held.flatMap(key => key?.startsWith("conversation-comment:") ? [key.slice(21)] : [])] : [...ids];
-  return handed.length ? unansweredHandedInputs(tx, input.companyId, input.issueId, handed) : null;
+  if (!handed.length) return null;
+  const owed = await unansweredHandedInputs(tx, input.companyId, input.issueId, handed);
+  // A message parked on its own receipt after a failed start is the next turn's first-turn claim to deliver, and that claim
+  // settles the receipt (native-predispatch-input.ts): it is not carried, so it is not delivered twice or left showing queued.
+  const parked = owed.length ? new Set((await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+    sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
+    sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
+  ))).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))) : new Set<string>();
+  return owed.filter(id => !parked.has(id));
 }
 
 function record(value: unknown): Record<string, unknown> {
