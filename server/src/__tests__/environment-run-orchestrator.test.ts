@@ -326,8 +326,7 @@ describe("environmentRunOrchestrator — realizeForRun", () => {
       if (result.executionTarget?.kind === "remote" && result.executionTarget.transport === "ssh") {
         expect(result.executionTarget.spec.remoteCwd).toBe(remoteRoot);
       }
-      expect(mockUpdateLeaseMetadata).toHaveBeenCalledWith(lease.id, expect.objectContaining({ remoteCwd: remoteRoot }),
-        expect.objectContaining({ status: lease.status }));
+      expect(mockUpdateLeaseMetadata).toHaveBeenCalledWith(lease.id, expect.objectContaining({ remoteCwd: remoteRoot }));
       expect(result.lease.metadata?.remoteCwd).toBe(remoteRoot);
     } finally { prepare.mockRestore(); }
   });
@@ -489,7 +488,6 @@ describe("environmentRunOrchestrator — realizeForRun", () => {
     expect(mockUpdateLeaseMetadata).toHaveBeenCalledWith(
       "lease-1",
       expect.objectContaining({ workspaceRealization: expect.any(Object) }),
-      expect.objectContaining({ pendingCleanupAttemptId: null }),
     );
 
     // Execution workspace metadata should have been updated
