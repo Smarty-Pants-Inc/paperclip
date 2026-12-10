@@ -451,7 +451,7 @@ function replyRunId(comment: TaskChatThreadProps["comments"][number] | undefined
 }
 
 // Without a completed-final receipt, only a terminal run's own saved reply
-// can supply its end. A matching body or inferred run association is not proof.
+// can supply the answer's seal. It never supplies the run's finish.
 function savedReplyEndMs(runId: string, status: string, comment: TaskChatThreadProps["comments"][number] | undefined): number | undefined {
   if (!isTerminalRunStatus(status) || !comment || comment.deletedAt || comment.authorType !== "agent" ||
       comment.presentation?.kind === "system_notice" ||
@@ -3286,23 +3286,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         }
         if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback) continue;
         // A run the person stopped keeps its one 'Stopped' row, native or not (an early Stop is legacy).
-        if (
-          (isNativePaperclipRunnerRun(source) || (source.status === "cancelled" && isUserStop(source.id))) &&
-          sourceAllowSummaryFallback
-        ) {
+        if ((sourceIsPaperclipRunner || (source.status === "cancelled" && isUserStop(source.id))) && sourceAllowSummaryFallback) {
+          const savedSealMs = sourceIsPaperclipRunner && source.status === "succeeded" && sourcePresentationCommentId
+            ? savedReplyEndMs(source.id, source.status, commentsById.get(sourcePresentationCommentId)) : undefined;
+          const useFinalRunClock = sourceIsPaperclipRunner && source.status === "succeeded" && !isUserStop(source.id) && !sourceWaitLabel;
+          const finalRunClock = useFinalRunClock ? runClocksById.get(source.id) : undefined;
           const startedAtMs = toMs(sourceIsPaperclipRunner ? meta?.startedAt : meta?.startedAt ?? meta?.createdAt);
           const finishedAtMs = toMs(source.status === "succeeded" && sourcePresentationItem?.createdAtIso
             ? sourcePresentationItem.createdAtIso : meta?.finishedAt);
-          const replyEndMs = sourceIsPaperclipRunner && source.status === "succeeded"
-            ? sourceHasPresentationComment
-              ? savedReplyEndMs(source.id, source.status, projectedComments.find(comment => comment.id === sourcePresentationCommentId))
-              : isTerminalRunStatus(source.status) ? finishedAtMs : undefined
-            : finishedAtMs;
+          const replyEndMs = sourceIsPaperclipRunner && source.status === "succeeded" && sourceHasPresentationComment
+            ? savedSealMs : finishedAtMs;
           const failed = !sourcePendingWait && (source.status !== "succeeded" || isUserStop(source.id));
-          const finalRunClock = sourceIsPaperclipRunner && source.status === "succeeded" && !isUserStop(source.id) && !sourceWaitLabel
-            ? runClocksById.get(source.id) : undefined;
-          const durationMs = replyEndMs !== undefined && replyEndMs > 0 && startedAtMs > 0
-            ? Math.max(0, (finalRunClock?.finishedAtMs ?? replyEndMs) - (finalRunClock?.startedAtMs ?? startedAtMs))
+          const awaitingRunFinish = useFinalRunClock && savedSealMs !== undefined && finalRunClock?.finishedAtMs == null;
+          const durationMs = replyEndMs !== undefined && replyEndMs > 0
+            ? finalRunClock?.finishedAtMs != null
+              ? finalRunClock.finishedAtMs - finalRunClock.startedAtMs
+              : !awaitingRunFinish && startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
             : undefined;
           const turnId = isNativePaperclipRunnerRun(source) ? `${source.id}:turn:0` : `${source.id}:turn`;
           turnMergeMetaById.set(turnId, {
@@ -3329,6 +3328,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : undefined,
               standaloneHeader: true,
               finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
+              awaitingRunFinish,
               waitingLabel: sourceWaitLabel,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
@@ -4366,16 +4366,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       latestUserComment.steeredIntoRunId === statusLineRun.id ||
       toMs(latestUserComment.createdAt) >= toMs(statusLineRun.createdAt))
     ? latestUserComment : null;
-  const statusLineSegmentIndex = statusLineFollowup
-    ? steeringSlotByQuestionId.get(`${statusLineRun!.id}:${statusLineFollowup.id}`) : 0;
-  const statusLineClock = runnerSubmissionPending ? taskChatAnswerClock(submissionStartedAtMs, null)
-    : statusLineFollowup ? taskChatAnswerClock(toMs(statusLineFollowup.serverCreatedAt ?? statusLineFollowup.createdAt),
-      statusLineRun?.startedAt ? toMs(statusLineRun.startedAt) : null,
-      statusLineSegmentIndex == null ? null : answerClocksByRun.get(statusLineRun!.id)?.[statusLineSegmentIndex]?.finishedAtMs)
-    : statusLineRun ? answerClocksByRun.get(statusLineRun.id)?.[0] : undefined;
-  // A send can change the status label without restarting an already-started run.
-  const statusLineStartedAt = (statusLineRun ? runClocksById.get(statusLineRun.id)?.startedAtMs : undefined) ??
-    statusLineClock?.startedAtMs ?? null;
+  // The strip can show status before execution starts. Only its own run
+  // supplies elapsed time; a new send or steer doesn't restart that clock.
+  const statusLineRunClock = statusLineRun ? runClocksById.get(statusLineRun.id) : undefined;
   // Status may use a legacy ACK as delivery, but never as a placement read.
   // Input-aware streams must identify this question's own session input.
   const statusLineTranscript = statusLineRun ? transcriptByRun.get(statusLineRun.id) ?? [] : [];
@@ -4440,9 +4433,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
-    clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
-    startedAtMs={statusLineStartedAt}
-    finishedAtMs={statusLineClock?.finishedAtMs}
+    clockKey={`${statusLineRun.id}:${statusLineRunClock?.startedAtMs ?? ""}`}
+    startedAtMs={statusLineRunClock?.startedAtMs ?? null}
+    finishedAtMs={statusLineRunClock?.finishedAtMs}
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
       execution: liveExecution,
@@ -4826,23 +4819,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [cancelSubmission, liveRun, onCancelRun, optimisticRunnerStartup, submissionAttemptId, tailEnded, tailHasFinalResponse]);
 
   // Retry admission has no run yet, and can still carry the failed attempt's
-  // recovery ownership. Keep its clock from the press through acknowledgement;
-  // projections have no saved start time, so observe their startup transition.
+  // recovery ownership. Use the observed startup transition only as its key.
   const retryStartup = props.retryPreparing || (!runnerSubmissionPending && optimisticRunnerStartup && interruptionStarting);
   const retryStartRef = useRef<{ issueId: typeof issueId; atMs: number } | null>(null);
   if (!retryStartup || liveRun) retryStartRef.current = null;
   else if (!retryStartRef.current || retryStartRef.current.issueId !== issueId)
     retryStartRef.current = { issueId, atMs: Date.now() };
-  // Admission has no run owner yet. A send uses its captured recipient and
-  // send time, while Retry belongs to the task's agent, not the next draft.
+  // Admission has no run owner yet. A send uses its captured recipient,
+  // while Retry belongs to the task's agent, not the next draft.
   const runlessRequestPending = !liveRun && hasAgentAssignee && !composerPause && !heldRequestVisible &&
     (retryStartup || (!recoveryOwnsStatus && (runnerSubmissionPending ||
       (!requestRun && issueStatus !== "blocked" && !startupBlocked &&
         (requestPending || commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending"))))));
   const requestAgentId = retryStartup ? issueAssigneeAgentId : submissionAgentId ?? issueAssigneeAgentId;
   const requestAgent = requestAgentId ? agentMap?.get(requestAgentId) : undefined;
-  const requestStartedAtMs = retryStartup ? retryStartRef.current?.atMs ?? null
-    : submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null);
   // Another device has no local submission. Only the server's admission for
   // this person's exact saved message can own the runless line. A comment by
   // itself is not a promise to start, and a named hold owns its notice instead.
@@ -4898,12 +4888,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       (statusInputAnswerAt != null && toMs(statusLineRun.createdAt) <= statusInputAnswerAt));
   const statusLine = (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
-    startedAtMs={toMs(latestUserComment!.createdAt)}
+    startedAtMs={null}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
     state={{ label: queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
   /> : runlessRequestPending ? <TaskChatStatusLine
-    clockKey={retryStartup ? `retry:${requestStartedAtMs}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
-    startedAtMs={requestStartedAtMs}
+    clockKey={retryStartup ? `retry:${retryStartRef.current?.atMs ?? null}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
+    startedAtMs={null}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
     agentName={requestAgent?.name}
     state={{ label: "Getting ready", working: true }}

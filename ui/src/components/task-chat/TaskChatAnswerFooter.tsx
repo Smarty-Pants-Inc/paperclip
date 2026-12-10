@@ -5,7 +5,6 @@ import { SystemNoticeMetadataSections } from "@/components/SystemNotice";
 import { mapCommentMetadataToSystemNoticeSections } from "@/lib/system-notice-comment";
 import { humanizeSystemNotice } from "@/lib/system-notice-humanizer";
 import { useProviderLimitMessage } from "@/hooks/useProviderLimitMessage";
-import { useSecondTick } from "@/hooks/useSecondTick";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { Link } from "@/lib/router";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
@@ -132,16 +131,17 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
   endingOwnedByRun?: boolean;
 }) {
   // The answer owns the seal and timestamp, but neither ends the run clock.
+  // Until the run's own finish is known the footer shows no number.
   const currentRunId = useTaskChatSessionRun();
   const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
   const finishing = runClock?.finishedAtMs === null;
-  const duration = end == null ? null : formatAnswerDuration(taskChatAnswerElapsed(runClock ?? { startedAtMs, finishedAtMs: end }));
-  const sealed = duration != null && end != null && Number.isFinite(end);
-  useSecondTick(sealed && finishing && !endingOwnedByRun);
+  const duration = end == null || finishing ? null
+    : formatAnswerDuration(taskChatAnswerElapsed(runClock ?? { startedAtMs, finishedAtMs: end }));
+  const sealed = end != null && Number.isFinite(end) && (duration != null || finishing);
   return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot"
     data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
-      placedWithAnswer state={finishing ? `Finishing · ${duration}` : answerEndState({ duration })} duration={duration}
+      placedWithAnswer state={finishing ? "Finishing" : answerEndState({ duration })} duration={duration}
       at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
   </div>;
 }
