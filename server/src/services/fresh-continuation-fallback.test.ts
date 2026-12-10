@@ -1314,7 +1314,6 @@ suite("fresh-continuation fallback", () => {
   }, 60_000);
 
   it.each(["release promotion", "resolved recovery wait"] as const)("continues a chat from the person's saved message in a fresh session that carries the cut-off run's unanswered message (%s)", async path => {
-    // Order 1: the run handed message A fails at boot, B is saved, and the fallback hands the task to B's saved message.
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted" });
     await db.update(issues).set({ conversationUserId: userId, conversationAgentId: agentId, conversationState: "active" })
       .where(eq(issues.id, f.issueId));
@@ -1329,7 +1328,6 @@ suite("fresh-continuation fallback", () => {
       payload: { issueId: f.issueId, commentId: b.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
       contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: b.id, wakeCommentId: b.id,
         source: "issue.comment", wakeReason: "issue_commented" } });
-    // A message saved behind the execution-recovery wait resumes through ordinary admission once its hold resolves.
     if (path === "resolved recovery wait") await db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload},
       '{executionWait,reason}', '"execution_recovery"')` }).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`);
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))

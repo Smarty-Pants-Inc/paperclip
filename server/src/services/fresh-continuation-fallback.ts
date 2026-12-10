@@ -10,7 +10,8 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { taskHistoryReadsForRun } from "./queued-comment-delivery.js";
 import { undeliveredLegacyUserCommentIds } from "./explicit-native-continuation.js";
-import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
+import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
@@ -140,13 +141,8 @@ type Input = {
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-/** Context key on the saved message a `saved_input` continuation hands the task to. */
 export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as const;
 
-/** The saved message that continues the task takes this decision into ordinary admission, as an explicit continuation
- * would: a fresh session (never the failed run's warm one) and the failed run's still-owed messages ahead of its own.
- * Its holds are resolved here, so admission finds no explicit continuation to take them from. Marks the receipt the
- * resolved-wait promotion sends first: the person's earliest with undelivered input. Caller holds the task lock. */
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }) {
   const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, actorId: agentWakeupRequests.requestedByActorId })
     .from(agentWakeupRequests).where(and(
@@ -173,8 +169,6 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }
 
-/** The failed run a person's saved message continues after a `saved_input` continuation, proved by that continuation's
- * own record on the task, so the message takes over the run's still-owed messages. Null for any other wake. */
 export async function savedInputContinuationSource(db: Db, input: { companyId: string; issueId: string; context: Record<string, unknown> })
   : Promise<string | null> {
   const sourceRunId = object(input.context[SAVED_INPUT_CONTINUATION_KEY]).sourceRunId;
@@ -699,10 +693,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
-  if (delivery === "saved_input") {
-    await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
-    await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
-  }
+  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
+  if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
 
   let primaryId: string;
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
