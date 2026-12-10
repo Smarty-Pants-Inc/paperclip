@@ -59,6 +59,7 @@ export type IssueWakeAdmissionOutcome<Run> =
 export type IssueWakeAdmissionEffects<Run> = {
   saved?(): void;
   publishIssueActivity(): void;
+  publishQueuedComments(): void;
   executeIssueActions(): Promise<void>;
   cancelledRuns: readonly Run[];
   emitCancelledRun(run: Run): Promise<unknown>;
@@ -78,6 +79,7 @@ export async function admitIssueWake<Run extends RunSummary & { status: string }
 
   if (outcome.kind !== "deferred" && outcome.kind !== "skipped") effects.saved?.();
   effects.publishIssueActivity();
+  if (outcome.kind === "deferred") effects.publishQueuedComments();
   await effects.executeIssueActions();
 
   // Cancellation telemetry does not gate dispatch or the admission result.

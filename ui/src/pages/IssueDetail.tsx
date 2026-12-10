@@ -1680,6 +1680,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       ),
     enabled: queuedCommentQueueEnabled,
   });
+  useRereadAfterJoinedInvalidation(queryClient, queryKeys.issues.queuedComments(issueId), queuedCommentQueueEnabled);
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
     ReadonlySet<string>
   >(() => new Set());

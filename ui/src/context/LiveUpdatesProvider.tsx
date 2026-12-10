@@ -111,12 +111,6 @@ const TERMINAL_RUN_STATUSES = new Set([
   "cancelled",
   "timed_out",
 ]);
-const INTERACTION_RESOLUTION_ACTIONS = new Set([
-  "issue.thread_interaction_accepted",
-  "issue.thread_interaction_answered",
-  "issue.thread_interaction_rejected",
-  "issue.thread_interaction_resolved",
-]);
 
 type LiveUpdatesSocketLike = {
   readyState: number;
@@ -2066,9 +2060,7 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
         }
         // A server hold on a message (or its release) reaches the open page now, not on a reload.
-        // A saved answer or decision can queue its continuation message for the assignee.
-        if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment") ||
-          (!!action && INTERACTION_RESOLUTION_ACTIONS.has(action))) {
+        if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment")) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
         if (action?.startsWith("issue.attachment_") || action?.startsWith("issue.work_product_")) {
@@ -2574,6 +2566,16 @@ function handleLiveEvent(
     // The server saved a new provider rate-limit snapshot for this agent.
     const agentId = readString(payload.agentId);
     if (agentId) queryClient.invalidateQueries({ queryKey: queryKeys.agents.runtimeState(agentId) });
+    return;
+  }
+
+  if (event.type === "issue.queued_comments.updated") {
+    const issueId = readString(payload.issueId);
+    if (issueId) {
+      for (const ref of resolveIssueQueryRefs(queryClient, expectedCompanyId, issueId, payload)) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
+      }
+    }
     return;
   }
 
