@@ -33,11 +33,12 @@ export function rereadRunHistory(client: QueryClient, ref: string) {
   detachInflightGet(`/issues/${ref}/runs?view=recent`);
   detachInflightGet(`/issues/${ref}/runs`);
   const recent = recentIssueRunWindowQueryKey(ref);
-  // A first read in flight was sent before the Stop, and invalidation only joins it. Let it land, then read again.
+  // A first read in flight was sent before the Stop, and invalidation only joins it. Let it land, then read again;
+  // a read already started by then was sent after the Stop, so join it rather than end it.
   const afterFirstReads = [queryKeys.issues.runs(ref), recent].flatMap((queryKey) => {
     const query = client.getQueryCache().find({ queryKey, exact: true });
     return query && query.state.data === undefined && query.state.fetchStatus === "fetching" && query.promise
-      ? [query.promise.catch(() => undefined).then(() => client.invalidateQueries({ queryKey, exact: true }))]
+      ? [query.promise.catch(() => undefined).then(() => client.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false }))]
       : [];
   });
   // More messages open: nobody watches the recent window, but the thread still falls back to its rows.
