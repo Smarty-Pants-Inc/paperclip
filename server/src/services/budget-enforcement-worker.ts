@@ -14,6 +14,8 @@ import {
 import { hasPendingBudgetEvaluation } from "./budget-evaluation-work.js";
 import { hasDeliverableBudgetResume, hasPendingBudgetResumeForRun, nextBudgetResumeClaimExpiryAt } from "./budget-resume-continuation.js";
 import { readCostAccountingWork } from "./run-cost-accounting.js";
+import { indexPendingUsageReceipts, replayUsageReceipts } from "./usage-receipts.js";
+import { standsByForInstanceWork, wakeOnInstanceWorkTakeover } from "./scheduled-work.js";
 import { subscribeAllCompanyLiveEvents } from "./live-events.js";
 
 type Coordinator = Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">;
@@ -102,9 +104,13 @@ export function registerCostAccountingWork(db: Db, coordinator: Coordinator, rec
     runDuringDrain: true,
     async run(signal) {
       if (signal.aborted) return;
+      // Cross-process work: debt in the database is instance-wide, so a standby
+      // controller reads none of it. It only replays its own host's receipt spool.
+      if (standsByForInstanceWork()) { await replayUsageReceipts(db); return; }
       await withBudgetSpan("budget.accounting.recover", reconcile);
     },
     async hasPending() {
+      if (standsByForInstanceWork()) { nextDeadline = null; return (await indexPendingUsageReceipts()).size > 0; }
       const work = await readCostAccountingWork(db);
       nextDeadline = work.nextRunAt;
       return work.pending;
@@ -122,8 +128,10 @@ export function registerCostAccountingWork(db: Db, coordinator: Coordinator, rec
   // Those lease writers signal environment or retained-session cleanup.
   const unsubscribeLeases = [DELIVERY_QUEUES.environmentCleanup, DELIVERY_QUEUES.retainedNativeSessionCleanup]
     .map(queue => subscribeDeliveryWork(db, queue, worker.wake));
+  const unsubscribeTakeover = wakeOnInstanceWorkTakeover(worker.wake);
   const stop = () => {
     unsubscribe();
+    unsubscribeTakeover();
     for (const unsubscribeLease of unsubscribeLeases) unsubscribeLease();
     if (accountingWakes.get(db) === worker.wake) accountingWakes.delete(db);
   };
