@@ -52,7 +52,7 @@ import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
+import { companySecrets, companySecretVersions, environmentLeases, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import type {
   Environment,
   EnvironmentLease,
@@ -4860,6 +4860,8 @@ export function environmentRuntimeService(
       issueId?: string | null;
       executionWorkspaceId?: string | null;
       failureReason?: string;
+      /** Limit the teardown to this one lease of the scope (a deferred destroy). */
+      leaseId?: string;
     }): Promise<EnvironmentRuntimeLeaseRecord[]> {
       const scopeConditions = [
         input.issueId ? eq(environmentLeases.issueId, input.issueId) : undefined,
@@ -4876,6 +4878,7 @@ export function environmentRuntimeService(
             eq(environmentLeases.leasePolicy, "reuse_by_environment"),
             inArray(environmentLeases.status, ["active", "released", "retained", "failed", "pending_cleanup"]),
             ...scopeConditions,
+            input.leaseId ? eq(environmentLeases.id, input.leaseId) : undefined,
           ),
         );
 
@@ -4921,8 +4924,8 @@ export function environmentRuntimeService(
         // sandbox when the close is busy or fails, as the run-release road does.
         // A refused suspend is a failed close here, never a forced stop (also on
         // its retries), and a failed close keeps its bounded idle-close retry so
-        // it can still save. When a later close or release forgets that owner,
-        // this destroy runs again for the same scope.
+        // it can still save. Once a later close has saved, this one lease is
+        // destroyed, but only while its task (or workspace) is still terminal.
         if (leaseRow.providerLeaseId) {
           const failureReason = input.failureReason ?? "reusable_lease_destroyed";
           const warmSessions = await (await import("./native-runtime/native-session-executor.js"))
@@ -4934,7 +4937,19 @@ export function environmentRuntimeService(
               forceStopUnsettled: false,
               retryIdleCloseOnFailure: true,
               onLaterClose: () => {
-                void this.destroyReusableSandboxLeases(input).catch((err) => {
+                void (async () => {
+                  if (input.issueId) {
+                    const [issue] = await db.select({ status: issues.status }).from(issues)
+                      .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));
+                    if (issue?.status !== "done" && issue?.status !== "cancelled") return;
+                  } else if (input.executionWorkspaceId) {
+                    const [workspace] = await db.select({ status: executionWorkspaces.status }).from(executionWorkspaces)
+                      .where(and(eq(executionWorkspaces.id, input.executionWorkspaceId),
+                        eq(executionWorkspaces.companyId, input.companyId)));
+                    if (workspace?.status !== "archived" && workspace?.status !== "cleanup_failed") return;
+                  }
+                  await this.destroyReusableSandboxLeases({ ...input, leaseId: leaseRow.id });
+                })().catch((err) => {
                   logger.warn({ err, leaseId: leaseRow.id }, "reusable sandbox lease destroy after its warm close failed");
                 });
               },

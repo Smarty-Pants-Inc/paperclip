@@ -832,7 +832,7 @@ type WarmNativeSession = {
   idleCloseRetries?: number;
   /** Set by a terminal destroy's failed close: its retries never stop an unsaved Runner. */
   forbidUnsettledStop?: boolean;
-  /** Set by a terminal destroy's failed close: runs once when a later close or release forgets this owner. */
+  /** Set by a terminal destroy's failed close: runs once after a later close of this owner succeeds (its save is confirmed). */
   afterIdleClose?: () => void;
   idleTimer: ReturnType<typeof setTimeout> | null;
   lastActivityAt: string;
@@ -1063,7 +1063,7 @@ export function warmReturnPreparationProcess(target: AdapterExecutionTarget | nu
   }
 }
 
-/** Run, once, the follow-up a terminal destroy left on an owner whose close failed. */
+/** Run, once, the follow-up a terminal destroy left on an owner whose first close failed, after a later close saved it. */
 function runAfterIdleClose(entry: WarmNativeSession): void {
   const later = entry.afterIdleClose;
   entry.afterIdleClose = undefined;
@@ -1307,7 +1307,7 @@ export async function closeWarmNativeSessionsForEnvironment(input: {
   forceStopUnsettled?: boolean;
   /** Arm the bounded idle-close retry after a first failed close, so a temporary failure can still save. */
   retryIdleCloseOnFailure?: boolean;
-  /** With retryIdleCloseOnFailure: runs once when a later close or release forgets the owner. */
+  /** With retryIdleCloseOnFailure: runs once after a later close of the owner succeeds; never when the owner is only proven gone. */
   onLaterClose?: () => void;
   db?: Db;
 }): Promise<WarmNativeSessionCloseResult> {
@@ -1527,7 +1527,7 @@ async function closeIdleWarmNativeSessions(input: {
           onForcedStopFailed: error => { forcedStopFailure = error; },
         } : undefined));
         forgetWarmNativeSession(sessionId, entry);
-        runAfterIdleClose(entry);
+        if (!detach) runAfterIdleClose(entry);
         closed += 1;
       } catch (error) {
         if (detach) entry.closeOnReleaseReason = "released Runner local detach is unconfirmed";
@@ -1541,7 +1541,6 @@ async function closeIdleWarmNativeSessions(input: {
             providerLeaseId: entry.providerLeaseId ?? null, reason: input.reason, closeFailure: describeWarmCloseFailure(error) },
           "warm native session's Runner or sandbox is gone; released its owner");
           forgetWarmNativeSession(sessionId, entry);
-          runAfterIdleClose(entry);
           closed += 1;
           return;
         }
@@ -9703,7 +9702,7 @@ function armWarmNativeSessionIdleTimer(
     const released = current.released === true;
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
     const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!))
-      .then(() => { forgetWarmNativeSession(sessionId, current); runAfterIdleClose(current); })
+      .then(() => { forgetWarmNativeSession(sessionId, current); if (!released) runAfterIdleClose(current); })
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
         if (!released && error instanceof AgentDirectoryOperationBusyError) {
@@ -9721,7 +9720,6 @@ function armWarmNativeSessionIdleTimer(
               providerLeaseId: current.providerLeaseId ?? null },
             "warm native session's Runner or sandbox is gone; released its owner");
             forgetWarmNativeSession(sessionId, current);
-            runAfterIdleClose(current);
             return;
           }
           armWarmIdleCloseRetry(sessionId, current);
