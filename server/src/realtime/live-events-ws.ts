@@ -372,7 +372,15 @@ export function setupLiveEventsWebSocketServer(
         }
         return event;
       }
-      const principalActive = await eventRead(reads, event, viewer, "principal", async () => {
+      const payload = event.payload;
+      const issueId = typeof payload.issueId === "string" ? payload.issueId
+        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
+      const runId = typeof payload.runId === "string" ? payload.runId
+        : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
+      // A signed-in page reads the company check, run binding and task decision of a task or run event in one
+      // shared read, made after the last page joined it, rather than its own company check and run binding first.
+      const folded = useSessionReads && Boolean(issueId || runId);
+      const principalActive = folded || await eventRead(reads, event, viewer, "principal", async () => {
         if (useSessionReads) return canReadCompany(event.companyId);
         if (context!.apiKeyId) {
           const active = await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
@@ -387,11 +395,6 @@ export function setupLiveEventsWebSocketServer(
         return membership.length > 0 || admin;
       });
       if (!principalActive) return null;
-      const payload = event.payload;
-      const issueId = typeof payload.issueId === "string" ? payload.issueId
-        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
-      const runId = typeof payload.runId === "string" ? payload.runId
-        : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
       if (!useSessionReads && (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress")) {
         const allowed = await eventRead(reads, event, viewer, "transcript-scope", () => canReadCompany(event.companyId));
         if (!allowed) return null;
@@ -401,22 +404,34 @@ export function setupLiveEventsWebSocketServer(
       if (issueId) {
         readBindings.push({ companyId: event.companyId, scopeKind: "issue", issueId });
       }
-      if (runId) {
-        const run = await eventRead(reads, event, null, `run:${runId}`, async () => (await db.select({
-          companyId: heartbeatRuns.companyId,
-          scopeKind: heartbeatRuns.scopeKind,
-          issueId: heartbeatRuns.issueId,
-          // Reuse this narrow binding for navigation hints after authorization.
-          parentId: issues.parentId,
-        }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
-          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, event.companyId))))[0]);
+      const readRunBinding = async (id: string) => (await db.select({
+        companyId: heartbeatRuns.companyId,
+        scopeKind: heartbeatRuns.scopeKind,
+        issueId: heartbeatRuns.issueId,
+        // Reuse this narrow binding for navigation hints after authorization.
+        parentId: issues.parentId,
+      }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
+        .where(and(eq(heartbeatRuns.id, id), eq(heartbeatRuns.companyId, event.companyId))))[0];
+      if (runId && !folded) {
+        const run = await eventRead(reads, event, null, `run:${runId}`, () => readRunBinding(runId));
         if (!run) return null;
         readBindings.push(run);
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
-      if (!(await eventRead(reads, event, viewer, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
-        (await getHeartbeatRunReadDecisions(db, access, context!.actor, readBindings,
-          useSessionReads ? { verifiedCompanyScopeReadId: event.companyId } : undefined)).every(Boolean)))) return null;
+      const decision = await eventRead(reads, event, viewer, `read:${issueId ?? ""}:${runId ?? ""}`, async () => {
+        let bindings = readBindings;
+        let run: Awaited<ReturnType<typeof readRunBinding>> | undefined;
+        if (folded) {
+          if (!(await canReadCompany(event.companyId))) return null;
+          run = runId ? await readRunBinding(runId) : undefined;
+          if (runId && !run) return null;
+          if (run) bindings = [...readBindings, run];
+        }
+        return (await getHeartbeatRunReadDecisions(db, access, context!.actor, bindings,
+          useSessionReads ? { verifiedCompanyScopeReadId: event.companyId } : undefined)).every(Boolean) ? { run } : null;
+      });
+      if (!decision) return null;
+      if (decision.run?.issueId) navigationTask = { id: decision.run.issueId, parentId: decision.run.parentId };
       if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
         try {
           const skills = skillAccessService(db, context!.actor);

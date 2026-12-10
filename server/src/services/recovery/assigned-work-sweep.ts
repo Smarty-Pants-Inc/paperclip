@@ -47,6 +47,7 @@ import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomati
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
+import { personStopOutcome } from "../person-stop-result.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -513,12 +514,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               companyId, issueId: issue.id, runId: latest.id, agentId: latest.agentId,
             })),
           settlingUntil: latest.runtimeMode === "legacy" && latest.controllerBootId && leaseUntil
-            && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil : null,
+            && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil
+            // Seam 0260: a person's Stop still settling (0233) defers this pass, up to the invariant's settling bound.
+            : latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "pending" ? new Date(8.64e15) : null,
           operatorStopped: latest.agentId === issue.assigneeAgentId && (
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))
             // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
-            || (latest.status === "succeeded" && json(latest.resultJson).personStop != null)),
+            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed")),
         } : null,
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),

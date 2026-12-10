@@ -405,6 +405,19 @@ async function startServerWithDatabaseTeardown(
   ): Promise<MigrationSummary> {
     const autoApply = opts?.autoApply === true;
     let state = await inspectMigrations(connectionString);
+    // A deployment that rolls back across migrations can refuse to serve a
+    // schema newer than this build, instead of mis-reading what it adds.
+    if (state.newerApplied && process.env.PAPERCLIP_MIGRATION_REFUSE_NEWER_SCHEMA === "true") {
+      const { newerApplied: newer } = state;
+      const applied = newer.name ?? `hash ${newer.hash?.slice(0, 12) ?? "unknown"}`;
+      throw new Error(
+        `${label} has an applied migration newer than this build: ${applied}, recorded at ` +
+          `${new Date(newer.createdAt).toISOString()}. This build's newest migration is ${newer.newestKnown.fileName} ` +
+          `(${new Date(newer.newestKnown.folderMillis).toISOString()}). Refusing to start against a newer schema ` +
+          "(PAPERCLIP_MIGRATION_REFUSE_NEWER_SCHEMA=true). Roll forward to a build that has that migration, or set " +
+          "PAPERCLIP_MIGRATION_REFUSE_NEWER_SCHEMA=false deliberately after draining running work.",
+      );
+    }
     if (state.status === "needsMigrations" && state.reason === "pending-migrations") {
       const repair = await reconcilePendingMigrationHistory(connectionString);
       if (repair.repairedMigrations.length > 0) {
@@ -1605,8 +1618,13 @@ async function startServerWithDatabaseTeardown(
   });
   // Its stop also removes the run-status listener that wakes resume delivery.
   server.on("close", () => { void budgetEnforcementWorker.stop(); });
-  const instanceScanLease = crossProcessWork ? createInstanceScanLease(db) : undefined;
-  const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting, instanceScanLease);
+  // Each shared scan has its own lease, so a controller that stops running one scan (cleanup pauses in
+  // an idle drain, accounting does not) hands that scan on without keeping it from its peers.
+  const accountingScanLease = crossProcessWork
+    ? createInstanceScanLease(db, "accounting", config.heartbeatSchedulerIntervalMs) : undefined;
+  const cleanupScanLease = crossProcessWork
+    ? createInstanceScanLease(db, "environment_cleanup", config.heartbeatSchedulerIntervalMs) : undefined;
+  const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting, accountingScanLease);
   server.on("close", accountingWorker.stop);
   const personCommentWaitWorker = registerPersonCommentWaitWork(db, deliveryWork);
   server.on("close", personCommentWaitWorker.stop);
@@ -1667,7 +1685,7 @@ async function startServerWithDatabaseTeardown(
   const startEnvironmentCleanup = async () => {
     const worker = registerEnvironmentCleanupWork(db, deliveryWork, {
       sweepPending: runEnvironmentLeaseCleanupSweep,
-      instanceScanLease,
+      instanceScanLease: cleanupScanLease,
       flushLocalOrphanCleanups: cleanupInspectionRuntime.flushLocalOrphanCleanups,
       historical: isCloudManagedInstance() ? historicalCleanup : undefined,
       canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,

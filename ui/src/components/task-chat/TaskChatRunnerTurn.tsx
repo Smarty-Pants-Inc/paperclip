@@ -1,7 +1,7 @@
 import { groupImageResources } from "./image-resources";
 import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerLookup, useTaskChatAnswerBoundary, useTaskChatRunItemPlacement, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
-import { RunnerReasoningDisplay } from "./reasoning-display";
-import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
+import { RunnerReasoningDisplay, useFinishedInlineReasoning } from "./reasoning-display";
+import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
 import { useTaskChatExpansion } from "./expansion-state";
 import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
@@ -24,7 +24,7 @@ import type {
 } from "./task-chat-model";
 import { TaskChatAgentIdentity, TaskChatAnswerIdentity, TaskChatBubble } from "./TaskChatBubble";
 import { pendingRunWaitLabel } from "@/lib/run-wait-label";
-import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice } from "./TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice, type TaskChatRunClock } from "./TaskChatAnswerFooter";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
@@ -255,7 +255,11 @@ function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer 
   );
 }
 
-export function TaskChatRunnerTurn({
+export function TaskChatRunnerTurn(props: Parameters<typeof RunnerTurnContent>[0]) {
+  return <RunnerReasoningDisplay><RunnerTurnContent {...props} /></RunnerReasoningDisplay>;
+}
+
+function RunnerTurnContent({
   runId,
   agentName,
   agentIcon,
@@ -272,6 +276,7 @@ export function TaskChatRunnerTurn({
   startupSessionResumed = false,
   startedAtMs,
   finishedAtMs,
+  finalRunClock,
   activityUnavailable = false,
   workHistory,
   allowSummaryFallback = true,
@@ -310,6 +315,7 @@ export function TaskChatRunnerTurn({
   startupSessionResumed?: boolean;
   startedAtMs: number | null;
   finishedAtMs?: number | null;
+  finalRunClock?: TaskChatRunClock;
   activityUnavailable?: boolean;
   workHistory?: import("./task-chat-model").TaskChatTurnItem["workHistory"];
   allowSummaryFallback?: boolean;
@@ -340,6 +346,7 @@ export function TaskChatRunnerTurn({
     decision: TaskChatRuntimeRequestDecision,
   ) => void | Promise<void>;
 }) {
+  const inlineReasoning = useFinishedInlineReasoning();
   const [workHistoryExpanded, setWorkHistoryExpanded] = useTaskChatExpansion(`${turnId}:work`, false);
   const [stoppedWorkExpanded, setStoppedWorkExpanded] = useTaskChatExpansion(`${turnId}:stopped-work`, true);
   const answerFor = useTaskChatAnswerLookup();
@@ -423,7 +430,10 @@ export function TaskChatRunnerTurn({
   // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
   const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff");
   const completedDisclosure = !failed && !personStopped && !carriesTaskCards && Boolean(response || savedResponses?.length);
-  const compactWorkDisclosure = completedDisclosure && Boolean(workHistory?.label);
+  const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
+  const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
+    row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
+  const compactWorkDisclosure = completedDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
   const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
@@ -452,6 +462,7 @@ export function TaskChatRunnerTurn({
         rows={[row]}
         completed
         history={history}
+        spanScope={inlineOwnsReasoning ? turnId : undefined}
         renderChild={renderTimelineChild}
         expanded={workHistoryExpanded}
         onExpandedChange={setWorkHistoryExpanded}
@@ -505,9 +516,17 @@ export function TaskChatRunnerTurn({
       // A tool-only fragment must not inherit the phase's earlier prose.
       const fragment = pieces.length === 1 ? row : { ...row, ...piece, interstitial: piece.interstitial, id: `${row.id}:receipt:${index}` };
       const answerId = piece.interstitial && answerFor(piece.interstitial.id) ? piece.interstitial.id : undefined;
-      const fragmentHistory = row.id === historyDisclosurePhaseId && index === pieces.length - 1 ? workHistory : undefined;
+      const fragmentHistory = !compactRows && !inlineOwnsReasoning && row.id === historyDisclosurePhaseId && index === pieces.length - 1 ? workHistory : undefined;
       parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment, fragmentHistory) });
     }
+  }
+  if (compactRows && workHistory) for (const row of compactRows) {
+    const index = parts.findIndex(part => part.authoredAtMs !== undefined && part.authoredAtMs > row.atMs);
+    parts.splice(index < 0 ? parts.length : index, 0, {
+      key: row.id, authoredAtMs: row.atMs, timeline: true,
+      placement: placeWorkAt(row.atMs, row.eventSeq),
+      content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory} />,
+    });
   }
   // Earlier saved answers remain in this segment when a newer final arrives.
   // Their native first-authored times choose insertion points independently of
@@ -534,11 +553,14 @@ export function TaskChatRunnerTurn({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
+  // A response wake can complete the answer while leaving the conversation open.
+  const answerRunClock = final && !failed && !personStopped && !pendingWait &&
+    !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
   // A person's Stop has one run ending, even if the provider seals its answer
   // and later reports success. Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} endingOwnedByRun={personStopped} /> : null;
+        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped} /> : null;
   const footer = (terminal || pendingWait) && (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
@@ -581,7 +603,7 @@ export function TaskChatRunnerTurn({
   };
 
   return (
-    <RunnerReasoningDisplay><TaskChatShimmerScope items={items}><ToolCallProgressRunProvider runId={runId}><div
+    <TaskChatShimmerScope items={items}><ToolCallProgressRunProvider runId={runId}><div
       className="group/runner flex min-w-0 flex-col"
       data-testid="task-chat-runner-turn"
       data-phase={status === "queued" ? "startup" : undefined}
@@ -596,6 +618,6 @@ export function TaskChatRunnerTurn({
       {footer}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
-    </div></ToolCallProgressRunProvider></TaskChatShimmerScope></RunnerReasoningDisplay>
+    </div></ToolCallProgressRunProvider></TaskChatShimmerScope>
   );
 }

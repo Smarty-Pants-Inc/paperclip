@@ -997,9 +997,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       cause: "native_continuation_requires_reconciliation",
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}) },
-      // The fresh-continuation fallback settles this hold unless its cause is
-      // the person's; the text never asks anyone to repair the run.
-      nextAction: "The run stopped before it finished. Paperclip continues the task from its last saved work.",
+      nextAction: "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,
@@ -1139,14 +1137,26 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       )).limit(1);
       if (!candidate) throw new Error("wake-queue: the coalesce target run was not found for this company");
       if (candidate.agentId !== input.agentId) return null;
-      const [primary] = candidate.wakeupRequestId ? await tx.select().from(agentWakeupRequests).where(and(
+      const lockPrimary = async () => candidate.wakeupRequestId ? await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.id, candidate.wakeupRequestId), eq(agentWakeupRequests.companyId, input.companyId),
         eq(agentWakeupRequests.agentId, input.agentId),
       )).for("update").limit(1) : [];
-      const [current] = await tx.select().from(heartbeatRuns).where(and(
+      const lockRun = () => tx.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, candidate.id), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, input.agentId),
       )).for("update").limit(1);
+      // A started run's own bound wake is locked after the run, as terminal projection takes them (with no
+      // task lock); a still-queued (or scheduled) run's wake before it, as every queue route does. Under
+      // this issue lock a queued run cannot start, and a running one can only end.
+      let primary: typeof agentWakeupRequests.$inferSelect | undefined;
+      let current: typeof heartbeatRuns.$inferSelect | undefined;
+      if (candidate.status === "running") {
+        [current] = await lockRun();
+        [primary] = await lockPrimary();
+      } else {
+        [primary] = await lockPrimary();
+        [current] = await lockRun();
+      }
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message

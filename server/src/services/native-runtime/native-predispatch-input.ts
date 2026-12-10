@@ -8,6 +8,8 @@ import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql } from "../queued-comment-delivery.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
 
 /** Settle passive receipts on delivery proof, independently of the run outcome. */
 async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update">,
@@ -109,6 +111,12 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // Serialize issue ownership without blocking a run event writer's FK KEY SHARE.
     const [issue] = await tx.select().from(issues).where(and(eq(issues.id, source.issueId!),
       eq(issues.companyId, scope.companyId))).for("no key update");
+    // With routed Stops, the task's queued wakes come before the run (THE RULE's order).
+    if (crossProcessWorkEnabled()) {
+      const [owner] = await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
+      if (owner) await lockQueuedStopWakes(tx, { companyId: scope.companyId, agentId: owner.agentId, issueId: source.issueId! });
+    }
     const [row] = await tx.select({ run: heartbeatRuns, config: agents.adapterConfig }).from(heartbeatRuns)
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
       .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)))

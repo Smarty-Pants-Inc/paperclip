@@ -274,6 +274,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 
   const envConfig = parseObject(config.env);
+  // Track the caller binding before workspace defaults are merged.
+  const hasConfiguredAgentHome = Object.prototype.propertyIsEnumerable.call(envConfig, "AGENT_HOME") &&
+    typeof envConfig.AGENT_HOME === "string";
   const env: Record<string, string> = {
     ...buildPaperclipEnv(agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
@@ -335,6 +338,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     env,
     config,
     useSourceGlobalPaths: !executionTargetIsRemote,
+    controllerEnvFallback: !executionTargetIsRemote,
     sandboxToolOomPreference: executionTarget?.kind === "remote" && executionTarget.transport === "sandbox",
   });
   const localRuntimeConfigHome =
@@ -351,18 +355,25 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     );
     const timeoutSec = adapterExecutionTimeout.timeoutSec;
     const graceSec = asNumber(config.graceSec, 20);
+    const commandPrepEnv = { ...preparedRuntimeConfig.env };
+    if (executionTargetIsRemote) {
+      // Omit unstaged controller paths without dropping a caller's guest binding.
+      if (localRuntimeConfigHome) delete commandPrepEnv.XDG_CONFIG_HOME;
+      if (!hasConfiguredAgentHome) delete commandPrepEnv.AGENT_HOME;
+    }
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,
       target: executionTarget,
       installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env: runtimeEnv,
+      env: commandPrepEnv,
       timeoutSec,
       graceSec,
       onLog,
     });
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandPrepEnv, {
+      localEnv: runtimeEnv,
       installCommand: SANDBOX_INSTALL_COMMAND,
       timeoutSec,
     });

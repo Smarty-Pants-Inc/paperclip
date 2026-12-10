@@ -163,6 +163,7 @@ import {
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
+import { stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -1612,10 +1613,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // new isolated workspace), so its cleanup continues without holding it.
         // A succeeded run named only as this run's source (a continuation of a
         // finished turn, not the task's execution owner) is not an attempt
-        // this run replaces. The reusable sandbox lease it merely still holds
-        // is the box the task's next run takes over, and nothing else
-        // releases it: waiting for it here waited for this run's own start,
-        // so the run stayed queued for good. Only that lease is left out.
+        // this run replaces. A reusable sandbox lease it kept as `retained` is
+        // a box this run can take over, so that lease alone does not hold it.
+        // An `active` lease still holds: this run never takes over another
+        // run's active lease, and the source's own settlement releases it.
         // The source's finalization and any lease cleanup that is pending,
         // failed or in flight hold this run as they hold any other.
         const continuesFinishedTurn = previousRunId !== executionOwnerId && previous?.status === "succeeded";
@@ -5576,12 +5577,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
           if (explicitContinuation) {
-            enrichedContextSnapshot.forceFreshSession = true;
+            // A follow-up stopped before any provider work left the session as its
+            // predecessor did: no reset is added for it. A reset the wake asked for stays.
+            if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
               personRetryQuestionSource = { sourceRunId: explicitContinuation.previousRunId, userId: opts.requestedByActorId, unstopped: true };
           }
+          // Ours: a task Retry keeps the task's session when the stopped run's own session is still the
+          // saved one. Only the Retry's own fresh request is withdrawn; every later reset, selection and the provider decide.
+          if (opts.taskRetryRequestId && !opts.failedRunId && personRetryQuestionSource && !personRetryQuestionSource.automatic
+              && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true
+              && await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
+                companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
+                sourceRunId: personRetryQuestionSource.sourceRunId }))
+            delete enrichedContextSnapshot.forceFreshSession;
 
           if (opts.queuedCommentInterruptId && issue.status === "done") {
             const reopened = await issuesSvc.updateForCompany(issue.id, issue.companyId,

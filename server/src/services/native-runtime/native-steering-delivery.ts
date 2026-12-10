@@ -10,6 +10,7 @@ import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, subscribeNativeCommandOwnerAttachment,
   waitForNativeCommandAck, type NativeCommandOwner } from "./native-command-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
+import { storedSteeringAcknowledgement } from "../run-identity.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type SteeringAuthority = { userId: string; source?: AuthorizationActor["source"]; keyId?: string | null };
@@ -30,9 +31,50 @@ const runScope = ({ issue, targetRunId }: SteerQueuedCommentInput) =>
 const sameCommand = (saved: NativeSteeringCommand, input: SteerQueuedCommentInput) =>
   saved.input.queueId === input.queueId && saved.input.commentId === input.commentId;
 
+/** An automatic steer recorded before its send by the run's owner (boot and generation) for the turn it
+ * targets (written only by the sending process, never by the owner's steering worker). Pending until its
+ * receipt, its refusal, or the end of the run. */
+export type AutomaticSteeringSend = { attemptId: string; queueId: string; commentId: string; ownerBootId: string;
+  ownerGeneration: number; turnId: string; state: "pending" | "acknowledged" | "rejected"; recordedAt: string };
+export const automaticSteeringSends = (result: Record<string, unknown> | null | undefined): AutomaticSteeringSend[] =>
+  Array.isArray(result?.automaticSteeringSends) ? result.automaticSteeringSends : [];
+export const pendingAutomaticSteeringSend = (result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) =>
+  automaticSteeringSends(result).find(send => send.state === "pending" && send.queueId === queueId && send.commentId === commentId);
+/** A routed command of this queue entry that the owner's worker will still send or settle. */
+export const pendingRoutedSteering = (result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) =>
+  commands(result).some(command => command.state === "pending" && command.input.queueId === queueId && command.input.commentId === commentId);
+
+/** A receipt for a queue entry settles every automatic send of that entry still pending: the message is
+ * in the session and its queue entry is consumed. Without such a send the run's result is unchanged. */
+export function settleAutomaticSteeringSends(result: Record<string, unknown>, queueId: string, commentId: string) {
+  if (!pendingAutomaticSteeringSend(result, queueId, commentId)) return result;
+  return { ...result, automaticSteeringSends: automaticSteeringSends(result).map(send => send.state === "pending"
+    && send.queueId === queueId && send.commentId === commentId ? { ...send, state: "acknowledged" as const } : send) };
+}
+
+/** One reservation for both senders. An automatic send of this entry whose outcome is unknown is never
+ * sent again by the routed Steer; only the receiver's stored acknowledgement may settle it, and then
+ * the owner's worker reads that acknowledgement and sends nothing. True: leave the entry alone. */
+async function automaticSendInFlight(tx: Pick<Db, "select">, result: Record<string, unknown> | null | undefined, input: SteerQueuedCommentInput) {
+  return Boolean(pendingAutomaticSteeringSend(result, input.queueId, input.commentId)) && !await storedSteeringAcknowledgement(tx,
+    { companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId });
+}
+
+/** This process as the run's owner: its boot on the run's coordinator row, at that row's generation.
+ * A hint only: each owner transaction locks that row for this boot and generation first, and checks its
+ * lease by the database clock after its last wait (lockNativeSteeringOwner, assertNativeSteeringOwnerLive). */
+export async function readNativeSteeringOwner(db: Pick<Db, "select">, input: SteerQueuedCommentInput): Promise<NativeCommandOwner | null> {
+  const { bootId } = await currentNativeControllerIdentity();
+  const [row] = await db.select({ generation: nativeRunFinalizations.controllerGeneration }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.runId, input.targetRunId), eq(nativeRunFinalizations.companyId, input.issue.companyId),
+    eq(nativeRunFinalizations.controllerBootId, bootId)));
+  return row ? { bootId, generation: row.generation } : null;
+}
+
 export function nativeSteeringReserved(result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) {
   return commands(result).some(command => command.state === "pending" && command.reserved === true
-    && command.input.queueId === queueId && command.input.commentId === commentId);
+    && command.input.queueId === queueId && command.input.commentId === commentId)
+    || automaticSteeringSends(result).some(send => send.state === "pending" && send.queueId === queueId && send.commentId === commentId);
 }
 
 /** The owner's send claim: the caller already holds the coordinator (lockNativeSteeringOwner). */
@@ -43,6 +85,7 @@ export async function reserveNativeSteering(tx: Tx, command: NativeSteeringComma
   const saved = commands(run?.result);
   const current = saved.find(item => sameCommand(item, command.input) && item.attemptId === command.attemptId);
   if (!current || current.state !== "pending") return false;
+  if (await automaticSendInFlight(tx, run?.result, command.input)) return false;
   await assertNativeSteeringOwnerLive(tx, command.input, owner);
   if (!current.reserved) await tx.update(heartbeatRuns).set({ resultJson: { ...run.result,
     nativeSteeringCommands: saved.map(item => item === current ? { ...item, reserved: true } : item) } }).where(scope);
@@ -66,7 +109,7 @@ export async function readRemoteSteeringDisposition(db: Pick<Db, "select">, comp
     inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.capabilities.updated"]),
     sql`(${heartbeatRunEvents.eventType} <> 'session.capabilities.updated' or ${payload}->'turnControls' is not null)`,
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  if (session?.supportsSteering == null) return "temporarily_unavailable";
+  if (session?.supportsSteering == null) return run?.providerKind === "pi_rpc" ? "available" : "temporarily_unavailable";
   return session.supportsSteering ? "available" : "unsupported";
 }
 
@@ -90,6 +133,9 @@ export async function enqueueNativeSteering(tx: Tx, input: SteerQueuedCommentInp
   if (run?.status !== "running" || run.mode !== "native") throw conflict("The queued message targets a stale run");
   // A Stop pressed for this run takes no new steer; replays above keep their answer.
   if ((run.result as { personStop?: unknown } | null)?.personStop) throw conflict("This run is being stopped; the message is answered after it stops");
+  if (await automaticSendInFlight(tx, run.result, input)) {
+    throw conflict("The queued message is already being dispatched", { code: "queued_comment_already_dispatching" });
+  }
   const message = await readMessage();
   const turnId = await readActiveNativeTurn(tx, input.issue.companyId, input.targetRunId);
   if (!turnId) throw conflict("The target turn is not active.", { code: "steering_temporarily_unavailable", retryable: true });

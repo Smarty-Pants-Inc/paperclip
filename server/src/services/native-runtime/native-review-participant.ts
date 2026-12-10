@@ -55,6 +55,7 @@ export type NativeReviewAssignmentFacts = {
     contextSnapshot: Record<string, unknown> | null;
   };
   allowResolvedByRunId?: string;
+  recoveringOwnRetry?: boolean;
 };
 
 export type NativeReviewAssignment = {
@@ -107,9 +108,12 @@ export function validateNativeReviewAssignmentFacts(input: NativeReviewAssignmen
       input.actingRun.id.length === 0 ||
       input.actingRun.companyId !== input.companyId ||
       input.actingRun.agentId !== input.agentId ||
-      input.actingRun.status !== "running" ||
+      !(input.actingRun.status === "running" ||
+        (input.recoveringOwnRetry === true && input.actingRun.status === "failed")) ||
       input.actingRun.nativeIssueId !== input.issueId ||
       (input.issueExecutionRunId !== undefined &&
+        input.issueExecutionRunId !== input.actingRun.id) ||
+      (input.recoveringOwnRetry === true &&
         input.issueExecutionRunId !== input.actingRun.id) ||
       !actingContext ||
       actingContext.nativeReviewInteractionId !== interaction.id ||
@@ -151,6 +155,7 @@ export async function getNativeReviewAssignment(
     actingRunId?: string;
     issueExecutionRunId?: string | null;
     allowResolvedByRunId?: string;
+    recoveringOwnRetry?: boolean;
   },
 ): Promise<NativeReviewAssignment | null> {
   const context = readNativeReviewAssignmentContext(input.contextSnapshot);
@@ -173,6 +178,7 @@ export async function getNativeReviewAssignment(
     eq(statusDecisions.issueId, input.issueId),
   )).limit(1).then((rows) => rows[0] ?? null);
   if (!interaction || !decision) return null;
+  if (interaction.dismissedAt) return null; // a reviewer a person dismissed has left the round: its card takes no verdict
   const sourceRun = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, decision.runId),
     eq(heartbeatRuns.companyId, input.companyId),
@@ -213,6 +219,7 @@ export async function getNativeReviewAssignment(
       : undefined,
     issueExecutionRunId: input.issueExecutionRunId,
     allowResolvedByRunId: input.allowResolvedByRunId,
+    recoveringOwnRetry: input.recoveringOwnRetry === true && actingRun !== undefined,
   });
   return valid ? { interaction, sourceDecision: decision, sourceRun } : null;
 }

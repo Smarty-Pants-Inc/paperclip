@@ -68,7 +68,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const pendingEventsByRunRef = useRef(new Map<string, HeartbeatRunEvent[]>());
   const [errorsByRun, setErrorsByRun] = useState<Map<string, NativeRunTranscriptError>>(new Map());
   const [hydratedRunIds, setHydratedRunIds] = useState<ReadonlySet<string>>(new Set());
-  const [hydratedStatusByRun, setHydratedStatusByRun] = useState(new Map<string, string>());
+  const [hydratedStatusByRun, setHydratedStatusByRun] = useState(new Map<string, { status: string; full: boolean }>());
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => setRetryGeneration((value) => value + 1), []);
   const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[]; activityLabel?: string }>());
@@ -147,7 +147,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     const runsById = new Map(nativeRuns.map(run => [run.id, run]));
     // A stream transition has nothing to add to an already-hydrated terminal
     // run. Every other run is disposed here and re-read below, as on Retry.
-    const settled = (run: NativeRunTranscriptSource) => !isLive(run.status) && hydratedStatusByRun.get(run.id) === run.status
+    const settled = (run: NativeRunTranscriptSource) => !isLive(run.status) && hydratedStatusByRun.get(run.id)?.status === run.status
       && !errorsByRun.has(run.id) && !historyReadsRef.current.has(run.id) && !sequence(run.id).needsCatchup;
     // Reconcile each run's reader, not the whole effect's shared lifetime.
     // Adding/removing a sibling or changing its status must not abort this run.
@@ -276,9 +276,11 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             return next;
           });
           interruptedReadsRef.current.delete(run.id);
+          const full = !failed && !run.conversationOnly;
           setHydratedStatusByRun((previous) => {
-            if (previous.get(run.id) === run.status) return previous;
-            return new Map(previous).set(run.id, run.status);
+            const hydrated = previous.get(run.id);
+            if (hydrated?.status === run.status && hydrated.full === full) return previous;
+            return new Map(previous).set(run.id, { status: run.status, full });
           });
         } catch (error) {
           if (cancelled) return;
@@ -324,7 +326,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         },
       });
       if (refreshExisting || changedModes.has(run.id) || interruptedReadsRef.current.has(run.id) || isLive(run.status)
-        || hydratedStatusByRun.get(run.id) !== run.status || errorsByRun.has(run.id) || sequence(run.id).needsCatchup) void refreshRun();
+        || hydratedStatusByRun.get(run.id)?.status !== run.status || errorsByRun.has(run.id) || sequence(run.id).needsCatchup) void refreshRun();
     }
   }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
 
@@ -349,12 +351,19 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   }, [eventsByRun, nativeRuns, savedHistory]);
 
   const terminalHydratedRunIds = useMemo(() => new Set(nativeRuns
-    .filter((run) => !isLive(run.status) && hydratedStatusByRun.get(run.id) === run.status)
+    .filter((run) => !isLive(run.status) && hydratedStatusByRun.get(run.id)?.status === run.status)
     .map((run) => run.id)), [nativeRuns, hydratedStatusByRun]);
 
   const availableRunIds = useMemo(() => new Set([...savedHistory.keys(), ...hydratedRunIds]), [savedHistory, hydratedRunIds]);
   const availableTerminalRunIds = useMemo(() => new Set([...savedHistory.keys(), ...terminalHydratedRunIds]), [savedHistory, terminalHydratedRunIds]);
+  // Rendering may temporarily retain old paint across a mode transition. Only
+  // a completed read/cache hit for the current full mode replaces compact work.
+  const terminalFullRunIds = useMemo(() => new Set(nativeRuns.filter(run =>
+    !isLive(run.status) && !run.conversationOnly &&
+    (savedHistory.has(run.id) || (hydratedStatusByRun.get(run.id)?.full && hydratedStatusByRun.get(run.id)?.status === run.status)),
+  ).map(run => run.id)), [nativeRuns, savedHistory, hydratedStatusByRun]);
   return {
+    terminalFullRunIds,
     transcriptByRun, activityLabelByRun, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
     isInitialHydrating: nativeRuns.some((run) => !availableRunIds.has(run.id)),
   };

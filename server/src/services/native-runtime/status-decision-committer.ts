@@ -7,6 +7,8 @@ import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { forbidden, HttpError } from "../../errors.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
+import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
+import { withoutLeftNativeReviewers } from "./native-review-round.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
@@ -1831,6 +1833,7 @@ export async function commitNativeStatusDecision(input: {
     resultId: string;
     gateId: string;
   };
+  externalChatResponseTurn?: boolean;
 }) {
   if (input.decision.reasonCode === null) {
     throw new Error("native_status_reason_code_required");
@@ -2312,6 +2315,21 @@ export async function commitNativeStatusDecision(input: {
         throw new NativeStatusRaceError();
       }
     }
+    // A later worker decision that names its own pending agent review card as the gate: kept as it is when nothing new
+    // was submitted, renewed on the new decision when something was (the renewal core of #21044).
+    let renewedReview: Awaited<ReturnType<typeof prepareNativeReviewRenewal>> = null;
+    if (!input.reviewResponsePresentation && !input.externalChatResponseTurn && !isConversation(issue) && input.decision.statusAction === "in_review" &&
+        input.decision.effects.some(effect => effect.kind === "create_interaction" && effect.gate?.kind === "interaction")) {
+      renewedReview = await prepareNativeReviewRenewal(tx as unknown as Db, {
+        companyId: input.companyId, issueId: input.issueId, runId: input.runId,
+        agentId: originRun?.agentId ?? null, assessmentId: input.assessmentId, issueStatus: issue.status,
+        issueStatusVersion: Number(issue.statusVersion), issueLastStatusDecisionId: issue.lastStatusDecisionId,
+        assigneeAgentId: issue.assigneeAgentId, decision: input.decision,
+      });
+    }
+    if (renewedReview) input = { ...input, decision: renewedReview.decision };
+    // A reviewer that left a review round of this task (a person's dismissal, or a withdrawal) is never asked again here.
+    if (input.decision.statusAction === "in_review") input = { ...input, decision: await withoutLeftNativeReviewers(tx as unknown as Db, input) };
     let externalChatReviewPresentation = null;
     if (
       reasonCode === "governed_response_waiting" &&
@@ -2516,6 +2534,11 @@ export async function commitNativeStatusDecision(input: {
       await supersedeExternalReviewRequestsInTransaction(tx as unknown as Db, binding, candidates, publications);
     }
 
+    if (renewedReview) await retireRenewedNativeReviews(tx as unknown as Db, {
+      companyId: input.companyId, issueId: input.issueId, runId: input.runId, interactions: renewedReview.interactions,
+    }, publications);
+    if (input.decision.statusAction === "in_review" && input.decision.effects.some(effect => effect.kind === "bind_reviewer")) await pinNativeReviewSubmission(
+      tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, decisionId: decisionRow.id, agentId: originRun?.agentId ?? null });
     const materialized: NativeMaterializedStatusEffect[] = [];
     const preMaterializedEffects = new Map(
       (input.preMaterializedEffects ?? []).map((effect) => [

@@ -163,6 +163,9 @@ export async function claimNativeSessionResumptions(input: {
     let leaseLiveByDatabaseClock = false;
     const claimed = await input.db.transaction(async (tx) => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
+      // FOR UPDATE, not NO KEY UPDATE: the task update below locks this issue FOR UPDATE again, and a
+      // weaker first lock would make that an upgrade, which deadlocks with a reader that holds the
+      // issue's KEY SHARE and waits for the run.
       const [issue] = await tx.select().from(issues).where(and(
         eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.issueId),
       )).for("update").limit(1);

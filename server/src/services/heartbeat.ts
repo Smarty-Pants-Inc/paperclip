@@ -20,6 +20,7 @@ import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.j
 import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native-runtime/provider-limit-resume.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
+import { repairLostNativeReviews } from "./recovery/pending-native-review-recovery.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
@@ -1776,6 +1777,9 @@ export function heartbeatService(
   }
 
   async function reconcileStrandedAssignedIssues(opts?: Parameters<typeof recovery.reconcileStrandedAssignedIssues>[0]) {
+    // One repair wake for a pending agent completion review whose only review turn was lost (the bounded form of #21044's pass).
+    if (opts?.companyId && opts.issueId) await repairLostNativeReviews(db, { companyId: opts.companyId, issueId: opts.issueId,
+      onDeferredDeadline: opts.onDeferredDeadline }).catch(err => logger.warn({ err, issueId: opts.issueId }, "Pending completion review repair failed; will retry"));
     return recovery.reconcileStrandedAssignedIssues({
       ...opts,
       issueCreatedAtGte: await getWorktreeExecutionCutoff(),

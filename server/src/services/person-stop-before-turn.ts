@@ -8,6 +8,8 @@ import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } fr
 import { logger } from "../middleware/logger.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -54,20 +56,54 @@ export function mergePersonStopReturned(ids: readonly string[], source: "queued"
     from ordered)`;
 }
 
+const queuedStopWakes = (stopped: { companyId: string; agentId: string; issueId: string }) => and(
+  eq(agentWakeupRequests.companyId, stopped.companyId), eq(agentWakeupRequests.agentId, stopped.agentId),
+  inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"]), isNull(agentWakeupRequests.runId),
+  sql`${agentWakeupRequests.payload}->>'issueId' = ${stopped.issueId}`);
+
+/** A routed Stop's order (THE RULE's, with the product's "task, queue, run" inside it): coordinator,
+ * issue, then the task's queued wakes of this agent in id order in one statement, then the run, then
+ * the run's own bound wake. It never holds the run while it waits for a queued wake. Returns the ids it
+ * locked: the Stop works on these and takes no second set; a wake that starts to match later belongs to
+ * a later transaction. */
+export async function lockQueuedStopWakes(tx: Tx, stopped: { companyId: string; agentId: string; issueId: string }) {
+  return (await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(queuedStopWakes(stopped))
+    .orderBy(agentWakeupRequests.id).for("update")).map(row => row.id);
+}
+
+/** Comments a recorded send has in flight to the session (a routed steer reserved for sending, or an
+ * automatic steer recorded before its send) are not handed back: their outcome is not known yet. */
+function sendingCommentIds(result: unknown) {
+  const value = asRecord(result);
+  const routed = Array.isArray(value?.nativeSteeringCommands) ? value.nativeSteeringCommands : [];
+  const automatic = Array.isArray(value?.automaticSteeringSends) ? value.automaticSteeringSends : [];
+  return [...routed.filter(command => asRecord(command)?.state === "pending" && asRecord(command)?.reserved === true)
+    .map(command => asRecord(asRecord(command)?.input)?.commentId),
+  ...automatic.filter(send => asRecord(send)?.state === "pending").map(send => asRecord(send)?.commentId)]
+    .filter((id): id is string => typeof id === "string");
+}
+
 /** Seam 0247: the person's messages still QUEUED behind a stopped turn (never delivered) go back with the Stop, beside 0237's.
- * Issue -> run -> wake input, inside the caller's transaction. */
+ * Issue -> run -> wake input, inside the caller's transaction. A routed Stop (lockedWakeIds) has already
+ * locked issue, its queued wakes and the run in that order; it works on those wakes only. */
 export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; companyId: string; agentId: string; issueId: string },
-  { userId, pressedAt }: { userId: string; pressedAt: string }, options: { cutoff?: "press" } = {}) {
+  { userId, pressedAt }: { userId: string; pressedAt: string }, options: { cutoff?: "press"; lockedWakeIds?: string[] } = {}) {
   const { id: runId, issueId } = stopped;
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issueId), eq(issues.companyId, stopped.companyId))).for("no key update");
-  const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
-  const wakes = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, stopped.companyId),
-    eq(agentWakeupRequests.agentId, stopped.agentId), inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"]),
-    isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(agentWakeupRequests.id).for("update", { skipLocked: true });
+  // A routed Stop keeps the run's key lock weaker than event inserts need (it never changes the run's key).
+  const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
+    .for(options.lockedWakeIds ? "no key update" : "update");
+  const wakes = options.lockedWakeIds
+    ? options.lockedWakeIds.length ? await tx.select().from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.id, options.lockedWakeIds),
+      queuedStopWakes(stopped))).orderBy(agentWakeupRequests.id) : []
+    : await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, stopped.companyId),
+      eq(agentWakeupRequests.agentId, stopped.agentId), inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"]),
+      isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(agentWakeupRequests.id).for("update", { skipLocked: true });
   // A message this run already received (an acknowledged steer) stays in the thread (product rule). One sent after the press is a new message, not returned.
   const received = Object.keys(asRecord(asRecord(run?.result)?.queuedSteeringAcknowledgements) ?? {}) // stock's first-turn receipt: sealed into its first prompt
-    .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? []);
+    .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? [])
+    .concat(options.lockedWakeIds ? sendingCommentIds(run?.result) : []);
   // Keep UUID lock order; the stable sort retains it for equal request times.
   const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
   const ids = orderedWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id));
@@ -87,7 +123,7 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
 
 /** Shared with first-turn admission: issue -> run -> wake input, never run -> issue.
  * Issue serialization must permit event persistence's FK KEY SHARE; no issue key changes. */
-export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop) {
+export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop, lockedWakeIds?: string[]) {
   const { pressedAt } = stop, runId = existing.id;
   return db.transaction(async tx => {
     const issueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
@@ -116,7 +152,7 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop)
     // Durable dispatch/turn evidence owns this decision. Never call session
     // capabilities/snapshot (provider I/O) with issue/run ownership locked.
     if (current.resultJson?.firstTurnDispatchCommitted || started || finalization?.resultId) return null;
-    const returned = await returnWakeComments(tx as unknown as Db, current, stop, true);
+    const returned = await returnWakeComments(tx as unknown as Db, current, stop, true, lockedWakeIds);
     if (terminal && !returned && !current.resultJson?.personStop) return null;
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
       startupCancellation: { requestedAt: pressedAt, beforeNativeSelection: stillPreparing },
@@ -133,6 +169,8 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
   if (typeof issueId !== "string") return;
   await db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId))).for("no key update");
+    // With routed Stops, the task's queued wakes come before the run (THE RULE's order).
+    if (crossProcessWorkEnabled()) await lockQueuedStopWakes(tx, { companyId: run.companyId, agentId: run.agentId, issueId });
     const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update");
     const stop = asRecord(current?.resultJson?.personStop);
     if (!current || typeof stop?.requestedAt !== "string") return;
@@ -177,7 +215,25 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
   });
 }
 
-export async function returnWakeComments(target: Db, run: Run, { pressedAt, userId }: PersonStop, settleWakeInput = false) {
+/** No executor ever claimed a scheduled retry, so none will confirm a person's Stop on it.
+ * Confirm it here with the product's own evidence check; otherwise the task stays held for it. */
+export async function confirmNeverStartedStop(db: Db, run: Run) {
+  return (await settleCancelledLegacyPreparation(db, { run, providerDispatchStarted: false })) ?? run;
+}
+
+/** A failed start's scheduled retry is that start's own automatic work: a person's Stop on the start takes it too. */
+export async function withdrawScheduledRetry(db: Db, stopped: Pick<Run, "id" | "companyId">,
+  cancel: (retryRunId: string) => Promise<Run | null | undefined>) {
+  const [retry] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, stopped.companyId), eq(heartbeatRuns.retryOfRunId, stopped.id),
+    eq(heartbeatRuns.status, "scheduled_retry"))).limit(1);
+  const cancelled = retry ? await cancel(retry.id) : null;
+  return cancelled?.status === "cancelled" ? confirmNeverStartedStop(db, cancelled) : null;
+}
+
+/** lockedWakeIds: a routed Stop already holds the task's queued wakes; it takes no others (its run's own
+ * bound wake still comes after the run, as here). */
+export async function returnWakeComments(target: Db, run: Run, { pressedAt, userId }: PersonStop, settleWakeInput = false, lockedWakeIds?: string[]) {
   if (!userId) return;
   const runId = run.id, context = asRecord(run.contextSnapshot), issueId = run.nativeIssueId ?? run.issueId ?? context?.issueId;
   const contextIds = (value: unknown) => { const object = asRecord(value);
@@ -189,7 +245,8 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     or(eq(agentWakeupRequests.runId, run.id), ...(run.wakeupRequestId ? [eq(agentWakeupRequests.id, run.wakeupRequestId)] : []),
       and(isNull(agentWakeupRequests.runId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
-        sql`${agentWakeupRequests.payload}->>'issueId' = ${typeof issueId === "string" ? issueId : null}`)),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${typeof issueId === "string" ? issueId : null}`,
+        lockedWakeIds ? lockedWakeIds.length ? inArray(agentWakeupRequests.id, lockedWakeIds) : sql`false` : undefined)),
   )).orderBy(asc(agentWakeupRequests.id)).for("update") : [];
   const received = Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {})
     .concat(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []);

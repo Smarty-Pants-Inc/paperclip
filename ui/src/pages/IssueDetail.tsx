@@ -16,6 +16,7 @@ import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
+import { useRetryDrawn, useVerifiedTaskRetry } from "../hooks/useVerifiedTaskRetry";
 import {
   readIssueRunStateFromCache,
   resolveInterruptibleIssueRun,
@@ -42,7 +43,7 @@ import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
 import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
-import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused } from "../components/ExecutionBlockerNotice";
+import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused, isPersonStoppedRun } from "../components/ExecutionBlockerNotice";
 import { WorkspaceReconstructionRecovery } from "../components/WorkspaceReconstructionRecovery";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
@@ -157,6 +158,7 @@ import { useIssueWorkProducts } from "../hooks/useIssueWorkProducts";
 import {
   isQueuedInterruptHandoff,
   mergePendingIssueQueuedComments,
+  hasIssueReadBody,
   normalizeIssueQueuedCommentQueue,
   startingQueuedCommentIds,
 } from "../lib/issue-queued-comment-queue";
@@ -244,13 +246,14 @@ import { liveBlueBadge } from "../lib/status-colors";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { ProjectTile } from "../components/ProjectTile";
 import { InlineEditor } from "../components/InlineEditor";
+import { TaskPinnedBody } from "../components/task-detail/TaskPinnedBody";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
 import {
   IssueChatThread,
   type IssueChatComposerHandle,
   type IssueChatRunFinalizationAction,
 } from "../components/IssueChatThread";
-import { TaskChatThread } from "../components/TaskChatThread";
+import { TaskChatThread, type TaskChatThreadProps } from "../components/TaskChatThread";
 import { isTerminalRunStatus } from "../components/task-chat/transcript-adapter";
 import { TaskChatStatusProvider, TaskStatusBoundary } from "../components/task-chat/TaskChatStatusContext";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "../components/task-chat/queued-message-auto-steer";
@@ -1001,6 +1004,22 @@ function useTaskDetailInterfaceMode(conversationMode = false) {
   };
 }
 
+/**
+ * The chat-style page keeps the description under the title at the top of its
+ * thread, with its own Edit buttons. The classic page lays it out as before.
+ */
+function TaskDescriptionBox({ pinned, taskId, phone, onEditSubject, children }: {
+  pinned: boolean;
+  taskId: string;
+  phone: boolean;
+  onEditSubject: () => void;
+  children: (editSignal?: number) => ReactNode;
+}) {
+  return pinned
+    ? <TaskPinnedBody key={taskId} taskId={taskId} phone={phone} onEditSubject={onEditSubject}>{children}</TaskPinnedBody>
+    : <>{children()}</>;
+}
+
 export function IssueDetailLoadingState({
   headerSeed,
   titleEditor,
@@ -1228,6 +1247,9 @@ function InboxMobileToolbar({
 
 type IssueDetailChatTabProps = {
   onFailureNoticeChange?: (runId: string | null) => void;
+  /** The page's own task Retry, drawn beside the failed run's saved notice; placement only. */
+  taskRetryControl?: TaskChatThreadProps["taskRetryControl"];
+  onRetryPlacementChange?: (runId: string | null) => void;
   queuedMessageAutoSteerDelayMs?: number | null;
   executionBlocked?: boolean;
   interruption?: Issue["interruption"];
@@ -1301,6 +1323,11 @@ type IssueDetailChatTabProps = {
    * messages. Ignored by the classic thread (flag: enableClassicTaskInterface).
    */
   threadHeader?: ReactNode;
+  /**
+   * The task's title and description: the chat-style thread keeps them at the
+   * top of its scroll viewport. Ignored by the classic thread.
+   */
+  pinnedThreadHeader?: ReactNode;
   /**
    * The task description rendered as the requester's first chat bubble in the
    * chat-style thread (PAP-375). Ignored by the classic thread.
@@ -1402,6 +1429,12 @@ type IssueDetailChatTabProps = {
 
 const DesignSandboxTaskThread = lazy(() => import("../components/design-sandbox/DesignSandboxTaskThread"));
 
+/** Tells the task's Retry verification that the page's notice, with its Retry, has been painted. */
+function PageRetryDrawn({ runId, onDrawn }: { runId: string | null; onDrawn: (runId: string) => void }) {
+  useRetryDrawn(runId, onDrawn);
+  return null;
+}
+
 const IssueDetailChatTab = memo(function IssueDetailChatTab({
   queuedMessageAutoSteerDelayMs,
   executionBlocked,
@@ -1461,6 +1494,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   composerRef,
   composerAccessory,
   threadHeader,
+  pinnedThreadHeader,
   issueBrief,
   footer,
   feedbackVotes,
@@ -1519,6 +1553,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending,
   onFailureNoticeChange,
+  taskRetryControl,
+  onRetryPlacementChange,
   externalReferences,
   linkCaseReferences,
 }: IssueDetailChatTabProps) {
@@ -1700,6 +1736,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       hasLiveRuns || issueStatus === "in_progress" ? 1000 : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
+  // Polling stops once the task leaves in_progress, so this window can keep a
+  // run's record from before it ended. When the task names that run's ending,
+  // read the record once: its ending and any Stop mark decide what the page offers.
+  const endedRunStatus = interruption?.observedRunStatus && isTerminalRunStatus(interruption.observedRunStatus) ? interruption.observedRunStatus : null;
+  const endedRunRead = (Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs)?.find(run => run.runId === interruption?.observedRunId)?.status;
+  useEffect(() => {
+    if (endedRunStatus && !linkedRunsPending && endedRunRead !== endedRunStatus) void refetchLinkedRuns();
+  }, [endedRunStatus, endedRunRead, linkedRunsPending, refetchLinkedRuns]);
   const observedRunIds = useMemo(() => [...new Set([
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
     ...(inputFacts.data ?? []).flatMap(event => [event.runId, event.details?.targetRunId]),
@@ -2644,13 +2688,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     async (commentId: string, revision: string) => {
       const queueId = effectiveQueuedCommentQueue?.entries.some(entry => entry.comment.id === commentId)
         ? effectiveQueuedCommentQueue.queueId : null;
-      // Your own ordinary waiting text stays copyable from a toast for a moment after the delete. Nothing else is written.
-      const row = [...(effectiveQueuedCommentQueue?.entries ?? []), ...(effectiveQueuedCommentQueue?.pendingQueue?.entries ?? [])].find(entry => entry.comment.id === commentId);
-      let text = row && !row.source && !commentId.startsWith("interaction-response:") && currentUserId && row.comment.authorUserId === currentUserId ? row.comment.body : "";
+      const row = effectiveQueuedCommentQueue?.entries.find(entry => entry.comment.id === commentId)
+        ?? effectiveQueuedCommentQueue?.pendingQueue?.entries.find(entry => entry.comment.id === commentId);
+      // Even a saved row can still be the create reply, before the filtered read arrives.
+      let text = row && !row.source && !commentId.startsWith("interaction-response:") && currentUserId &&
+        row.comment.authorUserId === currentUserId && hasIssueReadBody(row.comment) ? row.comment.body : "";
       const offer = (title: string) => {
-        const body = text; text = ""; // one offer per Trash
-        const refused = () => pushToast({ title: "Couldn’t copy it", body: `Your message (copy it): ${body}`, tone: "error", ttlMs: 15_000, dedupe: false });
-        if (body.trim()) pushToast({ title, ttlMs: 15_000, dedupe: false, action: { label: "Copy its text", onClick: () => void copyTextToClipboard(body).catch(refused) } });
+        const body = text; text = ""; // one offer per Trash, even if a later refresh fails
+        if (!body.trim()) return;
+        const refused = () => pushToast({ title: "Couldn’t copy it", body: `Your message (copy it): ${body}`, preserveWhitespace: true, tone: "error", ttlMs: 15_000, dedupe: false });
+        pushToast({ title, ttlMs: 15_000, dedupe: false, action: { label: "Copy its text", onClick: () => void copyTextToClipboard(body).catch(refused) } });
       };
       try {
         if (queueId) {
@@ -2661,8 +2708,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }),
           );
         } else {
-          const removed = await issuesApi.cancelComment(issueId, commentId);
-          if (text) text = removed?.body ?? text; // the reply is the text the server removed
+          await issuesApi.cancelComment(issueId, commentId);
         }
         offer("Message discarded");
         setDiscardedQueuedCommentIds((current) =>
@@ -2786,6 +2832,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
               onFailureNoticeChange,
+              taskRetryControl,
+              onRetryPlacementChange,
               onExpandHistory: conversationMode ? undefined : onExpandHistory,
               scrollingHistory,
               historyControl: conversationMode ? null : !historyExpanded && (hasEarlierMessages || hasEarlierRuns) ? (
@@ -2849,6 +2897,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                 </>
               ) : null
             }
+            pinnedThreadHeader={classicTaskInterfaceEnabled ? undefined : pinnedThreadHeader}
             issueBrief={issueBrief}
             comments={classicTaskInterfaceEnabled ? commentsForThread.filter(comment => !hiddenThreadCommentIds.has(comment.id)) : commentsForThread}
             interactions={presentedInteractions}
@@ -2860,9 +2909,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             feedbackDataSharingPreference={feedbackDataSharingPreference}
             feedbackTermsUrl={feedbackTermsUrl}
             linkedRuns={welcomeRunId ? timelineRuns.filter(run => run.runId !== welcomeRunId) : timelineRuns}
-            onRetryFailedRun={(runId) =>
-              retryFailedRun.mutateAsync(runId).then(() => undefined)
-            }
+            // The task chat offers only the task's own Retry (R-23124); the classic thread keeps stock's run Retry.
+            onRetryFailedRun={classicTaskInterfaceEnabled ? (runId: string) =>
+              retryFailedRun.mutateAsync(runId).then(() => undefined) : undefined}
             retryFailedRunId={
               retryFailedRun.isPending ? retryFailedRun.variables : null
             }
@@ -3009,7 +3058,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       <DesignSandboxTaskThread
         previewMode="playback"
         key={issueId}
-        header={threadHeader}
+        header={<>{pinnedThreadHeader}{threadHeader}</>}
         agentName={agentMap.get(issueAssigneeAgentId ?? "")?.name ?? "Preview agent"}
         agent={agentMap.get(issueAssigneeAgentId ?? "")}
         defaultConversation={issueQueryRef === "DES-1" || issueQueryRef === "DES-7"}
@@ -3397,6 +3446,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const isAgentChatRoute = Boolean(conversation);
   const persistedAgentChat = Boolean(conversation?.issue);
   const [loadingTitleIssueId, setLoadingTitleIssueId] = useState<string | null>(null);
+  const [subjectEditSignal, setSubjectEditSignal] = useState(0);
   useEffect(() => setLoadingTitleIssueId(null), [issueId, companyPrefix]);
   const [draftWorkMode, setDraftWorkMode] = useState<IssueWorkMode>("standard");
   const draftIssue = useMemo(() => conversation ? agentChatDraft(conversation.agent, draftWorkMode) : undefined, [conversation?.agent, draftWorkMode]);
@@ -3848,11 +3898,26 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const interruptionRunId = issue?.executionBlocker?.workspaceRepairRequired
     ? issue.executionBlocker.runId ?? issue.interruption?.observedRunId
     : issue?.interruption?.observedRunId;
-  const { data: interruptionRun } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
+  const { data: windowInterruptionRun, isSuccess: runWindowRead } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
     queryKey: historyExpanded ? queryKeys.issues.runs(issueId ?? "") : recentIssueRunWindowQueryKey(issueId ?? ""),
+    // The chat tab's history query owns this key. Carry its function: the query keeps the options of whichever observer
+    // rendered last, and a query without a function is never refetched, so an invalidation would not read the history.
+    queryFn: () => historyExpanded
+      ? activityApi.runsForIssue(issueId ?? "")
+      : fetchRecentIssueRunWindow(queryClient, issueId ?? "", { conversationMode: !!issue?.conversationAgentId }),
     enabled: false, // Observe the thread's existing run window; do not add another poll.
     select: history => (Array.isArray(history) ? history : history.runs).find(run => run.runId === interruptionRunId),
   });
+  // The compact window keeps the newest run and those seen while the task is
+  // open. The verdict can name an older attempt (a later continuation was
+  // cancelled before it started). Read that one run by id, once per ending the
+  // verdict names, so its ending, Stop mark and agent are still checked.
+  const { data: namedInterruptionRun } = useQuery({
+    queryKey: [...queryKeys.issues.runs(issueId ?? ""), "named", interruptionRunId, issue?.interruption?.observedRunStatus],
+    queryFn: () => activityApi.runsByIdsForIssue(issueId!, [interruptionRunId!]).then(runs => runs.find(run => run.runId === interruptionRunId) ?? null),
+    enabled: !!issueId && !!interruptionRunId && runWindowRead && !windowInterruptionRun,
+  });
+  const interruptionRun = windowInterruptionRun ?? namedInterruptionRun ?? undefined;
   const resolvedAfterSuccess =
     issue?.interruption?.state === "resolved" && issue.interruption.observedRunStatus === "succeeded";
   // The board's own pending decision stays theirs to take once the run it follows
@@ -4051,6 +4116,30 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Retained-file recovery reports whether it offers its own control. The task's
   // Retry stays visible whenever it does not, so a retryable hold never dead-ends.
   const [retainedRecoveryOwnsRetry, setRetainedRecoveryOwnsRetry] = useState(true);
+  // One Retry for a failed attempt, drawn not enabled until a fresh read confirms the run the task names.
+  const verifiedRetry = useVerifiedTaskRetry(queryClient, issue ?? undefined, issueId);
+  const [retryPlacementRunId, setRetryPlacementRunId] = useState<string | null>(null);
+  const pageCanRetry = canResolveBoardRecoveryAction && !(issue?.executionBlocker?.workspaceRepairRequired
+    && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry);
+  const noticeExplainsFailure = !issue?.executionBlocker?.workspaceRepairRequired && !issue?.executionBlocker?.savedMessageCount &&
+    queuedMessageWait?.reason !== "workspace_repair_required" && issue?.interruption?.retryWait?.reason !== "workspace_repair_required" &&
+    issue?.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status);
+  // The page notice's own gates, shared with the inline control: wait until the run's record shows the ending the verdict
+  // names; never a person's Stop, nor a run whose agent no longer has the task.
+  const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
+    ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status));
+  const observedRunRefused = isPersonStoppedRun(interruptionRun) ||
+    !!interruptionRun?.agentId && !!issue?.assigneeAgentId && interruptionRun.agentId !== issue.assigneeAgentId;
+  const inlineRetryRunId = verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
+    !observedRunRefused && verifiedRetry.runId === interruptionRunId ? verifiedRetry.runId : null;
+  // Like the page's Retry: pressable again once a press is taking longer; the same request (same key) is sent.
+  const inlineRetryPending = taskRetry.optimistic && !taskRetry.takingLonger;
+  const inlineRetryEnabled = verifiedRetry.state === "enabled" && !inlineRetryPending && !observedRunPending;
+  const retryRunRef = useRef(taskRetry.retryRun);
+  useEffect(() => { retryRunRef.current = taskRetry.retryRun; });
+  const taskRetryControl = useMemo(() => inlineRetryRunId ? { runId: inlineRetryRunId, enabled: inlineRetryEnabled,
+    pending: inlineRetryPending, onRetry: () => retryRunRef.current(inlineRetryRunId), onDrawn: verifiedRetry.onDrawn } : null,
+  [inlineRetryRunId, inlineRetryEnabled, inlineRetryPending, verifiedRetry.onDrawn]);
   // The break-glass override reconcile is `runtime:manage`-gated server-side, not gated on the
   // recovery-resolution permission — so hide its affordance behind the matching client check.
   const canManageBoardRuntime = canBoardManageRuntime(
@@ -8167,6 +8256,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     <div
       data-testid="issue-detail-header"
       className={cn(
+        "group/task-header",
         streamlinedTaskDetailEnabled ? "relative space-y-2" : "space-y-3",
         shellSectionClass,
       )}
@@ -8190,9 +8280,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onSave={(title) => updateIssue.mutateAsync({ title })}
               draftKey={`issue:${issue.id}:title`}
               readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).title}
+              editSignal={subjectEditSignal}
               as="h2"
               className={cn(
                 "min-w-0 text-balance",
+                taskChatShellEnabled && "max-md:line-clamp-2 group-has-[[data-compact]]/task-header:line-clamp-1",
                 proposedTaskHeader ? "text-2xl font-normal text-foreground" : "text-xl font-semibold",
                 "leading-normal",
               )}
@@ -8633,6 +8725,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           onSave={(title) => updateIssue.mutateAsync({ title })}
           draftKey={`issue:${issue.id}:title`}
           readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).title}
+          editSignal={subjectEditSignal}
           as="h2"
           className={
             taskChatShellEnabled
@@ -8657,18 +8750,28 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         checkingNow={checkIssueMonitorNow.isPending}
       />
 
-      {taskChatShellEnabled ? null : (
-        <>
+      {/* The onboarding first task's description is agent instructions, not
+          something the person typed: the chat-style page keeps it out of view. */}
+      {taskChatShellEnabled && issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND ? null : (
+        <TaskDescriptionBox pinned={taskChatShellEnabled} taskId={issue.id} phone={isMobile} onEditSubject={() => setSubjectEditSignal((n) => n + 1)}>{(editSignal) => <>
           <InlineEditor
             value={issue.description ?? ""}
-            onSave={(description) => updateIssue.mutateAsync({ description })}
+            editSignal={editSignal}
+            bodyEditor={taskChatShellEnabled}
+            onSave={(description, expectedDescription) => expectedDescription === undefined
+              ? updateIssue.mutateAsync({ description })
+              : updateIssueMutation.mutateAsync({ id: issue.id, data: { description }, expectedDescription })}
             draftKey={`issue:${issue.id}:description`}
             readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).description ?? ""}
             as="p"
             className="text-sm leading-7 text-foreground"
             placeholder="Add a description..."
             multiline
-            foldable
+            // Kept at the top of the chat-style thread: about six lines (four on a
+            // phone), so a long description leaves the messages in view until it is opened.
+            foldable={taskChatShellEnabled
+              ? { collapsedHeight: isMobile ? 100 : 144, activationBuffer: 28, className: "[&>div:last-child]:justify-start" }
+              : true}
             replayContent="work"
             mentions={mentionOptions}
             externalReferences={
@@ -8688,7 +8791,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             markdown={issue.description}
             schemaBlocks={issue.schemaBlocks}
           />
-        </>
+        </>}</TaskDescriptionBox>
       )}
     </div>
   );
@@ -8739,11 +8842,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const activeRecoveryAction = issue.activeRecoveryAction;
-  const taskChatThreadHeader = taskChatShellEnabled ? (
+  // The task's own title and description stay at the top of the chat-style
+  // thread; an agent conversation has no task header to keep there.
+  const taskChatPinnedHeader = taskChatShellEnabled && issueHeaderBlock ? (
     <>
       {ancestorsNav}
       {createdFromNote}
       {issueHeaderBlock}
+    </>
+  ) : undefined;
+  const taskChatThreadHeader = taskChatShellEnabled ? (
+    <>
+      {taskChatPinnedHeader ? null : ancestorsNav}
+      {taskChatPinnedHeader ? null : createdFromNote}
       {!issue.conversationAgentId && issue.status === "blocked" && boardDecisionAfterSuccess &&
         activeRecoveryAction?.cause === "stranded_assigned_issue" &&
         (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") && (
@@ -8807,20 +8918,20 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               action={issue.activeRecoveryAction ?? null} />
           )}
-          {resolvedDetailTab === "chat" && !(failureNoticeRunId && failureNoticeRunId === interruptionRunId && (
-            !issue.executionBlocker?.workspaceRepairRequired && !issue.executionBlocker?.savedMessageCount &&
-            queuedMessageWait?.reason !== "workspace_repair_required" &&
-            issue.interruption?.retryWait?.reason !== "workspace_repair_required" &&
-            issue.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status)
+          {resolvedDetailTab === "chat" && !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||
+            failureNoticeRunId && failureNoticeRunId === interruptionRunId && (noticeExplainsFailure && verifiedRetry.state === "none"
             || issue.interruption?.state === "failed" && issue.interruption.failure &&
               isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson))) && (
-            <TaskStatusBoundary><ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
+            <TaskStatusBoundary><PageRetryDrawn runId={verifiedRetry.state === "waiting" ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
+              <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
               queuedMessageWait={queuedMessageWait}
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
+              observedRunPending={observedRunPending}
+              observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
-              canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
-                && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}
+              canRetry={pageCanRetry && verifiedRetry.state !== "removed"}
+              onRetry={verifiedRetry.runId ? () => taskRetry.retryRun(verifiedRetry.runId!) : taskRetry.retry} retryWaiting={verifiedRetry.state === "waiting"}
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} /></TaskStatusBoundary>
           )}
           {resolvedDetailTab === "chat" && issue.executionBlocker?.canReconstructWorkspace && (
@@ -9140,6 +9251,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }} />
                 <IssueDetailChatTab
                   onFailureNoticeChange={setFailureNoticeRunId}
+                  taskRetryControl={taskRetryControl}
+                  onRetryPlacementChange={setRetryPlacementRunId}
                   queuedMessageAutoSteerDelayMs={instanceExperimentalSettings?.enableQueuedMessageSteerCountdown === true ? QUEUED_MESSAGE_AUTO_STEER_DELAY_MS : 0}
                   executionBlocked={Boolean(issue.executionBlocker)}
                   interruption={issue.interruption}
@@ -9160,11 +9273,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       </div>
                     )}
                   </>}
+                  pinnedThreadHeader={taskChatPinnedHeader}
                   issueBrief={
                     // Suppress the seeded-description bubble for the onboarding first
                     // task: its description is agent instructions, not something the
                     // user typed. The user lands on a seeded agent greeting instead.
-                    taskChatShellEnabled && !issue.conversationAgentId &&
+                    !taskChatPinnedHeader && taskChatShellEnabled && !issue.conversationAgentId &&
                     issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND
                       ? {
                           description: issue.description ?? "",

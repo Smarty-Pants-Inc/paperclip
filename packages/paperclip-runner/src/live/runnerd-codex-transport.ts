@@ -1125,6 +1125,18 @@ type CloseCheckpointRetry = {
   finish: (deadline: number) => Promise<void>;
 };
 
+/** Whether the Runner process ended (or its owner failed) within the wait. Sends no signal. */
+function runnerProcessSettledWithin(handle: RunnerProcessHandle, timeoutMs: number): Promise<boolean> {
+  return new Promise(resolveSettled => {
+    const timer = setTimeout(() => resolveSettled(false), timeoutMs);
+    const settled = () => {
+      clearTimeout(timer);
+      resolveSettled(true);
+    };
+    handle.completion.then(settled, settled);
+  });
+}
+
 async function releaseRunnerProcessOwnership(input: {
   runnerSettled: boolean;
   checkpoint:
@@ -4430,6 +4442,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     ((settlement: "settled" | "unsettled") => Promise<void> | void) | null =
     null;
   #controlPlaneRelease: ((reason?: "detach") => Promise<void> | void) | null = null;
+  #controlPlaneRetireRunner: (() => Promise<boolean>) | null = null;
+  #runnerStopAuthorization: Promise<boolean> | null = null;
+  /** Close found that this controller no longer owns the run; it left the Runner alive. */
+  #runnerStopRefused = false;
   #restartConnection: RunnerProcessConnection | undefined;
   /** Quiesce hooks of the registered routes that have not been released yet. */
   readonly #controlPlaneQuiesces = new Set<() => void>();
@@ -5050,6 +5066,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     identity?: DurableRecoveryIdentity,
   ): Promise<ControlPlaneRegistration> {
     const registration = await this.options.controlPlaneRegistration!(core, identity);
+    if (registration.retireRunner) this.#controlPlaneRetireRunner = registration.retireRunner.bind(registration);
     const quiesce = registration.quiesce;
     if (!quiesce) return registration;
     this.#controlPlaneQuiesces.add(quiesce);
@@ -5958,7 +5975,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#closeFinished = true;
       // A close that failed, or a detach that leaves the runner alive, keeps
       // the claim: its provider may still read the snapshot.
-      this.#skillsOwner?.release();
+      if (!this.#runnerStopRefused) this.#skillsOwner?.release();
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
@@ -5970,6 +5987,40 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#pendingCloseCheckpointRetry = null;
       throw error;
     }
+  }
+
+  /**
+   * Close may end the Runner only as the run's owner. Before its first signal
+   * the owner commits that decision on the run's coordinator row; a refusal
+   * means this controller lost the run, so it signals nothing. Without an owner
+   * record (a local Runner) close signals as before. Asked once per close.
+   */
+  #authorizeRunnerStop(): Promise<boolean> {
+    const retire = this.#controlPlaneRetireRunner;
+    if (!retire) return Promise.resolve(true);
+    this.#runnerStopAuthorization ??= Promise.resolve()
+      .then(retire)
+      .then(authorized => authorized === true, (error: unknown) => {
+        this.#diagnostic(`runner stop was not authorized: ${String(error)}`);
+        return false;
+      })
+      .then(authorized => {
+        if (!authorized) this.#runnerStopRefused = true;
+        return authorized;
+      });
+    return this.#runnerStopAuthorization;
+  }
+
+  /** A refused stop leaves the Runner to the next owner, exactly as a detach does. */
+  async #leaveRunnerAfterRefusedStop(): Promise<void> {
+    this.#controllerDetachedForRestart = true;
+    try {
+      await this.#retireControllerForRecovery(Date.now() + runnerCloseGraceMs(this.options));
+    } finally {
+      this.#controlPlaneCheckpoint = null;
+      this.#handle = null;
+    }
+    this.#diagnostic("controller no longer owns the run; durable runner left alive for the next owner");
   }
 
   async #runnerExitObservedWithin(deadline: number, step: CloseTimingStep): Promise<boolean> {
@@ -6193,15 +6244,18 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           // Suspension could not complete after a pre-startup transport failure;
           // let releaseRunnerProcessOwnership retire the route and force-stop it.
         } else if (this.#handle) {
-          const result = await waitForProcess(
-            this.#handle,
-            Math.max(0, closeDeadline - Date.now()),
-          );
-          this.#evidence.runnerExited = true;
-          this.#evidence.runnerExitCode = result.code;
-          this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
-          if (result.stderr.trim())
-            this.#diagnostic(result.stderr.trim().slice(-4_096));
+          const handle = this.#handle;
+          // Wait for the exit without a signal. Past the deadline the Runner is
+          // signalled only once the owner has committed its stop.
+          if (await runnerProcessSettledWithin(handle, Math.max(0, closeDeadline - Date.now()))
+            || await this.#authorizeRunnerStop()) {
+            const result = await waitForProcess(handle, 0);
+            this.#evidence.runnerExited = true;
+            this.#evidence.runnerExitCode = result.code;
+            this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
+            if (result.stderr.trim())
+              this.#diagnostic(result.stderr.trim().slice(-4_096));
+          }
         } else if (adoptedRunner) {
           const adoptedAlive = async () => {
             const probe = await closeStepWithin(timings, "adoptedExitProbe", async () => adoptedRunner.isAlive(),
@@ -6214,7 +6268,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ) {
             await new Promise((resolveWait) => setTimeout(resolveWait, 25));
           }
-          if (await adoptedAlive()) {
+          if (await adoptedAlive() && await this.#authorizeRunnerStop()) {
             await closeStepWithin(timings, "adoptedExitProbe", async () => adoptedRunner.signal?.("SIGKILL"),
               Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS);
           }
@@ -6223,6 +6277,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       } catch (error) {
         this.#diagnostic(`runner shutdown failed: ${String(error)}`);
       }
+    }
+    if (this.#runnerStopRefused) {
+      await this.#leaveRunnerAfterRefusedStop();
+      return;
     }
     this.#flushPendingTraceRehydrations(false, true);
     const tracePath = this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH;
@@ -6357,6 +6415,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         forceKill: async () => {
           const handle = this.#handle;
           if (!handle || this.#evidence.runnerExited || runnerRetained) return;
+          if (!(await this.#authorizeRunnerStop())) return;
           handle.child.kill("SIGKILL");
           // A remote kill dispatches an asynchronous, ownership-fenced RPC.
           // Do not release the session for reuse until its process monitor has
@@ -6397,7 +6456,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         },
       });
     } catch (error) {
-      if (checkpoint && checkpointFailed && !releaseFailed && !processStopFailed) {
+      // A refused stop leaves the Runner below; a lost owner retries nothing.
+      if (this.#runnerStopRefused) {
+        this.#diagnostic(`close after a refused runner stop: ${String(error)}`);
+      } else if (checkpoint && checkpointFailed && !releaseFailed && !processStopFailed) {
         this.#pendingCloseCheckpointRetry = {
           checkpoint: async () => {
             await proveSuspensionLate();
@@ -6415,11 +6477,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           finish: finishClose,
         };
       }
-      throw error;
+      if (!this.#runnerStopRefused) throw error;
     } finally {
       await this.#core?.stop();
       this.#controlPlaneCheckpoint = null;
       this.#controlPlaneRelease = null;
+    }
+    if (this.#runnerStopRefused) {
+      await this.#leaveRunnerAfterRefusedStop();
+      return;
     }
     try {
       await finishClose(closeDeadline);
@@ -7539,6 +7605,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       if (environmentPrepared) {
         runAttachTemplate.provider = environmentPrepared.provider;
+      } else if (preparesProviderLaunch && provider === "pi_rpc" && this.options.piRpcModel !== undefined) {
+        // Pi selects the model at thread open, from this cloned successor profile.
+        const profile = record(runAttachTemplate.provider);
+        if (profile.kind === "pi_rpc" && profile.provider === "pi_rpc") profile.model = this.options.piRpcModel;
       }
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
       if (sourceAttachmentTarget) {

@@ -7,6 +7,7 @@
  */
 import { foldApprovedAutoReviews } from "./fold-auto-reviews";
 import { isUnrecoveredFilesNotice } from "./adjacent-errors";
+import { formatAnswerDuration } from "./answer-clock";
 import { isFatalProviderError, isStatusNotice, isStatusNoticePayload, statusNoticeCategory } from "./status-notice-presentation";
 import type { TranscriptEntry } from "@/adapters";
 import { formatContextTokens } from "@/lib/context-tokens";
@@ -720,6 +721,7 @@ function providerActivityItem(
       : undefined,
     outputTruncated,
     transcriptIndex: index,
+    eventSeq: entry.eventSeq,
     startedAt: entry.ts,
     startedAtMs: Date.parse(entry.ts),
     updatedAtMs: Date.parse(entry.ts),
@@ -770,6 +772,7 @@ function mergeProviderActivityItem(
     return {
       ...incoming,
       id: previous.id,
+      eventSeq: previous.eventSeq,
       startedAt: previous.startedAt ?? incoming.startedAt,
       ...(previous.startedAtMs != null ? { startedAtMs: previous.startedAtMs } : {}),
     };
@@ -806,6 +809,7 @@ function mergeProviderActivityItem(
   return {
     ...incoming,
     id: previous.id,
+    eventSeq: previous.eventSeq,
     startedAt: previous.startedAt ?? incoming.startedAt,
     startedAtMs: previous.startedAtMs ?? incoming.startedAtMs,
     summary: meaningfulProviderToolSummary(incoming.summary)
@@ -2568,9 +2572,11 @@ export function buildTurnSummary(
     }
   }
   const durationMs = opts.durationMs ?? transcriptSpanMs(entries);
+  // A successful answer reads the same duration in every view. Stop and failure keep their own label.
+  const succeeded = !opts.failed && !opts.personStopped;
   return {
-    durationLabel:
-      durationMs != null ? formatDurationLabel(durationMs) : undefined,
+    durationLabel: durationMs == null ? undefined
+      : succeeded && durationMs > 0 ? formatAnswerDuration(durationMs) ?? undefined : formatDurationLabel(durationMs),
     toolCount: toolIds.size,
     added,
     removed,

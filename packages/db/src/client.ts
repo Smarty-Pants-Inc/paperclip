@@ -140,6 +140,14 @@ function splitMigrationStatements(content: string): string[] {
     .filter((statement) => statement.length > 0);
 }
 
+/** An applied migration this build has no file for, recorded after this build's newest one. */
+export type NewerAppliedMigration = {
+  createdAt: number;
+  hash: string | null;
+  name: string | null;
+  newestKnown: { fileName: string; folderMillis: number };
+};
+
 export type MigrationState =
   | {
       status: "upToDate";
@@ -147,6 +155,8 @@ export type MigrationState =
       availableMigrations: string[];
       appliedMigrations: string[];
       journalEntryCount: number;
+      /** Set when the database is ahead of this build. */
+      newerApplied?: NewerAppliedMigration;
     }
   | {
       status: "needsMigrations";
@@ -156,6 +166,8 @@ export type MigrationState =
       pendingMigrations: string[];
       journalEntryCount: number;
       reason: "no-migration-journal-empty-db" | "no-migration-journal-non-empty-db" | "pending-migrations";
+      /** Set when the database is ahead of this build. */
+      newerApplied?: NewerAppliedMigration;
     };
 
 export interface DatabaseClientOptions {
@@ -1544,6 +1556,41 @@ async function discoverMigrationTableSchema(sql: ReturnType<typeof postgres>): P
   return rows[0]?.schemaName ?? null;
 }
 
+/**
+ * The newest applied migration this build has no file for, if it was recorded
+ * after this build's newest journal entry: the database is ahead of this build.
+ * Drizzle orders migrations by that same time. A row this build has a file for
+ * (by hash or name) never counts, because an out-of-order migration is recorded
+ * after the latest one (recordMigrationHistoryEntry).
+ */
+async function findNewerAppliedMigration(
+  sql: ReturnType<typeof postgres>,
+  migrationTableSchema: string,
+  availableMigrations: string[],
+): Promise<NewerAppliedMigration | undefined> {
+  const newestKnown = (await listJournalMigrationEntries())
+    .filter((entry) => availableMigrations.includes(entry.fileName))
+    .reduce<JournalMigrationEntry | null>((newest, entry) =>
+      newest === null || entry.folderMillis > newest.folderMillis ? entry : newest, null);
+  if (!newestKnown) return undefined;
+  const columnNames = await getMigrationTableColumnNames(sql, migrationTableSchema);
+  if (!columnNames.has("created_at")) return undefined;
+  const qualifiedTable = `${quoteIdentifier(migrationTableSchema)}.${quoteIdentifier(DRIZZLE_MIGRATIONS_TABLE)}`;
+  const rows = await sql.unsafe<{ hash: string | null; name: string | null; created_at: string | number | null }[]>(
+    `SELECT ${columnNames.has("hash") ? "hash" : "NULL::text AS hash"}, ${columnNames.has("name") ? "name" : "NULL::text AS name"}, created_at
+       FROM ${qualifiedTable}
+      WHERE created_at > ${quoteLiteral(String(Math.trunc(newestKnown.folderMillis)))}
+      ORDER BY created_at DESC`,
+  );
+  if (rows.length === 0) return undefined;
+  const knownHashes = columnNames.has("hash") ? await mapHashesToMigrationFiles(availableMigrations) : new Map<string, string>();
+  const newer = rows.find((row) => !(row.hash && knownHashes.has(row.hash))
+    && !(row.name && availableMigrations.includes(row.name)));
+  if (!newer) return undefined;
+  return { createdAt: Number(newer.created_at), hash: newer.hash, name: newer.name,
+    newestKnown: { fileName: newestKnown.fileName, folderMillis: newestKnown.folderMillis } };
+}
+
 export async function inspectMigrations(url: string): Promise<MigrationState> {
   const sql = createUtilitySql(url);
 
@@ -1589,6 +1636,7 @@ export async function inspectMigrations(url: string): Promise<MigrationState> {
     const journalEntryCount = journalCountRows[0]?.count ?? 0;
     const appliedMigrations = await loadAppliedMigrations(sql, migrationTableSchema, availableMigrations);
     const pendingMigrations = availableMigrations.filter((name) => !appliedMigrations.includes(name));
+    const newerApplied = await findNewerAppliedMigration(sql, migrationTableSchema, availableMigrations);
     if (pendingMigrations.length === 0) {
       return {
         status: "upToDate",
@@ -1596,6 +1644,7 @@ export async function inspectMigrations(url: string): Promise<MigrationState> {
         availableMigrations,
         appliedMigrations,
         journalEntryCount,
+        ...(newerApplied ? { newerApplied } : {}),
       };
     }
 
@@ -1607,6 +1656,7 @@ export async function inspectMigrations(url: string): Promise<MigrationState> {
       pendingMigrations,
       journalEntryCount,
       reason: "pending-migrations",
+      ...(newerApplied ? { newerApplied } : {}),
     };
   } finally {
     await sql.end();

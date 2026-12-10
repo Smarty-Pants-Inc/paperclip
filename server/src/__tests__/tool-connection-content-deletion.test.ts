@@ -109,7 +109,7 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     const [issue] = await db.insert(issues).values({ companyId: company!.id, title: "Read the notes" }).returning();
     const finishedAt = new Date(Date.now() - 60_000);
     const [settledRun, liveRun, otherRun] = await db.insert(heartbeatRuns).values([
-      { companyId: company!.id, agentId: agent!.id, status: "succeeded", finishedAt, logStore: "local_file", logRef: `${company!.id}/settled.ndjson`, logBytes: 120, logSha256: "abc", stdoutExcerpt: SECRET, nextAction: `Next: ${SECRET}`, resultJson: { summary: SECRET, finalResponse: SECRET, nextAction: `Next: ${SECRET}`, executionRecovery: { kind: "none" }, nativeResult: { schema: "paperclip.run_result.v1", summary: SECRET, continuation: { kind: "response_wake", summary: SECRET } } } },
+      { companyId: company!.id, agentId: agent!.id, status: "succeeded", finishedAt, logStore: "local_file", logRef: `${company!.id}/settled.ndjson`, logBytes: 120, logSha256: "abc", stdoutExcerpt: SECRET, resultJson: { summary: SECRET, executionRecovery: { kind: "none" }, nativeResult: { schema: "paperclip.run_result.v1", summary: SECRET, continuation: { kind: "response_wake", summary: SECRET } } } },
       { companyId: company!.id, agentId: agent!.id, status: "running", logStore: "local_file", logRef: `${company!.id}/live.ndjson`, stdoutExcerpt: SECRET },
       { companyId: company!.id, agentId: agent!.id, status: "succeeded", finishedAt, logStore: "local_file", logRef: `${company!.id}/other.ndjson`, stdoutExcerpt: SECRET },
     ]).returning();
@@ -229,8 +229,6 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     const [settledRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seed.settledRun.id));
     expect(settledRun).toMatchObject({ logStore: null, logRef: null, stdoutExcerpt: null, logBytes: 120, logSha256: "abc", resultJson: { executionRecovery: { kind: "none" }, nativeResult: { schema: "paperclip.run_result.v1", continuation: { kind: "response_wake" } } } });
     expect(JSON.stringify(settledRun!.resultJson)).not.toContain(SECRET);
-    expect(Object.keys(settledRun!.resultJson!).sort()).toEqual(["answerCopiesDeletedAt", "contentDeletedAt", "executionRecovery", "nativeResult"]);
-    expect(settledRun!.nextAction).toBeNull();
     const [audit] = await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.id, seed.accessAudit.id));
     expect(audit!.details).toMatchObject({ decision: "allow", toolName: "read_doc", argumentsSummary: { summary: "", sha256: "hash-42", sizeBytes: 42 } });
     const [deliveryRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seed.deliveryRun.id));

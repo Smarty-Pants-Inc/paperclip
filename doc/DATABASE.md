@@ -345,6 +345,18 @@ array lists every packed migration in journal order with `idx`, `tag`,
 `compatibility`, `classified` (the classifier's verdict before an override),
 `override`, `overrideJustification`, and `reasons`.
 
+### Refusing a newer schema
+
+By default a build starts against a database that has migrations it does not
+have, so the previous release keeps serving after an `online_compatible`
+migration. A deployment that rolls back across migrations can make that a
+refusal instead. With `PAPERCLIP_MIGRATION_REFUSE_NEWER_SCHEMA=true`, the server
+refuses to start when the database has an applied migration that this build
+has no file for, recorded after this build's newest migration. The message
+names both migrations. Roll forward to a build that has the newer migration, or
+set the flag to `false` deliberately after draining running work. Builds from
+before this check do not refuse.
+
 ## Migration authoring checklist
 
 Older embedded databases can use `SQL_ASCII`. Test encoding-sensitive SQL on
@@ -464,8 +476,15 @@ With the setting on, startup also creates the `process_work_claims` table if it
 is missing, through the migration connection when one is set, and adds the
 `claimed_at` and `claimant_role` columns to a table an earlier build created. The table is not
 part of the migration sequence, and its definition lives outside `schema/` so
-`db:generate` does not emit it. The one-row `instance_scan_lease` table is
-created the same way; it names the controller boot that runs the shared scans.
+`db:generate` does not emit it. The `instance_scan_leases` table, one row per
+shared scan, is created the same way; each row names the controller boot that
+runs that scan and when its hold lapses. A database that an earlier build ran
+with the switch on also has that build's one-row `instance_scan_lease` table. This build neither
+reads nor writes it, and keeps it so that a rollback works: a build before
+`instance_scan_leases` reads the one-row table again. Old and new controllers
+admit by different tables, so while both builds run, a shared scan can run on
+one controller of each; its writes stay row-guarded. Stop the controllers of
+one build before starting the other's to avoid the duplicate passes.
 
 Durable delivery queues cross the connection. Any process can publish a queue
 write even if it has no worker for that queue. By default only controllers

@@ -61,7 +61,9 @@ export function useTaskChatScrollNavigation() {
       if (navigation.hash) {
         const id = taskChatHashAnchor(navigation.hash);
         const target = id ? document.getElementById(id) : null;
-        if (target && root.contains(target)) return scrollTop + target.getBoundingClientRect().top - viewportTop;
+        // A pinned thread header covers the top of the viewport: land the target below it.
+        const pinned = root.querySelector("[data-pinned-thread-header]")?.getBoundingClientRect().height ?? 0;
+        if (target && root.contains(target)) return scrollTop + target.getBoundingClientRect().top - viewportTop - pinned;
       }
       return null;
     },

@@ -828,7 +828,10 @@ export async function settleUnrecoverableExecutions(
         await tx.execute(
           sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
         );
-        // Same issue -> coordinator -> run ordering as replacement/finalization.
+        // Same issue -> coordinator -> run ordering as replacement/finalization. FOR UPDATE, not
+        // NO KEY UPDATE: the fresh continuation locks this issue and run FOR UPDATE later in this
+        // transaction, and a weaker first lock would make that an upgrade, which deadlocks with a
+        // reader that holds the issue's KEY SHARE and waits for the run (cost accounting).
         const [task] = await tx
           .select()
           .from(issues)

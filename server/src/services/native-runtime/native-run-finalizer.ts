@@ -10,6 +10,7 @@ import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { projectCommittedRun, recoveredExecutionFailureMetadata, settleNativeTerminalWake } from "./native-run-projection.js";
+import { promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
@@ -1057,6 +1058,7 @@ async function recoverCommittedNativeChatResponseInScope(
   let materialized = false;
   let conversationReply = false;
   let settledWithoutReply = false;
+  let promotionHeld = null as { companyId: string; issueId: string } | null;
   const entered = beginRunPhase("response.transaction.entry");
   try {
     materialized = await measureRunPhase("response.transaction", () => db.transaction(async (transaction) => {
@@ -1427,7 +1429,9 @@ async function recoverCommittedNativeChatResponseInScope(
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
-      await projectCommittedRun({ db: tx, run, coordinator });
+      // The finalizer's transaction holds the task; a wake projection met held is promoted after it.
+      promotionHeld = await projectCommittedRun({ db: tx, run, coordinator, deferPromotion: true })
+        ? { companyId: run.companyId, issueId: coordinator.issueId } : null;
       agentId = run.agentId;
       return true;
     }));
@@ -1437,6 +1441,7 @@ async function recoverCommittedNativeChatResponseInScope(
   } finally {
     entered();
   }
+  if (promotionHeld) await promoteDeferredWorkIntentsAfterCommit(db, { ...promotionHeld, trigger: "lock_released" });
   if (settledWithoutReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
   if (materialized && agentId) {
     if (conversationReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
@@ -1985,10 +1990,17 @@ export async function finalizeNativeRun(input: {
       .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim()).filter(id => id.length > 0);
     if (returnedIds.length) await settleProviderReturnedStopInput(input.db, run, returnedIds);
     // A person's Stop (0236) or manual agent pause ends the turn, never the task.
+    // A person's Stop also starts no turn by itself: its decision carries no continuation wake.
+    const stoppedContinuation = record(savedStop?.personStop).requestedAt !== undefined
+      && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation");
     if (nativeRunTurnStopRequested(savedStop)
       && authoritativeIssue.status === "in_progress"
-      && ["done", "in_review"].includes(proposedDecision.statusAction))
+      && (["done", "in_review"].includes(proposedDecision.statusAction) || stoppedContinuation))
       proposedDecision = { ...proposedDecision, statusAction: "in_progress", toStatus: "in_progress",
+        reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    // On any other status the task keeps the status and unblock note the person gave it.
+    else if (stoppedContinuation)
+      proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
     const decision = conversationNativeDecision({
@@ -2105,6 +2117,7 @@ export async function finalizeNativeRun(input: {
                 gateId: governanceGate.id,
               }
             : undefined,
+        externalChatResponseTurn: externalChatResponseWaitAuthorization !== "not_applicable",
         failpoint: input.failpoint,
         ...(crossProcessWorkEnabled() ? { requireFinalizer: { leaseOwner: claim.leaseOwner!,
           stopRequested, turnStopRequested: nativeRunTurnStopRequested(savedStop) } } : {}),

@@ -1,4 +1,4 @@
-import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
+import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { useState, type ReactNode } from "react";
@@ -85,6 +85,17 @@ export function TaskChatTurn(props: TaskChatTurnProps) {
   </TaskChatRunStatusScope>;
 }
 
+function SavedWork({ item, completed }: { item: TaskChatTurnItem; completed: boolean }) {
+  const rows = useTaskChatCompactWork(item.workHistory, item.settled && completed);
+  const history = item.workHistory;
+  if (!history) return null;
+  if (!rows) return history.label ? <TaskChatRunnerTimeline turnId={item.id} rows={[]} completed={completed}
+    history={history} renderChild={() => null} /> : null;
+  return rows.length ? <div className="flex min-w-0 flex-col gap-2">
+    {rows.map(row => <TaskChatCompactWorkRow key={row.id} row={row} turnId={item.id} history={history} />)}
+  </div> : null;
+}
+
 function TaskChatTurnContent({
   item,
   renderChild,
@@ -99,7 +110,8 @@ function TaskChatTurnContent({
   const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim()) || item.hasSavedReply;
   const readRef = useAgentChatRead(item.finalResponse?.id ?? "", item.finalResponse?.createdAtIso,
     Boolean(item.standaloneHeader && item.finalResponse?.author === "agent" && !item.finalResponse.optimistic));
-  const settledLabel = item.summary.personStopped ? "Stopped" : item.summary.failed ? "Couldn't finish" : "Worked";
+  const settledLabel = item.summary.personStopped ? "Stopped" : item.summary.failed ? "Couldn't finish"
+    : item.awaitingRunFinish ? "Finishing" : "Worked";
   const parentRow = !item.settled && item.liveStatus != null;
   const summaryCopy = item.standaloneHeader
     ? item.historical ? item.agentName ?? "" : `${item.agentName ?? ""}. ${item.continuedAfterSteering ? "Continued after steering · " : ""}${item.summary.durationLabel
@@ -128,8 +140,7 @@ function TaskChatTurnContent({
           ) : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        {item.workHistory?.label ? <TaskChatRunnerTimeline turnId={item.id} rows={[]} completed={completed}
-          history={item.workHistory} renderChild={() => null} /> : null}
+        {item.workHistory && <SavedWork item={item} completed={completed} />}
         {item.items.length > 0 ? (
           <div
             className="flex min-w-0 flex-col gap-2 py-1"
@@ -155,7 +166,7 @@ function TaskChatTurnContent({
         ) : null}
         {item.settled && !hideFooter && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} waiting={Boolean(item.waitingLabel)}
           duration={item.summary.durationLabel}
-          state={answerEndState({ duration: item.summary.durationLabel, failed: item.summary.failed, personStopped: item.summary.personStopped, waitingLabel: item.waitingLabel })}
+          state={item.awaitingRunFinish ? settledLabel : answerEndState({ duration: item.summary.durationLabel, failed: item.summary.failed, personStopped: item.summary.personStopped, waitingLabel: item.waitingLabel })}
           at={item.finishedAtMs ?? item.finalResponse?.createdAtIso ?? item.finalResponse?.atMs}
           timestamp={timestampPrefix ?? item.finalResponse?.timestamp} copyText={item.finalResponse?.text || answerCopyText(item.items)}
           actions={leading} notice={item.footerNotice} retry={footerRetry} /> : null}
