@@ -31,7 +31,8 @@ import {
 import { closeHeldNativeTurn, getNativeSessionSteeringState, NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import type { QueuedCommentActor, QueuedCommentSteeringPort, QueuedCommentSteeringTransaction, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
-import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMutationForbiddenError, readSteeringTarget } from "../application/queued-comment-use-cases.js";
+import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMutationForbiddenError, readSteeringTarget,
+  type SteerQueuedCommentResult } from "../application/queued-comment-use-cases.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 
@@ -602,6 +603,43 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
       return result;
     },
   } satisfies QueuedCommentSteeringPort<RunIdentityContext>;
+}
+
+/** Automatic steering. With cross-process work the session call runs outside the issue and wake locks,
+ * as routed delivery's does: select under the locks, deliver, then take the receipt under the locks
+ * again. A Stop or a wait writer then never waits on a provider. */
+export function createAutomaticQueuedCommentSteering(db: Db) {
+  const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: true });
+  const local = createSteerQueuedComment(adapter);
+  if (!crossProcessWorkEnabled()) return local;
+  return async (input: SteerQueuedCommentInput): Promise<SteerQueuedCommentResult> => {
+    const replay = async (locked: LockedSteeringTarget) => {
+      const prior = locked.previousAcknowledgement;
+      return prior.status === "acknowledged" && prior.queueId === input.queueId ? { queue: await locked.readReplayQueue(),
+        duplicate: true, turnId: typeof prior.turnId === "string" ? prior.turnId : null } : null;
+    };
+    const identity = await adapter.reserveIdentity(input);
+    let attempted = false;
+    try {
+      const selected = await adapter.withLockedTarget(input, async locked =>
+        await replay(locked) ?? { message: await readSteeringTarget(locked, input) });
+      if (!("message" in selected)) return selected;
+      attempted = true;
+      const { turnId } = await deliverSteeredMessage(db, { companyId: input.issue.companyId, runId: input.targetRunId,
+        messageId: input.commentId, message: selected.message, identity });
+      return await adapter.withLockedTarget(input, async (locked, _tx, wake) => {
+        const duplicate = await replay(locked);
+        if (duplicate) return duplicate;
+        const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
+        const queue = await locked.acceptAcknowledgement({ identity, turnId, remainingIds });
+        if (!queue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
+        return { queue, turnId, duplicate: false };
+      });
+    } catch (error) {
+      if (identity && !adapter.isDeliveryUncertain(error, attempted)) await adapter.rejectIdentity(identity);
+      throw error;
+    }
+  };
 }
 
 export function createBoardQueuedCommentSteering(db: Db) {
