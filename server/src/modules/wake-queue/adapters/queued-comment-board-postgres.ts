@@ -621,8 +621,10 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
             } else if (remainingIds.length === 0) {
               await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(wakeScope);
             } else {
+              const reservations = { ...parseObject(wake.payload?.queuedSteeringReservations) };
+              delete reservations[commentId];
               const [updated] = await tx.update(agentWakeupRequests).set({
-                payload: withQueuedCommentIdsInWakePayload(wake.payload, remainingIds), updatedAt: now,
+                payload: { ...withQueuedCommentIdsInWakePayload(wake.payload, remainingIds), queuedSteeringReservations: reservations }, updatedAt: now,
               }).where(wakeScope).returning();
               nextWake = updated ?? wake;
             }
@@ -758,32 +760,31 @@ async function clearLocalSteeringReservation(db: Db, input: SteerQueuedCommentIn
     await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.id, input.issue.id), eq(issues.companyId, input.issue.companyId),
     )).for("no key update");
-    const [run] = await tx.select().from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, input.targetRunId), eq(heartbeatRuns.companyId, input.issue.companyId),
+    const [wake] = await tx.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId),
     )).for("update");
-    if (!run) return;
-    const result = parseObject(run.resultJson);
-    const reservations = { ...parseObject(result.queuedSteeringReservations) };
+    if (!wake) return;
+    const payload = parseObject(wake.payload);
+    const reservations = { ...parseObject(payload.queuedSteeringReservations) };
     const current = parseObject(reservations[input.commentId]);
     if (current.queueId !== reservation.queueId || current.messageDigest !== reservation.messageDigest ||
         current.commentUpdatedAt !== reservation.commentUpdatedAt || current.expectedTurnId !== reservation.expectedTurnId) return;
     delete reservations[input.commentId];
-    await tx.update(heartbeatRuns).set({ resultJson: { ...result, queuedSteeringReservations: reservations }, updatedAt: new Date() })
-      .where(and(eq(heartbeatRuns.id, input.targetRunId), eq(heartbeatRuns.companyId, input.issue.companyId)));
+    await tx.update(agentWakeupRequests).set({ payload: { ...payload, queuedSteeringReservations: reservations }, updatedAt: new Date() })
+      .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId)));
   });
 }
 
-export function createBoardQueuedCommentSteering(db: Db) {
-  const adapter = createQueuedCommentSteeringAdapter(db);
+export function createBoardQueuedCommentSteering(db: Db, options: { requireQueueHead?: boolean } = {}) {
   const local = async (input: SteerQueuedCommentInput) => {
-    const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: true });
+    const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: options.requireQueueHead });
     const settlementAdapter = createQueuedCommentSteeringAdapter(db);
     const identity = await adapter.reserveIdentity(input);
     const identityScope = identity ?? { companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId };
     let attempted = false;
     let reservation: Record<string, unknown> | null = null;
     try {
-      const prepared = await adapter.withLockedTarget(input, async (locked, tx) => {
+      const prepared = await adapter.withLockedTarget(input, async (locked, tx, wake) => {
         const prior = locked.previousAcknowledgement;
         if (prior.status === "acknowledged" && prior.queueId === input.queueId) {
           return { queue: await locked.readReplayQueue(), turnId: typeof prior.turnId === "string" ? prior.turnId : null,
@@ -802,27 +803,36 @@ export function createBoardQueuedCommentSteering(db: Db) {
         if (!run || !runTargetsIssue(run, input.issue.id)) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
         }
-        const result = parseObject(run.resultJson);
-        const reservations = { ...parseObject(result.queuedSteeringReservations) };
+        const reservations = { ...parseObject(wake?.payload?.queuedSteeringReservations) };
         const existing = parseObject(reservations[input.commentId]);
         const currentTurnId = await readActiveNativeTurn(tx as unknown as Db, input.issue.companyId, input.targetRunId);
         const expectedTurnId = typeof existing.expectedTurnId === "string" ? existing.expectedTurnId : currentTurnId;
-        if (!expectedTurnId) throw new QueuedCommentMutationError("queued_comment_stale_target", "The target turn is no longer active");
+        if (!expectedTurnId) throw new QueuedCommentMutationError("steering_temporarily_unavailable", "The runner has not announced an active turn yet");
         const savedAck = await storedSteeringAcknowledgement(tx as unknown as Db, identityScope);
+        if (savedAck) {
+          if (savedAck.turnId !== expectedTurnId) {
+            throw new QueuedCommentMutationError("queued_comment_stale_target", "The saved receipt belongs to a different turn");
+          }
+          const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
+          const recoveredQueue = await locked.acceptAcknowledgement({ identity, turnId: savedAck.turnId, remainingIds });
+          if (!recoveredQueue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
+          return { queue: recoveredQueue, turnId: savedAck.turnId, duplicate: true as const };
+        }
         if (existing.queueId) {
           if (existing.queueId !== input.queueId || existing.messageDigest !== messageDigest ||
               existing.commentUpdatedAt !== commentUpdatedAt) {
             throw new QueuedCommentMutationError("queued_comment_stale_target", "The reserved message revision changed");
           }
-          if (existing.ownerId === localSteeringOwnerId && !savedAck) {
+          if (existing.ownerId === localSteeringOwnerId) {
             throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
           }
           reservation = existing;
         } else {
           reservation = { queueId: input.queueId, messageDigest, commentUpdatedAt, expectedTurnId, ownerId: localSteeringOwnerId };
           reservations[input.commentId] = reservation;
-          await tx.update(heartbeatRuns).set({ resultJson: { ...result, queuedSteeringReservations: reservations }, updatedAt: new Date() })
-            .where(and(eq(heartbeatRuns.id, input.targetRunId), eq(heartbeatRuns.companyId, input.issue.companyId)));
+          await tx.update(agentWakeupRequests).set({
+            payload: { ...parseObject(wake?.payload), queuedSteeringReservations: reservations }, updatedAt: new Date(),
+          }).where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId)));
         }
         return { queue, message, turnId: expectedTurnId, messageDigest, commentUpdatedAt, duplicate: false as const };
       });
@@ -845,12 +855,9 @@ export function createBoardQueuedCommentSteering(db: Db) {
             steeringMessageDigest(current.body) !== prepared.messageDigest) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message changed before its receipt settled");
         }
-        const [run] = await tx.select().from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.id, input.targetRunId), eq(heartbeatRuns.companyId, input.issue.companyId),
-        )).for("update");
-        const currentReservation = parseObject(parseObject(run?.resultJson).queuedSteeringReservations)[input.commentId];
-        const saved = parseObject(currentReservation);
-        if (!run || saved.queueId !== prepared.queue.queueId || saved.messageDigest !== prepared.messageDigest ||
+        const reservations = parseObject(wake?.payload?.queuedSteeringReservations);
+        const saved = parseObject(reservations[input.commentId]);
+        if (!wake || saved.queueId !== prepared.queue.queueId || saved.messageDigest !== prepared.messageDigest ||
             saved.commentUpdatedAt !== prepared.commentUpdatedAt || saved.expectedTurnId !== prepared.turnId) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering reservation is no longer current");
         }
@@ -867,6 +874,7 @@ export function createBoardQueuedCommentSteering(db: Db) {
     }
   };
   if (!crossProcessWorkEnabled()) return local;
+  const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: options.requireQueueHead });
   return async (input: SteerQueuedCommentInput, authority?: SteeringAuthority) => {
     if (!authority) return local(input);
     const target: SteerQueuedCommentInput = {
