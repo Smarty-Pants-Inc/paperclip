@@ -283,7 +283,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const sandboxStopUnconfirmed = observedSandboxStopPending && presentation?.state === "retry_scheduled"
     && (repairStatus === "queued" || repairStatus === "recovering") && blocker?.workspaceRecovery?.stage === "verifying_stop"
     && ["failed", "timed_out"].includes(blocker.runStatus ?? "");
-  const personStopped = isPersonStoppedRun({ resultJson: observedResultJson, errorCode: observedErrorCode });
+  // The server's verdict says when it observed a person's own Stop; the run row read separately may not be here yet.
+  const personStopped = presentation?.observedRunPersonStopped === true || isPersonStoppedRun({ resultJson: observedResultJson, errorCode: observedErrorCode });
   const heldMessageCount = blocker?.savedMessageCount ?? 0;
   // Stop is not a failure, but it does not resolve any hold on saved messages.
   if (!workspaceRepairRequired && heldMessageCount <= 0 && personStopped) return null;
