@@ -180,7 +180,7 @@ export async function testEnvironment(
   });
   if (installCheck) checks.push(installCheck);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, env, { localEnv: runtimeEnv });
     checks.push({
       code: "kimi_command_resolvable",
       level: "info",
