@@ -6,6 +6,7 @@ const recoveryResultKeys = [
   "cancelledByActorType", "retryNotBefore", "transientRetryNotBefore",
   "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure",
   "claudeCodeEngine", "requiredClaudeCodeVersion", "detectedClaudeCodeVersion",
+  "personStop", // Seam 0260: the turn-only Stop's mark (0233), read by isOperatorCancelledRun.
 ] as const;
 
 export const recoveryRunResultColumn = sql<Record<string, unknown> | null>`
