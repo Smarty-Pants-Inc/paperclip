@@ -100,6 +100,7 @@ const CHAT_ISSUE: Issue = {
   id: "22222222-2222-4222-8222-222222222222",
   identifier: "PAP-9001",
   title: "Chat with Chief of Staff",
+  conversationUserId: "user-1",
   conversationAgentId: AGENT.id,
 };
 
