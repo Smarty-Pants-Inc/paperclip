@@ -2812,13 +2812,6 @@ export class PaperclipRunnerToolAuthority {
     if (taskId === this.binding.issueId) {
       throw new Error("paperclip_runner_reassignment_current_task: delegate with create_task; this tool cannot interrupt its own caller");
     }
-    if (assigneeAgentId && !receiptOnly) {
-      // Before the old holder is stopped: under a deployment model policy this tool cannot give a native Pi agent
-      // work, since it names no model or level.
-      const [assignee] = await this.db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
-        .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
-      assertNativeToolModelPolicy(assignee ?? null, "task_reassign");
-    }
     const durableKey = `reassign:${this.binding.issueId}:${key}`;
     const fingerprint = createHash("sha256").update(canonicalJson(input)).digest("hex");
     const priorReceipt = async (tx: Db): Promise<Record<string, unknown> | null> => {
@@ -2884,6 +2877,14 @@ export class PaperclipRunnerToolAuthority {
       if (await priorReceipt(tx as unknown as Db)) return null;
       validate(target);
       await assertReassignmentComment(tx as unknown as Db, target);
+      if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
+        // After a retry's receipt is found (that retry only repairs a committed handoff) and before the old holder
+        // is stopped: under a deployment model policy this tool cannot give a native Pi agent work, since it names
+        // no model or level.
+        const [assignee] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
+          .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
+        assertNativeToolModelPolicy(assignee ?? null, "task_reassign");
+      }
       return target;
     });
     // Cancellation and ownership commit cannot share locks. If the second

@@ -36,10 +36,16 @@ function parsePolicy(raw: unknown): ModelPolicy {
   const table = (raw ?? {}) as Record<string, unknown>;
   const version = text(table.version);
   if (!version) throw new Error("version is missing");
+  // A malformed section is an error, never read as empty.
+  if (!Array.isArray(table.rows) || !table.rows.length) throw new Error("rows must be a non-empty array");
+  for (const key of ["floors", "exceptions"]) {
+    if (table[key] !== undefined && !Array.isArray(table[key])) throw new Error(`${key} must be an array`);
+  }
   const rows = list(table.rows).map((value, index) => {
     const row = (value ?? {}) as Record<string, unknown>;
     const id = text(row.id), role = text(row.role);
     if (!id || !role) throw new Error(`rows[${index}] needs id and role`);
+    if (!Array.isArray(row.allowed) || !Array.isArray(row.v2_points)) throw new Error(`rows[${index}] needs allowed and v2_points arrays`);
     const allowed = list(row.allowed).map((choice, at) => parseChoice(choice, `rows[${index}].allowed[${at}]`));
     return { id, role, points: list(row.v2_points).map(text).filter(Boolean), allowed };
   });
@@ -56,7 +62,8 @@ function parsePolicy(raw: unknown): ModelPolicy {
     }
     return { ...parseChoice(entry, `exceptions[${index}]`), id, until, link,
       ...(text(entry.row) ? { row: text(entry.row) } : {}), ...(text(entry.role) ? { role: text(entry.role) } : {}),
-      ...(Array.isArray(entry.v2_points) ? { points: list(entry.v2_points).map(text).filter(Boolean) } : {}) };
+      ...(entry.v2_points === undefined ? {} : Array.isArray(entry.v2_points) ? { points: list(entry.v2_points).map(text).filter(Boolean) }
+        : (() => { throw new Error(`exceptions[${index}].v2_points must be an array`); })()) };
   });
   return { version, rows, floors, exceptions };
 }
