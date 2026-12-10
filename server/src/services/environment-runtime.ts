@@ -4253,6 +4253,9 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
   if (!run?.startedAt || run.runtimeMode !== "native") return false;
+  // The provider confirmed the sandbox is gone: there is nothing left to keep.
+  const termination = lease.metadata?.remoteExecutionTermination;
+  if (isRecord(termination) && termination.state === "destroyed") return false;
   if (await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) return false;
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
@@ -4416,9 +4419,12 @@ export function environmentRuntimeService(
     failureReason: string;
     anyLeasePolicy?: boolean;
     releasesKeptSandbox?: boolean;
+    /** An operator consented to discard this sandbox (environment delete): the unsaved-session guard does not apply. */
+    operatorDiscard?: boolean;
   }): Promise<EnvironmentLease | null> {
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
-    if (await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, { condition: input.scopeCondition })) return null;
+    if (!input.operatorDiscard
+      && await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, { condition: input.scopeCondition })) return null;
     if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.leaseRow))) return null;
     const now = new Date();
     const attemptId = randomUUID();
@@ -5366,7 +5372,7 @@ export function environmentRuntimeService(
           continue;
         }
         const lease = await destroyClaimedSandboxLease({ environment, leaseRow, failureReason, anyLeasePolicy: true,
-          releasesKeptSandbox: true,
+          releasesKeptSandbox: true, operatorDiscard: Boolean(input.consentedBy),
           scopeCondition: inArray(environmentLeases.leasePolicy, [...KEPT_SANDBOX_LEASE_POLICIES]) });
         if (!lease) {
           // Lost to a racing resume or a concurrent terminal transition — the
