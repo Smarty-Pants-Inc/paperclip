@@ -206,7 +206,8 @@ function formatMissingBindingForOperator(
   const secretLabel = missing.secretName
     ? `"${missing.secretName}"`
     : (missing.secretId ?? "unknown");
-  return `secret ${secretLabel} not bound at ${missing.consumerType} ${missing.configPath}`;
+  const problem = missing.errorCode === "secret_inactive" ? "not active" : "not bound";
+  return `secret ${secretLabel} ${problem} at ${missing.consumerType} ${missing.configPath}`;
 }
 
 function isConfiguredEnvBindingValue(binding: unknown) {

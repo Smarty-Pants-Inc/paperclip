@@ -218,7 +218,7 @@ export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
   "dot_config_invalid",
 ]);
 
-/** Recognize an old dangling company secret without echoing run diagnostics. */
+/** Describe disabled or dangling company secret refs without echoing secret metadata. */
 export function describeUnavailableCompanySecret(configuration: unknown) {
   if (!configuration || typeof configuration !== "object" ||
       !("reason" in configuration) || configuration.reason !== "secret_binding_missing" ||
@@ -227,8 +227,11 @@ export function describeUnavailableCompanySecret(configuration: unknown) {
   const settings = new Set<string>();
   let hasAdapterSetting = false;
   let hasOtherMissingBindings = false;
+  let hasDisabled = false;
+  let hasDangling = false;
   for (const binding of configuration.missingBindings) {
-    if (binding?.bindingType !== "secret_ref" || binding.secretName !== null ||
+    const disabled = binding?.errorCode === "secret_inactive";
+    if (binding?.bindingType !== "secret_ref" || (!disabled && binding.secretName !== null) ||
         typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey)) {
       hasOtherMissingBindings = true;
       continue;
@@ -240,6 +243,8 @@ export function describeUnavailableCompanySecret(configuration: unknown) {
     }
     const adapterSetting = scope === "agent" && binding.configPath === binding.envKey;
     hasAdapterSetting ||= adapterSetting;
+    hasDisabled ||= disabled;
+    hasDangling ||= !disabled;
     settings.add(`${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`);
   }
   if (!settings.size) return null;
@@ -248,9 +253,11 @@ export function describeUnavailableCompanySecret(configuration: unknown) {
   const setting = hasAdapterSetting ? "setting" : "environment variable";
   const otherMissing = hasOtherMissingBindings ? " The run also reported other missing secret bindings." : "";
   const otherRepairs = hasOtherMissingBindings ? " Fix the other missing bindings shown in the run details." : "";
+  const cause = !hasDisabled ? "an unavailable secret" : hasDangling ? "a disabled or unavailable secret" : "a disabled secret";
+  const repair = !hasDisabled ? "Remove" : hasDangling ? "Enable any disabled secret in Secrets, or remove" : "Enable the secret in Secrets, or remove";
   return {
-    body: `The agent could not start because these settings reference an unavailable secret — ${names}${more}.${otherMissing}`,
-    nextAction: `Remove the affected ${setting} or replace its secret in the listed settings.${otherRepairs} Then press Retry.`,
+    body: `The agent could not start because these settings reference ${cause} — ${names}${more}.${otherMissing}`,
+    nextAction: `${repair} the affected ${setting} or replace its secret in the listed settings.${otherRepairs} Then press Retry.`,
   };
 }
 
