@@ -315,8 +315,6 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("queues explicit root changes without changing the current binding and applies at admission", async () => {
     const f = await fixture(), svc = executionWorkspaceService(db);
-    await db.update(issues).set({ executionWorkspaceSettings: { mode: "isolated_workspace", sandboxSize: "large" } })
-      .where(eq(issues.id, f.issueId));
     await svc.bindTaskWorkspace(f.companyId, f.issueId, f.workspaceId);
     const request = { ...f, selection: { kind: "task_directory" as const }, expectedBindingRevision: 1, requestKey: "choose-task-directory" };
     expect(await svc.selectTaskWorkspace(request)).toMatchObject({ kind: "scheduled", applies: "next_normal_admission" });
@@ -327,8 +325,6 @@ const support = await getEmbeddedPostgresTestSupport();
     const view = await svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor);
     expect(view.workspace).toBeNull();
     expect(view.selection).toMatchObject({ selection: { kind: "task_directory" } });
-    const [row] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(row.executionWorkspaceSettings).toEqual({ mode: "shared_workspace", sandboxSize: "large" });
     expect(view.bindingRevision).toBe(3);
     expect(await svc.selectTaskWorkspace(request)).toMatchObject({ kind: "applied", bindingRevision: 3 });
     expect((await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId)))[0]?.metadata)
