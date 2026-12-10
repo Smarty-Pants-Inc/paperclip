@@ -10,12 +10,11 @@ export function agentChatOwnerId(
   return issue.conversationUserId ?? null;
 }
 
-export type AgentChatViewer = "owner" | "other" | "checking" | "unknown";
+export type AgentChatViewer = "owner" | "other" | "checking";
 
-/** Resolve whether owner-only chat controls belong to the signed-in viewer. */
+/** Keep upstream controls when no chat owner is recorded; otherwise require a matching viewer. */
 export function useAgentChatViewer(ownerUserId: string | null | undefined): AgentChatViewer {
   const viewer = useResolvedViewerId({ enabled: ownerUserId != null });
-  if (ownerUserId === undefined) return "owner";
-  if (ownerUserId === null) return "unknown";
+  if (ownerUserId == null) return "owner";
   return viewer.userId === ownerUserId ? "owner" : viewer.userId ? "other" : "checking";
 }
