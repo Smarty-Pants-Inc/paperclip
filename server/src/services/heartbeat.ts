@@ -3398,7 +3398,8 @@ export function heartbeatService(
             dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
             runtimeConfig: agent.runtimeConfig,
             adapterConfig: agent.adapterConfig,
-            agent: { id: agent.id, companyId: agent.companyId, status: agent.status, adapterType: agent.adapterType },
+            // Model the state accepted by the atomic execution-start invokability gate.
+            agent: { id: agent.id, companyId: agent.companyId, status: "running", adapterType: agent.adapterType },
             issue: issueRef,
             target: executionTarget,
             workspaceId: persistedExecutionWorkspace?.id ?? null,
