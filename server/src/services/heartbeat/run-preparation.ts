@@ -3103,6 +3103,8 @@ export function createHeartbeatRunPreparation(db: Db) {
         assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
         executionPolicy: issues.executionPolicy,
         executionState: issues.executionState,
+        executionRunId: issues.executionRunId,
+        checkoutRunId: issues.checkoutRunId,
         executionWorkspaceSettings: issues.executionWorkspaceSettings,
         parentId: issues.parentId,
         createdByUserId: issues.createdByUserId,
