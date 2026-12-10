@@ -302,7 +302,7 @@ import {
   TaskTreeControlDialog,
   TaskTreeControlMenuItems,
 } from "../components/TaskTreeControls";
-import { STOPPED_STATUSES, waitForStoppedRuns } from "../lib/wait-for-stopped-runs";
+import { waitForStoppedRuns } from "../lib/wait-for-stopped-runs";
 import { useIssueExternalObjects } from "../hooks/useIssueExternalObjects";
 import { IssueGalleryContext } from "../context/IssueGalleryContext";
 import { useIssuePlanDocument } from "../hooks/useIssuePlanDocument";
@@ -5133,32 +5133,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const stopResponse = useMutation({
     mutationFn: async (runId: string) => {
       const stoppedRun = await heartbeatsApi.cancel(runId);
-      // A queued run stops at once, with no live run left to poll the chat's run history: hand its returned messages over now.
-      // A live run's reply is still running: its later history read carries the final receipt, so leave history to that read.
-      if (stoppedRun?.resultJson?.personStop && STOPPED_STATUSES.has(stoppedRun.status)) for (const ref of issueCacheRefs) {
-        const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null;
-        const merge = (runs: RunForIssue[]) => { const prior = runs.find(run => run.runId === stoppedRun.id);
-          // A read that already shows the run stopped with its receipt is the server's later word: keep its state and returned messages.
-          if (prior && STOPPED_STATUSES.has(prior.status) && prior.resultJson?.personStop) return runs;
-          const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: null }),
-            runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt),
-            // History holds server summaries. Only the Stop receipt belongs here before the next history read.
-            resultJson: { ...prior?.resultJson, personStop: stoppedRun.resultJson?.personStop } };
-          return prior ? runs.map(run => run.runId === row.runId ? row : run) : [row, ...runs]; };
-        // A first full read owns the older turns. Do not cancel it or promote its compact placeholder to full history.
-        const cache = queryClient.getQueryCache();
-        for (const queryKey of [queryKeys.issues.runs(ref), recentIssueRunWindowQueryKey(ref)]) {
-          const query = cache.find({ queryKey, exact: true });
-          if (!query) continue;
-          const pending = query.state.fetchStatus !== "idle" ? query.promise : undefined;
-          const applyReceipt = () => queryClient.setQueryData<RunForIssue[] | RecentIssueRunWindow>(queryKey, history =>
-            Array.isArray(history) ? merge(history) : history && { ...history, runs: merge(history.runs) });
-          applyReceipt(); // No data yet: leave it pending. Populated windows return the message immediately.
-          if (pending) void pending.then(() => {
-            if (cache.find({ queryKey, exact: true }) === query) applyReceipt();
-          }, () => { /* A failed or discarded read has no history to merge. */ });
-        }
-      }
+      // A queued run stops at once, with no live run left to poll the chat's run window: hand its returned messages over now.
+      if (stoppedRun?.resultJson?.personStop) for (const ref of issueCacheRefs) queryClient.setQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref), window => {
+        if (!window) return window; const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null, prior = window.runs.find(run => run.runId === stoppedRun.id);
+        const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: window.runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: stoppedRun.usageJson }),
+          runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt), resultJson: stoppedRun.resultJson };
+        return { ...window, runs: prior ? window.runs.map(run => run.runId === row.runId ? row : run) : [row, ...window.runs] }; });
       // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
     },
