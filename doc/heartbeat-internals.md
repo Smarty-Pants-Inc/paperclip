@@ -493,18 +493,23 @@ Sandbox-provider driver lookup filters plugin manifests by driver key and kind
 in Postgres before returning rows. Install order, status and worker checks still
 select the provider. Each lookup reads current registry state without a cache.
 
-With `PAPERCLIP_CROSS_PROCESS_WORK=true`, only one controller runs the
-instance-wide cost-accounting scan and the environment cleanup sweep: the boot
-named in `instance_scan_lease`. Every pass of either worker starts with one
-transaction that holds the controller's own `controller_instances` row, locks
-the lease row, and takes it over only when the named boot is stopped, fenced,
-being fenced, or past `greatest(lease_expires_at, dispatch lease while it
-dispatches)` by the database clock. A controller that does not hold it replays
-only its own usage-receipt spool and orphan-cleanup buffer, issues no other
-statement of either scan, and asks again when the holder's lease would end. A
-controller that loses the lease during a pass finishes that pass; its writes
-land only where their row guards allow. There is no release step: a stopped
-boot is taken over at the next check.
+With `PAPERCLIP_CROSS_PROCESS_WORK=true`, the instance-wide cost-accounting
+scan and the environment cleanup sweep each run on one controller at a time:
+the boot named in that scan's row of `instance_scan_leases`. Every pass starts
+with one transaction that holds the controller's own `controller_instances`
+row and locks the scan's row. A check that waits more than 300 ms for that
+lock counts as refused. The holder's pass extends the row's own `expires_at` by the
+heartbeat scheduler interval (30 s by default). Another controller takes the
+row when the named boot is stopped, fenced or being fenced, or past
+`greatest(expires_at, dispatch lease while it dispatches)` by the database
+clock. So a controller that stops running one scan, such as cleanup during an
+idle drain, or stops altogether, hands that scan to a peer within that
+interval, while a controller that may still start runs keeps both scans
+through quiet periods and long passes. A controller that does not hold a scan
+replays only its own usage-receipt spool or orphan-cleanup buffer for it,
+issues no other statement of that scan, and asks again when the holder would
+lapse. A controller that loses a scan during a pass finishes that pass; its
+writes land only where their row guards allow. There is no release step.
 
 With `PAPERCLIP_CROSS_PROCESS_WORK=true`, both API and controller processes
 reconcile their local plugin workers after registry and company config changes.
