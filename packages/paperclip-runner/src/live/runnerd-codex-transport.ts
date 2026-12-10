@@ -60,6 +60,7 @@ import type {
   CodexTraceInterpretation,
   CodexTransportProcessInfo,
 } from "../drivers/codex/app-server-transport.js";
+import { withRunnerDelivery } from "../drivers/codex/app-server-transport.js";
 import { createSanitizedCodexEnvironment } from "../drivers/codex/app-server-transport.js";
 import { CODEX_SKILLLESS_PERMISSION_PROFILE, CODEX_PLANNING_PERMISSION_PROFILE } from "../drivers/codex/codex-security-config.js";
 import {
@@ -8190,7 +8191,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
     }
     const outcome = unwrapToolResponse(
-      await this.#handler({
+      await this.#handler(withRunnerDelivery({
         id: call.callId,
         method: "item/tool/call",
         params: {
@@ -8200,7 +8201,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           tool: call.operationId,
           arguments: call.input,
         },
-        ...(call.sourceEventId ? this.#semanticCallDelivery(core, call.sourceEventId) : {}),
         ...(call.sourceEventId && call.sourceEventType
           ? {
               paperclipTrace: {
@@ -8209,7 +8209,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               },
             }
           : {}),
-      }),
+      }, call.sourceEventId ? this.#semanticCallDelivery(core, call.sourceEventId) : undefined)),
       this.options.provider === "acpx" &&
         (call.operationId === "paperclip_finish" || call.operationId === "paperclip_block"),
     );
@@ -8812,9 +8812,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return;
     }
     const applied = committedEvents.find(event => event.sourceSeq === frontier.sourceSeq);
-    if (applied === undefined && (committedEvents[0]?.sourceSeq ?? Number.POSITIVE_INFINITY) > frontier.sourceSeq) {
-      throw new Error(`PRP provider event window advanced past source sequence ${frontier.sourceSeq}`);
-    }
     if (applied?.sourceEventId !== frontier.sourceEventId) return;
     // The events delivered again belong to the provider turn the Runner last
     // started before them, which the transcript already holds. A checkpoint
@@ -8841,9 +8838,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   /** The delivery of the Runner event that carried a semantic call, when the journal still holds it. */
   #semanticCallDelivery(core: { store: { state: { committedEvents: readonly DurableRecoveryCommittedEvent[] } } },
-    sourceEventId: string): { paperclipDelivery?: CodexRunnerDelivery } {
+    sourceEventId: string): CodexRunnerDelivery | undefined {
     const event = core.store.state.committedEvents.findLast(candidate => candidate.sourceEventId === sourceEventId);
-    return event === undefined ? {} : { paperclipDelivery: this.#runnerDelivery(event) };
+    return event === undefined ? undefined : this.#runnerDelivery(event);
   }
 
   /** Hold delivery of Runner events after `sourceSeq` until the returned release runs. */
@@ -8931,9 +8928,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /** Deliver the acknowledged Runner events again from `sourceSeq`, in source order. */
   #redeliverFrom(sourceSeq: number): void {
     this.#redeliveredThroughSourceSeq = this.#eventSourceSeq;
+    // Only a call the previous controller admitted: a refused finish or block
+    // made no result, and mapping it again would decide its admission anew.
     for (const command of this.#core?.store.state.commands ?? []) {
-      const callId = record(command.payload).callId;
-      if (command.type === "semantic_tool.result" && typeof callId === "string") this.#callsSettledBeforeReattach.add(callId);
+      const payload = record(command.payload);
+      if (command.type === "semantic_tool.result" && typeof payload.callId === "string" && payload.isError !== true) {
+        this.#callsSettledBeforeReattach.add(payload.callId);
+      }
     }
     this.#eventSourceSeq = sourceSeq - 1;
   }
@@ -8964,12 +8965,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const callId = semantic.callId, operationId = semantic.operationId;
     if (typeof callId !== "string" || typeof operationId !== "string" || !isTerminalOperation(operationId)
       || !this.#callsSettledBeforeReattach.delete(callId)) return;
-    const request: CodexRpcServerRequest = {
+    const request: CodexRpcServerRequest = withRunnerDelivery({
       id: callId,
       method: "item/tool/call",
       params: { threadId: this.#threadId, turnId: this.#turnId, callId, tool: operationId, arguments: semantic.input },
-      paperclipDelivery,
-    };
+    }, paperclipDelivery);
     // Dispatched when the driver reaches it in the queue, so its own handler,
     // installed with its session, maps the call.
     this.#diagnostic(`mapping again the ${operationId} call of Runner event ${event.sourceSeq} for canonical events the transcript lacks`);
@@ -9105,11 +9105,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (event.eventType === "runner.attachment.settled") continue;
       if (event.eventType === "auth.credentials.updated" && this.options.onCredentialsUpdated) continue;
       if (event.eventType === "runtime.activity.recorded") {
-        this.#queue.push({ method: "paperclip/runtimeActivityRecorded", params: {
+        this.#queue.push(withRunnerDelivery({ method: "paperclip/runtimeActivityRecorded", params: {
           [RUNNERD_RUNTIME_ACTIVITY]: true,
           runId: event.envelope.runId,
           payload: eventPayload,
-        }, paperclipDelivery });
+        } }, paperclipDelivery));
         continue;
       }
       if (
@@ -9179,7 +9179,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
                 : this.#durableTurnId,
           };
           this.#bridgedRuntimeInputs.set(requestId, binding);
-          const request: CodexRpcServerRequest = {
+          const request: CodexRpcServerRequest = withRunnerDelivery({
             id: requestId,
             method,
             params,
@@ -9187,8 +9187,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               sourceEventId: event.sourceEventId,
               sourceEventType: event.eventType,
             },
-            paperclipDelivery,
-          };
+          }, paperclipDelivery);
           const threadId = this.#threadId, turnId = this.#turnId, handler = this.#handler;
           const runId = core.store.state.identity.runId;
           this.#queue.pushControl(request, () => {
@@ -9223,16 +9222,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#bridgedRuntimeInputs.delete(requestId);
         // Operator resolution/Stop keep their existing acknowledgement path.
         const expiry = runnerdRuntimeRequestExpiryNotification(event.eventType, record(eventPayload), this.#threadId, this.#turnId);
-        if (expiry) this.#queue.push({ ...expiry, paperclipDelivery,
+        if (expiry) this.#queue.push(withRunnerDelivery({ ...expiry,
           ...(this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH ? { paperclipTrace: {
             sourceEventId: event.sourceEventId, sourceEventType: event.eventType,
           } } : {}),
-        });
+        }, paperclipDelivery));
         continue;
       }
       if (event.eventType === "run.terminal" && this.#providerStartedTurns()) {
-        this.#queue.push({ method: "paperclip/runTerminal", params: { [RUNNERD_RUN_TERMINAL]: true, threadId: this.#threadId },
-          paperclipDelivery });
+        this.#queue.push(withRunnerDelivery({ method: "paperclip/runTerminal", params: { [RUNNERD_RUN_TERMINAL]: true, threadId: this.#threadId } },
+          paperclipDelivery));
       }
       const sessionUpdatePayload = record(eventPayload);
       const canonicalMethod = runnerdCanonicalNotificationMethod(
@@ -9379,10 +9378,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             }
           }
         }
-        this.#queue.push({
+        this.#queue.push(withRunnerDelivery({
           method,
           params,
-          paperclipDelivery,
           ...(this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH
             ? {
                 paperclipTrace: {
@@ -9391,7 +9389,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
                 },
               }
             : {}),
-        });
+        }, paperclipDelivery));
       }
       if (this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH &&
         (this.options.provider !== "pi_rpc" || this.#traceFrameIndex.nativeChannelCaptured)) {

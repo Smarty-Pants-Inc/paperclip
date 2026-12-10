@@ -17,8 +17,6 @@ export interface CodexRpcNotification {
     sourceEventId: string;
     sourceEventType: string;
   };
-  /** Internal-only: the Runner event this notification was rehydrated from. */
-  paperclipDelivery?: CodexRunnerDelivery;
 }
 
 /** The canonical identity of one event the run's transcript holds. */
@@ -44,6 +42,23 @@ export interface CodexRunnerDelivery {
    * already holds for it. Mapping it again emits only the others.
    */
   committed?: CodexCommittedOutput[];
+}
+
+const runnerDeliveries = new WeakMap<object, CodexRunnerDelivery>();
+
+/**
+ * Name the Runner event a notification or request was rehydrated from. The
+ * name is kept beside the message, not in it, so the message keeps its
+ * provider shape.
+ */
+export function withRunnerDelivery<T extends object>(message: T, delivery: CodexRunnerDelivery | undefined): T {
+  if (delivery !== undefined) runnerDeliveries.set(message, delivery);
+  return message;
+}
+
+/** The Runner event a notification or request was rehydrated from, if it names one. */
+export function runnerDeliveryOf(message: object): CodexRunnerDelivery | undefined {
+  return runnerDeliveries.get(message);
 }
 
 export interface CodexTraceInterpretation {

@@ -41,6 +41,20 @@ import { canonicalJson, record } from "./codex-driver-values.js";
 const runnerDeliveryScope = new AsyncLocalStorage<CodexRunnerDelivery>();
 /** How many canonical events the driver has made of each Runner event so far. */
 const runnerDeliveryOrdinals = new WeakMap<CodexRunnerDelivery, number>();
+/** The latest Runner event each session has begun mapping. */
+const runnerDeliveryFloors = new WeakMap<object, number>();
+
+/**
+ * Map one notification or request of a Runner event for a session. The
+ * canonical events it emits name that event, until the session begins mapping
+ * a later one.
+ */
+export function withinRunnerDelivery<T>(session: object, delivery: CodexRunnerDelivery | undefined,
+  map: () => Promise<T>): Promise<T> {
+  if (delivery === undefined) return map();
+  runnerDeliveryFloors.set(session, Math.max(runnerDeliveryFloors.get(session) ?? 0, delivery.sourceSeq));
+  return runnerDeliveryScope.run(delivery, map);
+}
 
 class AsyncQueue<T> implements AsyncIterable<T> {
   #values: T[] = [];
@@ -571,18 +585,6 @@ export abstract class CodexSessionState {
     void this.transport.close(`protocol_failure:${code}`).catch(() => undefined);
   }
 
-  #runnerDeliveryFloor = 0;
-
-  /**
-   * Map one notification or request of a Runner event. The canonical events it
-   * emits name that event, until the driver begins mapping a later one.
-   */
-  withinRunnerDelivery<T>(delivery: CodexRunnerDelivery | undefined, map: () => Promise<T>): Promise<T> {
-    if (delivery === undefined) return map();
-    this.#runnerDeliveryFloor = Math.max(this.#runnerDeliveryFloor, delivery.sourceSeq);
-    return runnerDeliveryScope.run(delivery, map);
-  }
-
   /**
    * The Runner event this canonical event comes from, or null when it is one
    * the run's transcript already holds from mapping that event before: the
@@ -597,7 +599,7 @@ export abstract class CodexSessionState {
     itemId: string | undefined,
   ): { sourceEventId: string; sourceSeq: number; ordinal: number } | undefined | null {
     const delivery = runnerDeliveryScope.getStore();
-    if (delivery === undefined || delivery.sourceSeq < this.#runnerDeliveryFloor
+    if (delivery === undefined || delivery.sourceSeq < (runnerDeliveryFloors.get(this) ?? 0)
       || eventType === "harness.diagnostic") return undefined;
     const ordinal = runnerDeliveryOrdinals.get(delivery) ?? 0;
     runnerDeliveryOrdinals.set(delivery, ordinal + 1);

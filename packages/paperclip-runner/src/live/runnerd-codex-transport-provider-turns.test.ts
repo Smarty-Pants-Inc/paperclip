@@ -143,10 +143,8 @@ it.each([
     redelivered: [["item.completed", providerTurnItem("provider-1")], ["turn.completed", providerTurnTerminal("provider-1")]] });
   const threadId = notifications[0]!.params.threadId;
   expect(notifications).toEqual([
-    { method: "item/completed", params: rehydrateRunnerdItemNotification(providerTurnItem("provider-1"), threadId, "controller-turn"),
-      paperclipDelivery: expect.objectContaining({ sourceEventId: expect.any(String) }) },
-    { method: "turn/completed", params: rehydrateRunnerdTurnNotification(providerTurnTerminal("provider-1"), threadId, "controller-turn", "turn/completed"),
-      paperclipDelivery: expect.objectContaining({ sourceEventId: expect.any(String) }) },
+    { method: "item/completed", params: rehydrateRunnerdItemNotification(providerTurnItem("provider-1"), threadId, "controller-turn") },
+    { method: "turn/completed", params: rehydrateRunnerdTurnNotification(providerTurnTerminal("provider-1"), threadId, "controller-turn", "turn/completed") },
   ]);
 }, 20_000);
 
