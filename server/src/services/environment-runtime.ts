@@ -32,6 +32,7 @@ import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
+import { LEASE_RELEASE_FAST_ATTEMPTS, readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
@@ -4700,12 +4701,20 @@ export function environmentRuntimeService(
                   retryIdleCloseOnFailure: true,
                 })
                 .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
-              if (warmSessions.busy > 0 || warmSessions.failed > 0) {
-                // Counts only: a close failure's text can carry paths or provider output.
-                logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, closed: warmSessions.closed,
-                  busy: warmSessions.busy, failed: warmSessions.failed },
+              // A failed close is retried through the fast deferred retries (about 30
+              // minutes). After them the sandbox is stopped and kept, never destroyed:
+              // the session stays on its disk and its close failures stay on the run.
+              const retriesLeft = (readLeaseReleaseDeferral(leaseRow.metadata)?.attempts ?? 0) < LEASE_RELEASE_FAST_ATTEMPTS;
+              // Counts only: a close failure's text can carry paths or provider output.
+              const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed };
+              if (warmSessions.busy > 0 || (warmSessions.failed > 0 && retriesLeft)) {
+                logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
                   "kept sandbox running until its warm native session closes");
                 continue;
+              }
+              if (warmSessions.failed > 0) {
+                logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
+                  "stopping and keeping the sandbox after its warm native session close kept failing");
               }
             }
             const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot);
