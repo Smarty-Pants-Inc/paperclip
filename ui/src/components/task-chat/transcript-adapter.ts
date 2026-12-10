@@ -7,6 +7,7 @@
  */
 import { foldApprovedAutoReviews } from "./fold-auto-reviews";
 import { isUnrecoveredFilesNotice } from "./adjacent-errors";
+import { formatAnswerDuration } from "./answer-clock";
 import { isFatalProviderError, isStatusNotice, isStatusNoticePayload, statusNoticeCategory } from "./status-notice-presentation";
 import type { TranscriptEntry } from "@/adapters";
 import { formatContextTokens } from "@/lib/context-tokens";
@@ -2568,9 +2569,11 @@ export function buildTurnSummary(
     }
   }
   const durationMs = opts.durationMs ?? transcriptSpanMs(entries);
+  // A successful answer reads the same duration in every view. Stop and failure keep their own label.
+  const succeeded = !opts.failed && !opts.personStopped;
   return {
-    durationLabel:
-      durationMs != null ? formatDurationLabel(durationMs) : undefined,
+    durationLabel: durationMs == null ? undefined
+      : succeeded && durationMs > 0 ? formatAnswerDuration(durationMs) ?? undefined : formatDurationLabel(durationMs),
     toolCount: toolIds.size,
     added,
     removed,

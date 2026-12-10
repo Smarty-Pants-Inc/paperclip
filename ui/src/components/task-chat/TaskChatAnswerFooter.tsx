@@ -10,7 +10,7 @@ import { Link } from "@/lib/router";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlacement } from "./TaskChatAnswerPlacement";
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
-import { taskChatAnswerElapsed } from "./answer-clock";
+import { formatAnswerDuration, taskChatAnswerElapsed } from "./answer-clock";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
@@ -24,15 +24,7 @@ export function TaskChatAnswerFooterScope({ questionId, children }: { questionId
   return <FooterQuestion.Provider value={questionId}>{children}</FooterQuestion.Provider>;
 }
 
-export function formatAnswerDuration(ms: number | null): string | null {
-  if (ms == null || !Number.isFinite(ms)) return null;
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const minutes = Math.floor(totalSeconds / 60);
-  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-  const seconds = totalSeconds % 60;
-  return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
-}
+export { formatAnswerDuration };
 
 export function answerEndState({ duration, failed, personStopped, waitingLabel }: {
   duration?: string | null; failed?: boolean; personStopped?: boolean; waitingLabel?: string | null;
