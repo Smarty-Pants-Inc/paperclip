@@ -10,6 +10,7 @@ import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, subscribeNativeCommandOwnerAttachment,
   waitForNativeCommandAck, type NativeCommandOwner } from "./native-command-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
+import { storedSteeringAcknowledgement } from "../run-identity.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type SteeringAuthority = { userId: string; source?: AuthorizationActor["source"]; keyId?: string | null };
@@ -39,6 +40,9 @@ export const automaticSteeringSends = (result: Record<string, unknown> | null | 
   Array.isArray(result?.automaticSteeringSends) ? result.automaticSteeringSends : [];
 export const pendingAutomaticSteeringSend = (result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) =>
   automaticSteeringSends(result).find(send => send.state === "pending" && send.queueId === queueId && send.commentId === commentId);
+/** A routed command of this queue entry that the owner's worker will still send or settle. */
+export const pendingRoutedSteering = (result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) =>
+  commands(result).some(command => command.state === "pending" && command.input.queueId === queueId && command.input.commentId === commentId);
 
 /** A receipt for a queue entry settles every automatic send of that entry still pending: the message is
  * in the session and its queue entry is consumed. Without such a send the run's result is unchanged. */
@@ -46,6 +50,14 @@ export function settleAutomaticSteeringSends(result: Record<string, unknown>, qu
   if (!pendingAutomaticSteeringSend(result, queueId, commentId)) return result;
   return { ...result, automaticSteeringSends: automaticSteeringSends(result).map(send => send.state === "pending"
     && send.queueId === queueId && send.commentId === commentId ? { ...send, state: "acknowledged" as const } : send) };
+}
+
+/** One reservation for both senders. An automatic send of this entry whose outcome is unknown is never
+ * sent again by the routed Steer; only the receiver's stored acknowledgement may settle it, and then
+ * the owner's worker reads that acknowledgement and sends nothing. True: leave the entry alone. */
+async function automaticSendInFlight(tx: Pick<Db, "select">, result: Record<string, unknown> | null | undefined, input: SteerQueuedCommentInput) {
+  return Boolean(pendingAutomaticSteeringSend(result, input.queueId, input.commentId)) && !await storedSteeringAcknowledgement(tx,
+    { companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId });
 }
 
 /** This process as the run's owner: its boot on the run's coordinator row, at that row's generation.
@@ -73,6 +85,7 @@ export async function reserveNativeSteering(tx: Tx, command: NativeSteeringComma
   const saved = commands(run?.result);
   const current = saved.find(item => sameCommand(item, command.input) && item.attemptId === command.attemptId);
   if (!current || current.state !== "pending") return false;
+  if (await automaticSendInFlight(tx, run?.result, command.input)) return false;
   await assertNativeSteeringOwnerLive(tx, command.input, owner);
   if (!current.reserved) await tx.update(heartbeatRuns).set({ resultJson: { ...run.result,
     nativeSteeringCommands: saved.map(item => item === current ? { ...item, reserved: true } : item) } }).where(scope);
@@ -120,6 +133,9 @@ export async function enqueueNativeSteering(tx: Tx, input: SteerQueuedCommentInp
   if (run?.status !== "running" || run.mode !== "native") throw conflict("The queued message targets a stale run");
   // A Stop pressed for this run takes no new steer; replays above keep their answer.
   if ((run.result as { personStop?: unknown } | null)?.personStop) throw conflict("This run is being stopped; the message is answered after it stops");
+  if (await automaticSendInFlight(tx, run.result, input)) {
+    throw conflict("The queued message is already being dispatched", { code: "queued_comment_already_dispatching" });
+  }
   const message = await readMessage();
   const turnId = await readActiveNativeTurn(tx, input.issue.companyId, input.targetRunId);
   if (!turnId) throw conflict("The target turn is not active.", { code: "steering_temporarily_unavailable", retryable: true });

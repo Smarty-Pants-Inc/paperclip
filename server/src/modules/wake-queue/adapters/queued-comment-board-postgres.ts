@@ -10,7 +10,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "../../..
 import type { createDeliveryWorkCoordinator } from "../../../services/delivery-work-coordinator.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeSteeringSession, enqueueNativeSteering, lockNativeSteeringOwner,
-  nativeSteeringAttemptPending, pendingAutomaticSteeringSend, readNativeSteeringOwner, readRemoteSteeringDisposition,
+  nativeSteeringAttemptPending, pendingAutomaticSteeringSend, pendingRoutedSteering, readNativeSteeringOwner, readRemoteSteeringDisposition,
   registerNativeSteeringDelivery, reserveNativeSteering, settleAutomaticSteeringSends, steeringMessageDigest, waitForNativeSteering,
   automaticSteeringSends, type AutomaticSteeringSend, type NativeSteeringCommand,
   type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
@@ -654,6 +654,10 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
         const result = parseObject(run?.result);
         if (run?.status !== "running" || result.personStop) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
+        }
+        // One reservation for both senders: a routed Steer of this entry is the owner's worker's to send.
+        if (pendingRoutedSteering(result, input.queueId, input.commentId)) {
+          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
         }
         const pending = pendingAutomaticSteeringSend(result, input.queueId, input.commentId);
         if (pending) {
