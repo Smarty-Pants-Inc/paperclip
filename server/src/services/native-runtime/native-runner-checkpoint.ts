@@ -260,24 +260,16 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
   };
 }
 
-const authorities = new WeakMap<DurablePrpControlPlane, Map<string, { fence: string; owner: NativeRunnerCheckpointOwner;
-  write: ReturnType<typeof nativeRunnerCheckpointWriter> }>>();
-
-/** The exact owner this authority's journal writer was registered under for a run. */
-export function registeredNativeRunnerCheckpointOwner(authority: DurablePrpControlPlane, runId: string): NativeRunnerCheckpointOwner | null {
-  return authorities.get(authority)?.get(runId)?.owner ?? null;
-}
+const authorities = new WeakMap<DurablePrpControlPlane, Map<string, { fence: string; write: ReturnType<typeof nativeRunnerCheckpointWriter> }>>();
 
 export function nativeRunnerCheckpointPersistence(db: Db, bootId: string, authorityRunId: string | (() => string),
   detach: (runIds: readonly string[], leaseOwner?: string) => Promise<unknown>) {
   return { db, bootId, authorityRunId, onFailure: async (runId: string, leaseOwner: string) => {
     try { await detach([runId], leaseOwner); }
     finally {
-      // End only a live lease. Setting a lapsed one to the current time would
-      // move its expiry past a restart claim's earlier time sample.
       await db.update(nativeRunFinalizations).set({ leaseExpiresAt: sql`clock_timestamp()` })
         .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.controllerBootId, bootId), eq(nativeRunFinalizations.leaseOwner, leaseOwner),
-          isNull(nativeRunFinalizations.resultId), gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`)));
+          isNull(nativeRunFinalizations.resultId)));
     }
   } };
 }
@@ -317,11 +309,10 @@ export async function registerNativeRunnerCheckpoint(input: {
   }
   const fence = JSON.stringify([authorityRunId, input.bootId, owner.controllerGeneration, owner.leaseOwner]);
   if (writers.get(input.binding.runId)?.fence !== fence) {
-    const writerOwner = {
+    const write = nativeRunnerCheckpointWriter(input.db, {
       ...input.binding, authorityRunId, bootId: input.bootId, generation: owner.controllerGeneration, leaseOwner: owner.leaseOwner,
-    };
-    const write = nativeRunnerCheckpointWriter(input.db, writerOwner);
-    writers.set(input.binding.runId, { fence, owner: writerOwner, write: async checkpoint => {
+    });
+    writers.set(input.binding.runId, { fence, write: async checkpoint => {
       try { await write(checkpoint); }
       catch (error) {
         void input.onFailure?.(authorityRunId, owner.leaseOwner!).catch(() => undefined);
