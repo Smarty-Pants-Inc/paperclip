@@ -4586,6 +4586,7 @@ export function environmentRuntimeService(
               const receipt = await requireDriverKey("plugin").retryPendingSandboxTeardown!({ environment: null, lease: leaseSnapshot });
               await environmentsSvc.releaseLease(leaseSnapshot.id, status, { cleanupStatus: "success",
                 remoteExecutionTermination: remoteTerminationReceipt(leaseSnapshot, receipt),
+                expectedState: selectedLeaseState(leaseSnapshot),
               });
             }
             continue;
