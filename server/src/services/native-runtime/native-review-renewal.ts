@@ -139,9 +139,11 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
     return { interactions: [], decision: { ...input.decision, statusAction: "preserve" as const, effects } };
   }
   const requests = Array.isArray(assessment.attentionRequests) ? assessment.attentionRequests.map(record) : [];
+  // A reviewer is its agent's id as the database writes it (lower case), however the report spelled it.
+  const target = (agentId: unknown) => typeof agentId === "string" && agentId ? `agent:${agentId.toLowerCase()}` : "person";
   // Broken continuity alone is not a submission: without something new or a new ask for one of these reviewers, stock's hold stays.
   if (!bound && !recorded && !newReport && !requests.some(request => request.ownerClass === "agent" &&
-      rows.some(row => row.interaction.addresseeAgentId === request.targetAgentId))) return null;
+      rows.some(row => target(row.interaction.addresseeAgentId) === target(request.targetAgentId)))) return null;
   // The new round: every reviewer still in the old round (a reviewer a person dismissed, or anyone withdrew, has left it), plus
   // every reviewer the new report asks for, a person included. A reviewer that left any round of this task is dropped again
   // where the committer binds reviewers. Old verdicts close nothing; every pending card of the old round is retired.
@@ -151,7 +153,6 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
   const kind = recorded || newReport ? "resubmit" : "renew";
   // One card per reviewer: every question the new report asks a reviewer goes on that reviewer's one card, and every
   // request for a person goes on the round's one person card (which keeps its addressee).
-  const target = (agentId: unknown) => typeof agentId === "string" && agentId ? `agent:${agentId}` : "person";
   const questions = new Map<string, { index: number; texts: string[] }>();
   requests.forEach((request, index) => {
     if (request.ownerClass === "agent" && target(request.targetAgentId) === "person") return;
@@ -159,10 +160,16 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
     if (typeof request.summary === "string" && request.summary.trim()) entry.texts.push(request.summary.trim());
     questions.set(target(request.ownerClass === "agent" ? request.targetAgentId : null), entry);
   });
-  const bind = (key: string, requestKey: string, ownerAgentId: string | null, ownerUserId: string | null): NativeStatusEffect => ({
-    kind: "bind_reviewer", requestKey, detailsMarkdown: report?.slice(0, 20_000) ?? null, ownerAgentId, ownerUserId,
-    prompt: (questions.get(key)?.texts.join("\n") || "Review the latest submitted work on this task.").slice(0, 1_000),
-  });
+  // One question that fits is the prompt, as on stock's first round. Otherwise the prompt stays short and the questions go
+  // into the card's body in order, ahead of the report, within the body's 20,000-character cap.
+  const bind = (key: string, requestKey: string, ownerAgentId: string | null, ownerUserId: string | null): NativeStatusEffect => {
+    const texts = questions.get(key)?.texts ?? [];
+    const single = texts.length === 1 && texts[0]!.length <= 1_000;
+    return { kind: "bind_reviewer", requestKey, ownerAgentId, ownerUserId,
+      prompt: single ? texts[0]! : texts.length ? "Answer each question in the details, then review the latest submitted work on this task."
+        : "Review the latest submitted work on this task.",
+      detailsMarkdown: [...(single ? [] : texts), ...(report ? [report] : [])].join("\n\n").slice(0, 20_000) || null };
+  };
   const carried = new Set<string>();
   const reviewers: NativeStatusEffect[] = asked.flatMap(interaction => {
     const key = target(interaction.addresseeAgentId);
