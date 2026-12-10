@@ -1693,10 +1693,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     enabled: !!issueId,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
+  // Retry for a failed turn is decided on that run's own row. A compact window
+  // keeps one run, so the run the task names is read by ID when it is not there.
+  const failedRunId = interruption?.state === "failed" ? interruption.observedRunId : null;
+  const unloadedFailedRunId = failedRunId && linkedRunHistory && !historyExpanded &&
+    !(Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory.runs).some(run => run.runId === failedRunId) ? failedRunId : null;
   const observedRunIds = useMemo(() => [...new Set([
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
     ...(inputFacts.data ?? []).flatMap(event => [event.runId, event.details?.targetRunId]),
-  ].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort(), [comments, inputFacts.data]);
+    unloadedFailedRunId,
+  ].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort(), [comments, inputFacts.data, unloadedFailedRunId]);
   const commentRuns = useIssueIdBatches(
     [...queryKeys.issues.runs(issueQueryRef), "comment-window"], observedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
@@ -1707,10 +1713,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const steeredRunIds = useMemo(() => {
     if (conversationMode || historyExpanded) return [];
     const shown = new Set(comments.filter(comment => !comment.deletedAt).map(comment => comment.id));
-    return [...new Set((inputFacts.data ?? []).flatMap(event => event.action === "issue.queued_comment_steered" &&
+    return [...new Set([unloadedFailedRunId, ...(inputFacts.data ?? []).flatMap(event => event.action === "issue.queued_comment_steered" &&
       typeof event.details?.commentId === "string" && shown.has(event.details.commentId) ? [event.details.targetRunId] : [],
-    ).filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort();
-  }, [conversationMode, historyExpanded, comments, inputFacts.data]);
+    )].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort();
+  }, [conversationMode, historyExpanded, comments, inputFacts.data, unloadedFailedRunId]);
   const steeredRuns = useQuery({
     queryKey: [...queryKeys.issues.runs(issueQueryRef), "steered", steeredRunIds],
     queryFn: () => activityApi.runsByIdsForIssue(issueQueryRef, steeredRunIds),

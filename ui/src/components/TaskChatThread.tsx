@@ -1324,11 +1324,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [comments, hiddenThreadCommentIds, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds],
   );
 
-  // A saved receipt owns its notice even if its run row hasn't loaded yet.
+  // A receipt takes the page's Retry only with its run's row: the page reads it by ID.
   const failureNoticeIds = useMemo(() => new Map(projectedComments.flatMap(comment => {
     const runId = nativeFailureNoticeRunId(comment);
-    return runId ? [[runId, comment.id] as const] : [];
-  })), [projectedComments]);
+    return runId && linkedRunMetaById.has(runId) ? [[runId, comment.id] as const] : [];
+  })), [projectedComments, linkedRunMetaById]);
   const noticeOwnedRunId = failureNoticeIds.has(props.interruption?.observedRunId ?? "") ? props.interruption!.observedRunId : null;
 
   const replyCommentsByRun = useMemo(() => {
@@ -1848,9 +1848,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ].includes(run.errorCode ?? "")))));
     const latest = attempts.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt) || b.runId.localeCompare(a.runId))[0];
     const id = latest?.runId;
-    return id && (!props.interruption?.observedRunId || props.interruption.observedRunId === id) && !statusRelevance.isHistoricalRun(id) &&
+    // The task's own Retry offer for this run outranks the display rule, which also counts these non-starts.
+    const offered = props.interruption?.state === "failed" && props.interruption.canRetry && props.interruption.observedRunId === id;
+    return id && (!props.interruption?.observedRunId || props.interruption.observedRunId === id) && (offered || !statusRelevance.isHistoricalRun(id)) &&
       !attempts.some(run => run.retryOfRunId === id || run.execution?.predecessorRunId === id) ? id : null;
-  }, [failureNoticeIds, linkedRuns, props.interruption?.observedRunId, statusRelevance]);
+  }, [failureNoticeIds, linkedRuns, props.interruption?.observedRunId, props.interruption?.state, props.interruption?.canRetry, statusRelevance]);
   // Defer only for the receipt's own recovery hold, not for other work or gates.
   const soleRunRetryBlocker = runRetryBlockers?.length === 1 ? runRetryBlockers[0] : undefined;
   const deferNoticeRetryToPage = !!props.onFailureNoticeChange && !!onRetryFailedRun && !!noticeOwnedRunId &&
