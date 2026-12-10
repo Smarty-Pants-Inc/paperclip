@@ -343,7 +343,7 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
-import { assertHoldsNoWork, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
+import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
@@ -6451,7 +6451,7 @@ export function agentRoutes(
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
       : byHiringManager && stored
         ? await svcLifecycle.updateAndTransition(id, "terminate", {}, { expectedConfigurationRevision: agentConfigurationRevision(stored) },
-          tx => assertHoldsNoWork(tx, id))
+          tx => assertManagerMayRetire(tx, existing.companyId, id))
         : await svcLifecycle.terminateAgent(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });

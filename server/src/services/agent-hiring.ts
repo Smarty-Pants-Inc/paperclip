@@ -25,7 +25,7 @@ import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProvi
 
 export async function prepareAgentHire(db: Db, companyId: string, input: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
   // First, before any agent row lock: serialize with a manager's retirement and refuse a retired manager.
-  if (input.reportsTo) await lockAgentWork(db, input.reportsTo);
+  if (input.reportsTo) await lockAgentWork(db, companyId, input.reportsTo);
   assertNoInitialAgentInteractionPermissions(input.permissions);
   await assertAgentInteraction(db, { companyId, actorAgentId: options?.createdByAgentId, actorCompanyId: options?.createdByAgentCompanyId,
     operation: "mention", texts: [JSON.stringify(input), ...(options?.interactionTexts ?? [])], lock: "update" });

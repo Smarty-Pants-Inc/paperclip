@@ -90,31 +90,39 @@ export async function listHeldWork(db: Db, target: { id: string; companyId: stri
   return { issueIds: openIssues.map((row) => row.id), reportIds: liveReports.map((row) => row.id) };
 }
 
-async function takeAgentWorkLock(tx: Db, agentId: string) {
+async function takeAgentWorkLock(tx: Db, companyId: string, agentId: string, lockRow = false) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`agent-work:${agentId}`}, 0))`);
-  const [agent] = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
-    .from(agents).where(eq(agents.id, agentId));
+  const query = tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status, lifecycleState: agents.lifecycleState })
+    .from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+  const [agent] = await (lockRow ? query.for("update") : query);
   return agent ?? null;
 }
 
 /**
  * Serializes work given to an agent (a task assignment or a new report) with a
- * hiring manager's retirement of that agent (assertHoldsNoWork). Call it inside
- * the writing transaction, before any row lock on the agent. Refuses work for
- * an agent that is already retired.
+ * hiring manager's retirement of that agent (assertManagerMayRetire). Call it
+ * inside the writing transaction, before any row lock on the agent. Refuses work
+ * for an agent of this company that is already retired.
  */
-export async function lockAgentWork(tx: Db, agentId: string) {
-  const agent = await takeAgentWorkLock(tx, agentId);
+export async function lockAgentWork(tx: Db, companyId: string, agentId: string) {
+  const agent = await takeAgentWorkLock(tx, companyId, agentId);
   if (agent?.status === "terminated") throw conflict("This agent is retired. Choose another agent.", { code: "agent_terminated" });
 }
 
 /**
- * In the retiring transaction, under the same lock and before the agent row
- * lock: the target holds no open tasks or reports.
+ * In the manager's retiring transaction: under the work lock, and then the
+ * agent row lock (the order every holder uses), the target is not retired or
+ * retiring and holds no open tasks or reports. So the manager's retirement
+ * record is written only when this request makes the transition; a retry after
+ * another principal's retirement is refused and passes no authority on.
  */
-export async function assertHoldsNoWork(tx: Db, agentId: string) {
-  const target = await takeAgentWorkLock(tx, agentId);
-  const held = target ? await listHeldWork(tx, target) : { issueIds: [], reportIds: [] };
+export async function assertManagerMayRetire(tx: Db, companyId: string, agentId: string) {
+  const target = await takeAgentWorkLock(tx, companyId, agentId, true);
+  if (!target) return;
+  if (target.status === "terminated" || ["terminating", "cleaning_up", "terminated"].includes(target.lifecycleState)) {
+    throw conflict("This agent is already retired.", { code: "agent_already_retired" });
+  }
+  const held = await listHeldWork(tx, target);
   if (held.issueIds.length > 0 || held.reportIds.length > 0) {
     throw conflict("This agent still holds open tasks or reports. Reassign each task (PATCH /api/issues/:id "
       + "{assigneeAgentId}) and re-point each report (PATCH /api/agents/:id {reportsTo}), then retire it.", {
