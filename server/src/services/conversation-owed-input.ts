@@ -77,6 +77,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                 where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
               else (not coalesce(answer_run.result_json ? 'presentationDecision', false)
                 or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text) end)
+            and not coalesce(answer_run.status = 'failed'
+              and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary', false)
             and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
               then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
               where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = reply.id::text))
