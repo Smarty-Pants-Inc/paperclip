@@ -4726,6 +4726,19 @@ export function environmentRuntimeService(
                 logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
                   "stopping and keeping the sandbox after its warm native session close kept failing");
               }
+              if (warmSessions.closed > 0) {
+                // A close's save can stamp this lease (a successor's lease after a hand-off).
+                // Stop from the stamped row, only while its status, run, allocation and
+                // cleanup intent are the ones selected above.
+                const [fresh] = await db.select().from(environmentLeases).where(and(
+                  eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId)));
+                if (fresh && fresh.status === leaseRow.status && fresh.heartbeatRunId === leaseRow.heartbeatRunId
+                  && fresh.provider === leaseRow.provider && fresh.providerLeaseId === leaseRow.providerLeaseId
+                  && !hasStopOnlyCleanup(fresh) && fresh.metadata?.pendingCleanupInFlight !== true
+                  && readString(fresh.metadata?.pendingCleanupAttemptId) === readString(leaseRow.metadata?.pendingCleanupAttemptId)) {
+                  leaseSnapshot = toEnvironmentLeaseSnapshot(fresh);
+                }
+              }
             }
             const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot);
             if (!prepared) continue;
