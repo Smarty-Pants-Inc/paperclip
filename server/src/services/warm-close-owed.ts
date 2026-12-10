@@ -1,6 +1,6 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
-import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/recovery.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/run-terminal-statuses.js";
 
 /**
  * Lease metadata, written once, before a release that stops and keeps a sandbox closes
