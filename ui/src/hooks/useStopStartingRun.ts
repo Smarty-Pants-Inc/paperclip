@@ -7,6 +7,7 @@ import {
   type ActiveRunForIssue,
   type LiveRunForIssue,
 } from "@/api/heartbeats";
+import { issuesApi } from "@/api/issues";
 import { isAgentChatDraftId } from "@/lib/agent-chat-draft";
 import { CommentSubmissionUnknownError } from "@/lib/comment-submit-result";
 import { queryKeys } from "@/lib/queryKeys";
@@ -43,6 +44,14 @@ function savedCommentId(saved: unknown): string | null {
 /** The comments a run names as the ones that woke it. */
 function namedComments(run: ActiveRunForIssue | LiveRunForIssue) {
   return [run.contextCommentId, run.contextWakeCommentId].filter(Boolean);
+}
+
+/** The scheduled retry a task's state names while a failed start waits to be tried again. */
+function waitingRetryId(issue: Pick<Issue, "interruption"> | null | undefined) {
+  const state = issue?.interruption;
+  return state?.state === "retry_scheduled" && state.observedRunStatus === "scheduled_retry"
+    ? state.observedRunId ?? null
+    : null;
 }
 
 export function readIssueRunStateFromCache(
@@ -186,14 +195,37 @@ export function useStopStartingRun({
     };
 
     let targetRun = await findLiveRun();
+    // A failed start that waits for its scheduled retry has no live run, and the
+    // page's copy of the task can be a render old either way: it may not say
+    // "retry scheduled" yet, or a message saved since may have taken that retry
+    // away. So the task is read once, fresh, beside the wait below and within
+    // its deadline. The Stop goes to whichever turns up first, once.
+    const deadline = Date.now() + timeoutMs;
+    const taskRead = { waitingRetry: null as string | null };
+    if (!targetRun && !pendingSubmission) {
+      void issuesApi.get(targetIssueId, { fresh: true, cache: "no-store", timeoutMs }).then(
+        (task) => {
+          taskRead.waitingRetry = waitingRetryId(task);
+        },
+        () => undefined,
+      );
+    }
     // The run may still be on its way. Wait for it as before. A Stop with no
     // message of its own gives up when a later send starts: it cannot tell
     // that send's run from the one it was pressed for.
-    const deadline = Date.now() + timeoutMs;
-    while (!targetRun && Date.now() < deadline && !(ownCommentId === null && laterSendStarted())) {
+    while (
+      !targetRun &&
+      !taskRead.waitingRetry &&
+      Date.now() < deadline &&
+      !(ownCommentId === null && laterSendStarted())
+    ) {
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-      if (ownCommentId === null && laterSendStarted()) break;
+      if (taskRead.waitingRetry || (ownCommentId === null && laterSendStarted())) break;
       targetRun = await findLiveRun();
+    }
+    if (!targetRun && taskRead.waitingRetry) {
+      await stopRun(taskRead.waitingRetry);
+      return;
     }
 
     if (!targetRun) {
