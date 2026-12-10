@@ -489,6 +489,16 @@ export class NativeControllerDetachedForRestartError extends Error {
   }
 }
 
+/** A remote attempt whose guarded write found another owner. The layers above
+ * take it as the hand-over it is; its message keeps the lease-loss diagnostic. */
+export class NativeRemoteRunLostError extends NativeControllerDetachedForRestartError {
+  constructor() {
+    super();
+    this.message = "native_session_lease_lost";
+    this.name = "NativeRemoteRunLostError";
+  }
+}
+
 const activeNativeSessions = new Map<string, ActiveNativeSession>();
 // Shutdown can race provider startup before onSession publishes its handle.
 const nativeRunsDetachingForRestart = new Map<string, symbol>();
@@ -15181,7 +15191,7 @@ async function executePaperclipNativeSessionAttempt(
           // stays with the next owner, so the attempt ends as a hand-over.
           if (input.runnerExecutionTarget?.kind === "remote") {
             loseRunToSuccessor();
-            throw new NativeControllerDetachedForRestartError();
+            throw new NativeRemoteRunLostError();
           }
           throw new Error("native_session_lease_lost");
         }
@@ -15717,10 +15727,12 @@ async function executePaperclipNativeSessionAttempt(
           .then((rows) => rows[0] ?? null);
       }));
       if (!released) {
-        if (input.runnerExecutionTarget?.kind === "remote") loseRunToSuccessor();
-        throw new Error("native_session_lease_lost");
+        if (input.runnerExecutionTarget?.kind !== "remote") throw new Error("native_session_lease_lost");
+        loseRunToSuccessor();
+        throw new NativeRemoteRunLostError();
       }
     } catch (error) {
+      if (error instanceof NativeRemoteRunLostError) throw error;
       if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
         throw new NativeControllerDetachedForRestartError({ stage: "post_result_cleanup",
           postExecutionCleanupFailed, renewalStopFailed });
