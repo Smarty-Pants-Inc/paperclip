@@ -2912,7 +2912,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                   }
                 : undefined
             }
-            stopRunLabel={grokWork ? "Stop Paperclip work" : "Pause work"}
+            stopRunLabel={grokWork ? "Stop Paperclip work" : pauseWorkScope === "subtree" ? "Pause subtree" : "Pause work"}
             stoppingRunLabel={grokWork ? "Stopping Paperclip work…" : "Pausing..."}
             stopRunVariant={grokWork ? "stop" : "pause"}
             runFinalizationActions={runFinalizationActions}
