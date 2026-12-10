@@ -167,7 +167,7 @@ export type NativeRetiredRunnerStopEvidence =
   | { kind: "process_exit"; observed: "not_running" | "stopped"; nonce: string; pid: number }
   | { kind: "sandbox_restarted"; restartKey: string }
   | { kind: "sandbox_replaced"; previousProviderLeaseId: string | null; reason: string }
-  | { kind: "sandbox_absent"; providerLeaseId: string };
+  | { kind: "sandbox_terminated"; providerLeaseId: string; state: "stopped" | "destroyed" };
 
 /**
  * Evidence that a retired incarnation can no longer run. The product's own
@@ -220,19 +220,20 @@ export async function supersedeNativeRunnerRetirement(db: Db, owner: Omit<Native
 }
 
 /**
- * The provider confirmed that the retained sandbox of a reattach claim is gone, so
- * its retired Runner cannot run. Record that as the exit under the claim before the
- * reattachment fails as before; the next claim carries it.
+ * The provider observed that the exact sandbox of a reattach claim has stopped or
+ * been destroyed, so its retired Runner cannot run. Record that as the exit under
+ * the claim before the reattachment fails as before; the next claim carries it.
  */
-export async function recordRetiredRunnerSandboxAbsent(db: Db, input: {
+export async function recordRetiredRunnerSandboxTerminated(db: Db, input: {
   claim: { leaseOwner: string; controllerGeneration: number; retiredRunner?: NativeRetiredRunner };
-  bootId: string; companyId: string; issueId: string; runId: string; providerLeaseId: string;
+  bootId: string; companyId: string; issueId: string; runId: string;
+  terminated: { providerLeaseId: string; state: "stopped" | "destroyed" };
 }): Promise<boolean> {
   const retired = input.claim.retiredRunner;
   if (!retired || retired.stopEvidence) return false;
   return recordNativeRunnerRetirementStopped(db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId,
     bootId: input.bootId, generation: input.claim.controllerGeneration, leaseOwner: input.claim.leaseOwner },
-  retired.commandId, { kind: "sandbox_absent", providerLeaseId: input.providerLeaseId });
+  retired.commandId, { kind: "sandbox_terminated", providerLeaseId: input.terminated.providerLeaseId, state: input.terminated.state });
 }
 
 /** The successor records the exit under its own claim; zero rows means it lost the run. */

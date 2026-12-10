@@ -5128,6 +5128,12 @@ export function environmentRuntimeService(
       return { destroyed, failed, skippedLiveRun };
     },
 
+    /** Observes the exact allocation of a run's lease without starting, stopping or deleting it.
+     * Undefined when its driver or provider has no such observation. */
+    async inspectRunLeaseAllocation(input: { environment: Environment; lease: EnvironmentLease }): Promise<PluginEnvironmentLeaseObservation | undefined> {
+      return await getDriver(getLeaseDriverKey(input.lease, input.environment))?.inspectLeaseResource?.(input);
+    },
+
     async resumeRunLease(input: EnvironmentDriverResumeInput): Promise<PluginEnvironmentLease | EnvironmentLease | null> {
       if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));

@@ -21,7 +21,8 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
 import { environmentLeases, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
-import { remoteRecoveryLeaseMismatch, type RemoteRecoveryLeaseMismatchField } from "./native-runtime/remote-recovery-lease-mismatch.js";
+import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
+  type RemoteRecoveryLeaseMismatchField, type TerminatedRemoteAllocation } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
@@ -322,7 +323,9 @@ export function environmentRunOrchestrator(
     runnerTaskProjectIds?: readonly string[];
     runnerTaskResumeSessionId?: string | null;
     /** Existing live runner recovery must use its original active lease, including ephemeral leases. */
-    reattachRemoteLease?: { kind?: "sandbox"; leaseId: string; providerLeaseId: string; remoteCwd: string }
+    reattachRemoteLease?: { kind?: "sandbox"; leaseId: string; providerLeaseId: string; remoteCwd: string;
+      /** A retired Runner's exit is owed: on an absence reply, ask the provider whether this allocation terminated. */
+      observeTermination?: true }
       | { kind: "plugin_task"; leaseId: string; preparation?: true };
     /** A new controller must stop the previous plugin task before allocating a replacement. */
     recoverPluginTask?: boolean;
@@ -435,22 +438,30 @@ export function environmentRunOrchestrator(
         // controller was offline. Ready the exact lease under its lifecycle
         // budget before short preparation commands (such as project-auth
         // checks) can run. This API cannot acquire a replacement.
+        // An absence reply does not prove the allocation ended: a provider can
+        // send it while the box still exists. Only the provider's observation of
+        // this exact allocation as stopped or destroyed is attached as that proof.
+        const absent = async () => withTerminatedRemoteAllocation(remoteRecoveryLeaseMismatch("environment_resume", "lease_expired"),
+          !expected.observeTermination ? null : await Promise.resolve(environmentRuntime.inspectRunLeaseAllocation?.({ environment, lease }))
+            .then((observed): TerminatedRemoteAllocation | null => observed && observed.providerLeaseId === expected.providerLeaseId
+              && (observed.state === "stopped" || observed.state === "destroyed")
+              ? { providerLeaseId: observed.providerLeaseId, state: observed.state } : null, () => null));
         const resumed = await retryTransientResumeCall({ budgetMs: reattachResumeRetryBudgetMs, scope: "known_host",
           call: timeoutMs => environmentRuntime.resumeRunLease({
             environment, lease, requestedCwd: expected.remoteCwd, ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             ...(warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs } : {}),
             ...(runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs } : {}),
-          }) }).catch((error: unknown) => {
+          }) }).catch(async (error: unknown) => {
           // Confirmed provider absence is a named lease mismatch; other
           // failures (for example a transient refusal) keep their own error.
-          if (error instanceof RetainedSandboxAbsentError) throw remoteRecoveryLeaseMismatch("environment_resume", "lease_expired");
+          if (error instanceof RetainedSandboxAbsentError) throw await absent();
           throw error;
         });
         if (!resumed) throw remoteRecoveryLeaseMismatch("environment_resume", "lease");
         if (resumed.providerLeaseId !== expected.providerLeaseId) {
           throw remoteRecoveryLeaseMismatch("environment_resume", "provider_lease_id");
         }
-        if (resumed.metadata?.expired === true) throw remoteRecoveryLeaseMismatch("environment_resume", "lease_expired");
+        if (resumed.metadata?.expired === true) throw await absent();
         // Resume confirms allocation readiness. Its optional metadata may
         // describe the allocation root; keep the validated lease's workspace.
         const restartMetadata = sandboxRestartMetadata(lease, resumed);

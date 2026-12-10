@@ -34,10 +34,20 @@ export type RemoteRecoveryLeaseMismatchField =
   | "identity_run_id"
   | "identity_session_id";
 
-/** The provider confirmed, while resuming, that the retained sandbox of a reattach claim no longer exists. */
-export function remoteRecoverySandboxAbsenceConfirmed(error: unknown): boolean {
-  return error instanceof Error
-    && error.message === `${NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH}: stage=environment_resume field=lease_expired`;
+/** The provider's own observation that the exact allocation a reattach claim names has terminated. */
+export type TerminatedRemoteAllocation = { providerLeaseId: string; state: "stopped" | "destroyed" };
+
+const terminatedAllocations = new WeakMap<Error, TerminatedRemoteAllocation>();
+
+/** Attaches that observation to the reattachment's failure; the failure itself is unchanged. */
+export function withTerminatedRemoteAllocation(error: Error, terminated: TerminatedRemoteAllocation | null): Error {
+  if (terminated) terminatedAllocations.set(error, terminated);
+  return error;
+}
+
+/** The terminated allocation a failed reattachment observed, or null when there was no such observation. */
+export function remoteRecoveryAllocationTerminated(error: unknown): TerminatedRemoteAllocation | null {
+  return error instanceof Error ? terminatedAllocations.get(error) ?? null : null;
 }
 
 export function remoteRecoveryLeaseMismatch(

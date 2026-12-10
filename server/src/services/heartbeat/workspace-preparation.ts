@@ -1,5 +1,5 @@
-import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch, remoteRecoverySandboxAbsenceConfirmed } from "../native-runtime/remote-recovery-lease-mismatch.js";
-import { recordRetiredRunnerSandboxAbsent } from "../native-runtime/native-runner-retirement.js";
+import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch, remoteRecoveryAllocationTerminated } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import { recordRetiredRunnerSandboxTerminated } from "../native-runtime/native-runner-retirement.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -1689,14 +1689,16 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
         providerLeaseId: sandboxRecovery.providerLeaseId,
         remoteCwd: sandboxRecovery.remoteCwd,
+        ...(remoteRecovery?.retiredRunner && !remoteRecovery.retiredRunner.stopEvidence ? { observeTermination: true as const } : {}),
       } } : {}),
     })).catch(async (error: unknown) => {
-      // The provider confirmed the retained sandbox is gone. A retired Runner there cannot
-      // run: record that under the claim, then fail the reattachment exactly as before.
-      if (remoteRecovery && sandboxRecovery && remoteRecoverySandboxAbsenceConfirmed(error)) {
-        await recordRetiredRunnerSandboxAbsent(db, { claim: remoteRecovery, bootId: currentControllerBootId(),
-          companyId: run.companyId, issueId: run.nativeIssueId ?? issueId ?? "", runId: run.id,
-          providerLeaseId: sandboxRecovery.providerLeaseId }).catch(() => false);
+      // The provider observed this claim's exact sandbox stopped or destroyed. A retired
+      // Runner there cannot run: record that under the claim, then fail the reattachment
+      // exactly as before. An absence reply alone records nothing.
+      const terminated = remoteRecoveryAllocationTerminated(error);
+      if (remoteRecovery && sandboxRecovery && terminated?.providerLeaseId === sandboxRecovery.providerLeaseId) {
+        await recordRetiredRunnerSandboxTerminated(db, { claim: remoteRecovery, bootId: currentControllerBootId(),
+          companyId: run.companyId, issueId: run.nativeIssueId ?? issueId ?? "", runId: run.id, terminated }).catch(() => false);
       }
       throw error;
     });
