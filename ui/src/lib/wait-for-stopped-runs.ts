@@ -2,7 +2,7 @@ import type { HeartbeatRun } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
 import { heartbeatsApi } from "../api/heartbeats";
 
-export const STOPPED_STATUSES: ReadonlySet<string> = new Set(["succeeded", "interrupted", "failed", "cancelled", "timed_out"]);
+const STOPPED_STATUSES = new Set(["succeeded", "interrupted", "failed", "cancelled", "timed_out"]);
 
 const VERIFICATION_ERROR = "The stop was requested, but stopping could not be verified. Refresh and try Stop again if work is still running.";
 
