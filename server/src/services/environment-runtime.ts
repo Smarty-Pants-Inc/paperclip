@@ -1131,12 +1131,12 @@ function stopOnlyDispatchMs(dispatch: StopOnlyDispatch | undefined): number {
   return remaining;
 }
 
-/** At selection: the arbitrated lease if it is still the scope's newest by acquisition; else the one to pass over. */
-async function predecessorStopSelection(db: Db, input: {
+/** At selection: the arbitrated lease to pass over when a newer lease in the scope has superseded it. */
+async function predecessorStopPassOver(db: Db, input: {
   companyId: string; environmentId: string; executionWorkspaceId: string | null; issueId: string | null;
   agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration;
-}) {
-  if (!input.arbitration) return { arbitration: undefined, passOver: null };
+}): Promise<string | null> {
+  if (!input.arbitration) return null;
   const [newest] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environmentId),
     eq(environmentLeases.leasePolicy, "reuse_by_environment"), ne(environmentLeases.heartbeatRunId, input.heartbeatRunId),
@@ -1145,16 +1145,15 @@ async function predecessorStopSelection(db: Db, input: {
     sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
   )).orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.createdAt)).limit(1);
   // Superseded: a newer lease decides, and the old one is not chosen even if its stop was confirmed later.
-  return newest?.id === input.arbitration.leaseId ? { arbitration: input.arbitration, passOver: null }
-    : { arbitration: undefined, passOver: input.arbitration.leaseId };
+  return newest?.id === input.arbitration.leaseId ? null : input.arbitration.leaseId;
 }
 
 async function waitForSettlingReusableLease(db: Db, input: {
   companyId: string; environmentId: string; executionWorkspaceId: string | null; issueId: string | null;
-  agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration; deadlineAt?: number;
+  agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration;
 }) {
   const deadline = Date.now() + Math.min(SETTLING_REUSABLE_LEASE_WAIT_MS,
-    input.deadlineAt !== undefined ? Math.max(0, input.deadlineAt - performance.now()) : Infinity);
+    input.arbitration ? Math.max(0, input.arbitration.deadlineAt - performance.now()) : Infinity);
   for (;;) {
     const [settling] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
@@ -1165,7 +1164,7 @@ async function waitForSettlingReusableLease(db: Db, input: {
         eq(environmentLeases.leasePolicy, "reuse_by_environment"),
         or(eq(environmentLeases.status, "active"), and(eq(environmentLeases.status, "pending_cleanup"),
           sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_STOP_AND_RETAIN_KEY}`)),
-        // The arbitrated stop, still the newest, is not waited for again.
+        // The arbitrated stop is never waited for again; any other predecessor keeps the stock wait, within D.
         input.arbitration ? ne(environmentLeases.id, input.arbitration.leaseId) : undefined,
         ne(environmentLeases.heartbeatRunId, input.heartbeatRunId),
         input.executionWorkspaceId
@@ -2007,10 +2006,8 @@ function createSandboxEnvironmentDriver(
           const scope = { companyId: input.companyId, environmentId: input.environment.id,
             executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
             heartbeatRunId: input.heartbeatRunId };
-          const selection = await predecessorStopSelection(db, { ...scope, arbitration: input.predecessorStopArbitration });
-          passOverLeaseId = selection.passOver;
-          await waitForSettlingReusableLease(db, { ...scope, arbitration: selection.arbitration,
-            deadlineAt: input.predecessorStopArbitration?.deadlineAt });
+          passOverLeaseId = await predecessorStopPassOver(db, { ...scope, arbitration: input.predecessorStopArbitration });
+          await waitForSettlingReusableLease(db, { ...scope, arbitration: input.predecessorStopArbitration });
         }
         const reusableCandidateLeases =
           supportsReusableLeases &&
@@ -2459,10 +2456,8 @@ function createSandboxEnvironmentDriver(
         const scope = { companyId: input.companyId, environmentId: input.environment.id,
           executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
           heartbeatRunId: input.heartbeatRunId };
-        const selection = await predecessorStopSelection(db, { ...scope, arbitration: input.predecessorStopArbitration });
-        passOverLeaseId = selection.passOver;
-        await waitForSettlingReusableLease(db, { ...scope, arbitration: selection.arbitration,
-          deadlineAt: input.predecessorStopArbitration?.deadlineAt });
+        passOverLeaseId = await predecessorStopPassOver(db, { ...scope, arbitration: input.predecessorStopArbitration });
+        await waitForSettlingReusableLease(db, { ...scope, arbitration: input.predecessorStopArbitration });
       }
       const reusableCandidateLeases =
         supportsReusableLeases &&
