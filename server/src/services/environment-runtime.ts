@@ -1,4 +1,5 @@
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
+import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
 import { nativeSandboxNeverLaunched } from "./native-runtime/native-restart-recovery.js";
@@ -44,7 +45,8 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../vendor/paperclip-runner/index.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -4227,6 +4229,12 @@ async function isUnstartedFailedPreparationRun(db: Db, runId: string): Promise<b
     { companyId: run.companyId, agentId: run.agentId, issueId }, runId));
 }
 
+/** A person stopped this run: its release must contain it, not wait on its busy session. */
+async function runStopRequested(db: Db, runId: string): Promise<boolean> {
+  const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
+  return run?.status === "cancelled";
+}
+
 export function environmentRuntimeService(
   db: Db,
   options: {
@@ -4687,6 +4695,92 @@ export function environmentRuntimeService(
           }
           if (providerResourceDisposition === "stop_and_retain" && !hasStopOnlyCleanup(leaseSnapshot)
             && getLeaseDriverKey(leaseSnapshot, environment) === "sandbox") {
+            // An idle warm session on this sandbox (this run's, or the predecessor's on a
+            // borrowed box) saves only when it closes. Close it before the stop, as the
+            // destroy roads do; a busy or failed close keeps the lease for the deferred release retry.
+            const providerLeaseId = leaseSnapshot.providerLeaseId;
+            if (environment && providerLeaseId) {
+              const executor = await import("./native-runtime/native-session-executor.js");
+              // A session the runner package holds (its close failed inside the run, and its
+              // own bounded recovery is still pending for this box) is not in the host's
+              // registry: the lease is held for it like a failed close.
+              const leaseScope = remoteLeaseCleanupScope(leaseRow);
+              const runnerCleanupPending = () => Boolean(leaseRow.issueId && leaseScope)
+                && nativeSessionCleanupBlock({ companyId: leaseRow.companyId, issueId: leaseRow.issueId! }) === "pending"
+                && nativeSessionCleanupRemoteScopes({ companyId: leaseRow.companyId, issueId: leaseRow.issueId! }).includes(leaseScope!);
+              let owed = readWarmCloseOwed(leaseRow);
+              if (!owed && (runnerCleanupPending() || executor.warmNativeSessionHeldOnSandbox({
+                environmentId: environment.id, providerLeaseId }))) {
+                // Before the close starts, record on this exact lease, as read, that its close
+                // is owed: the next run of this task waits for this sandbox (and resumes it)
+                // while the close runs, is busy or is retried. Its row is the stop's snapshot.
+                owed = { leaseId: leaseRow.id, since: new Date().toISOString(), failedCloses: 0 };
+                const [marked] = await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+                  || ${JSON.stringify({ [WARM_CLOSE_OWED_KEY]: owed })}::jsonb`, updatedAt: new Date() })
+                  .where(and(eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId),
+                    eq(environmentLeases.status, "active"),
+                    sql`${environmentLeases.heartbeatRunId} is not distinct from ${leaseRow.heartbeatRunId}`,
+                    sql`${environmentLeases.providerLeaseId} is not distinct from ${leaseRow.providerLeaseId}`,
+                    sql`${environmentLeases.metadata} is not distinct from ${leaseRow.metadata === null ? null : JSON.stringify(leaseRow.metadata)}::jsonb`))
+                  .returning();
+                if (!marked) {
+                  logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId },
+                    "lease changed before its warm close was marked owed; a later release pass retries it");
+                  continue;
+                }
+                leaseRow = marked;
+                leaseSnapshot = toEnvironmentLeaseSnapshot(marked);
+              }
+              const warmSessions = await executor.closeWarmNativeSessionsForEnvironment({
+                  environmentId: environment.id,
+                  providerLeaseId,
+                  reason: "sandbox stopped and kept after its run",
+                  forceStopUnsettled: false,
+                  retryIdleCloseOnFailure: true,
+                })
+                .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
+              // A busy or failed close keeps the lease for the deferred release retry, for at
+              // most WARM_CLOSE_HOLD_MS from the mark (never renewed); then the sandbox is
+              // stopped and kept, never destroyed: the session stays on its disk and its close
+              // failures stay on the run. A person's Stop is never held: a busy session there is
+              // work the Stop contains, and a failed or pending close is what the stop contains,
+              // so the sandbox is stopped and kept at once.
+              const closeFailed = warmSessions.failed > 0 || runnerCleanupPending();
+              const failedCloses = (owed?.failedCloses ?? 0) + (closeFailed ? 1 : 0);
+              const holdLeft = owed ? Date.parse(owed.since) + WARM_CLOSE_HOLD_MS - Date.now() : 0;
+              const stopRequested = (warmSessions.busy > 0 || closeFailed) && await runStopRequested(db, heartbeatRunId);
+              // Counts only: a close failure's text can carry paths or provider output.
+              const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed,
+                runnerCleanupPending: runnerCleanupPending(), failedCloses, holdLeftMs: Math.max(0, holdLeft), stopRequested };
+              if ((warmSessions.busy > 0 || closeFailed) && holdLeft > 0 && !stopRequested) {
+                if (closeFailed && owed) {
+                  await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+                    || ${JSON.stringify({ [WARM_CLOSE_OWED_KEY]: { ...owed, failedCloses } })}::jsonb` })
+                    .where(and(eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId),
+                      eq(environmentLeases.status, "active")));
+                }
+                logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
+                  "kept sandbox running until its warm native session closes");
+                continue;
+              }
+              if (warmSessions.busy > 0 || closeFailed) {
+                logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
+                  "stopping and keeping the sandbox before its warm native session closed");
+              }
+              if (warmSessions.closed > 0 || owed) {
+                // A close's save can stamp this lease (a successor's lease after a hand-off).
+                // Stop from the stamped row, only while its status, run, allocation and
+                // cleanup intent are the ones selected above.
+                const [fresh] = await db.select().from(environmentLeases).where(and(
+                  eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId)));
+                if (fresh && fresh.status === leaseRow.status && fresh.heartbeatRunId === leaseRow.heartbeatRunId
+                  && fresh.provider === leaseRow.provider && fresh.providerLeaseId === leaseRow.providerLeaseId
+                  && !hasStopOnlyCleanup(fresh) && fresh.metadata?.pendingCleanupInFlight !== true
+                  && readString(fresh.metadata?.pendingCleanupAttemptId) === readString(leaseRow.metadata?.pendingCleanupAttemptId)) {
+                  leaseSnapshot = toEnvironmentLeaseSnapshot(fresh);
+                }
+              }
+            }
             const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot);
             if (!prepared) continue;
             leaseSnapshot = toEnvironmentLeaseSnapshot(prepared);
