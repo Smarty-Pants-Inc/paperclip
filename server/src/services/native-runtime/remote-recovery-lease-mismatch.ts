@@ -34,6 +34,12 @@ export type RemoteRecoveryLeaseMismatchField =
   | "identity_run_id"
   | "identity_session_id";
 
+/** The provider confirmed, while resuming, that the retained sandbox of a reattach claim no longer exists. */
+export function remoteRecoverySandboxAbsenceConfirmed(error: unknown): boolean {
+  return error instanceof Error
+    && error.message === `${NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH}: stage=environment_resume field=lease_expired`;
+}
+
 export function remoteRecoveryLeaseMismatch(
   stage: RemoteRecoveryLeaseMismatchStage,
   field: RemoteRecoveryLeaseMismatchField,

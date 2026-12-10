@@ -1,4 +1,6 @@
-import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch, remoteRecoverySandboxAbsenceConfirmed } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import { recordRetiredRunnerSandboxAbsent } from "../native-runtime/native-runner-retirement.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { assertEphemeralWorkspaceExecution, isRetiredExecutionWorkspaceStatus, readRemoteWorkspaceAuthority, RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, shouldUseRemoteWorkspaces, supportsRemoteWorkspaceExecution } from "../remote-workspaces.js";
@@ -1688,7 +1690,16 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         providerLeaseId: sandboxRecovery.providerLeaseId,
         remoteCwd: sandboxRecovery.remoteCwd,
       } } : {}),
-    }));
+    })).catch(async (error: unknown) => {
+      // The provider confirmed the retained sandbox is gone. A retired Runner there cannot
+      // run: record that under the claim, then fail the reattachment exactly as before.
+      if (remoteRecovery && sandboxRecovery && remoteRecoverySandboxAbsenceConfirmed(error)) {
+        await recordRetiredRunnerSandboxAbsent(db, { claim: remoteRecovery, bootId: currentControllerBootId(),
+          companyId: run.companyId, issueId: run.nativeIssueId ?? issueId ?? "", runId: run.id,
+          providerLeaseId: sandboxRecovery.providerLeaseId }).catch(() => false);
+      }
+      throw error;
+    });
     await controllerLease.assertOwned();
     input.signal?.throwIfAborted();
     nativeRunnerPreparationSpans.push({
