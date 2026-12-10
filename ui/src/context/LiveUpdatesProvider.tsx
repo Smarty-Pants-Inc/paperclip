@@ -2065,6 +2065,7 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(ref) });
         }
         if (action === "issue.conversation_session_started") {
+          invalidateCommentInputFacts(queryClient, ref, readString(details?.boundaryCommentId));
           queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state", ref] });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
         }
