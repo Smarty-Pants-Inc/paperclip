@@ -334,6 +334,11 @@ export type CancelRunOptions = {
     nativeStopRecovery?: { exitedBeforeDispatch: boolean };
   };
 
+function issueCancelRunActor(saved: { actorType: string | null; agentId: string | null } | undefined) {
+  return saved?.actorType === "agent" && saved.agentId
+    ? { cancelledByActorType: "agent", cancelledByAgentId: saved.agentId } : {};
+}
+
 /** The same durable fence protects both individual Stop and budget fan-out.
  * It records intent only; provider termination still needs its own receipt. */
 function runCancellationFenceSql(input: {
@@ -1578,8 +1583,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
     const agent = await getAgent(run.agentId);
     let errorCode = options.errorCode ?? "cancelled";
+    const [savedIssueCancelActor] = options.errorCode === "issue_cancelled" && !options.resultJson
+      ? await db.select({
+          actorType: sql<string | null>`${heartbeatRuns.resultJson}->>'cancelledByActorType'`,
+          agentId: sql<string | null>`${heartbeatRuns.resultJson}->>'cancelledByAgentId'`,
+        }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run.companyId))).limit(1)
+      : [];
     let cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
-      ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? {}, reason);
+      ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? issueCancelRunActor(savedIssueCancelActor), reason);
 
     const pendingProcessCancellation = processRunCancellationSettlements.get(
       run.id,
