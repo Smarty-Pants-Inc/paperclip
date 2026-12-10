@@ -2644,6 +2644,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     async (commentId: string, revision: string) => {
       const queueId = effectiveQueuedCommentQueue?.entries.some(entry => entry.comment.id === commentId)
         ? effectiveQueuedCommentQueue.queueId : null;
+      const row = effectiveQueuedCommentQueue?.entries.find(entry => entry.comment.id === commentId)
+        ?? effectiveQueuedCommentQueue?.pendingQueue?.entries.find(entry => entry.comment.id === commentId);
+      // Snapshot the displayed row, never the body returned by a mutation.
+      let text = row && !row.source && !commentId.startsWith("interaction-response:") && currentUserId && row.comment.authorUserId === currentUserId ? row.comment.body : "";
+      const offer = (title: string) => {
+        const body = text; text = ""; // one offer per Trash, even if a later refresh fails
+        if (!body.trim()) return;
+        const refused = () => pushToast({ title: "Couldn’t copy it", body: `Your message (copy it): ${body}`, preserveWhitespace: true, tone: "error", ttlMs: 15_000, dedupe: false });
+        pushToast({ title, ttlMs: 15_000, dedupe: false, action: { label: "Copy its text", onClick: () => void copyTextToClipboard(body).catch(refused) } });
+      };
       try {
         if (queueId) {
           storeQueuedCommentQueue(
@@ -2655,6 +2665,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         } else {
           await issuesApi.cancelComment(issueId, commentId);
         }
+        offer("Message discarded");
         setDiscardedQueuedCommentIds((current) =>
           new Set(current).add(commentId),
         );
@@ -2670,6 +2681,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           queryKey: queryKeys.issues.comments(issueId),
         });
       } catch (error) {
+        if (!(error instanceof ApiError)) offer("Discard not confirmed");
         const responseBody =
           error instanceof ApiError &&
           typeof error.body === "object" &&
@@ -2702,6 +2714,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     },
     [
       effectiveQueuedCommentQueue,
+      currentUserId,
       issueId,
       onRemoveCommentFromCache,
       pushToast,
