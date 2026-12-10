@@ -32,7 +32,7 @@ import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
-import { LEASE_RELEASE_FAST_ATTEMPTS, readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
+import { LEASE_RELEASE_FAST_ATTEMPTS } from "./environment-lease-release-deferral.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
@@ -4228,6 +4228,9 @@ async function isUnstartedFailedPreparationRun(db: Db, runId: string): Promise<b
     { companyId: run.companyId, agentId: run.agentId, issueId }, runId));
 }
 
+/** Lease metadata: how many warm closes failed before this lease's stop-and-keep. */
+const WARM_CLOSE_FAILED_ATTEMPTS_KEY = "warmCloseFailedAttempts";
+
 export function environmentRuntimeService(
   db: Db,
   options: {
@@ -4701,13 +4704,20 @@ export function environmentRuntimeService(
                   retryIdleCloseOnFailure: true,
                 })
                 .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
-              // A failed close is retried through the fast deferred retries (about 30
-              // minutes). After them the sandbox is stopped and kept, never destroyed:
-              // the session stays on its disk and its close failures stay on the run.
-              const retriesLeft = (readLeaseReleaseDeferral(leaseRow.metadata)?.attempts ?? 0) < LEASE_RELEASE_FAST_ATTEMPTS;
+              // A failed close is retried by the deferred release. Only failed closes on
+              // this lease count toward the bound (not busy passes or other deferrals);
+              // after it the sandbox is stopped and kept, never destroyed: the session
+              // stays on its disk and its close failures stay on the run.
+              const failedCloses = (typeof leaseRow.metadata?.[WARM_CLOSE_FAILED_ATTEMPTS_KEY] === "number"
+                ? leaseRow.metadata[WARM_CLOSE_FAILED_ATTEMPTS_KEY] as number : 0) + (warmSessions.failed > 0 ? 1 : 0);
               // Counts only: a close failure's text can carry paths or provider output.
-              const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed };
-              if (warmSessions.busy > 0 || (warmSessions.failed > 0 && retriesLeft)) {
+              const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed, failedCloses };
+              if (warmSessions.busy > 0 || (warmSessions.failed > 0 && failedCloses < LEASE_RELEASE_FAST_ATTEMPTS)) {
+                if (warmSessions.failed > 0) {
+                  await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+                    || ${JSON.stringify({ [WARM_CLOSE_FAILED_ATTEMPTS_KEY]: failedCloses })}::jsonb` })
+                    .where(and(eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId)));
+                }
                 logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
                   "kept sandbox running until its warm native session closes");
                 continue;
