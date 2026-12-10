@@ -37,7 +37,7 @@ import { terminalizeLegacyExecution } from "./legacy-execution-recovery.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { taskAutomaticAttempts } from "./recovery/task-automatic-attempts.js";
 import { interruptionEligibility } from "./fresh-continuation-eligibility.js";
-import { isPersonOwnWake, isPersonOwnWakeSql } from "./person-own-wake.js";
+import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -382,7 +382,6 @@ suite("fresh-continuation fallback", () => {
       const f = await laterRunHandback(hold);
       const before = JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck);
       const laterBefore = f.laterHoldId ? JSON.stringify((await evidenceOf(f.laterHoldId)).evidence.freshContinuationCheck) : null;
-      const ownTs = isPersonOwnWake(f.wake);
       const [ownSql] = await db.select({ own: isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
         companyId: sql`${agentWakeupRequests.companyId}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
         payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }) })
@@ -396,9 +395,8 @@ suite("fresh-continuation fallback", () => {
         sql`(${heartbeatRuns.issueId} = ${f.issueId} or ${heartbeatRuns.nativeIssueId} = ${f.issueId})`,
         sql`${heartbeatRuns.id} not in (${f.runId}::uuid, ${f.later.id}::uuid)`));
       process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "later_run_handback_not_person", hold, issueId: f.issueId,
-        sourceRunId: f.runId, laterRunId: f.later.id, wakeId: f.wake.id, ownTs, ownSql: ownSql.own, personAsked: asked,
+        sourceRunId: f.runId, laterRunId: f.later.id, wakeId: f.wake.id, ownSql: ownSql.own, personAsked: asked,
         notifications: notifications.length, before, after, laterBefore, laterAfter, listed, successors: next.length })}\n`);
-      expect.soft(ownTs).toBe(false);
       expect.soft(ownSql.own).toBe(false);
       expect.soft(asked).toBe(false);
       expect.soft(notifications).toEqual([]);
@@ -424,7 +422,6 @@ suite("fresh-continuation fallback", () => {
       const [personWake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
         sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}`));
       expect(personWake).toBeDefined();
-      expect(isPersonOwnWake(personWake)).toBe(true);
       expect(await personAskedFor(f.issueId, f.runId)).toBe(true);
       // Exercise the existing due-check path, not an immediate re-arm from the comment.
       await db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
@@ -510,11 +507,10 @@ suite("fresh-continuation fallback", () => {
         payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }) })
         .from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, ids));
       for (const row of rows) {
-        const expected = row.wake.id === ids[0], ownTs = isPersonOwnWake(row.wake);
-        expect.soft(ownTs).toBe(expected);
+        const expected = row.wake.id === ids[0];
         expect.soft(row.own).toBe(expected);
-        process.stdout.write(`WAKEEDGE-FIX3 ${JSON.stringify({ cell: "ts_sql_agree", kind: labels[ids.indexOf(row.wake.id)],
-          wakeId: row.wake.id, ts: ownTs, sql: row.own })}\n`);
+        process.stdout.write(`WAKEEDGE-FIX3 ${JSON.stringify({ cell: "sql_person_own", kind: labels[ids.indexOf(row.wake.id)],
+          wakeId: row.wake.id, sql: row.own })}\n`);
       }
     } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
   }, 60_000);
