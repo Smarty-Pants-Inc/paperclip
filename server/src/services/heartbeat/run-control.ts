@@ -2,6 +2,7 @@ import { deferManualPauseForAcceptedResult } from "../pause-turn-before-cancel.j
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -1259,6 +1260,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (wakeupIds.length === 0) return 0;
 
     await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId });
+    // A routed Stop locks a task's queued wakes in id order (then the run): take them in that order too.
+    if (crossProcessWorkEnabled()) await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(inArray(agentWakeupRequests.id, wakeupIds)).orderBy(agentWakeupRequests.id).for("update");
     await tx
       .update(agentWakeupRequests)
       .set({
