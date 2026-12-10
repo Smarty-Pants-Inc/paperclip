@@ -111,7 +111,8 @@ export type NativeRestartRecoveryClaim =
       exitedBeforeSessionOpen?: true;
       replaceUnansweredRunner?: true;
       /** The previous owner committed to stop this Runner incarnation. The
-       * executor never adopts it. */
+       * executor never adopts it: it stops it, records the exit, and resumes
+       * on the dead-Runner path. */
       retiredRunner?: NativeRetiredRunner;
     }
   | {

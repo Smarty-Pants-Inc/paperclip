@@ -417,6 +417,8 @@ import {
 } from "./native-restart-recovery.js";
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
+import { recordNativeRunnerRetirementStopped, rememberNativeRunnerIncarnation, stopRetiredRemoteRunner,
+  supersedeNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
 
 type ActiveNativeSession = {
   session: NativeSession;
@@ -485,6 +487,19 @@ export class NativeControllerDetachedForRestartError extends Error {
     super("native_controller_detached_for_restart");
     this.name = "NativeControllerDetachedForRestartError";
     if (diagnostic) this.diagnostic = Object.freeze(diagnostic);
+  }
+}
+
+/** The claim that recorded a retired Runner's exit, and that exit's command id. */
+type NativeRetiredRunnerExitReceipt = { commandId: string; bootId: string; generation: number; leaseOwner: string };
+
+/** A remote attempt whose guarded write found another owner. The layers above
+ * take it as the hand-over it is; its message keeps the lease-loss diagnostic. */
+export class NativeRemoteRunLostError extends NativeControllerDetachedForRestartError {
+  constructor() {
+    super();
+    this.message = "native_session_lease_lost";
+    this.name = "NativeRemoteRunLostError";
   }
 }
 
@@ -10980,6 +10995,8 @@ export function cancelNativeSession(
     /** Internal: this process's fresh executor for the run exited before
      * dispatch, so no owner exists whose acknowledgement this Stop could await. */
     localExecutorExitedBeforeDispatch?: boolean;
+    /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
+    retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
   },
 ): Promise<{
   dispatched: boolean;
@@ -11000,6 +11017,8 @@ export async function cancelNativeSession(
     /** Internal: this process's fresh executor for the run exited before
      * dispatch, so no owner exists whose acknowledgement this Stop could await. */
     localExecutorExitedBeforeDispatch?: boolean;
+    /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
+    retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
   },
 ): Promise<
   | boolean
@@ -11026,9 +11045,10 @@ async function performNativeCancellation(
   runId: string,
   reason: string,
   options?: { db: Db; scope?: "turn" | "run" | "issue"; replacementAccepted?: boolean; cancellationRequestId?: string;
-    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean },
+    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean; retiredRunnerExit?: NativeRetiredRunnerExitReceipt },
 ) {
   const runStop = (options?.scope ?? "run") === "run";
+  const retiredRunnerExit = runStop ? options?.retiredRunnerExit : undefined;
   let decision: NativeStatusDecision | null = null;
   let decisionContext: {
     companyId: string;
@@ -11326,7 +11346,7 @@ async function performNativeCancellation(
     // The unsettled owner is another server, or this one after a restart
     // detach. A fresh executor that exited here before dispatch cannot
     // acknowledge itself, and no provider work exists to stop.
-    if (!options.localExecutorExitedBeforeDispatch && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
+    if (!options.localExecutorExitedBeforeDispatch && !retiredRunnerExit && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
       && await nativeCancellationHasUnsettledOwner(options.db, runId)) {
       const acknowledged = await waitForNativeCancellation(options.db, {
         companyId: cancellationContext.companyId, runId, intentId: intent.intentId,
@@ -11345,7 +11365,8 @@ async function performNativeCancellation(
   }
   // Startup already owns a provider lifetime even before publishing its handle.
   // Do not acknowledge a no-op Stop and let that owner submit a turn afterwards.
-  const startup = runStop && !activeNativeSessions.has(runId) ? nativeSessionStartups.get(runId) : undefined;
+  // A recorded exit of the retired Runner is the Stop's effect: its claim settles it without waiting on startup.
+  const startup = runStop && !retiredRunnerExit && !activeNativeSessions.has(runId) ? nativeSessionStartups.get(runId) : undefined;
   let settleStartupCancellation: (() => void) | undefined;
   let settleActiveCancellation: (() => void) | undefined;
   // Proof for the acknowledgement: this Stop reached startup before it
@@ -11362,7 +11383,7 @@ async function performNativeCancellation(
   try {
     const active = activeNativeSessions.get(runId) ??
       (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()) : null);
-    let dispatched = false;
+    let dispatched = retiredRunnerExit !== undefined;
     if (active) {
       dispatched = true;
       if (!active.cancelRequested) {
@@ -11440,6 +11461,15 @@ async function performNativeCancellation(
         await notifyNativeCancellation(tx, runId);
         const coordinatorWhere = and(eq(nativeRunFinalizations.runId, runId),
           eq(nativeRunFinalizations.companyId, cancellationContext.companyId), eq(nativeRunFinalizations.issueId, cancellationContext.issueId));
+        // The claim that recorded the retired Runner's exit still holds the run, and the receipt is that exact one.
+        if (retiredRunnerExit && !(await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(coordinatorWhere,
+          eq(nativeRunFinalizations.controllerBootId, retiredRunnerExit.bootId),
+          eq(nativeRunFinalizations.controllerGeneration, retiredRunnerExit.generation),
+          eq(nativeRunFinalizations.leaseOwner, retiredRunnerExit.leaseOwner),
+          gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
+          sql`${nativeRunFinalizations.runnerRetirement}->>'commandId' = ${retiredRunnerExit.commandId}`,
+          sql`${nativeRunFinalizations.runnerRetirement}->'stoppedAt' is not null`))
+          .for("update").limit(1)).length) throw new NativeCancellationPendingRecoveryError();
         // Across processes the acknowledging controller names itself; lock the coordinator before the run.
         const owner = crossProcessWorkEnabled() ? await tx.select({ bootId: nativeRunFinalizations.controllerBootId,
           generation: nativeRunFinalizations.controllerGeneration, leaseOwner: nativeRunFinalizations.leaseOwner })
@@ -11509,7 +11539,8 @@ async function performNativeCancellation(
           const [state] = await tx.select({ live: sql<boolean>`coalesce(${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp(), false)`,
             otherOwner: sql<boolean>`coalesce(${nativeRunFinalizations.controllerBootId} <> ${bootId}, false) and ${nativeCancellationOwnerCondition(bootId)}` })
             .from(nativeRunFinalizations).where(coordinatorWhere).limit(1);
-          const claim = active?.claim;
+          const claim = active?.claim ?? (retiredRunnerExit
+            ? { generation: retiredRunnerExit.generation, leaseOwner: retiredRunnerExit.leaseOwner } : undefined);
           const acting = dispatched
             ? owner.bootId === bootId && !!claim && owner.generation === claim.generation && owner.leaseOwner === claim.leaseOwner && state?.live === true
             : state?.otherOwner !== true;
@@ -11557,6 +11588,7 @@ async function performNativeCancellation(
             effects: cancellationDecision.effects.map((effect) => effect.kind),
             dispatched,
             decisionId,
+            ...(retiredRunnerExit ? { retiredRunnerExitCommandId: retiredRunnerExit.commandId } : {}),
           },
         });
         const acknowledgementAuditId = activity.activity?.id ?? null;
@@ -11576,6 +11608,7 @@ async function performNativeCancellation(
                 acknowledgementAuditId,
                 acknowledgedAt: new Date().toISOString(),
                 ...(beforeProviderTurn ? { beforeProviderTurn: true } : {}),
+                ...(retiredRunnerExit ? { retiredRunnerExitCommandId: retiredRunnerExit.commandId } : {}),
               },
             },
             updatedAt: new Date(),
@@ -12089,10 +12122,37 @@ async function executePaperclipNativeSessionWithinScope(
   }
 }
 
-/** The run's Runner incarnation was retired by its previous owner, and this
- * controller does not stop retired Runners: cleanup only. Restart recovery
- * claims the run again once this claim's lease has lapsed. */
+/** The retired incarnation's exit is not proven: cleanup only. Restart
+ * recovery claims the run again once this claim's lease has lapsed. */
 class NativeRetiredRunnerStopPendingError extends NativeControllerRecoveryWaitingError {}
+
+/**
+ * Stops the retired incarnation a restart claim names and records its exit on
+ * the coordinator row under that claim. Without evidence the attempt is a
+ * recovery wait before any launch; a refused record means the claim was lost.
+ */
+async function completeRetiredRemoteRunnerStop(input: Parameters<typeof executePaperclipNativeSession>[0],
+  claim: Extract<NativeRestartRecoveryClaim, { kind: "reattach_remote_runner" }>, retired: NativeRetiredRunner): Promise<void> {
+  if (retired.stopEvidence) {
+    // A successor recorded this exit and ended before resuming; the proof carries over.
+    await input.onLog?.("stderr", `[paperclip-runner] retired runner exit already recorded (${retired.stopEvidence.kind})\n`).catch(() => undefined);
+    return;
+  }
+  const target = input.runnerExecutionTarget;
+  const sandbox = target?.kind === "remote" && target.transport === "sandbox" ? target : null;
+  const evidence = await stopRetiredRemoteRunner({ runner: sandbox && !sandbox.runnerTask ? sandbox.runner : undefined, retired,
+    sandboxRestartKey: sandboxProcessRestartKey(target), sandboxLeaseAcquisition: sandbox?.sandboxLeaseAcquisition });
+  if (!evidence) {
+    await input.onLog?.("stderr", "[paperclip-runner] retired runner stop is not proven; recovery waits\n").catch(() => undefined);
+    throw new NativeRetiredRunnerStopPendingError(new Date(Date.now() + REMOTE_CONTROLLER_LEASE_MS));
+  }
+  const recorded = await recordNativeRunnerRetirementStopped(input.db, { companyId: input.execution.binding.companyId,
+    issueId: input.execution.binding.issueId, runId: input.execution.binding.runId,
+    bootId: (await currentNativeControllerIdentity()).bootId, generation: claim.controllerGeneration, leaseOwner: claim.leaseOwner },
+  retired.commandId, evidence);
+  if (!recorded) throw new NativeControllerDetachedForRestartError();
+  await input.onLog?.("stderr", `[paperclip-runner] retired runner stopped before recovery (${evidence.kind})\n`).catch(() => undefined);
+}
 
 async function executePaperclipNativeSessionAttempt(
   input: NativeSessionExecutionInput,
@@ -12120,12 +12180,37 @@ async function executePaperclipNativeSessionAttempt(
   const restoredController = input.restartRecovery?.kind === "reattach_remote_runner"
     ? await restoreNativeRunnerCheckpoint(input.db, input.execution.binding, scopedRunnerdStateRoot(input.execution))
     : null;
-  // A Runner incarnation its previous owner retired is never adopted, not even
-  // by a Stop cleanup. The attempt ends before any launch or Runner signal.
-  if (input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.retiredRunner) {
-    await input.onLog?.("stderr", "[paperclip-runner] retired runner is not adopted; recovery waits\n").catch(() => undefined);
-    throw new NativeRetiredRunnerStopPendingError(new Date(Date.now() + REMOTE_CONTROLLER_LEASE_MS));
-  }
+  // A retired incarnation is never adopted, not even by a Stop cleanup. Under
+  // the restart claim's lease the exact process is stopped and its exit
+  // recorded first; the dead-Runner path below then resumes as after a reboot.
+  // Staging rebuilds the input from the claim, so this is applied again after it.
+  let retiredRunnerExitProven = false;
+  const leaveRetiredRunner = async () => {
+    const claim = input.restartRecovery;
+    if (claim?.kind !== "reattach_remote_runner" || !claim.retiredRunner) return;
+    const retired = claim.retiredRunner;
+    if (!retiredRunnerExitProven) await completeRetiredRemoteRunnerStop(input, claim, retired);
+    retiredRunnerExitProven = true;
+    if (cleanupOnly) {
+      // A person's Stop is the reason for this cleanup. The recorded exit is its effect:
+      // settle that Stop under this claim, then the usual cancellation finishes the run.
+      await cancelNativeSession(input.execution.binding.runId, "Recovered durable native run cancellation", { db: input.db,
+        scope: "run", retiredRunnerExit: { commandId: retired.commandId, bootId: (await currentNativeControllerIdentity()).bootId,
+          generation: claim.controllerGeneration, leaseOwner: claim.leaseOwner } });
+      throw new NativeCancellationPendingRecoveryError();
+    }
+    const onSpawn = input.onSpawn;
+    const binding = input.execution.binding;
+    input = { ...input, restartRecovery: { ...claim, kind: "resume_dead_runner" },
+      // The replacement incarnation is now bound to the run: the old retirement has done its work.
+      onSpawn: async meta => {
+        await onSpawn?.(meta);
+        await supersedeNativeRunnerRetirement(input.db, { companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId,
+          bootId: (await currentNativeControllerIdentity()).bootId, generation: claim.controllerGeneration, leaseOwner: claim.leaseOwner },
+        retired.commandId).catch(error => logger.warn({ err: error, runId: binding.runId }, "Retired Runner record was not cleared"));
+      } };
+  };
+  await leaveRetiredRunner();
   // Keep the exact checkpoint, but a reboot receipt proves the old process
   // cannot be reattached. The stock dead-runner path preserves session identity.
   if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget) && !cleanupOnly) {
@@ -12473,6 +12558,11 @@ async function executePaperclipNativeSessionAttempt(
     startup.executionContext?.abort(new Error("native_session_lease_lost"));
     return detachNativeSessionsForRestart([input.execution.binding.runId], leaseOwner, { ownerLost: true });
   })();
+  // A guarded statement of this attempt changed no row: the run is lost, not failed.
+  const loseRunToSuccessor = () => {
+    const startup = nativeSessionStartups.get(input.execution.binding.runId);
+    if (startup) void loseRemoteRun(startup).catch(() => undefined);
+  };
   const controller = await currentNativeControllerIdentity();
   const controllerHostHash = (await currentControllerProcess()).hostHash;
   const executionLeaseTtlMs = input.runnerExecutionTarget?.kind === "remote"
@@ -12791,6 +12881,7 @@ async function executePaperclipNativeSessionAttempt(
     claimedStartupContext?.assertOpen();
     if (prepareAfterClaim) {
       input = await prepareAfterClaim();
+      await leaveRetiredRunner();
       if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget) && !cleanupOnly) {
         input = { ...input, restartRecovery: { ...input.restartRecovery, kind: "resume_dead_runner" } };
       }
@@ -13743,6 +13834,7 @@ async function executePaperclipNativeSessionAttempt(
       controllerPersistence: input.runnerExecutionTarget?.kind === "remote" ? {
         bootId: controller.bootId,
         runnerArtifact: restoredController ? { version: restoredController.runnerVersion, digest: restoredController.runnerDigest } : undefined,
+        onOwnerLost: loseRunToSuccessor,
       } : undefined,
       ...(overlapGitHubPreparation ? { prepareRunnerEnvironment } : {}),
       // Durable scope and prior-run verification use the controller's
@@ -13861,7 +13953,8 @@ async function executePaperclipNativeSessionAttempt(
           recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
           onAccountingEvent: producerUsage?.capture,
           runnerInstanceId: effectiveRunnerInstanceId,
-          controllerPersistence: input.runnerExecutionTarget?.kind === "remote" ? { bootId: controller.bootId } : undefined,
+          controllerPersistence: input.runnerExecutionTarget?.kind === "remote"
+            ? { bootId: controller.bootId, onOwnerLost: loseRunToSuccessor } : undefined,
           durableEnvironmentLeaseId: durableRunnerBinding?.environmentLeaseId,
           trace,
           toolTrace,
@@ -15215,6 +15308,12 @@ async function executePaperclipNativeSessionAttempt(
             // A failed diagnostic read must retain the existing control error.
             .catch(() => []);
           if (acceptedUnderCurrentAuthority) throw new NativePostResultFailureError(error);
+          // The refused write shows this attempt lost the run. A remote Runner
+          // stays with the next owner, so the attempt ends as a hand-over.
+          if (input.runnerExecutionTarget?.kind === "remote") {
+            loseRunToSuccessor();
+            throw new NativeRemoteRunLostError();
+          }
           throw new Error("native_session_lease_lost");
         }
         const [runBeforeWrite] = await tx
@@ -15748,8 +15847,13 @@ async function executePaperclipNativeSessionAttempt(
           .returning({ runId: nativeRunFinalizations.runId })
           .then((rows) => rows[0] ?? null);
       }));
-      if (!released) throw new Error("native_session_lease_lost");
+      if (!released) {
+        if (input.runnerExecutionTarget?.kind !== "remote") throw new Error("native_session_lease_lost");
+        loseRunToSuccessor();
+        throw new NativeRemoteRunLostError();
+      }
     } catch (error) {
+      if (error instanceof NativeRemoteRunLostError) throw error;
       if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
         throw new NativeControllerDetachedForRestartError({ stage: "post_result_cleanup",
           postExecutionCleanupFailed, renewalStopFailed });
@@ -17596,6 +17700,8 @@ export async function verifyRemoteRunnerReattachment(input: {
       } : {}) });
   }
   rememberPreparationProcess(target, identityPath, nonce, runnerInstanceId, processIdentity.pid, expectedStartFingerprint);
+  rememberNativeRunnerIncarnation(target, { runnerInstanceId, nonce, pid: processIdentity.pid,
+    processStartFingerprint: expectedStartFingerprint, markerPath: identityPath });
   // These checks authorize an attempt to reconnect, not the task itself. The
   // transport still requires authentication against the exact durable PRP key.
   return {
@@ -18117,6 +18223,8 @@ export function createRemoteRunnerProcessLauncher(input: {
         throw new Error("runner_remote_process_identity_unavailable");
       }
       launchedIdentity = { nonce: identityNonce, ...identity };
+      rememberNativeRunnerIncarnation(input.target, { runnerInstanceId: input.runnerInstanceId, nonce: identityNonce,
+        pid: identity.pid, processStartFingerprint: identity.processStartFingerprint ?? null, markerPath: input.processIdentityPath });
       rememberPreparationProcess(input.target, input.processIdentityPath, identityNonce, input.runnerInstanceId, identity.pid, identity.processStartFingerprint);
       child.pid = identity.pid;
       if (pendingSignal) child.kill(pendingSignal);
@@ -18290,7 +18398,9 @@ export async function createRunnerdBackend(input: {
   toolRefreshOnResume?: boolean;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
-  controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string } };
+  controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
+    /** This attempt's loss handler: its close was refused the Runner stop. */
+    onOwnerLost?: () => void };
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
   execution: NativeExecutionInput;
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
@@ -18524,6 +18634,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     target, binding: input.execution.binding,
     controllerPersistence: input.controllerPersistence ? nativeRunnerCheckpointPersistence(
       input.db, input.controllerPersistence.bootId, input.execution.binding.runId, detachNativeSessionsForRestart) : undefined,
+    onRunnerStopRefused: input.controllerPersistence?.onOwnerLost,
     runnerIngressAuthorized: input.runnerIngressAuthorized,
     runnerPublicUrl: input.runnerPublicUrl,
     runnerCaBundlePath: input.runnerCaBundlePath,
@@ -21296,6 +21407,7 @@ async function createRunnerdBackendWithinSessionClaim(
             input.db, input.controllerPersistence.bootId, () => {
               return (sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch).runId;
             }, detachNativeSessionsForRestart) : undefined,
+          onRunnerStopRefused: input.controllerPersistence?.onOwnerLost,
           binding: input.remoteWarmRecovery
             ? { ...input.execution.binding, runId: input.remoteWarmRecovery.identity.runId }
             : input.execution.binding,

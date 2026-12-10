@@ -8,7 +8,8 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
 import type { Db } from "@paperclipai/db";
-import { nativeRunnerCheckpointRegistration } from "./native-runner-checkpoint.js";
+import { nativeRunnerCheckpointRegistration, registeredNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
+import { nativeRunnerIncarnation, retireNativeRunnerIncarnation } from "./native-runner-retirement.js";
 import { readEnvironmentRunnerIngressFailure, type PluginEnvironmentRunnerIngressFailure } from "@paperclipai/plugin-sdk";
 
 export class NativeRunnerIngressAcquisitionError extends Error {
@@ -38,6 +39,8 @@ export interface NativeRunnerExecutionDriverInput {
   process?: Omit<RunnerExecutionDriver, "controlPlaneRegistration">;
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  /** The run's owner was refused a Runner stop: this controller lost the run. */
+  onRunnerStopRefused?: () => void;
 }
 
 // A held Runner outlives the run that constructed its driver. Pass the calling
@@ -138,7 +141,22 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           })(authority, attachmentIdentity);
         }
       }, { parentName: "runner.session.startup" });
-      return timing.measure(
+      const persistence = input.controllerPersistence;
+      const ownerRunId = attachmentIdentity?.runId ?? input.binding.runId;
+      // Close stops the Runner only after the journal writer's exact owner has
+      // committed the stop on the coordinator row (zero rows: the run is lost).
+      const retireRunner = persistence && input.binding.issueId ? async () => {
+        let retired = false;
+        try {
+          const owner = registeredNativeRunnerCheckpointOwner(authority, ownerRunId);
+          retired = owner !== null && await retireNativeRunnerIncarnation(persistence.db, owner,
+            authority.store.state.identity.runnerInstanceId, nativeRunnerIncarnation(input.target));
+        } finally {
+          if (!retired) input.onRunnerStopRefused?.();
+        }
+        return retired;
+      } : undefined;
+      const registration = await timing.measure(
         "runner.transport.connect",
         async () => {
           if (input.target.kind === "local") {
@@ -347,6 +365,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           };
         },
       );
+      return retireRunner ? Object.assign(registration, { retireRunner }) : registration;
     },
   };
 }
