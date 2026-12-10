@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
-import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "./issue-queued-comment-queue.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { FRESH_CONTINUATION_SCHEMA, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -62,13 +62,20 @@ export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
   if (retry) {
     const questionIds = await personRetryOwedQuestionIds(tx, { ...input, agentId: continuation.agentId,
       sourceRunId: input.sourceRunId, userId: retry.actorId });
-    if (questionIds.length) await tx.update(heartbeatRuns).set({ contextSnapshot:
-      sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ ...withQueuedCommentIdsInRunContext({},
-        [...new Set([...questionIds, ...queuedCommentIdsFromRunContext(continuation.context),
-          ...(typeof continuation.context?.wakeCommentId === "string" ? [continuation.context.wakeCommentId] : [])])]),
+    const ids = [...new Set([...questionIds, ...queuedCommentIdsFromRunContext(continuation.context),
+      ...(typeof continuation.context?.wakeCommentId === "string" ? [continuation.context.wakeCommentId] : [])])];
+    const [carrier] = questionIds.length ? await tx.update(heartbeatRuns).set({ contextSnapshot:
+      sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ ...withQueuedCommentIdsInRunContext({}, ids),
         carriedQuestionCommentIds: [...new Set([...questionIds,
           ...queuedCommentIdsFromRunContext({ wakeCommentIds: continuation.context?.carriedQuestionCommentIds })])] })}::jsonb` })
-      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "queued")));
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "queued")))
+      .returning({ wakeId: heartbeatRuns.wakeupRequestId }) : [];
+    // A claim rebuilds the run's input from its receipt when that lists messages, so the receipt lists the carried ones too.
+    const [receipt] = carrier?.wakeId ? await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, carrier.wakeId))) : [];
+    if (receipt && queuedCommentIdsFromWakePayload(receipt.payload).length) await tx.update(agentWakeupRequests)
+      .set({ payload: withQueuedCommentIdsInWakePayload(receipt.payload, ids) })
+      .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, receipt.id)));
   }
   const now = new Date();
   await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: input.runId, finishedAt: now, updatedAt: now,

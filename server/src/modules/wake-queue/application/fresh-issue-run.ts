@@ -57,6 +57,8 @@ export type FreshIssueRunStore<Run> = {
     failedChatRetryReceiptId?: string;
     adopted?: { wakeIds: string[]; payload: Record<string, unknown> };
   }): Promise<void>;
+  /** A claim rebuilds the run's input from its primary receipt when that lists messages, so it lists the carried ones too. */
+  bindCarriedReceipt?(wakeId: string, payload: Record<string, unknown>): Promise<void>;
 };
 
 type FreshIssueRunInput = {
@@ -194,6 +196,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
       } : undefined,
     });
+    if (carried.length && !adopted.length && queuedCommentIdsFromWakePayload(payload).length)
+      await store.bindCarriedReceipt?.(primary.id, withQueuedCommentIdsInWakePayload(payload, commentIds));
     return run;
   };
 }

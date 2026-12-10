@@ -1802,5 +1802,9 @@ export function createFreshIssueRunStore(
       }
       if (primary?.issueId) await upsertParkedAgentMessageNotice(tx, { companyId, issueId: primary.issueId });
     },
+    async bindCarriedReceipt(wakeId, payload) {
+      await tx.update(agentWakeupRequests).set({ payload, updatedAt: new Date() })
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wakeId)));
+    },
   };
 }
