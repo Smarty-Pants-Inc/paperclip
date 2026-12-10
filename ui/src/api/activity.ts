@@ -108,7 +108,7 @@ export const activityApi = {
   },
   forIssue: (issueId: string) => api.get<ActivityEvent[]>(`/issues/${issueId}/activity`),
   recentRunsForIssue: (issueId: string) => api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`),
-  runsForIssue: (issueId: string) => api.get<RunForIssue[]>(`/issues/${issueId}/runs`),
+  runsForIssue: (issueId: string, options?: RequestOptions) => api.get<RunForIssue[]>(`/issues/${issueId}/runs`, options),
   runsByIdsForIssue: (issueId: string, runIds: string[]) => {
     const ids = [...new Set(runIds)];
     return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>

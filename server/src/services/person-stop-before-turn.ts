@@ -14,6 +14,25 @@ type Run = typeof heartbeatRuns.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type PersonStop = { pressedAt: string; userId: string | null };
 
+export async function omitPersonStopReturnedInput(db: Pick<Db, "select">, companyId: string, issueId: string,
+  messages: { id: string }[], originCommentIds: string[]) {
+  if (!messages.length) return;
+  const mark = sql<string[]>`${heartbeatRuns.resultJson}#>'{personStop,returned}'`;
+  const rows = await db.select({ mark }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, issueId)),
+      and(isNull(heartbeatRuns.nativeIssueId), isNull(heartbeatRuns.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)),
+    sql`jsonb_typeof(${mark}) = 'array'`));
+  const returned = new Set(rows.flatMap(row => row.mark));
+  if (!returned.size) return;
+  function keep<T>(items: T[], id: (item: T) => string) {
+    let count = 0;
+    for (const item of items) if (!returned.has(id(item))) items[count++] = item;
+    items.length = count;
+  }
+  keep(messages, message => message.id);
+  keep(originCommentIds, id => id);
+}
+
 /** Keep each source's order, including explicit queue reorders. Across sources,
  * use send order, not receipt arrival order: Steer can take a later queued item.
  * The running max makes a message wait behind its own source's earlier slots.

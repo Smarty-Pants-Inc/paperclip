@@ -638,10 +638,9 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   /** Existing host controls only; explicit server remedies still own visibility. */
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
-  /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
-  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[]) => Promise<boolean>;
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
+  returnedCommentIds?: ReadonlySet<string>;
   hiddenThreadCommentIds?: ReadonlySet<string>;
   hiddenQueuedCommentIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
@@ -856,6 +855,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     retryFailedRunId = null,
     queuedCommentQueue,
     sentCommentIds,
+    returnedCommentIds = EMPTY_RUN_IDS,
     hiddenThreadCommentIds,
     hiddenQueuedCommentIds,
     onRetainedSubmissionChange,
@@ -871,7 +871,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onResumeAssignee,
     resumeAssigneePending = false,
     onOpenSkill,
-    onRestoreStoppedMessages,
   } = props;
   const queryClient = useQueryClient();
   // The draft key is stable even before the chat has its backing issue.
@@ -918,13 +917,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const missing = [...ids].filter(id => !knownIds.has(id) && !interactionIds.has(id) && /^[0-9a-f-]{36}$/i.test(id)).sort();
     return { missing, interactionIds };
   }, [suppliedComments, linkedRuns, storedInteractions]);
-  const questionReads = useQueries({ queries: replyQuestions.missing.map(id => ({
-    queryKey: ["issues", issueId, "reply-question", id],
+  const visibleReturns = suppliedComments.filter(comment => returnedCommentIds.has(comment.id) && !comment.deletedAt);
+  const rowReads = useQueries({ queries: [...new Set([...replyQuestions.missing, ...visibleReturns.map(comment => comment.id)])].map(id => ({
+    queryKey: returnedCommentIds.has(id) ? [...queryKeys.issues.comments(issueId!), "not-sent", id] : ["issues", issueId, "reply-question", id],
     queryFn: ({ signal }: { signal: AbortSignal }) => readTranscriptRequest(async signal => {
       try {
-        const comment = await issuesApi.getComment(issueId!, id, { signal });
+        const comment = await issuesApi.getComment(issueId!, id, returnedCommentIds.has(id) ? { signal, fresh: true, cache: "no-store" } : { signal });
         if (comment.issueId !== issueId) return null;
-        if (comment.id !== id) throw new Error("Reply question could not be loaded.");
+        if (comment.id !== id) throw new Error("Referenced message could not be loaded.");
         return comment;
       } catch (error) {
         // Stale or invalid attribution is not a failure to load this task's history.
@@ -932,16 +932,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         throw error;
       }
     }, signal),
-    enabled: Boolean(issueId), staleTime: Infinity, retry: retryTransientOnly(0),
+    enabled: Boolean(issueId), staleTime: returnedCommentIds.has(id) ? 0 : Infinity, retry: retryTransientOnly(0),
   })) });
-  const joinedQuestions = questionReads.map(read => read.data).filter((comment): comment is NonNullable<typeof comment> =>
+  const joinedRows = rowReads.map(read => read.data).filter((comment): comment is NonNullable<typeof comment> =>
     Boolean(comment && comment.issueId === issueId));
-  const joinedQuestionKey = joinedQuestions.map(comment => `${comment.id}:${comment.updatedAt}`).join(",");
-  const comments = useMemo<TaskChatThreadProps["comments"]>(() => [...suppliedComments, ...joinedQuestions]
+  const joinedRowKey = joinedRows.map(comment => `${comment.id}:${comment.updatedAt}`).join(",");
+  const comments = useMemo<TaskChatThreadProps["comments"]>(() => [...suppliedComments.filter(comment => !returnedCommentIds.has(comment.id)), ...joinedRows]
     .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id)),
   // Query observers produce a fresh array; only changed server rows invalidate projection.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  [suppliedComments, joinedQuestionKey]);
+  [suppliedComments, returnedCommentIds, joinedRowKey]);
   const commentsById = useMemo(() => new Map(comments.map(comment => [comment.id, comment])), [comments]);
   const {
     data: planDocument,
@@ -1072,10 +1072,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const attemptedAutoSteer = useRef(new Set<string>());
   const queuedMessageQueue = queuedCommentQueue;
   const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, queuedMessageQueue);
-  const returnedCommentIds = useMemo(() => new Set((linkedRuns ?? []).flatMap(run => {
-    const stop = run.resultJson?.personStop as { returned?: unknown } | undefined;
-    return Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
-  })), [linkedRuns]);
   const emptyQueuedCommentQueue = useMemo<IssueQueuedCommentQueue>(
     () => ({
       issueId: issueId ?? "",
@@ -1353,6 +1349,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         userProfileMap,
         currentUserId,
         issueAssigneeAgentId,
+        returnedCommentIds,
         verificationCaveatsByRunId,
       }),
     [
@@ -1362,6 +1359,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       userProfileMap,
       currentUserId,
       issueAssigneeAgentId,
+      returnedCommentIds,
       verificationCaveatsByRunId,
     ],
   );
@@ -1514,25 +1512,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return chains;
   }, [runs, linkedRuns, liveRuns, activeRun, requestCommentByRun, linkedRunMetaById, comments, replyCommentsByRun, isUserStop]);
 
-  // Pi's Stop (Esc): the messages it hadn't taken go back into the stopping person's input box, once.
-  // Keyed on state (his returned messages still exist), so a reload or another of his devices restores too.
-  const restoredStopCommentIds = useRef(new Set<string>());
-  useLayoutEffect(() => {
-    const availableIds = new Set(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => comment.id));
-    for (const meta of linkedRunMetaById.values()) {
-      const stop = meta.resultJson?.personStop as { userId?: unknown; returned?: unknown } | undefined;
-      if (!onRestoreStoppedMessages || !currentUserId || stop?.userId !== currentUserId) continue;
-      const orderedIds = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
-      const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
-      if (!returned.length) continue;
-      // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
-      const keys = returned.map(id => `${issueId}:${id}`);
-      keys.forEach(key => restoredStopCommentIds.current.add(key));
-      void onRestoreStoppedMessages(returned, orderedIds).then(done => {
-        if (!done) keys.forEach(key => restoredStopCommentIds.current.delete(key));
-      }, () => { keys.forEach(key => restoredStopCommentIds.current.delete(key)); });
-    }
-  }, [issueId, linkedRunMetaById, comments, currentUserId, onRestoreStoppedMessages]);
   const liveSeenRef = useRef<Set<string>>(new Set());
   const openedAt = useMemo(() => Date.now(), [issueId]);
   const scrollNavigation = useTaskChatScrollNavigation();
@@ -5290,7 +5269,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     initialHistoryError && "saved conversation",
     planError && "plan",
     transcriptHistoryErrors.size > 0 && `run activity for ${transcriptHistoryErrors.size} ${transcriptHistoryErrors.size === 1 ? "turn" : "turns"}`,
-    questionReads.some(read => read.isError) && "referenced questions",
+    rowReads.some(read => read.isError) && "referenced messages",
   ].filter(Boolean);
   const historyError = failedHistorySources.length > 0;
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(undefined);
@@ -5400,7 +5379,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onRetryInitialHistory?.();
     retryLogs?.();
     retryNativeEvents?.();
-    for (const read of questionReads) if (read.isError) void read.refetch();
+    for (const read of rowReads) if (read.isError) void read.refetch();
     void retryPlan();
   };
 

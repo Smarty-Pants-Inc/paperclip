@@ -275,8 +275,8 @@ function TaskChatBubbleContent({
   const isHuman = item.author === "human";
   const isOwnMessage = isHuman && item.isCurrentUser === true;
   const sentFromIMessage = isHuman && item.sourceChannel === "imessage-photon";
-  // Short notes before the timestamp: the message ran as a swarm, or came from iMessage.
   const footerNotes = [
+    item.notSent ? "Not sent" : null,
     isHuman && item.nativeCommand === "swarm" ? "Swarm" : null,
     sentFromIMessage ? "Sent from iMessage" : null,
   ].filter((note): note is string => note !== null);
