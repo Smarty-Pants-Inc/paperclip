@@ -1917,18 +1917,20 @@ export async function claimNativeRestartRecoveries(input: {
         && !(await hasNativeRunnerOriginatedEvidence(tx, row.run))
         && !(await hasNativeRunEvent(tx, row.run, PROCESS_IDENTITY_RECORDED));
 
+      // Read under this claim's coordinator lock. It stays, with any recorded exit, until a new
+      // incarnation is bound to the run, so a claim after a successor that died mid-recovery still sees it.
+      const runnerRetirement = pluginTask ? null
+        : readNativeRunnerRetirement(row.coordinator.runnerRetirement, row.run.runnerInstanceId);
       // Read before this claim appends its own history entry.
       const cleanDrainSuspension = suspendedByCleanDrain(row.coordinator);
       const progressCredit = await restartResumeKeepsAttempt(tx, { runId: row.run.id, coordinator: row.coordinator });
-      const restartCredit = cleanDrainSuspension
+      const progressRestartCredit = cleanDrainSuspension
         ? { keepsAttempt: true, noProgressRestarts: previousNoProgressRestarts(row.coordinator.recoveryHistory) }
         : progressCredit;
-      const resumeKeepsAttempt = restartCredit.keepsAttempt;
       const interruptionProgressed = progressCredit.noProgressRestarts === 0;
       const priorInterruptionStart = previousInterruptionStartedAt(row.coordinator.recoveryHistory);
-      const interruptionStartedAt = !interruptionProgressed && priorInterruptionStart !== null
+      const progressInterruptionStartedAt = !interruptionProgressed && priorInterruptionStart !== null
         ? priorInterruptionStart : now.getTime();
-      const interruptionExpired = now.getTime() - interruptionStartedAt >= NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS;
       const classification = classifyNativeRunnerRecoveryEvidence({
         remoteSandbox: remoteSandbox || Boolean(pluginTask && durableAuthority) || portablePreparation,
         unclaimedBootstrap: unclaimedBootstrap || portablePreparation && row.coordinator.attempt === 0,
@@ -1961,8 +1963,20 @@ export async function claimNativeRestartRecoveries(input: {
           nativeRestartInterruptedTurnId(checkpointRecord as unknown as PersistedNativeSession) === null &&
           !nativeRestartContinuationInFlight(checkpointRecord as unknown as PersistedNativeSession),
         providerAttempt: row.coordinator.attempt,
-        resumeChargesAttempt: !resumeKeepsAttempt,
+        resumeChargesAttempt: !progressRestartCredit.keepsAttempt,
       });
+      // A reattachment to a Runner its previous owner retired, whose exit no successor has
+      // proven, waits until a controller stops that Runner. Such a claim is not a restart without
+      // progress: it keeps its attempt and restarts the interruption clock instead of running it
+      // down, so the run stays recoverable rather than failing with the Runner left alive.
+      const retiredRunnerWait = runnerRetirement !== null && !runnerRetirement.stopEvidence
+        && classification.claimKind === "reattach_remote_runner";
+      const restartCredit = retiredRunnerWait
+        ? { keepsAttempt: true, noProgressRestarts: previousNoProgressRestarts(row.coordinator.recoveryHistory) }
+        : progressRestartCredit;
+      const resumeKeepsAttempt = restartCredit.keepsAttempt;
+      const interruptionStartedAt = retiredRunnerWait ? now.getTime() : progressInterruptionStartedAt;
+      const interruptionExpired = now.getTime() - interruptionStartedAt >= NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS;
       if (stopCleanup && classification.claimKind !== "reattach_remote_runner") {
         return { kind: "blocked", runId: row.run.id, reason: "native_stop_requires_existing_remote_session" } as const;
       }
@@ -2137,10 +2151,7 @@ export async function claimNativeRestartRecoveries(input: {
         : row.coordinator.attempt;
       const generation = row.coordinator.controllerGeneration + 1;
       const leaseOwner = `${controller.bootId}:${generation}:${randomUUID()}`;
-      // Read under this claim's coordinator lock. It stays, with any recorded exit, until a new
-      // incarnation is bound to the run, so a claim after a successor that died mid-recovery still sees it.
-      const retiredRunner = claimKind === "reattach_remote_runner" && !pluginTask
-        ? readNativeRunnerRetirement(row.coordinator.runnerRetirement, row.run.runnerInstanceId) : null;
+      const retiredRunner = claimKind === "reattach_remote_runner" ? runnerRetirement : null;
       const event = historyEntry({
         now,
         restartKind: input.restartKind,
