@@ -5,6 +5,7 @@ import { ComposerStopButton } from "./ComposerStopButton";
 import { AgentAvatar } from "../AgentAvatar";
 import type { IssueChatComposerHandle } from "@/components/IssueChatThread";
 import {
+  Fragment,
   useEffect,
   useLayoutEffect,
   useId,
@@ -39,6 +40,8 @@ import {
   saveDraftSubmission,
   clearDraftSubmission,
   settleDraftSubmission,
+  type ChatSendDelivery,
+  type ChatSendMode,
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
@@ -59,6 +62,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
   Attachment,
   AttachmentAction,
@@ -153,6 +157,8 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
+  deliveryRun?: { id: string; canSteer: boolean; hasBacklog: boolean };
+  onSendChoice?: (requestId: string, delivery: ChatSendDelivery) => void;
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -357,6 +363,8 @@ export function TaskChatComposer({
   onRetainedSubmissionChange,
   onRestoreReady,
   onStop,
+  deliveryRun,
+  onSendChoice,
   confirmedStoppedRunIds,
   stopPending = false,
   workMode,
@@ -922,7 +930,18 @@ export function TaskChatComposer({
 
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
-  async function submit() {
+  const offerDelivery = deliveryRun && !showStop && !queuedEdit && !pause && body.trim() !== "/new" && (body.trim() || attachedRefs.length) ? deliveryRun : undefined;
+  const isMac = /^Mac/.test(navigator.platform);
+  const defaultKey = submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter";
+  const queueKey = isMac ? "Ctrl+⌘+Enter" : "Ctrl+Alt+Enter";
+  const interruptKey = isMac ? "Shift+⌘+Enter" : "Ctrl+Shift+Enter";
+  const defaultSendLabel = offerDelivery?.hasBacklog ? "Send, after waiting messages"
+    : offerDelivery && !offerDelivery.canSteer ? "Send, after this reply" : "Send";
+  const SendControlGroup = offerDelivery ? "div" : Fragment;
+  const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
+    uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
+
+  async function submit(mode?: ChatSendMode) {
     if (disabled || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
@@ -1165,7 +1184,9 @@ export function TaskChatComposer({
         ...(attachmentIds.length ? { attachmentIds } : {}),
         ...(runSettings ? { runSettings: runSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
+        ...(offerDelivery && !swarmCommand ? { chatDelivery: { mode: mode ?? (offerDelivery.canSteer ? "steer" : "queue"), runId: offerDelivery.id } } : {}),
       };
+      if (request.chatDelivery) onSendChoice?.(attemptId, request.chatDelivery);
       if (draftKey) {
         saveDraft(draftKey, submittedBody);
         saveDraftSubmission(draftKey, { attemptId, reviewed: false, request, requestOwner });
@@ -1293,6 +1314,7 @@ export function TaskChatComposer({
       submission.attemptId,
     ] as const;
     try {
+      if (request.chatDelivery) onSendChoice?.(submission.attemptId, request.chatDelivery);
       if (request.nativeCommand === "swarm") await onAdd(...args, undefined, "swarm");
       else if (request.runSettings) await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
       else await onAdd(...args);
@@ -1530,6 +1552,19 @@ export function TaskChatComposer({
         // period by key and code because hardware keyboards on iOS can omit
         // `code` for Cmd+Period.
         if (disabled || queuedEdit) return;
+        if (offerDelivery && e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 &&
+          !e.getModifierState("AltGraph") && e.target instanceof HTMLElement &&
+          e.target.closest('[contenteditable="true"], textarea')) {
+          const queue = !e.shiftKey && e.ctrlKey && (isMac ? e.metaKey && !e.altKey : e.altKey && !e.metaKey);
+          const interrupt = e.shiftKey && !e.altKey && (isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
+          if (queue || interrupt) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!sendDisabled && !e.repeat && !(interrupt && offerDelivery.hasBacklog) &&
+              !document.querySelector('[data-testid="mention-autocomplete-menu"]')) void submit(interrupt ? "interrupt" : "queue");
+            return;
+          }
+        }
         // Lexical otherwise inserts a tab into the draft. In the phone row,
         // forward Tab leaves the field for the selector (or the send/stop
         // control when there is no selector). Keep autocomplete's Tab binding.
@@ -1842,21 +1877,11 @@ export function TaskChatComposer({
                 testId="task-chat-composer-stop"
               />
             ) : null}
+            <SendControlGroup {...(offerDelivery ? { className: "flex shrink-0 items-center" } : {})}>
             <button
               type="button"
               onClick={() => void (showStop ? stopControl.stop() : submit())}
-              disabled={
-                showStop
-                  ? disabled || stopControl.stopping
-                  : disabled ||
-                    (Boolean(pause) && !canResetPausedConversation) ||
-                    submitting ||
-                    !!uncertainSubmission ||
-                    uploadPending ||
-                    uploadFailed ||
-                    Boolean(creation?.submitDisabled) ||
-                    (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody)
-              }
+              disabled={showStop ? disabled || stopControl.stopping : sendDisabled}
               title={
                 showStop
                   ? stopControl.stopping
@@ -1870,7 +1895,7 @@ export function TaskChatComposer({
                       ? "Waiting for upload to finish"
                       : uploadFailed
                         ? "Remove the failed attachment to send"
-                        : `${creation?.submitLabel ?? "Send"} (${submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter"})`
+                        : `${creation?.submitLabel ?? defaultSendLabel} (${defaultKey})`
               }
               aria-label={
                 showStop
@@ -1881,11 +1906,12 @@ export function TaskChatComposer({
                     ? queuedEdit.stale
                       ? "Queue as new message"
                       : "Save queued message"
-                    : creation?.submitLabel ?? "Send"
+                    : creation?.submitLabel ?? defaultSendLabel
               }
               aria-busy={submitting}
               className={cn(
-                "flex size-8 min-h-8 min-w-8 shrink-0 aspect-square items-center justify-center rounded-full transition-transform hover:scale-105 disabled:scale-100",
+                "flex h-8 min-w-8 shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                offerDelivery ? cn("rounded-r-none px-2.5 text-xs font-medium", mobile && "h-11") : "aspect-square transition-transform hover:scale-105 disabled:scale-100",
                 streamlined
                   ? "bg-foreground text-background disabled:bg-foreground disabled:text-background disabled:opacity-100"
                   : "bg-primary text-primary-foreground disabled:bg-muted disabled:text-muted-foreground",
@@ -1899,10 +1925,32 @@ export function TaskChatComposer({
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
               ) : showStop ? (
                 <Square className="h-4 w-4 fill-current" aria-hidden />
-              ) : (
+              ) : offerDelivery ? "Send" : (
                 <ArrowUp className="h-4 w-4" aria-hidden />
               )}
             </button>
+            {offerDelivery ? <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button type="button" variant={streamlined ? "cta" : "default"} size="icon" className={cn("rounded-l-none rounded-r-full", mobile ? "size-11" : "size-8")}
+                  aria-label="Send options" disabled={sendDisabled} data-testid="task-chat-composer-send-menu">
+                  <ChevronDown className="size-4" aria-hidden />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {(offerDelivery.canSteer ? [
+                  ["steer", "Steer", "After the current tool calls", defaultKey],
+                  ["queue", "Queue", "After this reply finishes", queueKey],
+                ] : [["queue", defaultSendLabel, offerDelivery.hasBacklog ? "Keeps the waiting messages in order" : "Wait for the current reply to finish", `${defaultKey} / ${queueKey}`]])
+                  .concat(offerDelivery.hasBacklog ? [] : [["interrupt", "Interrupt", "Stop this reply and send now", interruptKey]])
+                  .map(([choice, label, description, shortcut]) => (
+                    <DropdownMenuItem key={choice} onSelect={() => void submit(choice as ChatSendMode)} data-testid={`task-chat-send-mode-${choice}`}>
+                      <span><span className="block">{label}</span><span className="block text-xs text-muted-foreground">{description}</span></span>
+                      {shortcut ? <kbd className="ml-auto whitespace-nowrap text-xs">{shortcut}</kbd> : null}
+                    </DropdownMenuItem>
+                  ))}
+              </DropdownMenuContent>
+            </DropdownMenu> : null}
+            </SendControlGroup>
             </div>
             </div>
           </div>
