@@ -23,11 +23,12 @@ export function ResumeReviewAction({ interaction, disabled = false }: {
 function AllowedResumeReviewAction({ interaction, disabled }: {
   interaction: RequestConfirmationInteraction; disabled: boolean;
 }) {
-  const { pending, resume, press } = useResumeReview(interaction, disabled);
+  const { pending, offered, resume, press } = useResumeReview(interaction, disabled);
+  if (!offered) return null;
   return <>
     <Button type="button" size="sm" variant="outline" className="h-8 w-44 max-w-full shrink-0"
-      disabled={disabled || pending || resume.isSuccess} aria-busy={pending} onClick={press}>
-      {pending ? "Resuming review…" : resume.isSuccess ? "Review resumed" : "Resume review"}
+      disabled={disabled || pending} aria-busy={pending} onClick={press}>
+      {pending ? "Resuming review…" : "Resume review"}
     </Button>
     {resume.error ? <p role="alert" className="min-h-0 flex-1 overflow-y-auto text-sm text-destructive">{interactionResolutionErrorMessage(resume.error)}</p> : null}
   </>;
@@ -35,26 +36,37 @@ function AllowedResumeReviewAction({ interaction, disabled }: {
 
 function useResumeReview(interaction: RequestConfirmationInteraction, disabled: boolean, onPress?: () => void) {
   const client = useQueryClient();
-  const mutationKey = ["resume-review", interaction.companyId, interaction.issueId, interaction.id];
+  const card = ["resume-review", interaction.companyId, interaction.issueId, interaction.id];
+  // The server names each offer: the stopped run and which resume of the review it would be. A
+  // request is recorded under the name of the offer it uses, so the page can tell a used offer from
+  // the next one whichever read carries it. Nothing else is remembered; no read is stopped or rewritten.
+  const name = interaction.status === "pending" && interaction.canResumeReview === true
+    ? interaction.resumeReviewOffer ?? null : null;
+  const mutationKey = [...card, name];
   // The card can be closed and reopened mid-request. Observe the shared cache
   // rather than treating each mount's mutation as an independent operation.
-  const pending = useMutationState({ filters: { mutationKey, exact: true, status: "pending" },
+  const pending = useMutationState({ filters: { mutationKey: card, status: "pending" },
+    select: () => true }).length > 0;
+  const used = useMutationState({ filters: { mutationKey, exact: true, status: "success" },
     select: () => true }).length > 0;
   const resume = useAccountBoundMutation({
     mutationKey,
+    // Kept for as long as the page is open: these records are what says an offer was used.
+    gcTime: Infinity,
     mutationFn: () => issuesApi.resumeReview(interaction.issueId, interaction.id),
     onSuccess: () => void client.invalidateQueries({ queryKey: ["issues"] }),
     // A refused Resume means this page's answer is old: read the cards again.
     onError: () => void client.invalidateQueries({ queryKey: ["issues", "interactions"] }),
   });
+  const open = name !== null && !used;
   const press = () => {
     // Cache status changes synchronously in mutate(), before React rerenders:
     // two presses in one event turn still create only one mutation per card.
-    if (disabled || client.getMutationCache().find({ mutationKey, exact: true, status: "pending" })) return;
+    if (disabled || !open || client.getMutationCache().find({ mutationKey: card, status: "pending" })) return;
     onPress?.();
     resume.mutate();
   };
-  return { pending, resume, press };
+  return { pending, offered: interaction.status === "pending" && (open || pending), resume, press };
 }
 
 /** A pending native completion review has one action footer, and Resume owns its leading cell. */
@@ -76,10 +88,9 @@ export function ResumeReviewFooter({ leading, children }: { leading: ReactNode; 
 }
 
 /** The cell is drawn whether or not Resume is offered, so the decisions beside it never move.
- * What it shows follows the server's answer and the request in flight, never a past press. */
+ * What it shows follows the server's answer, the request in flight, and which offers were used. */
 export function useResumeReviewCell(interaction: RequestConfirmationInteraction, disabled: boolean, onPress?: () => void) {
-  const { pending, resume, press } = useResumeReview(interaction, disabled, onPress);
-  const offered = interaction.status === "pending" && (interaction.canResumeReview === true || pending);
+  const { pending, offered, resume, press } = useResumeReview(interaction, disabled, onPress);
   return {
     cell: offered
       ? <Button type="button" size="sm" variant="outline" disabled={disabled || pending} aria-busy={pending} onClick={press}>

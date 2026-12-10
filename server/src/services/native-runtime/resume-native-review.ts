@@ -41,9 +41,18 @@ export async function nativeReviewResumeFacts(db: Db, input: {
   return { interaction, context, latest, wakes };
 }
 
-export async function canResumeNativeReview(db: Db, input: Parameters<typeof nativeReviewResumeFacts>[1]): Promise<boolean> {
+/**
+ * Names the Resume a person may press now, or null when there is none: the stopped reviewer run it
+ * would continue and which resume of this review it would be. A read that carries the same name
+ * describes the same offer, so a page that has had one acknowledged can tell it from the next.
+ */
+export async function nativeReviewResumeOffer(db: Db, input: Parameters<typeof nativeReviewResumeFacts>[1]): Promise<string | null> {
   const facts = await nativeReviewResumeFacts(db, input);
-  return !!facts && !facts.wakes.some(wake => ["queued", "claimed", "deferred_issue_execution"].includes(wake.status));
+  if (!facts || facts.wakes.some(wake => ["queued", "claimed", "deferred_issue_execution"].includes(wake.status))) return null;
+  // The same count the action numbers its next wake by: one per press it has accepted.
+  const accepted = facts.wakes.filter(wake => wake.requestedByActorId === "native-status-committer"
+    && wake.idempotencyKey?.startsWith(`native-review:${input.interactionId}:resume:`)).length;
+  return `${facts.latest.id}:${accepted + 1}`;
 }
 
 /** An explicit person action, never an automatic retry or a new review decision. */
