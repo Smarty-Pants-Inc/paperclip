@@ -1911,11 +1911,12 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Provider turn recorded by the owner checkpoint when restoring an active run. */
   resumeActiveTurnId?: string | null;
   /**
-   * Exact reattach only: the item ids of one provider turn that the run's own
-   * transcript already holds. The Runner's ACK can be ahead of that transcript
-   * when the previous controller was lost before its append committed.
+   * Exact reattach only: which of the given agent message item ids of one
+   * provider turn the run's own transcript already holds any completion record
+   * for. The Runner's ACK can be ahead of that transcript when the previous
+   * controller was lost before its append committed.
    */
-  recordedTurnItemIds?: (providerTurnId: string) => Promise<readonly string[]>;
+  recordedTurnItemIds?: (providerTurnId: string, itemIds: readonly string[]) => Promise<readonly string[]>;
   /**
    * Exact provider identity from the database checkpoint. A verified adopted
    * runner may use this when its original identity event has left the bounded
@@ -4866,7 +4867,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const priorTerminals = runnerdPriorTurnTerminals(
         this.#core?.store.state.committedEvents ?? [], this.#core?.store.state.identity.runId, this.#turnId);
       recoveredTurns.unshift(...priorTerminals.values());
-      await this.#redeliverUnrecordedTurnItems(activeProviderTurnId ?? endedProviderTurnId);
+      // Only the turn this controller's checkpoint names, live or just ended.
+      // A different live turn has not been accepted by the driver yet.
+      const reattachedTurnId = activeProviderTurnId ?? endedProviderTurnId;
+      await this.#redeliverUnrecordedTurnItems(
+        reattachedTurnId !== null && reattachedTurnId === this.options.resumeActiveTurnId ? reattachedTurnId : null);
       this.#recoveryTurnBindingPending = false;
       this.#pumpEvents();
       const prepared = this.#preparedThreadWorkingDirectory();
@@ -8694,11 +8699,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   /**
    * An exact reattach resumes delivery after the Runner's ACK. The previous
-   * controller can have journaled and acknowledged an item completion whose
-   * append to the run's transcript never committed. Queue the reattached turn's
-   * completions up to that ACK that the transcript lacks, whether the turn is
-   * live or has just ended, ahead of later events and in source order, so they
-   * take the normal delivery path to this run once.
+   * controller can have journaled and acknowledged an agent message whose
+   * completion never reached the run's transcript. Queue the reattached turn's
+   * agent message completions up to that ACK for which the transcript holds no
+   * completion record at all, whether the turn is live or has just ended, ahead
+   * of later events and in source order, so they take the normal delivery path
+   * to this run once. Other items are not delivered again: their completion
+   * can leave several records, and a partly saved one must not repeat any.
    */
   async #redeliverUnrecordedTurnItems(providerTurnId: string | null): Promise<void> {
     const through = this.#reattachedThroughSourceSeq;
@@ -8715,11 +8722,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const payload = record(record(event.envelope.payload).payload);
       if (event.eventType === "turn.started") observedTurn = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
       if (event.eventType !== "item.completed" || observedTurn !== providerTurnId) continue;
-      const itemId = record(rehydrateRunnerdItemNotification(payload, this.#threadId, observedTurn).item).id;
-      if (typeof itemId === "string" && itemId.length > 0) completions.set(itemId, event);
+      const item = record(rehydrateRunnerdItemNotification(payload, this.#threadId, observedTurn).item);
+      if (item.type === "agentMessage" && typeof item.id === "string" && item.id.length > 0) completions.set(item.id, event);
     }
     if (completions.size === 0) return;
-    for (const itemId of await recorded(providerTurnId)) completions.delete(itemId);
+    for (const itemId of await recorded(providerTurnId, [...completions.keys()])) completions.delete(itemId);
     if (completions.size === 0) return;
     const missing = [...completions.values()].sort((a, b) => a.sourceSeq - b.sourceSeq);
     this.#deferredTurnStartEvents.unshift(...missing.map(event => structuredClone(event)));
