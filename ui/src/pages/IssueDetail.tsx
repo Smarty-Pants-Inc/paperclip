@@ -1,4 +1,5 @@
 import { createUuid } from "@/lib/uuid";
+import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
@@ -13,8 +14,7 @@ import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
-import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
-import { liveRunRefetchInterval } from "../lib/live-runs-cache";
+import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { useRetryDrawn, useVerifiedTaskRetry } from "../hooks/useVerifiedTaskRetry";
 import {
@@ -381,7 +381,6 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
 import { openSkillPanelState, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
 import {
-  interactionReadinessRefetchInterval,
   isDeferredConversationInteraction,
   buildAnsweredQuestionsDeliveryText,
   buildIssueThreadInteractionSummary,
@@ -1633,7 +1632,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     queryKey: queryKeys.issues.liveRuns(issueQueryRef),
     queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueQueryRef), issueQueryRef, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueQueryRef)),
     enabled: !!issueId,
-    refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
     placeholderData:
       keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(issueQueryRef),
   });
@@ -1650,7 +1648,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     queryKey: queryKeys.issues.activeRun(issueQueryRef),
     queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.activeRun(issueQueryRef), issueQueryRef, (item) => item.activeRun, () => heartbeatsApi.activeRunForIssue(issueQueryRef)),
     enabled: activeRunQueryEnabled,
-    refetchInterval: (query) => liveRunCount > 0 ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
     placeholderData: keepPreviousDataForSameQueryTail<ActiveRunForIssue | null>(
       issueQueryRef,
     ),
@@ -1688,9 +1685,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         issueId,
       ),
     enabled: queuedCommentQueueEnabled,
-    refetchInterval: (query) => queuedCommentQueueEnabled &&
-      (liveRuntimeRun || query.state.data?.entries.length) ? 1000 : false,
   });
+  useRereadAfterJoinedInvalidation(queryClient, queryKeys.issues.queuedComments(issueId), queuedCommentQueueEnabled);
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -1738,8 +1734,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       ? activityApi.runsForIssue(issueQueryRef)
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
-    refetchInterval:
-      hasLiveRuns || issueStatus === "in_progress" ? 1000 : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
   // Polling stops once the task leaves in_progress, so this window can keep a
@@ -1868,8 +1862,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return ids;
   }, [resolvedActiveRun, resolvedLiveRuns]);
   // The live-run records keep their first execution projection between status
-  // events; the run history the page polls every second while live has the
-  // current execution and runtime mode. Both status and transcript selection need them.
+  // events; the run history has the current execution and runtime mode. Both
+  // status and transcript selection need them.
   const polledRunMetaById = useMemo(() => new Map((Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []).map((run) => [run.runId, {
     ...(run.execution ? { execution: run.execution } : {}),
     ...(run.runtimeMode ? { runtimeMode: run.runtimeMode } : {}),
@@ -1879,6 +1873,22 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   [resolvedLiveRuns, polledRunMetaById]);
   const freshActiveRun = resolvedActiveRun && polledRunMetaById.has(resolvedActiveRun.id)
     ? { ...resolvedActiveRun, ...polledRunMetaById.get(resolvedActiveRun.id) } : resolvedActiveRun;
+  // A run's rows say `legacy` until runtime selection commits; its native event frames come
+  // after that commit. On such a frame, read the run rows again (one read at a time) until they say native.
+  const modeReadRunIds = useRef(new Set<string>());
+  useCompanyLiveEvent((event) => {
+    const runId = event.payload.runId;
+    if (event.type !== "heartbeat.run.event" || typeof runId !== "string") return;
+    const inner = event.payload.payload;
+    if (!inner || typeof inner !== "object" || !("prpEvent" in inner)) return;
+    const row = freshLiveRuns.find((run) => run.id === runId) ?? (freshActiveRun?.id === runId ? freshActiveRun : null);
+    if (!row || row.runtimeMode === "native" || modeReadRunIds.current.has(runId)) return;
+    modeReadRunIds.current.add(runId);
+    // A read already in flight may predate the selection commit: read again after it settles.
+    void Promise.all([queryKeys.issues.liveRuns(issueQueryRef), queryKeys.issues.activeRun(issueQueryRef), queryKeys.issues.runs(issueQueryRef)]
+      .map((queryKey) => invalidateAfterInFlightRead(queryClient, queryKey)))
+      .finally(() => modeReadRunIds.current.delete(runId));
+  });
   // The thread also needs the polled reply/input receipts while a run is live.
   // It merges these records with liveRuns by ID; dropping them until settlement
   // withholds answer ownership and changes the conversation when the hold ends.
@@ -3859,13 +3869,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryKey: queryKeys.issues.interactions(issueId!),
     queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.interactions(issueId!), issueId!, (item) => item.interactions, () => issuesApi.listInteractions(issueId!)),
     enabled: !!issueId,
-    // A review can be committed between the initial fetch and live-socket
-    // subscription. Reconcile even after its originating run has ended.
-    refetchInterval: (query) => interactionReadinessRefetchInterval(query.state.data, 20_000),
     placeholderData: keepPreviousDataForSameQueryTail<IssueThreadInteraction[]>(
       issueId ?? "pending",
     ),
   });
+  useRereadAfterJoinedInvalidation(queryClient, queryKeys.issues.interactions(issueId ?? "pending"), !!issueId);
 
   const {
     data: attachments,
@@ -3898,7 +3906,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       // its own request while the page's bootstrap is loading.
       queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueId!), issueId!, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueId!)),
       enabled: !!issueId,
-      refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
       select: summarizeLiveRuns,
       placeholderData: keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(
         issueId ?? "pending",
@@ -3916,7 +3923,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => heartbeatsApi.activeRunForIssue(issueId!),
     enabled:
       !!issueId && (!!issue?.executionRunId || issue?.status === "in_progress"),
-    refetchInterval: (query) => liveRunCount > 0 ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
     select: (run) => summarizeLiveRuns(run ? [run] : []),
     placeholderData: keepPreviousDataForSameQueryTail<ActiveRunForIssue | null>(
       issueId ?? "pending",
@@ -3958,7 +3964,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const boardDecisionAfterSuccess = resolvedAfterSuccess && issue?.activeRecoveryAction?.ownerType === "board";
   const { data: queuedMessageWait } = useQuery<IssueQueuedCommentQueue, Error, IssueQueuedCommentQueue["executionWait"]>({
     queryKey: queryKeys.issues.queuedComments(issue?.id ?? issueId ?? ""),
-    queryFn: () => issuesApi.getQueuedComments(issue?.id ?? issueId!),
+    // Same read as the composer's: a live refresh may run whichever observer's queryFn.
+    queryFn: async () => normalizeIssueQueuedCommentQueue(
+      await issuesApi.getQueuedComments(issue?.id ?? issueId!),
+      issue?.id ?? issueId!,
+    ),
     enabled: false, // Observe the composer's queue; do not add another read or poll.
     select: queue => queue.entries.length ? queue.executionWait : null,
   });

@@ -339,6 +339,8 @@ export function setupLiveEventsWebSocketServer(
         : authorizeVisibleEvent(event, reads, useSessionReads);
     }
     async function authorizeVisibleEvent(event: LiveEvent, reads: LiveDeliveryReads, useSessionReads: boolean): Promise<LiveEvent | null> {
+      const queuedCommentsUpdated = event.type === "issue.queued_comments.updated";
+      if (queuedCommentsUpdated && (typeof event.payload.issueId !== "string" || !event.payload.issueId)) return null;
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
       if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
@@ -352,7 +354,7 @@ export function setupLiveEventsWebSocketServer(
           action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
         } };
       }
-      if (context!.actor.source === "local_implicit") {
+      if (context!.actor.source === "local_implicit" && !queuedCommentsUpdated) {
         if (event.type === "activity.logged" && event.payload.entityType === "issue") {
           const identity = await readActivityIdentity(event);
           const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
@@ -381,7 +383,7 @@ export function setupLiveEventsWebSocketServer(
       // shared read, made after the last page joined it, rather than its own company check and run binding first.
       const folded = useSessionReads && Boolean(issueId || runId);
       const principalActive = folded || await eventRead(reads, event, viewer, "principal", async () => {
-        if (useSessionReads) return canReadCompany(event.companyId);
+        if (useSessionReads || context!.actor.source === "local_implicit") return canReadCompany(event.companyId);
         if (context!.apiKeyId) {
           const active = await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
             .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
@@ -451,6 +453,7 @@ export function setupLiveEventsWebSocketServer(
           ? { ...event, payload: { ...event.payload, ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads, navigationTask) } }
           : event;
       }
+      if (queuedCommentsUpdated) return issueId ? { ...event, payload: { issueId } } : null;
       if (event.type === "agent.session.goal.changed") return issueId ? event : null;
       if (event.type === "activity.logged") return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
