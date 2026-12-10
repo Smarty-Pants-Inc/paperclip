@@ -67,7 +67,7 @@ import {
   type ChangeEvent,
   type DragEvent,
   type ReactNode,
-  type RefObject,
+  type Ref,
 } from "react";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
 import {
@@ -1286,7 +1286,7 @@ type IssueDetailChatTabProps = {
   onLoadOlderComments: () => void;
   onRefreshLatestComments: () => Promise<unknown> | void;
   onWorkModeChange?: (workMode: IssueWorkMode) => Promise<void> | void;
-  composerRef: RefObject<IssueChatComposerHandle | null>;
+  composerRef: Ref<IssueChatComposerHandle>;
   /** Optional node rendered inline directly above the reply composer (e.g. the monitor strip). */
   composerAccessory?: ReactNode;
   /**
@@ -2630,20 +2630,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
 
   const discardQueuedComment = useCallback(
     async (commentId: string, revision: string) => {
-      const entry = effectiveQueuedCommentQueue?.entries.find(entry => entry.comment.id === commentId);
-      const queueId = entry ? effectiveQueuedCommentQueue?.queueId : null;
-      const waiting = entry ?? effectiveQueuedCommentQueue?.pendingQueue?.entries.find(row => row.comment.id === commentId);
-      let rollback: (() => void) | undefined;
-      if (waiting && !waiting.source && (waiting.canEdit || (currentUserId && waiting.comment.authorUserId === currentUserId)) &&
-          (!queueId || !composerRef.current?.restoreStoppedMessages?.([waiting.comment], undo => { rollback = undo; }).includes(commentId))) {
-        pushToast({ title: "Message kept", body: "Couldn’t put the message back in the message box. It is still queued.", tone: "error" });
-        throw new Error("Couldn’t restore queued message to the composer.");
-      }
+      const queueId = effectiveQueuedCommentQueue?.entries.some(entry => entry.comment.id === commentId)
+        ? effectiveQueuedCommentQueue.queueId : null;
       try {
         if (queueId) {
-          const updated = await issuesApi.discardQueuedComment(issueId, commentId, { queueId, revision });
-          rollback = undefined;
-          storeQueuedCommentQueue(updated);
+          storeQueuedCommentQueue(
+            await issuesApi.discardQueuedComment(issueId, commentId, {
+              queueId,
+              revision,
+            }),
+          );
         } else {
           await issuesApi.cancelComment(issueId, commentId);
         }
@@ -2662,9 +2658,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           queryKey: queryKeys.issues.comments(issueId),
         });
       } catch (error) {
-        // A lost response can follow a committed delete. Keep the only recoverable copy then.
-        if (rollback && error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 404) rollback();
-        else if (rollback) pushToast({ title: "Discard not confirmed", body: "The text is still in the message box.", tone: "error" });
         const responseBody =
           error instanceof ApiError &&
           typeof error.body === "object" &&
@@ -2697,8 +2690,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     },
     [
       effectiveQueuedCommentQueue,
-      composerRef,
-      currentUserId,
       issueId,
       onRemoveCommentFromCache,
       pushToast,
@@ -6137,8 +6128,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }
       if (commentId.startsWith("optimistic-")) {
         cancelledQueuedOptimisticCommentIdsRef.current.add(commentId);
-        const cancelledCommentBody = optimisticComments.find((comment) => comment.clientId === commentId)?.body;
-        setOptimisticComments((current) => takeOptimisticIssueComment(current, commentId).comments);
+        let cancelledCommentBody: string | null = null;
+        setOptimisticComments((current) => {
+          const next = takeOptimisticIssueComment(current, commentId);
+          cancelledCommentBody = next.comment?.body ?? null;
+          return next.comments;
+        });
         if (cancelledCommentBody) {
           restoreQueuedCommentDraft(cancelledCommentBody);
           pushToast({
@@ -6152,7 +6147,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
       void cancelQueuedComment.mutateAsync({ commentId });
     },
-    [cancelQueuedComment, optimisticComments, restoreQueuedCommentDraft, pushToast],
+    [cancelQueuedComment, restoreQueuedCommentDraft, pushToast],
   );
 
   const feedbackVoteMutation = useMutation({
