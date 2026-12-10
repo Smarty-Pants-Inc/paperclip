@@ -1969,16 +1969,17 @@ export async function claimNativeRestartRecoveries(input: {
       // review run for the same pending card owns nothing.
       const recoveringOwnRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
         && row.coordinator.resultId === null && row.issueExecutionRunId === row.run.id;
-      if (recoveringOwnRetry && row.issueAssigneeAgentId !== row.run.agentId && !needsResumptionAdmission && !admission.exhausted
-        && !await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })) {
-        const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
-        if (deferred) return deferred;
-      }
       const ownsTask = row.issueAssigneeAgentId === row.run.agentId
         || await getNativeReviewAssignment(tx as unknown as Db, { companyId: row.run.companyId, issueId: issue.id,
           agentId: row.run.agentId, contextSnapshot: row.run.contextSnapshot,
           actingRunId: row.run.id, issueExecutionRunId: row.issueExecutionRunId, recoveringOwnRetry }) !== null;
       const ownershipChanged = !ownsTask || ["done", "cancelled"].includes(row.issueStatus);
+      if (recoveringOwnRetry && row.issueAssigneeAgentId !== row.run.agentId && !ownershipChanged && !needsResumptionAdmission
+        && !admission.exhausted && !exhaustedRemoteRetry && !interruptionExpired && classification.claimKind !== null
+        && !await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })) {
+        const deferred = await deferRemoteRetry("native_retry_admission_ineligible");
+        if (deferred) return deferred;
+      }
       if (needsResumptionAdmission && (!durableAuthority || ownershipChanged || classification.claimKind !== "reattach_remote_runner")) {
         if (!admission.exhausted) {
           const deferred = await deferRemoteRetry("native_retry_remote_authority_unverified");
