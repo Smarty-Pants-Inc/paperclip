@@ -57,14 +57,17 @@ export function mergePersonStopReturned(ids: readonly string[], source: "queued"
 /** Seam 0247: the person's messages still QUEUED behind a stopped turn (never delivered) go back with the Stop, beside 0237's.
  * Issue -> run -> wake input, inside the caller's transaction. */
 export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; companyId: string; agentId: string; issueId: string },
-  { userId, pressedAt }: { userId: string; pressedAt: string }, options: { cutoff?: "press" } = {}) {
+  { userId, pressedAt }: { userId: string; pressedAt: string }, options: { cutoff?: "press"; waitForWakes?: true } = {}) {
   const { id: runId, issueId } = stopped;
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issueId), eq(issues.companyId, stopped.companyId))).for("no key update");
   const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
   const wakes = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, stopped.companyId),
     eq(agentWakeupRequests.agentId, stopped.agentId), inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"]),
-    isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(agentWakeupRequests.id).for("update", { skipLocked: true });
+    // A routed Stop answers from this transaction, so it waits for a wake another writer holds (after the
+    // issue and run, in id order) and reads it again, rather than skipping it and leaving the input queued.
+    isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(agentWakeupRequests.id)
+    .for("update", options.waitForWakes ? {} : { skipLocked: true });
   // A message this run already received (an acknowledged steer) stays in the thread (product rule). One sent after the press is a new message, not returned.
   const received = Object.keys(asRecord(asRecord(run?.result)?.queuedSteeringAcknowledgements) ?? {}) // stock's first-turn receipt: sealed into its first prompt
     .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? []);
