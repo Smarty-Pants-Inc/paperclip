@@ -454,6 +454,8 @@ function replyRunId(comment: TaskChatThreadProps["comments"][number] | undefined
 function nativeStopMarker(entry: TranscriptEntry | undefined, runEntries: readonly TranscriptEntry[]) {
   if (entry?.kind !== "assistant" || entry.channel !== "final" || entry.delta ||
       entry.text !== "Stopped." || !entry.contentVersion?.completed || !entry.contentVersion.sourceEventId) return;
+  if (entry.prpItemTurnId) return entry.itemId === `${entry.prpItemTurnId}:stopped` ? entry : undefined;
+  // Older completions can still prove the join with a separate turn end.
   if (runEntries.some(candidate => candidate.steeringEvent?.kind === "end" && candidate.steeringEvent.turnId &&
       entry.itemId === `${candidate.steeringEvent.turnId}:stopped`)) return entry;
 }
