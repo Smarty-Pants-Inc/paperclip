@@ -28,6 +28,18 @@ export function isPersonStoppedRun(run: { errorCode?: string | null; resultJson?
     (cancellation?.source === "operator" && cancellation.initiator?.type === "user"));
 }
 
+type ObservedRun = { agentId?: string | null; errorCode?: string | null; resultJson?: Record<string, unknown> | null } | undefined;
+
+/** The task's verdict says when it observed a person's own Stop; the run's record, read separately, may not show it yet. */
+const isObservedPersonStop = (presentation: TaskInterruptionPresentation | null | undefined, run: ObservedRun) =>
+  presentation?.observedRunPersonStopped === true || isPersonStoppedRun(run);
+
+/** The page notice and the inline Retry both ask this: a person's own Stop is never a Retry, and the server refuses a
+ * Retry of a run whose agent no longer has the task. */
+export function isObservedRunRefused(presentation: TaskInterruptionPresentation | null | undefined, run: ObservedRun, assigneeAgentId?: string | null) {
+  return isObservedPersonStop(presentation, run) || !!run?.agentId && !!assigneeAgentId && run.agentId !== assigneeAgentId;
+}
+
 /** Only the persisted no-result receipt can own this failure's explanation. */
 export function nativeFailureNoticeRunId(comment: IssueChatComment) {
   const runId = comment.clientRequestId?.match(/^native-output-without-result:(.+)$/)?.[1];
@@ -203,7 +215,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
   const takingLonger = props.takingLonger && !hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait);
   const repair = props.blocker?.workspaceRepairRequired || props.queuedMessageWait?.reason === "workspace_repair_required"
     || props.presentation?.retryWait?.reason === "workspace_repair_required";
-  const stopped = isPersonStoppedRun({ resultJson: props.observedResultJson, errorCode: props.observedErrorCode });
+  const stopped = isObservedPersonStop(props.presentation, { resultJson: props.observedResultJson, errorCode: props.observedErrorCode });
   const refused = isExecutionRetryRefused(props.presentation, props.observedErrorCode ?? props.blocker?.cause, props.observedResultJson);
   const retainSlowStatus = props.takingLonger && hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait)
     && (!stopped || repair && !(props.blocker?.savedMessageCount))
@@ -283,7 +295,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const sandboxStopUnconfirmed = observedSandboxStopPending && presentation?.state === "retry_scheduled"
     && (repairStatus === "queued" || repairStatus === "recovering") && blocker?.workspaceRecovery?.stage === "verifying_stop"
     && ["failed", "timed_out"].includes(blocker.runStatus ?? "");
-  const personStopped = isPersonStoppedRun({ resultJson: observedResultJson, errorCode: observedErrorCode });
+  const observedRun = { agentId: observedAgentId, resultJson: observedResultJson, errorCode: observedErrorCode };
+  const personStopped = isObservedPersonStop(presentation, observedRun);
   const heldMessageCount = blocker?.savedMessageCount ?? 0;
   // Stop is not a failure, but it does not resolve any hold on saved messages.
   if (!workspaceRepairRequired && heldMessageCount <= 0 && personStopped) return null;
@@ -328,8 +341,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // carries the Stop mark: a caller that reads that record holds the offer, drawn
   // disabled, until its copy shows the ending the verdict names. The server
   // refuses a Retry of a run whose agent no longer has the task.
-  const observedRunOwned = !observedAgentId || !assigneeAgentId || observedAgentId === assigneeAgentId;
-  const recoveryRetryAllowed = canRetry && presentation?.canRetry === true && observedRunOwned && !personStopped;
+  const recoveryRetryAllowed = canRetry && presentation?.canRetry === true && !isObservedRunRefused(presentation, observedRun, assigneeAgentId);
   const cannotContinue = blocker?.canContinue === false && blocker.canRetry === false && !messageContinues;
   const newSession = !retryRefused && !messageContinues && !cannotContinue && conversationMode && presentation?.state === "failed" && !(canRetry && presentation.canRetry)
     ? <> Send <code>/new</code> to start a fresh session, then send your message again.</> : null;

@@ -960,6 +960,7 @@ export async function taskInterruptionPresentations(
     const run = facts.run;
     const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
     if (run && runStatus && presentation?.observedRunId === run.id) presentation.observedRunStatus = runStatus;
+    if (run && presentation?.observedRunId === run.id && run.resultJson?.personStopped === true) presentation.observedRunPersonStopped = true;
     result.set(issue.id, presentation);
     const changedAt = taskInterruptionChangedAt(facts);
     if (presentation?.responsibility === "system" && presentation.state === "failed" && run && runStatus

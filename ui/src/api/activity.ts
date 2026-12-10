@@ -110,8 +110,9 @@ export const activityApi = {
   runsForIssue: (issueId: string) => api.get<RunForIssue[]>(`/issues/${issueId}/runs`),
   runsByIdsForIssue: (issueId: string, runIds: string[]) => {
     const ids = [...new Set(runIds)];
+    // A Stop can replace an in-flight read of these runs. The new read must see the committed receipt.
     return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>
-      api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`),
+      api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`, { fresh: true }),
     )).then(pages => pages.flat());
   },
   issuesForRun: (runId: string) => api.get<IssueForRun[]>(`/heartbeat-runs/${runId}/issues`),
