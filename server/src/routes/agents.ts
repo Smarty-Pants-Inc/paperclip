@@ -345,7 +345,9 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
-import { isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
+import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
+import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
@@ -6292,12 +6294,21 @@ export function agentRoutes(
   });
 
   router.post("/agents/:id/pause", async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
-    if (!(await getAccessibleAgent(req, res, id))) {
+    const existing = await getAccessibleAgent(req, res, id);
+    if (!existing) {
       return;
     }
-    const agent = await svcLifecycle.pauseAgent(id);
+    // Besides the Board, the agent that hired a direct report may pause it. As
+    // for terminate, commit only if the stored row decided on is unchanged.
+    const [stored] = req.actor.type === "agent" ? await db.select().from(agentsTable).where(eq(agentsTable.id, id)) : [];
+    const manager = await isHiringManagerOf(db, req.actor, stored) ? getActorInfo(req) : null;
+    if (!manager) assertBoard(req);
+    // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
+    else await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: id });
+    const agent = manager && stored
+      ? await svcLifecycle.updateAndTransition(id, "pause", {}, { expectedConfigurationRevision: agentConfigurationRevision(stored) })
+      : await svcLifecycle.pauseAgent(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -6307,8 +6318,9 @@ export function agentRoutes(
 
     await logActivity(db, {
       companyId: agent.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
+      actorType: manager ? "agent" : "user",
+      actorId: manager ? manager.actorId : req.actor.userId ?? "board",
+      ...(manager ? { agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId } : {}),
       action: "agent.paused",
       entityType: "agent",
       entityId: agent.id,
@@ -6433,12 +6445,34 @@ export function agentRoutes(
       ? await db.select().from(agentsTable).where(eq(agentsTable.id, id)) : [];
     const byHiringManager = await isHiringManagerOf(db, req.actor, stored);
     if (!byHiringManager) await assertBoardCanTerminateAgent(req, existing, existing.status !== "pending_approval");
+    // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
+    else await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: req.actor.agentId, operation: "configure", targetAgentId: id });
 
+    // A manager hands the hire's open tasks and reports back first. The check
+    // runs in the retiring transaction, serialized with new assignments. The
+    // manager's retirement record commits with the retirement itself, so a
+    // later failure to stop the hire's runs cannot lose it.
+    const manager = byHiringManager ? getActorInfo(req) : null;
+    const managerPublications: ActivityPublication[] = [];
+    let managerRecordId: string | null = null;
     const agent = existing.status === "pending_approval"
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
-      : byHiringManager && stored
-        ? await svcLifecycle.updateAndTransition(id, "terminate", {}, { expectedConfigurationRevision: agentConfigurationRevision(stored) })
+      : manager && stored
+        ? await svcLifecycle.updateAndTransition(id, "terminate", {}, { expectedConfigurationRevision: agentConfigurationRevision(stored) },
+          async tx => {
+            managerPublications.length = 0;
+            await assertManagerMayRetire(tx, existing.companyId, id);
+            // The stop's scope and outcome are filled in below, once the runs are stopped.
+            managerRecordId = (await logActivity(tx, {
+              companyId: existing.companyId, actorType: "agent", actorId: manager.actorId,
+              agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId,
+              action: "agent.terminated", entityType: "agent", entityId: id,
+              details: { cancellation: { state: "pending",
+                note: "Filled in once the hire's runs and wakes are stopped. Still pending means the server stopped before that." } },
+            }, managerPublications)).id;
+          })
         : await svcLifecycle.terminateAgent(id);
+    for (const publication of managerPublications) publishActivity(publication);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -6455,33 +6489,51 @@ export function agentRoutes(
       .from(agentsTable)
       .where(eq(agentsTable.companyId, agent.companyId));
     const invalidOrgChainDescendantIds = listInvalidOrgChainDescendantIds(id, companyAgentRows);
-    const cancellation = await heartbeat.cancelInvocationsForAgents(
-      [id, ...invalidOrgChainDescendantIds],
-      AGENT_TERMINATED_STOP_REASON,
-    );
+    const invalidOrgChain = {
+      descendantCount: invalidOrgChainDescendantIds.length,
+      descendantIds: invalidOrgChainDescendantIds,
+      state: invalidOrgChainDescendantIds.length > 0 ? "descendants_invalid_under_terminated_manager" : "none",
+    };
+    let cancellation: Awaited<ReturnType<typeof heartbeat.cancelInvocationsForAgents>>;
+    try {
+      cancellation = await heartbeat.cancelInvocationsForAgents(
+        [id, ...invalidOrgChainDescendantIds],
+        AGENT_TERMINATED_STOP_REASON,
+      );
+    } catch (error) {
+      // The retirement stands; the manager's record says why the stop did not complete.
+      if (managerRecordId) {
+        const reason = error instanceof HttpError
+          ? `${error.status} ${String((error.details as { code?: unknown } | undefined)?.code ?? error.message)}` : "stop failed";
+        await db.update(activityLog).set({ details: { invalidOrgChain, cancellation: { state: "not_completed", reason } } })
+          .where(eq(activityLog.id, managerRecordId));
+      }
+      throw error;
+    }
 
-    const manager = byHiringManager ? getActorInfo(req) : null;
-    await logActivity(db, {
-      companyId: agent.companyId,
-      actorType: manager ? "agent" : "user",
-      actorId: manager ? manager.actorId : req.actor.userId ?? "board",
-      ...(manager ? { agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId } : {}),
-      action: "agent.terminated",
-      entityType: "agent",
-      entityId: agent.id,
-      details: {
-        invalidOrgChain: {
-          descendantCount: invalidOrgChainDescendantIds.length,
-          descendantIds: invalidOrgChainDescendantIds,
-          state: invalidOrgChainDescendantIds.length > 0 ? "descendants_invalid_under_terminated_manager" : "none",
-        },
-        cancellation: {
-          agentIds: cancellation.agentIds,
-          runsCancelled: cancellation.runsCancelled,
-          wakeupsCancelled: cancellation.wakeupsCancelled,
-        },
+    const terminationDetails = {
+      invalidOrgChain,
+      cancellation: {
+        agentIds: cancellation.agentIds,
+        runsCancelled: cancellation.runsCancelled,
+        wakeupsCancelled: cancellation.wakeupsCancelled,
       },
-    });
+    };
+    // A manager's record committed with the retirement; it now gets the stop's
+    // scope and outcome. The Board's record is written here, as before.
+    if (managerRecordId) {
+      await db.update(activityLog).set({ details: terminationDetails }).where(eq(activityLog.id, managerRecordId));
+    } else {
+      await logActivity(db, {
+        companyId: agent.companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "agent.terminated",
+        entityType: "agent",
+        entityId: agent.id,
+        details: terminationDetails,
+      });
+    }
 
     res.json(redactAgentRowForResponse(agent));
   });

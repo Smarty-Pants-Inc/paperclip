@@ -6,26 +6,40 @@ import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
-import { assertAuthenticated, assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+import { isHiringManagerOf } from "../services/hiring-manager.js";
+import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { assertAuthenticated, assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 export function agentPermissionGrantRoutes(db: Db) {
   const router = Router();
 
   router.patch("/agents/:id/permission-grants", validate(updateAgentPermissionGrantSchema), async (req, res) => {
     assertAuthenticated(req);
-    assertBoard(req);
+    if (req.actor.type !== "agent") assertBoard(req);
     const id = req.params.id as string;
     if (!isUuidLike(id)) throw badRequest("Agent ID must be a UUID");
     const { permissionKey, enabled } = req.body;
     const publications: ActivityPublication[] = [];
     const result = await db.transaction(async (tx) => {
-      const agent = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+      const agent = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status, reportsTo: agents.reportsTo })
         .from(agents).where(eq(agents.id, id)).for("update").then(rows => rows[0]);
       if (!agent || !hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");
       assertCompanyAccess(req, agent.companyId);
       const txDb = tx as unknown as Db;
       const access = accessService(txDb);
-      if (req.actor.source !== "local_implicit"
+      // Besides the Board, the agent that hired a direct report may change its
+      // grants, and may enable only a permission it holds itself, unscoped.
+      const manager = await isHiringManagerOf(txDb, req.actor, agent) ? getActorInfo(req) : null;
+      if (!manager) assertBoard(req);
+      if (manager) {
+        // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
+        await assertAgentInteraction(txDb, { companyId: agent.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: agent.id });
+        // A Retry grant acts for the person who saved it, so only a person grants it.
+        if (enabled && permissionKey === "tasks:retry") throw forbidden("Board access required: only a board user can grant tasks:retry");
+        if (enabled && !await access.hasPermission(agent.companyId, "agent", manager.actorId, permissionKey)) {
+          throw forbidden(`A manager can grant only a permission it holds itself with no narrower scope: ${permissionKey}`);
+        }
+      } else if (req.actor.source !== "local_implicit"
         && !await access.canUser(agent.companyId, req.actor.userId, "users:manage_permissions")) {
         throw forbidden("Missing permission: users:manage_permissions");
       }
@@ -47,7 +61,8 @@ export function agentPermissionGrantRoutes(db: Db) {
         }).onConflictDoUpdate({
           target: [principalPermissionGrants.companyId, principalPermissionGrants.principalType,
             principalPermissionGrants.principalId, principalPermissionGrants.permissionKey],
-          set: { scope: null, grantedByUserId: req.actor.userId ?? null, updatedAt: new Date() },
+          // A manager keeps the person who saved an existing grant on record.
+          set: { scope: null, ...(manager ? {} : { grantedByUserId: req.actor.userId ?? null }), updatedAt: new Date() },
         });
       } else {
         await tx.delete(principalPermissionGrants).where(and(
@@ -58,7 +73,10 @@ export function agentPermissionGrantRoutes(db: Db) {
         ));
       }
       await logActivity(txDb, {
-        companyId: agent.companyId, actorType: "user", actorId: req.actor.userId ?? "board",
+        companyId: agent.companyId,
+        ...(manager
+          ? { actorType: "agent", actorId: manager.actorId, agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId }
+          : { actorType: "user", actorId: req.actor.userId ?? "board" }),
         action: "agent.permission_grant_updated", entityType: "agent", entityId: agent.id,
         details: { permissionKey, enabled },
       }, publications);

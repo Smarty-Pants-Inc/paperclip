@@ -11,7 +11,8 @@ import { billingReconciliationService } from "../services/billing-reconciliation
 import { adjustCostSchema, importBillingInvoiceSchema, repairAccountingSchema, retryAccountingSchema } from "@paperclipai/shared";
 import { Router } from "express";
 import { z } from "zod";
-import type { Db } from "@paperclipai/db";
+import { budgetPolicies, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import {
   createCostEventSchema,
   createFinanceEventSchema,
@@ -35,6 +36,8 @@ import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo }
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
 import { badRequest, forbidden } from "../errors.js";
+import { isHiringManagerOf } from "../services/hiring-manager.js";
+import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 const reportDateSchema = z.union([z.iso.datetime({ offset: true }), z.iso.date()]);
@@ -420,21 +423,43 @@ export function costRoutes(
     const agent = await getAccessibleResource(req, res, agents.getById(agentId), "Agent not found");
     if (!agent) return;
 
-    assertBoard(req);
+    // Besides the Board, the agent that hired a direct report may set its
+    // budget, never above its own: 0 (no limit) only when it has none itself.
+    const manager = await isHiringManagerOf(db, req.actor, agent) ? getActorInfo(req) : null;
+    if (!manager) assertBoard(req);
+    if (manager) {
+      // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
+      await assertAgentInteraction(db, { companyId: agent.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: agent.id });
+      // A manager never lifts a limit: no 0 (no limit), no raise of the hire's current
+      // cap beyond its own active budget, and never above its own budget.
+      const cap = async (agentId: string) => (await db.select({ amount: budgetPolicies.amount }).from(budgetPolicies).where(and(
+        eq(budgetPolicies.companyId, agent.companyId), eq(budgetPolicies.scopeType, "agent"),
+        eq(budgetPolicies.scopeId, agentId), eq(budgetPolicies.metric, "billed_cents"),
+        eq(budgetPolicies.windowKind, "calendar_month_utc"), eq(budgetPolicies.isActive, true))))[0]?.amount || null;
+      const [own, current] = [await cap(manager.actorId), await cap(agent.id)];
+      const amount = req.body.budgetMonthlyCents;
+      if (amount <= 0 || (own !== null && amount > own) || (current !== null && amount > current && own === null)) {
+        throw forbidden("A manager may set its hire's monthly budget to a positive amount that does not raise the hire's "
+          + `current cap (${current ?? "none"} cents) beyond the manager's own budget (${own ?? "none"} cents); 0 (no limit) is not allowed.`);
+      }
+    }
 
-    await budgets.upsertPolicy(
-      agent.companyId,
-      {
-        scopeType: "agent",
-        scopeId: agent.id,
-        amount: req.body.budgetMonthlyCents,
-        isActive: req.body.budgetMonthlyCents > 0,
-        windowKind: "calendar_month_utc",
-      },
-      req.actor.type === "board" ? req.actor.userId ?? "board" : null,
-    );
+    const policy = {
+      scopeType: "agent" as const,
+      scopeId: agent.id,
+      amount: req.body.budgetMonthlyCents,
+      isActive: req.body.budgetMonthlyCents > 0,
+      windowKind: "calendar_month_utc" as const,
+    };
+    const actorUserId = req.actor.type === "board" ? req.actor.userId ?? "board" : null;
+    await (manager
+      ? budgets.upsertPolicy(agent.companyId, policy, actorUserId,
+        { actorId: manager.actorId, agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId })
+      : budgets.upsertPolicy(agent.companyId, policy, actorUserId));
 
-    res.json(await agents.getById(agentId));
+    // A manager gets the budget only: the agent record carries settings it may not read.
+    const updated = await agents.getById(agentId);
+    res.json(manager && updated ? { id: updated.id, companyId: updated.companyId, budgetMonthlyCents: updated.budgetMonthlyCents } : updated);
   });
 
   const integrity = accountingIntegrityService(db, budgetHooks, heartbeat.recoverLegacyAccountingReceipt);
