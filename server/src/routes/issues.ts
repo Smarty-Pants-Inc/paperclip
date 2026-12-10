@@ -95,7 +95,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
@@ -483,6 +483,7 @@ import {
   NativeSessionSteeringError,
 } from "../services/native-runtime/native-session-executor.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
+import { undeliveredLegacyUserCommentIds } from "../services/explicit-native-continuation.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
@@ -18753,18 +18754,38 @@ export function issueRoutes(
   async function performQueuedCommentInterrupt(input: {
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>;
     actor: ReturnType<typeof getActorInfo>;
-    queueId: string;
-    queueRevision?: string;
     target: { commentId: string; revision: string; targetRunId: string | null };
-  }) {
+  } & ({ fromSavedIntent: true } | { fromSavedIntent?: false; queueId: string; queueRevision?: string })) {
     const plan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<
-      { firstTurnRunId: string } | { runToInterrupt: string | null; intentRevision: string }
+      ({ queueId: string } & ({ firstTurnRunId: string } | { target: typeof input.target })) | null
     > => {
+      let queueId: string;
+      if (input.fromSavedIntent) {
+        const agentId = input.issue.conversationAgentId;
+        if (!agentId) return null;
+        // Find C and check for an existing handoff under the same issue lock
+        // as admission. Its marker can be on an older (even adopted) wake.
+        const [issue] = await tx.select({ id: issueRows.id }).from(issueRows).where(and(
+          eq(issueRows.id, input.issue.id), eq(issueRows.companyId, input.issue.companyId),
+        )).for("no key update");
+        if (!issue) return null;
+        const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, input.issue.companyId), eq(agentWakeupRequests.agentId, agentId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+          eq(agentWakeupRequests.requestedByActorType, "user"),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issue.id}`,
+          sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' @> ${JSON.stringify([input.target.commentId])}::jsonb`,
+        )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(1);
+        if (!wake) return null;
+        queueId = wake.id;
+      } else {
+        queueId = input.queueId;
+      }
       const locked = await queuedCommentQueue.lockBoardQueue({
-        tx, issue: input.issue, actor: input.actor, queueId: input.queueId,
+        tx, issue: input.issue, actor: input.actor, queueId,
         targetRunId: input.target.targetRunId ?? undefined, allowStoppedTarget: true,
       });
-      if (input.queueRevision) requireQueuedCommentMutationTarget(locked.queue, input.queueId, input.queueRevision);
+      if (!input.fromSavedIntent && input.queueRevision) requireQueuedCommentMutationTarget(locked.queue, queueId, input.queueRevision);
       if (locked.state !== "deferred" || !locked.queue.entries.some(entry => entry.comment.id === input.target.commentId)) {
         throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
       }
@@ -18780,6 +18801,10 @@ export function issueRoutes(
       if (priorIntent?.state === "withdrawn") {
         throw new QueuedCommentMutationError("chat_interrupt_intent_missing", "This Interrupt intent was withdrawn");
       }
+      const pendingInterrupt = priorIntent?.state === "pending" && priorIntent.mode === "interrupt" ? priorIntent : null;
+      if (input.fromSavedIntent && !pendingInterrupt) {
+        throw new QueuedCommentMutationError("chat_interrupt_intent_missing", "This message has no saved Interrupt intent");
+      }
       const targetRevisionMatches = priorIntent
         ? priorIntent.revision === input.target.revision
         : comment.updatedAt.toISOString() === input.target.revision;
@@ -18789,12 +18814,11 @@ export function issueRoutes(
       if (priorIntent?.mode === "interrupt" && priorIntent.runId !== input.target.targetRunId) {
         throw new QueuedCommentMutationError("queued_comment_stale_target", "The Interrupt target changed before handoff");
       }
-      const alreadyPendingInterrupt = priorIntent?.state === "pending" && priorIntent.mode === "interrupt";
-      const intent = alreadyPendingInterrupt ? priorIntent! : {
+      const intent = pendingInterrupt ?? {
         mode: "interrupt" as const, runId: input.target.targetRunId,
         revision: priorIntent?.revision ?? randomUUID(), state: "pending" as const,
       };
-      if (!alreadyPendingInterrupt) {
+      if (!pendingInterrupt) {
         await tx.update(issueComments).set({ chatDeliveryIntent: intent, updatedAt: new Date() }).where(and(
           eq(issueComments.id, comment.id), eq(issueComments.companyId, input.issue.companyId),
         ));
@@ -18805,33 +18829,62 @@ export function issueRoutes(
             responsibleUserId: locked.activeRun.responsibleUserId,
             commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
           await runAcceptsFirstTurnQueuedInput(tx, locked.activeRun)) {
-        return { firstTurnRunId: locked.activeRun.id };
+        return { queueId, firstTurnRunId: locked.activeRun.id };
       }
-      await notifyDeferredExecutionWork(tx, { companyId: input.issue.companyId, requestId: locked.wake.id });
+      // C supplies the exact stop target. The FIFO head owns continuation,
+      // so its normal admission can cross the stopped run's recovery hold.
+      const older = input.issue.conversationAgentId ? await tx.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, input.issue.companyId), eq(agentWakeupRequests.agentId, locked.wake.agentId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+        eq(agentWakeupRequests.requestedByActorType, "user"),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issue.id}`,
+        lt(agentWakeupRequests.requestedAt, locked.wake.requestedAt),
+        sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+      )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)) : [];
+      const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx as unknown as Db, input.issue.companyId,
+        input.issue.id, locked.wake.agentId, older.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
+      const firstOlder = older.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+      const [lockedOlder] = firstOlder ? await tx.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.id, firstOlder.id), eq(agentWakeupRequests.companyId, input.issue.companyId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      )).for("update") : [];
+      if (firstOlder && !lockedOlder) throw new QueuedCommentMutationError("queued_comment_stale_target", "The older queued message changed before handoff");
+      const head = lockedOlder ?? locked.wake;
+      const target = { commentId: input.target.commentId, revision: intent.revision, targetRunId: intent.runId };
+      const priorHandoff = readObject(readObject(head.payload).queuedCommentInterrupt);
+      const priorTarget = readObject(priorHandoff.target);
+      if (priorTarget.commentId === target.commentId && priorTarget.revision === target.revision &&
+          priorTarget.targetRunId === target.targetRunId) return null;
+      if (lockedOlder && target.targetRunId && priorHandoff.targetRunId === target.targetRunId &&
+          (priorTarget.commentId !== target.commentId || priorTarget.revision !== target.revision)) {
+        throw new QueuedCommentMutationError("queued_comment_already_dispatching", "An earlier handoff is already interrupting this run");
+      }
+      await notifyDeferredExecutionWork(tx, { companyId: input.issue.companyId, requestId: head.id });
       await tx.update(agentWakeupRequests).set({
-        payload: { ...readObject(locked.wake.payload), queuedCommentInterrupt: {
-          actorId: input.actor.actorId, requestedAt: new Date().toISOString(),
-          target: { commentId: input.target.commentId, revision: intent.revision, targetRunId: input.target.targetRunId },
-          targetRunId: input.target.targetRunId,
+        payload: { ...readObject(head.payload), queuedCommentInterrupt: {
+          actorId: input.actor.actorId, requestedAt: new Date().toISOString(), target,
+          targetRunId: target.targetRunId,
         } }, updatedAt: new Date(),
-      }).where(eq(agentWakeupRequests.id, locked.wake.id));
-      return { runToInterrupt: input.target.targetRunId ? locked.activeRun!.id : null, intentRevision: intent.revision };
+      }).where(and(eq(agentWakeupRequests.id, head.id), eq(agentWakeupRequests.companyId, input.issue.companyId)));
+      return { queueId: head.id, target };
     }));
+    if (!plan) return null;
     const firstTurnRunId = "firstTurnRunId" in plan ? plan.firstTurnRunId : null;
-    const runToInterrupt = "runToInterrupt" in plan ? plan.runToInterrupt : null;
-    if (runToInterrupt) {
-      const options = operatorInterruptCancelOptions({ issueId: input.issue.id, actor: input.actor });
-      await heartbeat.cancelRun(runToInterrupt, "Interrupted to send queued messages", {
-        ...options, suppressImmediateRecovery: true,
-        resultJson: { ...options.resultJson, queuedCommentInterruptQueueId: input.queueId,
-          queuedCommentInterruptTarget: { ...input.target, revision: "intentRevision" in plan ? plan.intentRevision : input.target.revision } },
-      });
+    if ("target" in plan) {
+      if (plan.target.targetRunId) {
+        const options = operatorInterruptCancelOptions({ issueId: input.issue.id, actor: input.actor });
+        await heartbeat.cancelRun(plan.target.targetRunId, "Interrupted to send queued messages", {
+          ...options, suppressImmediateRecovery: true,
+          resultJson: { ...options.resultJson, queuedCommentInterruptQueueId: plan.queueId,
+            queuedCommentInterruptTarget: plan.target },
+        });
+      }
+      await heartbeat.resumeQueuedCommentInterrupt(input.issue.companyId, plan.queueId, { retryCleanup: true });
     }
-    if (!firstTurnRunId) await heartbeat.resumeQueuedCommentInterrupt(input.issue.companyId, input.queueId, { retryCleanup: true });
     await logActivity(db, { companyId: input.issue.companyId, actorType: input.actor.actorType, actorId: input.actor.actorId,
       agentId: input.actor.agentId, runId: input.actor.runId, agentApiKeyId: input.actor.agentApiKeyId,
       action: "issue.queued_comments_interrupted", entityType: "issue", entityId: input.issue.id,
-      details: { queueId: input.queueId, targetRunId: input.target.targetRunId, commentId: input.target.commentId,
+      details: { queueId: plan.queueId, targetRunId: input.target.targetRunId, commentId: input.target.commentId,
         ...(firstTurnRunId ? { deliveredWithFirstTurnOfRunId: firstTurnRunId } : {}) } });
     const currentIssue = await svc.getById(input.issue.id);
     const queue = await queuedCommentQueue.readBoardQueue({
@@ -20893,17 +20946,10 @@ export function issueRoutes(
         for (const publication of publications) publishActivity(publication);
         await issueReferencesSvc.syncComment(comment.id);
         await deliverConversationComments(db, issue, heartbeat.wakeup);
-        if (req.body.chatDelivery?.mode === "interrupt" && comment.chatDeliveryIntent) {
-          const deferredWakes = await db.select().from(agentWakeupRequests).where(and(
-            eq(agentWakeupRequests.companyId, issue.companyId),
-            eq(agentWakeupRequests.agentId, issue.conversationAgentId),
-            eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-          )).orderBy(asc(agentWakeupRequests.requestedAt));
-          const wake = deferredWakes.find(candidate => queuedCommentIdsFromWakePayload(candidate.payload).includes(comment.id));
-          if (wake) await performQueuedCommentInterrupt({ issue, actor, queueId: wake.id,
-            target: { commentId: comment.id, revision: comment.chatDeliveryIntent.revision,
-              targetRunId: req.body.chatDelivery.runId } });
+        const intent = comment.chatDeliveryIntent;
+        if (intent?.mode === "interrupt" && intent.state === "pending") {
+          await performQueuedCommentInterrupt({ issue, actor, fromSavedIntent: true,
+            target: { commentId: comment.id, revision: intent.revision, targetRunId: intent.runId } });
         }
         res.status(201).json(comment);
         return;
