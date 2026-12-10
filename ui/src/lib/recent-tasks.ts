@@ -57,6 +57,7 @@ export interface RecentTaskEntry {
   title: string;
   identifier: string | null;
   status: IssueStatus;
+  personReview?: boolean;
   displayStatus?: Issue["displayStatus"];
   externalConversationState?: Issue["externalConversationState"];
   /** Blocked tasks covered by active work render the "in queue" glyph everywhere. */
@@ -81,7 +82,7 @@ export type RecentTaskSource = Pick<
   | "updatedAt"
   | "conversationAgentId"
   | "archivedAt"
-> & Partial<Pick<Issue, "lastActivityAt" | "hiddenAt">>;
+> & Partial<Pick<Issue, "lastActivityAt" | "hiddenAt" | "assigneeUserId">>;
 
 interface RecentTasksUpdatedDetail {
   storageKey: string;
@@ -261,7 +262,14 @@ function trackRecord(storageKey: string, companyId: string, issueId: string, rec
   );
 }
 
-type TaskSnapshot = Omit<IssueSummary, "externalConversationState"> & Pick<Issue, "externalConversationState">;
+type TaskSnapshot = Omit<IssueSummary, "externalConversationState"> & Pick<Issue, "externalConversationState">
+  & Partial<Pick<Issue, "assigneeUserId">>;
+
+// Navigation supplies the bit; cached task details supply the assignment. Keep only the bit.
+function snapshotPersonReview(issue: TaskSnapshot, sameVersionReview = false) {
+  return issue.status === "in_review" && (issue.assigneeUserId !== undefined
+    ? Boolean(issue.assigneeUserId) : issue.personReview ?? sameVersionReview);
+}
 
 function sameBlockerAttention(a: RecentTaskEntry["blockerAttention"], b: RecentTaskEntry["blockerAttention"]) {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
@@ -272,13 +280,14 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
   const snapshotUpdatedAt = new Date(issue.updatedAt).getTime();
   if (!Number.isFinite(snapshotUpdatedAt)) return entry;
   if (entry.snapshotUpdatedAt !== undefined && snapshotUpdatedAt < entry.snapshotUpdatedAt) return entry;
+  const personReview = snapshotPersonReview(issue, snapshotUpdatedAt === entry.snapshotUpdatedAt && entry.personReview);
   // Conversation readiness also depends on deliveries and decisions, which
   // can change without changing the task's title/status version.
   if (snapshotUpdatedAt === entry.snapshotUpdatedAt) {
     return (issue.externalConversationState !== undefined
       && issue.externalConversationState !== entry.externalConversationState) || issue.displayStatus !== entry.displayStatus
-      || !sameBlockerAttention(issue.blockerAttention, entry.blockerAttention)
-      ? { ...entry, status: issue.status, displayStatus: issue.displayStatus, externalConversationState: issue.externalConversationState, blockerAttention: issue.blockerAttention }
+      || personReview !== entry.personReview || !sameBlockerAttention(issue.blockerAttention, entry.blockerAttention)
+      ? { ...entry, status: issue.status, personReview, displayStatus: issue.displayStatus, externalConversationState: issue.externalConversationState, blockerAttention: issue.blockerAttention }
       : entry;
   }
   return {
@@ -289,6 +298,7 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
     displayStatus: issue.displayStatus,
     externalConversationState: issue.externalConversationState,
     blockerAttention: issue.blockerAttention,
+    personReview,
     snapshotUpdatedAt,
   };
 }
@@ -328,6 +338,7 @@ export function recordRecentTask(
     displayStatus: issue.displayStatus,
     externalConversationState: issue.externalConversationState,
     blockerAttention: issue.blockerAttention,
+    personReview: snapshotPersonReview(issue),
     recordedAt: activityAt,
     ...(Number.isFinite(snapshotUpdatedAt) ? { snapshotUpdatedAt } : {}),
   };
@@ -338,6 +349,7 @@ export function recordRecentTask(
     && existing.title === entry.title
     && existing.identifier === entry.identifier
     && existing.status === entry.status
+    && existing.personReview === entry.personReview
     && existing.displayStatus === entry.displayStatus
     && existing.externalConversationState === entry.externalConversationState
     && sameBlockerAttention(existing.blockerAttention, entry.blockerAttention)
