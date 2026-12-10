@@ -17137,6 +17137,21 @@ export function issueRoutes(
         runToCancelForCancelledStatus &&
         runToCancelForCancelledStatus.id !== interruptedRunId
       ) {
+        if (actor.actorType === "agent" && actor.agentId) {
+          await db.update(heartbeatRuns).set({
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+              cancelledByActorType: "agent", cancelledByAgentId: actor.agentId,
+            })}::jsonb`,
+          }).where(and(
+            eq(heartbeatRuns.id, runToCancelForCancelledStatus.id),
+            eq(heartbeatRuns.companyId, existing.companyId),
+            inArray(heartbeatRuns.status, ["queued", "running"]),
+            sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' is null`,
+          )).catch((err: unknown) => {
+            logger.warn({ err, issueId: existing.id, runId: runToCancelForCancelledStatus.id },
+              "failed to record the agent that cancelled the issue's run");
+          });
+        }
         try {
           const cancelled = await heartbeat.cancelRun(
             runToCancelForCancelledStatus.id,
