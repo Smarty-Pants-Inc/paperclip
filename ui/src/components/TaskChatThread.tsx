@@ -1421,6 +1421,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     }
     for (const r of liveRuns ?? []) {
+      if (isTerminalRunStatus(map.get(r.id)?.status ?? "")) continue;
       map.set(r.id, {
         id: r.id,
         createdAt: r.createdAt,
@@ -1432,7 +1433,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         lastOutputBytes: r.lastOutputBytes,
       });
     }
-    if (activeRun) {
+    if (activeRun && !isTerminalRunStatus(map.get(activeRun.id)?.status ?? "")) {
       map.set(activeRun.id, {
         id: activeRun.id,
         createdAt: activeRun.createdAt,
