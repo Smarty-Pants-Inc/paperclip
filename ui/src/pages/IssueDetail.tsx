@@ -2400,9 +2400,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     }
     const commentsForThread = [...byId.values()].flatMap((comment): IssueDetailComment[] => {
       // Gate after reconciliation so neither a queue snapshot nor a retained
-      // row can bypass the stamp/receipt pair. Unstamped commands may still wait in the queue.
-      if (conversationMode && isUserConversationReset(comment)) {
-        if (discardedQueuedCommentIds.has(comment.id) || !isConversationSessionStartComment(comment)) return [];
+      // row can bypass the stamp/receipt pair. Unstamped commands reconcile like ordinary messages.
+      if (conversationMode && comment.authorType === "user" && isConversationSessionStartComment(comment)) {
+        if (discardedQueuedCommentIds.has(comment.id)) return [];
         hiddenQueuedCommentIds.add(comment.id);
         const receipt = resetReceipts.get(`${comment.id}:${comment.conversationSessionGeneration}`);
         if (!receipt) return [];
