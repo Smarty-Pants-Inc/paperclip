@@ -41,13 +41,14 @@ import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folde
 import type { MentionOption } from "./MarkdownEditor";
 import { TaskChatComposer } from "./task-chat/TaskChatComposer";
 import { ComposerWorktreePicker } from "./task-chat/ComposerWorktreePicker";
+import { sandboxLabel } from "./task-chat/ComposerAddMenu";
 import { TaskChatPresentationProvider } from "./task-chat/presentation-mode";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { useSidebar } from "../context/SidebarContext";
 import { InlineBanner } from "./InlineBanner";
 import { PendingSendNotice } from "./PendingSendNotice";
 import { useBackgroundSubmitQueue } from "../hooks/useBackgroundSubmitQueue";
-import { describeError, type ErrorDescription } from "../api/errors";
+import { describeError, isClientError, type ErrorDescription } from "../api/errors";
 import { clearPendingSend, pendingSendKeyFor, readPendingSend, writePendingSend, PendingSendAccountChangedError, type PendingSend } from "../lib/pending-send";
 import { useDraftOwner, useDraftOwnerReader } from "../hooks/useDraftOwner";
 import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySelector";
@@ -607,13 +608,18 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
 
   const selectedAssignee = useMemo(() => parseAssigneeValue(assigneeValue), [assigneeValue]);
   const selectedAssigneeAgentId = selectedAssignee.assigneeAgentId;
-  const { data: environmentCapabilities } = useQuery({
+  const { data: environmentCapabilities, error: capabilitiesError } = useQuery({
     queryKey: [...queryKeys.environments.capabilities(effectiveCompanyId!), selectedAssigneeAgentId],
     queryFn: () => environmentsApi.capabilities(effectiveCompanyId!, selectedAssigneeAgentId!),
     enabled: Boolean(newIssueOpen && effectiveCompanyId && selectedAssigneeAgentId),
   });
   const declaredSizes = environmentCapabilities?.sandboxProviders[environmentCapabilities.sandboxProvider ?? ""]?.configSchema?.["x-paperclip-task-sandbox-sizes"];
   const sandboxSizes = Array.isArray(declaredSizes) ? declaredSizes.filter((size): size is string => typeof size === "string" && size.length > 0) : [];
+  // The read never changes the chosen size. Only a definite refusal holds Create; pending or failed reads leave it to the server.
+  const sandboxSizeRefusal = !sandboxSize ? undefined
+    : capabilitiesError ? (isClientError(capabilitiesError) ? describeError(capabilitiesError).body : undefined)
+    : environmentCapabilities && (!environmentCapabilities.sandboxProvider || (Array.isArray(declaredSizes) && !sandboxSizes.includes(sandboxSize)))
+      ? "Their environment doesn't offer this size." : undefined;
   const selectedAssigneeUserId = selectedAssignee.assigneeUserId;
 
   const selectedAssigneeAgent = useMemo(
@@ -1181,7 +1187,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   async function handleSubmit(body: string, mode: IssueWorkMode, settings: ComposerRunSettings | null) {
     const currentTitle = titleRef.current.trim();
     const currentDescription = body.trim();
-    if (!effectiveCompanyId || filesRestoring || (!currentTitle && !currentDescription) || visiblePending || worktreeSelectionIncomplete || parentPrivacyUnresolved) return;
+    if (!effectiveCompanyId || filesRestoring || (!currentTitle && !currentDescription) || visiblePending || worktreeSelectionIncomplete || parentPrivacyUnresolved || sandboxSizeRefusal) return;
     const inheritedOverrides = buildAssigneeAdapterOverrides({
       adapterType: assigneeAdapterType,
       lane: assigneeChrome ? "custom" : assigneeModelLane,
@@ -1582,7 +1588,10 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                 value: description,
                 onChange: handleDescriptionChange,
                 onSubmit: handleSubmit,
-                sandbox: sandboxSizes.length ? { options: sandboxSizes, value: sandboxSize, onChange: setSandboxSize } : undefined,
+                sandbox: selectedAssigneeAgentId || sandboxSize ? {
+                  options: capabilitiesError ? [] : sandboxSizes, value: sandboxSize, onChange: setSandboxSize, refused: Boolean(sandboxSizeRefusal),
+                  unavailableReason: capabilitiesError ? describeError(capabilitiesError).body : undefined,
+                } : undefined,
                 privacy: parentPrivacyUnresolved ? undefined : {
                   private: effectivePrivate,
                   inherited: inheritedPrivacyReason,
@@ -1688,6 +1697,11 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                       <p role="alert" className="mb-2 text-xs text-destructive">
                         {worktreesError ? "Couldn't check the selected worktree. Retry in Worktrees or choose New worktree."
                           : "The selected worktree is no longer available. Choose another worktree or start a new one."}
+                      </p>
+                    ) : null}
+                    {sandboxSize && sandboxSizeRefusal ? (
+                      <p role="alert" className="mb-2 text-xs text-destructive">
+                        {sandboxLabel(sandboxSize)} sandbox isn't available for {selectedAssigneeAgent?.name ?? "this agent"}. {sandboxSizeRefusal} Remove it or choose another agent.
                       </p>
                     ) : null}
                     {stagedDocuments.length > 0 || stagedAttachments.length > 0 ? (
@@ -1815,7 +1829,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     ) : null}
                   </>
                 ),
-                submitDisabled: filesRestoring || worktreeSelectionIncomplete || parentPrivacyUnresolved || Boolean(visiblePending),
+                submitDisabled: filesRestoring || worktreeSelectionIncomplete || parentPrivacyUnresolved || Boolean(visiblePending) || Boolean(sandboxSizeRefusal),
                 readOnly: filesRestoring || Boolean(visiblePending),
                 contextBar: (
                   <>

@@ -793,6 +793,7 @@ export function routineRoutes(
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
     const input = req.actor.type === "agent" ? { ...req.body, source: "manual" as const } : req.body;
     const run = await svc.runRoutine(routine.id, input, {
+      ...(input.executionWorkspaceSettings?.sandboxSize !== undefined && { workspaceSelectionActor: req.actor }),
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? null : null,
       runId: req.actor.runId ?? null,
