@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { useMutationState, useQueryClient } from "@tanstack/react-query";
-import type { RequestConfirmationInteraction } from "@paperclipai/shared";
+import type { IssueThreadInteraction, RequestConfirmationInteraction } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { interactionResolutionErrorMessage } from "@/lib/interaction-resolution-error";
@@ -43,10 +43,14 @@ function useResumeReview(interaction: RequestConfirmationInteraction, disabled: 
   const resume = useAccountBoundMutation({
     mutationKey,
     mutationFn: () => issuesApi.resumeReview(interaction.issueId, interaction.id),
-    // The request stays in flight until the page has read the card again, under whichever key it
-    // watches. A second press cannot go out against the answer from before this one.
+    // An acknowledged Resume uses up the offer this page was showing. Stop any read of the card that
+    // left before the acknowledgement, then drop the offer under every key the page may be watching:
+    // only a read that succeeds after this can offer Resume again, whether or not the next one does.
+    // One refresh follows; the page's own rules retry a failed read, and the request is never repeated.
     onSuccess: async () => {
-      await client.invalidateQueries({ queryKey: ["issues", "interactions"] });
+      await client.cancelQueries({ queryKey: ["issues", "interactions"] });
+      client.setQueriesData<IssueThreadInteraction[]>({ queryKey: ["issues", "interactions"] },
+        rows => Array.isArray(rows) ? rows.map(row => row.id === interaction.id ? { ...row, canResumeReview: false } : row) : rows);
       void client.invalidateQueries({ queryKey: ["issues"] });
     },
     // A refused Resume means this page's answer is old: read the card again.
