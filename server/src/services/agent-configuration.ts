@@ -31,7 +31,11 @@ import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
 import { lockAgentWork } from "./hiring-manager.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
-  if (data.reportsTo) await lockAgentWork(tx, data.reportsTo);
+  // A new manager only: a write that keeps reportsTo (a rollback, for example) adds no report.
+  if (data.reportsTo) {
+    const [current] = await tx.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, id));
+    if (current?.reportsTo !== data.reportsTo) await lockAgentWork(tx, data.reportsTo);
+  }
   const pluginOrigin = currentPluginInteractionOrigin();
   if (pluginOrigin) options = { ...options, recordRevision: { ...options?.recordRevision,
     createdByAgentId: pluginOrigin.agentId, createdByUserId: null, source: options?.recordRevision?.source ?? "plugin_agent" } };
