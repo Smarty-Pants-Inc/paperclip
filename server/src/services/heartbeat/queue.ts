@@ -5536,7 +5536,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A just-finished run may have left older person input deferred.
           // Serialize this decision with admission, not with a later sweep: a
           // new comment must not create an old-session run ahead of /new.
-          if (opts.requestedByActorType === "user" && wakeCommentId) {
+          // Chats only: an ordinary task's new comment takes the saved ones
+          // with it on the normal path, so holding it there answers twice.
+          if (opts.requestedByActorType === "user" && wakeCommentId && isConversation(issue)) {
             const older = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
               eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),

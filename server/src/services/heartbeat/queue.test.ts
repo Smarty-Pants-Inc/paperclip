@@ -843,6 +843,18 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(await f.runs()).toHaveLength(1);
   });
 
+  it("FIFO admission: an ordinary task's new comment is not held behind an older saved one", async () => {
+    const f = await fifoFixture(["saved", "direct"]);
+    await db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null })
+      .where(eq(issues.id, f.issue.id));
+    await f.defer(0);
+    expect(await f.enqueue(1)).toMatchObject({ status: "queued" });
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id));
+    expect(wakes.filter(wake => (wake.payload?.executionWait as { message?: string } | undefined)?.message
+      === "Waiting for earlier saved messages. Your message is saved.")).toEqual([]);
+    expect(await f.runs()).toHaveLength(1);
+  });
+
   it("FIFO admission: a consumed stale deferred receipt does not hold new input", async () => {
     const f = await fifoFixture(["already read", "direct"]);
     await f.defer(0);
