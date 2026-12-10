@@ -5162,7 +5162,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     onSettled: () => Promise.all(
       issueCacheRefs.flatMap((ref) => [
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }),
+        // A history read already in flight began before the Stop, and the receipt is merged into its result.
+        // Cancelling it would hand its replacement the same pre-Stop response: let it finish, then read again.
+        Promise.allSettled(queryClient.getQueryCache().findAll({ queryKey: queryKeys.issues.runs(ref), fetchStatus: "fetching" }).map(query => query.promise))
+          .then(() => queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) })),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
       ]),
