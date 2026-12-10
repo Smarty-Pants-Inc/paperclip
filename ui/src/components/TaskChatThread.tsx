@@ -1545,10 +1545,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     props.compactHistory && (conversationMode || props.onExpandHistory) && !scrollNavigation.hash,
   );
   const visibleAgentCommentIdsByRun = useMemo(() => indexVisibleAgentCommentIdsByRun(projectedComments), [projectedComments]);
-  const creationRunIds = useMemo(() => new Set([
+  // Creation cards and heard steers sit inside their run's work, so a compact
+  // open needs that run's tool calls and read points, not only its answer.
+  const placedWorkRunIds = useMemo(() => new Set([
     ...taskHandoffs.handoffs.map(handoff => handoff.sourceRunId),
     ...(props.createdTasks ?? []).map(task => task.createdFrom?.run?.id),
-  ]), [taskHandoffs.handoffs, props.createdTasks]);
+    ...projectedComments.map(comment => comment.deletedAt ? undefined : comment.steeredIntoRunId),
+  ]), [taskHandoffs.handoffs, props.createdTasks, projectedComments]);
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
     if (!deferSavedCompletedTranscripts) return deferred;
@@ -1572,9 +1575,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (hasIndexedVisibleRunAnswer(visibleAgentCommentIdsByRun, run.id, meta?.resultJson)) deferred.add(run.id);
     }
     for (const id of inspectedRunIds) deferred.delete(id);
-    for (const id of creationRunIds) if (id) deferred.delete(id);
+    for (const id of placedWorkRunIds) if (id) deferred.delete(id);
     return deferred;
-  }, [inspectedRunIds, creationRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
+  }, [inspectedRunIds, placedWorkRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
   const transcriptRuns = useMemo(() => runs.filter(run =>
     !deferredTranscriptRunIds.has(run.id) &&
     !(deferSavedCompletedTranscripts &&
@@ -1583,11 +1586,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useLayoutEffect(() => {
     for (const run of transcriptRuns) requestedTranscripts.current.ids.add(run.id);
   }, [transcriptRuns]);
-  // Creation cards need tool calls and results even on a compact reopen.
   const compactNativeRunIds = useMemo(() => new Set(runs.filter(run =>
-    props.compactHistory && run.runtimeMode === "native" && !creationRunIds.has(run.id) &&
+    props.compactHistory && run.runtimeMode === "native" && !placedWorkRunIds.has(run.id) &&
     !inspectedRunIds.has(run.id) && (!run.createdAt || toMs(run.createdAt) <= openedAt),
-  ).map(run => run.id)), [runs, props.compactHistory, creationRunIds, inspectedRunIds, openedAt]);
+  ).map(run => run.id)), [runs, props.compactHistory, placedWorkRunIds, inspectedRunIds, openedAt]);
   const nativeRuns = useMemo(
     () => transcriptRuns.filter(run => run.runtimeMode === "native").map(run => ({
       ...run, conversationOnly: compactNativeRunIds.has(run.id),
