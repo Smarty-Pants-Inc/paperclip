@@ -325,7 +325,11 @@ import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
 } from "./native-runner-file-handoff.js";
-import { NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import {
+  NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
+  matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider,
+  nativeSessionProvidersMatchAcrossPiLevels, nativeToolContractFingerprintForTarget,
+} from "./native-session-resume.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
@@ -8173,17 +8177,31 @@ function nativeSessionConfigDigest(
     .digest("hex")}`;
 }
 
+function matchesNativeSessionContinuation(
+  previous: NativeExecutionInput,
+  current: NativeExecutionInput,
+  targetKind: "local" | "remote",
+  toolRefreshOnResume?: boolean,
+): boolean {
+  if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
+  const currentDigest = nativeSessionConfigDigest(current, targetKind);
+  if (nativeSessionConfigDigest(previous, targetKind) === currentDigest) return true;
+  // The matcher proves both providers are Pi, so the substitution preserves the admitted schema.
+  const saved = nativeSessionProvidersMatchAcrossPiLevels(previous.provider, current.provider)
+    ? { ...previous, provider: current.provider } as NativeExecutionInput
+    : previous;
+  if (saved !== previous && nativeSessionConfigDigest(saved, targetKind) === currentDigest) return true;
+  return toolRefreshOnResume === true && "runtimeContext" in saved && "runtimeContext" in current &&
+    nativeRuntimeContextsMatch(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
+    nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext }, targetKind) === currentDigest;
+}
+
 function matchesRemoteWarmExecution(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
 ): boolean {
-  if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
-  const currentDigest = nativeSessionConfigDigest(current, "remote");
-  if (nativeSessionConfigDigest(previous, "remote") === currentDigest) return true;
-  return toolRefreshOnResume === true && "runtimeContext" in previous && "runtimeContext" in current &&
-    nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
-    nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext }, "remote") === currentDigest;
+  return matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume);
 }
 
 export function nativeControllerMigrationDescriptor(execution: NativeExecutionInput, recordedToolContractFingerprint: unknown) {
@@ -9173,6 +9191,7 @@ function compatibleNativeHarnessBackupManifests(input: {
     root: string;
     manifest: NativeHarnessBackupManifest;
   }> = [];
+  let expectedFingerprint: string | undefined;
   for (const candidateRoot of candidateRoots ?? harnessBackupCandidates(input.root)) {
     const manifestPath = resolve(candidateRoot, "manifest.json");
     if (!existsSync(manifestPath)) continue;
@@ -9190,7 +9209,9 @@ function compatibleNativeHarnessBackupManifests(input: {
       ["runnerInstanceId", manifest.runnerInstanceId !== input.runnerInstanceId],
       ["providerKind", manifest.providerKind !== profile.providerKind],
       ["driverKind", manifest.driverKind !== profile.driverKind],
-      ["environmentFingerprint", manifest.environmentFingerprint !== nativeHarnessEnvironmentFingerprint(input.execution)],
+      ["environmentFingerprint", manifest.environmentFingerprint !== (expectedFingerprint ??= nativeHarnessEnvironmentFingerprint(input.execution)) &&
+        !matchesNativeSessionProviderLevelVariant(input.execution.provider, provider =>
+          manifest.environmentFingerprint === nativeHarnessEnvironmentFingerprint({ ...input.execution, provider } as NativeExecutionInput))],
       ["runnerContractVersion", manifest.runnerContractVersion !== RUNNERD_BINARY_CONTRACT_VERSION],
       ["providerSessionIdentity", !providerSessionIdentityIsPresent(manifest.providerSessionIdentity)],
       ["directories", !Array.isArray(manifest.directories) || canonicalJson(expectedNames) !==
@@ -18598,8 +18619,7 @@ async function createRunnerdBackendWithinSessionClaim(
         db: input.db, execution: input.execution, sourceIdentity: { ...recoveryUsageIdentity },
         matchesExecution: previous => input.remoteWarmRecovery
           ? matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume)
-          : nativeSessionScopeKey(previous) === nativeSessionScopeKey(input.execution) &&
-            nativeSessionConfigDigest(previous, target.kind) === nativeSessionConfigDigest(input.execution, target.kind),
+          : matchesNativeSessionContinuation(previous, input.execution, target.kind),
       })
     : undefined;
   const accountingTransportOptions = {
@@ -19059,6 +19079,7 @@ async function createRunnerdBackendWithinSessionClaim(
     return requiresRemoteProviderPack ? resolveRemoteProviderPackAuthority({
       stateDirectory: root,
       binding: providerPackAuthorityBinding(),
+      matchesSavedProviderDigest: digest => matchesNativeSessionProviderLevelVariant(input.execution.provider, provider => nativeSha256(provider) === digest),
       reattach,
       retainProviderPack: !providerArtifacts && (reattach || retainProviderPack),
       runnerArtifact: () => readRunnerdArtifactBinding(controllerRunnerBinary),
