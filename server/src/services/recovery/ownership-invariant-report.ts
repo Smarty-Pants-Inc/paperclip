@@ -540,6 +540,10 @@ export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: num
           and steer_event.event_type in ('item.started', 'item.completed')
           and steer_event.created_at >= c.created_at
           and strpos(steer_event.payload::text, c.id::text) > 0 offset 0)`)}
+      -- Seam 0260: the note of a hand-over its source run's person Stop cancelled (0233) is history, not a message owed.
+      and not exists (select 1 from case_handoffs h join heartbeat_runs s on s.id = h.source_run_id and s.company_id = h.company_id
+        where h.company_id = c.company_id and h.issue_id = c.issue_id and h.comment_id = c.id and h.state = 'cancelled'
+          and h.cancelled_at >= (s.result_json#>>'{personStop,requestedAt}')::timestamptz)
     order by c.created_at limit ${Math.min(limit, MAX_RECORDS_PER_KIND)}`);
   // A comment inside the grace may still get its normal wake: check it again
   // when the grace ends (a saved deadline), and report only older ones. This
