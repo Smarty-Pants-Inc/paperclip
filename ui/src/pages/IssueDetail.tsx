@@ -1,5 +1,5 @@
 import { createUuid } from "@/lib/uuid";
-import { useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
+import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
@@ -1864,8 +1864,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   [resolvedLiveRuns, polledRunMetaById]);
   const freshActiveRun = resolvedActiveRun && polledRunMetaById.has(resolvedActiveRun.id)
     ? { ...resolvedActiveRun, ...polledRunMetaById.get(resolvedActiveRun.id) } : resolvedActiveRun;
-  // A run's rows say `legacy` until runtime selection commits, and its first native
-  // event frame comes after that commit. Read the rows once then so the thread draws it as native.
+  // A run's rows say `legacy` until runtime selection commits; its native event frames come
+  // after that commit. On such a frame, read the run rows again (one read at a time) until they say native.
   const modeReadRunIds = useRef(new Set<string>());
   useCompanyLiveEvent((event) => {
     const runId = event.payload.runId;
@@ -1873,14 +1873,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const inner = event.payload.payload;
     if (!inner || typeof inner !== "object" || !("prpEvent" in inner)) return;
     const row = freshLiveRuns.find((run) => run.id === runId) ?? (freshActiveRun?.id === runId ? freshActiveRun : null);
-    if (!row) return;
-    // Forget a run once its rows say native: a configuration supersession can put the same run back to legacy.
-    if (row.runtimeMode === "native") { modeReadRunIds.current.delete(runId); return; }
-    if (modeReadRunIds.current.has(runId)) return;
+    if (!row || row.runtimeMode === "native" || modeReadRunIds.current.has(runId)) return;
     modeReadRunIds.current.add(runId);
-    for (const queryKey of [queryKeys.issues.liveRuns(issueQueryRef), queryKeys.issues.activeRun(issueQueryRef), queryKeys.issues.runs(issueQueryRef)])
-      // A read already in flight may predate the selection commit: end it and read again.
-      void queryClient.invalidateQueries({ queryKey });
+    // A read already in flight may predate the selection commit: read again after it settles.
+    void Promise.all([queryKeys.issues.liveRuns(issueQueryRef), queryKeys.issues.activeRun(issueQueryRef), queryKeys.issues.runs(issueQueryRef)]
+      .map((queryKey) => invalidateAfterInFlightRead(queryClient, queryKey)))
+      .finally(() => modeReadRunIds.current.delete(runId));
   });
   // The thread also needs the polled reply/input receipts while a run is live.
   // It merges these records with liveRuns by ID; dropping them until settlement
