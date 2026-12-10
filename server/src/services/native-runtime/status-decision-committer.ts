@@ -2314,13 +2314,15 @@ export async function commitNativeStatusDecision(input: {
         throw new NativeStatusRaceError();
       }
     }
-    // A later worker decision that keeps a pending agent review card as its gate starts a new review round (#21044).
+    // A later worker decision that names its own pending agent review card as the gate: kept as it is when nothing new
+    // was submitted, renewed on the new decision when something was (the renewal core of #21044).
     let renewedReview: Awaited<ReturnType<typeof prepareNativeReviewRenewal>> = null;
     if (!input.reviewResponsePresentation && !input.externalChatResponseTurn && !isConversation(issue) && input.decision.statusAction === "in_review" &&
         input.decision.effects.some(effect => effect.kind === "create_interaction" && effect.gate?.kind === "interaction")) {
       renewedReview = await prepareNativeReviewRenewal(tx as unknown as Db, {
         companyId: input.companyId, issueId: input.issueId, runId: input.runId,
-        agentId: originRun?.agentId ?? null, issueStatus: issue.status,
+        agentId: originRun?.agentId ?? null, assessmentId: input.assessmentId, issueStatus: issue.status,
+        issueStatusVersion: Number(issue.statusVersion), issueLastStatusDecisionId: issue.lastStatusDecisionId,
         assigneeAgentId: issue.assigneeAgentId, decision: input.decision,
       });
     }
