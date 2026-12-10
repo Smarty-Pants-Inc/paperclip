@@ -234,7 +234,6 @@ import {
   assertExpectedExecutionStageMatch,
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
-  parseIssueExecutionState,
 } from "./issue-execution-policy.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -12292,17 +12291,8 @@ export function issueService(db: Db) {
         }
         if ((issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== receiptExisting.assigneeUserId)) {
-          // A review or approval stage taking the task for its participant is the
-          // task's own completion process, not a reassignment: the terminal intent
-          // stays open for the accepted completion. Agent transfers still cancel.
-          const stage = parseIssueExecutionState(issueData.executionState);
-          const reviewer = stage?.status === "pending" ? stage.currentParticipant : null;
-          const nextAgentId = issueData.assigneeAgentId !== undefined ? issueData.assigneeAgentId : receiptExisting.assigneeAgentId;
-          const nextUserId = issueData.assigneeUserId !== undefined ? issueData.assigneeUserId : receiptExisting.assigneeUserId;
-          const stageHandOver = reviewer?.type === "agent" ? reviewer.agentId === nextAgentId && !nextUserId
-            : reviewer?.type === "user" ? reviewer.userId === nextUserId && !nextAgentId : false;
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
-            reason: "Task assignment changed", exceptId: caseHandoffId, agentTransfersOnly: stageHandOver, publications: activityPublications });
+            reason: "Task assignment changed", exceptId: caseHandoffId, publications: activityPublications });
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
