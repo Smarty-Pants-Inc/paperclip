@@ -214,11 +214,11 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     {retryError && statusCopy(retryError, <div role="alert" className={cn("text-sm text-destructive", props.className)}>{retryError}</div>)}
     {retainSlowStatus ? <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", props.className)}>
       <span>Taking longer than usual…{retainSlowRetry ? ` ${retryAlternative}` : ""}</span>
-      {retainSlowRetry ? <Button variant="outline" size="sm" onClick={props.onRetry} data-testid="task-execution-retry">Retry</Button> : null}
+      {retainSlowRetry ? <Button variant="outline" size="sm" disabled={props.retryWaiting} onClick={props.onRetry} data-testid="task-execution-retry">Retry</Button> : null}
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   retainingSlowStatus?: boolean;
@@ -237,6 +237,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   blockers?: IssueRelationIssueSummary[];
   canRetry: boolean;
   onRetry: () => void;
+  /** Drawn but not enabled: the page waits for the thread to say whether this run's Retry is still current. */
+  retryWaiting?: boolean;
   onNewSession?: () => Promise<void>;
   remedyControls?: ExecutionRefusalRemedyControls;
   optimistic?: boolean;
@@ -301,7 +303,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
         {retryAllowed ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           : <PauseCircle className="size-4 shrink-0" aria-hidden="true" />}
         <span className="min-w-0 flex-1">{stoppedCopy}</span>
-        {retryAllowed && <Button variant="outline" size="sm" className="shrink-0" disabled={optimistic} onClick={onRetry}
+        {retryAllowed && <Button variant="outline" size="sm" className="shrink-0" disabled={optimistic || retryWaiting} onClick={onRetry}
           data-testid="task-execution-retry">{optimistic ? "Retrying…" : "Retry"}</Button>}
       </div>
     </div>);
@@ -382,11 +384,11 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
           {alternative ? <span className="block">{alternative}</span> : null}
         </span>
         {retryRequired &&
-          <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" disabled={optimistic && !takingLonger} onClick={onRetry} data-testid="task-execution-retry">{optimistic && !takingLonger ? "Retrying…" : "Retry"}</Button>}
+          <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" disabled={(optimistic && !takingLonger) || retryWaiting} onClick={onRetry} data-testid="task-execution-retry">{optimistic && !takingLonger ? "Retrying…" : "Retry"}</Button>}
       </div>
     </div>);
   }
-  if (takingLonger) return statusCopy(`Taking longer than usual…${canRetry ? ` ${retryAlternative}` : ""}`, <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}><span>Taking longer than usual…{canRetry ? ` ${retryAlternative}` : ""}</span>{canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>);
+  if (takingLonger) return statusCopy(`Taking longer than usual…${canRetry ? ` ${retryAlternative}` : ""}`, <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}><span>Taking longer than usual…{canRetry ? ` ${retryAlternative}` : ""}</span>{canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>);
   const visibleRepairText = retryInstructionText(repairText, canRetry);
   const repairInstruction = repairRecovering
     ? canRetry ? ` ${retryAlternative}` : ""
@@ -400,7 +402,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
         {repairRecovering ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" />
           : <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
         <span className="min-w-0 flex-1">{visibleRepairText}{repairInstruction}</span>
-        {canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+        {canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
   );
@@ -415,7 +417,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     return statusCopy(`${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}`, <ProviderFailureNotice failure={presentation.providerFailure} className={className}
       actions={<>
         {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
-        {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+        {canRetry && presentation.canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </>}>
       {presentation.state === "retry_scheduled" && <p>{step ? `${step}…` : "Paperclip will retry automatically."}</p>}
       {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
@@ -427,7 +429,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   if (!optimistic && presentation?.state === "working" && presentation.retryAction === "move_forward" && presentation.canRetry)
     return statusCopy("Waiting for the agent to finish other work. Paperclip continues this task by itself.", <div role="status" aria-label="Task status" className={cn("flex items-center justify-between gap-3 text-sm text-muted-foreground", className)}>
       <span className="min-w-0 flex-1">Waiting for the agent to finish other work. Paperclip continues this task by itself.</span>
-      {canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-move-forward">Move it forward now</Button>}
+      {canRetry && <Button variant="outline" size="sm" className="shrink-0" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-move-forward">Move it forward now</Button>}
     </div>);
   // A task that has not started yet names the admission hold it waits for.
   if (!optimistic && presentation?.state === "working" && presentation.retryWait) {
@@ -477,7 +479,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
         className="flex items-center justify-between gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground">
         <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
         <span className="min-w-0 flex-1">The agent stopped and needs your help to continue. Read its last comment, do what it asks{canRetry && presentation.canRetry ? ", then Retry." : "."}</span>
-        {canRetry && presentation.canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+        {canRetry && presentation.canRetry && <Button variant="outline" size="sm" className="shrink-0" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
   );
@@ -503,7 +505,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
         <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{compact && !finalWaiting ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null}{finalCopy}{finalAlternative ? ` ${finalAlternative}` : ""}
           {!presentation.retryWait && !presentation.runtimeSecretFailure && !presentation.workspaceFailure && !presentation.setupFailure ? newSession : null}
         </span>
-        {canRetry && presentation.canRetry && <Button variant="outline" size="sm" className="shrink-0" disabled={optimistic} onClick={onRetry} data-testid="task-execution-retry">{optimistic ? "Retrying…" : "Retry"}</Button>}
+        {canRetry && presentation.canRetry && <Button variant="outline" size="sm" className="shrink-0" disabled={optimistic || retryWaiting} onClick={onRetry} data-testid="task-execution-retry">{optimistic ? "Retrying…" : "Retry"}</Button>}
       </div>
     </div>
   );
