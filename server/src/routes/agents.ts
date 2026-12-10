@@ -6467,11 +6467,14 @@ export function agentRoutes(
               agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId,
               action: "agent.terminated", entityType: "agent", entityId: id,
               details: { cancellation: { state: "pending",
-                note: "Filled in once the hire's runs and wakes are stopped. Still pending means the server stopped before that." } },
+                note: "Outcome not yet recorded; re-read this record." } },
             }, managerPublications)).id;
           })
         : await svcLifecycle.terminateAgent(id);
-    for (const publication of managerPublications) publishActivity(publication);
+    for (const publication of managerPublications) {
+      // The record is committed; a failed live publication must not fail the retirement.
+      try { publishActivity(publication); } catch (error) { logger.warn({ err: error, agentId: id }, "agent.terminated publication failed"); }
+    }
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -6501,11 +6504,19 @@ export function agentRoutes(
       );
     } catch (error) {
       // The retirement stands; the manager's record says why the stop did not complete.
+      const stopPending = error instanceof HttpError && error.status === 409
+        && (error.details as { code?: unknown } | undefined)?.code === "native_stop_pending";
       if (managerRecordId) {
         const reason = error instanceof HttpError
           ? `${error.status} ${String((error.details as { code?: unknown } | undefined)?.code ?? error.message)}` : "stop failed";
-        await db.update(activityLog).set({ details: { invalidOrgChain, cancellation: { state: "not_completed", reason } } })
+        await db.update(activityLog).set({ details: { invalidOrgChain,
+          cancellation: { state: stopPending ? "stop_pending" : "not_completed", reason } } })
           .where(eq(activityLog.id, managerRecordId));
+        // The retirement committed and the Stop is recorded to happen: the manager's request succeeded.
+        if (stopPending) {
+          res.status(202).json({ ...redactAgentRowForResponse(agent), stop: { state: "pending", reason: (error as HttpError).message } });
+          return;
+        }
       }
       throw error;
     }

@@ -36,6 +36,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
+import { lockAgentWork } from "./hiring-manager.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 
 function hasActiveWork(issue: {
@@ -185,6 +186,8 @@ export async function assignTask(
           ...(input.assignee ? { for: input.assignee } : {}),
         });
 
+    // Serialize with a manager's retirement of the assignee and refuse a retired one.
+    if (resolvedAgentId && resolvedAgentId !== issue.assigneeAgentId) await lockAgentWork(tx as unknown as Db, issue.companyId, resolvedAgentId);
     if (opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, resolvedAgentId);
     }
@@ -456,6 +459,10 @@ export async function handoffTask(
       });
       nextAssigneeUserId = null;
       assigneeChanging = true;
+    }
+    // Serialize with a manager's retirement of the assignee and refuse a retired one.
+    if (assigneeChanging && nextAssigneeAgentId && nextAssigneeAgentId !== issue.assigneeAgentId) {
+      await lockAgentWork(tx as unknown as Db, issue.companyId, nextAssigneeAgentId);
     }
     if (assigneeChanging && opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, nextAssigneeAgentId);

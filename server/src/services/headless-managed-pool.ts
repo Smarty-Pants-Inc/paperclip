@@ -29,6 +29,7 @@ import {
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
+import { holdAgentWork } from "./hiring-manager.js";
 
 function toAuthorizationActor(actor: HeadlessActorContext): AuthorizationActor {
   if (actor.principalType === "agent" && actor.agentId) {
@@ -397,6 +398,8 @@ export async function dispatchManagedChannelPool(
       };
     }
 
+    // Serialize with a manager's retirement of the pool agent; the read below refuses a retired one.
+    await holdAgentWork(tx as unknown as Db, companyId, pool.agentId);
     const [agentRow] = await tx
       .select({
         id: agents.id,

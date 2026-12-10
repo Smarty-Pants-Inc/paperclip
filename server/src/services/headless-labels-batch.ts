@@ -51,6 +51,7 @@ import {
   formatBlocksAsFencedJson,
   validateSchemaBlocks,
 } from "./headless-schemas.js";
+import { lockAgentWork } from "./hiring-manager.js";
 
 function canonicalizeValue(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -344,6 +345,12 @@ export async function createBatchIssuesPlan(
         resultSchemaRef,
       });
     }
+
+    // Serialize with a manager's retirement of each assignee (one sorted lock
+    // order) and refuse a retired one.
+    const assigneeIds = [...new Set(resolvedTaskConfigs.map((c) => c.assigneeAgentId)
+      .filter((id): id is string => Boolean(id)))].sort();
+    for (const agentId of assigneeIds) await lockAgentWork(tx as unknown as Db, companyId, agentId);
 
     const referencedProjectIds = Array.from(
       new Set(
