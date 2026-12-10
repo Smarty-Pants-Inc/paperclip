@@ -11300,6 +11300,11 @@ export function issueService(db: Db) {
       ).enableIsolatedWorkspaces;
       await db.transaction(async (tx) => {
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        // Before the interaction locks: serialize with a manager's retirement of each assignee
+        // (one sorted lock order) and refuse a retired one.
+        for (const agentId of [...new Set(rows.map(row => row.assigneeAgentId).filter((id): id is string => Boolean(id)))].sort()) {
+          await lockAgentWork(tx as unknown as Db, companyId, agentId);
+        }
         const newIssueIds = new Set(rows.map(row => row.id));
         for (const row of rows) await assertAgentInteraction(tx, {
           companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined, operation: "assign", targetAgentId: row.assigneeAgentId,
