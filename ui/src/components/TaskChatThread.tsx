@@ -5327,10 +5327,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // The still-loading notice reports a first load that outlived its reveal
   // budget. Once that load has finished, the short reads of a later turn (a
   // new run's first activity read, a finished run's refresh) are not a stall.
+  // A failed first load has not finished: its retry is still that first load.
   const settledHistoryRef = useRef<{ historyKey: typeof historyKey } | null>(null);
   useEffect(() => {
-    if (historyRevealed && !historyPending) settledHistoryRef.current = { historyKey };
-  }, [historyRevealed, historyPending, historyKey]);
+    if (historyRevealed && !historyPending && !historyError) settledHistoryRef.current = { historyKey };
+  }, [historyRevealed, historyPending, historyError, historyKey]);
   const historySettled = settledHistoryRef.current !== null && settledHistoryRef.current.historyKey === historyKey;
   const historyStalled = historyPending && historyWaitExpired && !historySettled;
   // Fetched histories may still be mounting placement portals. Restore/follow
