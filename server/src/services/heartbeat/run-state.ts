@@ -2,7 +2,7 @@ import { notifyExternalConversationSettlement } from "../external-conversation-s
 import { preservedAccountRuntimeState } from "../agent-provider-rate-limits.js";
 import { runModelColumn } from "./run-model.js";
 import { readRuntimeAccountingTotals } from "../runtime-accounting-totals.js";
-import { conversationEventCondition, conversationEventColumns } from "./conversation-events.js";
+import { conversationEventCondition, conversationEventColumns, reasoningEventView } from "./conversation-events.js";
 import { deriveTaskKey } from "./run-preparation.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
@@ -2084,17 +2084,20 @@ export function createHeartbeatRunState(db: Db) {
       };
     },
 
-    listEvents: async (runId: string, afterSeq = 0, limit = 200, conversationOnly = false) => {
+    listEvents: async (runId: string, afterSeq = 0, limit = 200, view: boolean | "full" | "conversation" | "reasoning" = false) => {
       let snapshot: RunSpanEventSnapshot | null = null;
+      const reduced = view === "reasoning" ? reasoningEventView() : view === true || view === "conversation"
+        ? { columns: conversationEventColumns(runId), condition: conversationEventCondition(runId) }
+        : null;
       const pageLimit = () => snapshot ? runEventPageLimit(limit) : Math.max(1, Math.min(limit, 1000));
       const readDatabaseEvents = () => db
-        .select(conversationOnly ? conversationEventColumns(runId) : getTableColumns(heartbeatRunEvents))
+        .select(reduced?.columns ?? getTableColumns(heartbeatRunEvents))
         .from(heartbeatRunEvents)
         .where(
           and(
             eq(heartbeatRunEvents.runId, runId),
             gt(heartbeatRunEvents.seq, afterSeq),
-            conversationOnly ? conversationEventCondition(runId) : undefined,
+            reduced?.condition,
             snapshot ? eq(heartbeatRunEvents.companyId, snapshot.companyId) : undefined,
             snapshot ? lt(heartbeatRunEvents.seq, snapshot.nextEventSeq) : undefined,
           ),
@@ -2102,7 +2105,7 @@ export function createHeartbeatRunState(db: Db) {
         .orderBy(asc(heartbeatRunEvents.seq))
         .limit(pageLimit());
       let events: Awaited<ReturnType<typeof readDatabaseEvents>>;
-      if (conversationOnly) {
+      if (reduced) {
         events = await readDatabaseEvents();
       } else {
         // Callers check run access first. The page read also returns whether the
