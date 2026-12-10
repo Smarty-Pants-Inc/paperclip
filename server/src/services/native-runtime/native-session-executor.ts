@@ -155,6 +155,7 @@ import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credenti
 import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
 import { completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
+import { nativeQuestionInteractionKey } from "./native-question-bridge.js";
 import { createArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
 import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
@@ -1919,6 +1920,10 @@ export async function materializeRuntimeQuestionFallback(input: {
       runId: input.binding.runId,
       systemId: "native-runtime-question-handoff",
     },
+    // The durable card replaces only the live card of this exact question; the
+    // agent's other pending questions on the task stay answerable.
+    { supersedePendingSiblingIdempotencyKeys: [
+      nativeQuestionInteractionKey(fallback.sourceRunId, fallback.payload.runtimeRequestId)] },
   );
   return { fallback, interaction };
 }

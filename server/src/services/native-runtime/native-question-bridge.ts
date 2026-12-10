@@ -26,6 +26,11 @@ import type { NativeRunStoreBinding } from "./native-run-coordinator-store.js";
 import { parseQuestionInteractionAnswers, parseSavedQuestionInteractionAnswers } from "../question-interaction-answers.js";
 
 const QUESTION_KEY_PREFIX = "paperclip-runner-question:";
+
+/** The idempotency key of the card a run's runtime question is projected to. */
+export function nativeQuestionInteractionKey(runId: string, requestId: string): string {
+  return `${QUESTION_KEY_PREFIX}${runId}:${requestId}`;
+}
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 export const NATIVE_QUESTION_CANCELLATION_CONTEXT_KEY = "nativeQuestionCancellation";
 
@@ -176,7 +181,7 @@ export async function projectNativeRuntimeRequest(input: {
     // bounded regex dialect rather than exposing the server to catastrophic backtracking.
     throw new Error("native_runtime_question_pattern_unsupported");
   }
-  const idempotencyKey = `${QUESTION_KEY_PREFIX}${input.binding.runId}:${request.requestId}`;
+  const idempotencyKey = nativeQuestionInteractionKey(input.binding.runId, request.requestId);
   const existing = await input.db.select({ id: issueThreadInteractions.id, sourceCommentId: issueThreadInteractions.sourceCommentId })
     .from(issueThreadInteractions)
     .where(and(
