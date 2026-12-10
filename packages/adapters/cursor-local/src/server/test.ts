@@ -166,7 +166,9 @@ export async function testEnvironment(
   env = finalSandboxCommand.env;
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, env, {
+      localEnv: runtimeEnv,
+    });
     checks.push({
       code: "cursor_command_resolvable",
       level: "info",
