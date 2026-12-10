@@ -1203,8 +1203,10 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       executionWorkspaceMode === "reuse_existing"
         ? issueExecutionWorkspaceModeForExistingWorkspace(selectedReusableExecutionWorkspace?.mode)
         : executionWorkspaceMode;
-    const executionWorkspaceSettings = executionWorkspacePolicy?.enabled || sandboxSize
-      ? { ...(executionWorkspacePolicy?.enabled && { mode: requestedExecutionWorkspaceMode }), ...(sandboxSize && { sandboxSize }) }
+    // Send only a size the assignee's environment offers now; a restored or hidden one is dropped.
+    const offeredSandboxSize = !capabilitiesError && sandboxSize && sandboxSizes.includes(sandboxSize) ? sandboxSize : undefined;
+    const executionWorkspaceSettings = executionWorkspacePolicy?.enabled || offeredSandboxSize
+      ? { ...(executionWorkspacePolicy?.enabled && { mode: requestedExecutionWorkspaceMode }), ...(offeredSandboxSize && { sandboxSize: offeredSandboxSize }) }
       : null;
     const workspaceLaunch = savedLaunch ?? newIssueDefaults;
     const requestedProjectWorkspaceId = !workspaceIsolationControlsVisible
