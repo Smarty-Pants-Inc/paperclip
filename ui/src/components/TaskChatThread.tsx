@@ -638,7 +638,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
-  onRestoreStoppedMessages?: (commentIds: readonly string[]) => Promise<boolean>;
+  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[]) => Promise<boolean>;
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
   hiddenThreadCommentIds?: ReadonlySet<string>;
@@ -1500,13 +1500,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const meta of linkedRunMetaById.values()) {
       const stop = meta.resultJson?.personStop as { userId?: unknown; returned?: unknown } | undefined;
       if (!onRestoreStoppedMessages || !currentUserId || stop?.userId !== currentUserId) continue;
-      const returned = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string =>
-        typeof id === "string" && availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`)) : [];
+      const orderedIds = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
+      const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
       if (!returned.length) continue;
       // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
       const keys = returned.map(id => `${issueId}:${id}`);
       keys.forEach(key => restoredStopCommentIds.current.add(key));
-      void onRestoreStoppedMessages(returned).then(done => {
+      void onRestoreStoppedMessages(returned, orderedIds).then(done => {
         if (!done) keys.forEach(key => restoredStopCommentIds.current.delete(key));
       }, () => { keys.forEach(key => restoredStopCommentIds.current.delete(key)); });
     }
