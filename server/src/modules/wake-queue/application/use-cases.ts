@@ -964,8 +964,16 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         )
       : input.activeExecutionRun;
 
-    const sameDurableActor =
-      !input.durableReceipt ||
+    const userCommentBehindInterruptCommentWake =
+      input.requestedByActorType === "user" &&
+      readNonEmptyString(input.requestedByActorId) !== null &&
+      input.contextSnapshot.source === "issue.comment" &&
+      input.contextSnapshot.wakeReason === "issue_commented" &&
+      readNonEmptyString(input.contextSnapshot.wakeCommentId) !== null &&
+      input.activeExecutionRun.contextSnapshot.source === "issue.comment" &&
+      readNonEmptyString(input.activeExecutionRun.contextSnapshot.interruptedRunId) !== null;
+    const sameWakeActor =
+      (!input.durableReceipt && !userCommentBehindInterruptCommentWake) ||
       (await deps.reader.matchesActiveWakeActor({
         companyId: input.companyId,
         wakeupRequestId: availableActiveExecutionRun?.wakeupRequestId ?? null,
@@ -977,7 +985,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     const decision = decideWakeAdmission({
       allowRunCoalescing: wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
         ? false : input.allowRunCoalescing,
-      sameDurableActor,
+      sameDurableActor: sameWakeActor,
       isSameExecutionAgent,
       shouldDeferFollowupWake,
       shouldQueueFollowupForRunningWake,
@@ -1024,7 +1032,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
-            ...(input.durableReceipt
+            ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
                   durableActor: {
                     type: input.requestedByActorType,
