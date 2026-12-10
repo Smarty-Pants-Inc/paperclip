@@ -29,7 +29,20 @@ function inputFreeRetry(issueId: string, excludedIds: string[]) {
 export async function retireNativeStatusRetriesContinuedBy(db: Db, input: {
   companyId: string; issueId: string; agentId: string; sourceRunIds: string[];
 }) {
-  if (!input.sourceRunIds.length) return;
+  const pending = await unstartedNativeStatusRetryWhere(db, input);
+  if (!pending) return;
+  const [found] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(pending).limit(1);
+  if (!found) return;
+  await notifyStrandedAgentStatus(db, { companyId: input.companyId, agentId: input.agentId });
+  await notifyChatInboundWakeNotices(db, { companyId: input.companyId });
+  await db.update(agentWakeupRequests).set({ status: "cancelled", error: "native_status_retry_superseded",
+    finishedAt: new Date(), updatedAt: new Date() }).where(pending);
+}
+
+export async function unstartedNativeStatusRetryWhere(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; sourceRunIds: string[];
+}) {
+  if (!input.sourceRunIds.length) return null;
   const intents = await db.select({ id: agentWakeupRequests.id, key: agentWakeupRequests.idempotencyKey })
     .from(statusDecisions)
     .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.companyId, statusDecisions.companyId),
@@ -44,8 +57,8 @@ export async function retireNativeStatusRetriesContinuedBy(db: Db, input: {
       eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
       sql`${agentWakeupRequests.idempotencyKey} = 'native-status:' || ${statusDecisions.id}::text || ':retry'`));
-  if (!intents.length) return;
-  const pending = and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+  if (!intents.length) return null;
+  return and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`, isNull(agentWakeupRequests.runId),
     eq(agentWakeupRequests.source, "automation"), eq(agentWakeupRequests.requestedByActorType, "system"),
     or(...intents.map(intent => and(eq(agentWakeupRequests.idempotencyKey, intent.key!), or(
@@ -54,12 +67,6 @@ export async function retireNativeStatusRetriesContinuedBy(db: Db, input: {
       and(eq(agentWakeupRequests.requestedByActorId, `native-status-wake-dispatch:${intent.id}`),
         inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"])))))),
     inputFreeRetry(input.issueId, intents.map(intent => intent.id)));
-  const [found] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(pending).limit(1);
-  if (!found) return;
-  await notifyStrandedAgentStatus(db, { companyId: input.companyId, agentId: input.agentId });
-  await notifyChatInboundWakeNotices(db, { companyId: input.companyId });
-  await db.update(agentWakeupRequests).set({ status: "cancelled", error: "native_status_retry_superseded",
-    finishedAt: new Date(), updatedAt: new Date() }).where(pending);
 }
 
 export async function nativeStatusRetryTakenOver(db: Db, input: {
