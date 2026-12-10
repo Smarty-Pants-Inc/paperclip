@@ -5573,6 +5573,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
           }
+          // Ours: a task Retry keeps the task's session when the stopped run's own session is still the
+          // saved one. Only the Retry's own fresh request is withdrawn; every later reset, selection and the provider decide.
+          if (opts.taskRetryRequestId && !opts.failedRunId && personRetryQuestionSource && !personRetryQuestionSource.automatic
+              && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true
+              && await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
+                companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
+                sourceRunId: personRetryQuestionSource.sourceRunId }))
+            delete enrichedContextSnapshot.forceFreshSession;
 
           if (opts.queuedCommentInterruptId && issue.status === "done") {
             const reopened = await issuesSvc.updateForCompany(issue.id, issue.companyId,
