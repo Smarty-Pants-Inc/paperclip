@@ -30,9 +30,17 @@ const runScope = ({ issue, targetRunId }: SteerQueuedCommentInput) =>
 const sameCommand = (saved: NativeSteeringCommand, input: SteerQueuedCommentInput) =>
   saved.input.queueId === input.queueId && saved.input.commentId === input.commentId;
 
+/** An automatic steer recorded before its send (written only by the sending process, never by the
+ * owner's steering worker). Pending until its receipt, its refusal, or the end of the run. */
+export type AutomaticSteeringSend = { attemptId: string; queueId: string; commentId: string; ownerBootId: string;
+  state: "pending" | "acknowledged" | "rejected"; recordedAt: string; turnId?: string };
+export const automaticSteeringSends = (result: Record<string, unknown> | null | undefined): AutomaticSteeringSend[] =>
+  Array.isArray(result?.automaticSteeringSends) ? result.automaticSteeringSends : [];
+
 export function nativeSteeringReserved(result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) {
   return commands(result).some(command => command.state === "pending" && command.reserved === true
-    && command.input.queueId === queueId && command.input.commentId === commentId);
+    && command.input.queueId === queueId && command.input.commentId === commentId)
+    || automaticSteeringSends(result).some(send => send.state === "pending" && send.queueId === queueId && send.commentId === commentId);
 }
 
 /** The owner's send claim: the caller already holds the coordinator (lockNativeSteeringOwner). */
