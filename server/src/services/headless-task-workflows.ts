@@ -151,6 +151,15 @@ export async function assignTask(
   }
 
   const committed = await db.transaction(async (tx) => {
+    // Lock the destination agent before the issue, the order issue update uses,
+    // so this serializes with a manager's retirement and refuses a retired agent.
+    const resolvedAgentId = wantsUnassign
+      ? null
+      : await resolveAssigneeAgent(tx, actor.companyId, {
+          ...(input.assigneeAgentId ? { assigneeAgentId: input.assigneeAgentId } : {}),
+          ...(input.assignee ? { for: input.assignee } : {}),
+        });
+    if (resolvedAgentId) await lockAgentWork(tx as unknown as Db, actor.companyId, resolvedAgentId);
     await tx.execute(
       sql`SELECT id FROM issues WHERE id = ${issueId} AND company_id = ${actor.companyId} FOR UPDATE`,
     );
@@ -179,15 +188,6 @@ export async function assignTask(
       );
     }
 
-    const resolvedAgentId = wantsUnassign
-      ? null
-      : await resolveAssigneeAgent(tx, issue.companyId, {
-          ...(input.assigneeAgentId ? { assigneeAgentId: input.assigneeAgentId } : {}),
-          ...(input.assignee ? { for: input.assignee } : {}),
-        });
-
-    // Serialize with a manager's retirement of the assignee and refuse a retired one.
-    if (resolvedAgentId && resolvedAgentId !== issue.assigneeAgentId) await lockAgentWork(tx as unknown as Db, issue.companyId, resolvedAgentId);
     if (opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, resolvedAgentId);
     }
@@ -364,6 +364,12 @@ export async function handoffTask(
   }
 
   const committed = await db.transaction(async (tx) => {
+    // Lock the destination agent before the issue, the order issue update uses,
+    // so this serializes with a manager's retirement and refuses a retired agent.
+    const destinationAgentId = !input.unassign && typeof input.assignee === "string"
+      ? await resolveAssigneeAgent(tx, actor.companyId, { for: input.assignee })
+      : null;
+    if (destinationAgentId) await lockAgentWork(tx as unknown as Db, actor.companyId, destinationAgentId);
     await tx.execute(
       sql`SELECT id FROM issues WHERE id = ${issueId} AND company_id = ${actor.companyId} FOR UPDATE`,
     );
@@ -454,15 +460,9 @@ export async function handoffTask(
       nextAssigneeUserId = null;
       assigneeChanging = true;
     } else if (input.assignee !== undefined) {
-      nextAssigneeAgentId = await resolveAssigneeAgent(tx, issue.companyId, {
-        for: input.assignee,
-      });
+      nextAssigneeAgentId = destinationAgentId;
       nextAssigneeUserId = null;
       assigneeChanging = true;
-    }
-    // Serialize with a manager's retirement of the assignee and refuse a retired one.
-    if (assigneeChanging && nextAssigneeAgentId && nextAssigneeAgentId !== issue.assigneeAgentId) {
-      await lockAgentWork(tx as unknown as Db, issue.companyId, nextAssigneeAgentId);
     }
     if (assigneeChanging && opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, nextAssigneeAgentId);

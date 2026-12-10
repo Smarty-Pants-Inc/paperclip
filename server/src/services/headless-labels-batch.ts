@@ -346,8 +346,9 @@ export async function createBatchIssuesPlan(
       });
     }
 
-    // Serialize with a manager's retirement of each assignee (one sorted lock
-    // order) and refuse a retired one.
+    // Serialize with a manager's retirement of each assignee and refuse a retired
+    // one. Company first, then the sorted agents: the order issue create uses.
+    await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
     const assigneeIds = [...new Set(resolvedTaskConfigs.map((c) => c.assigneeAgentId)
       .filter((id): id is string => Boolean(id)))].sort();
     for (const agentId of assigneeIds) await lockAgentWork(tx as unknown as Db, companyId, agentId);
