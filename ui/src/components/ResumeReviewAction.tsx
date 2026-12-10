@@ -50,9 +50,22 @@ function useResumeReview(interaction: RequestConfirmationInteraction, disabled: 
     // never repeated. Another task's card is none of this request's business: its reads are left alone.
     onSuccess: async () => {
       const cards = taskInteractionLists(client, interaction);
+      const used = (rows: IssueThreadInteraction[] | undefined) => Array.isArray(rows)
+        ? rows.map(row => row.id === interaction.id ? { ...row, canResumeReview: false } : row) : rows;
+      // A read still out under a name not known to be this task's is left to finish: it may be another
+      // task's. If it comes back holding this card, it is this task's page, opened by another name
+      // during the request, and its answer left before the acknowledgement: the same is done there.
+      for (const query of client.getQueryCache().findAll({ queryKey: ["issues", "interactions"], fetchStatus: "fetching" })) {
+        if (cards.predicate(query)) continue;
+        void query.promise?.then(rows => {
+          if (!Array.isArray(rows) || !rows.some(row => row?.id === interaction.id)) return;
+          const late = { queryKey: query.queryKey, exact: true };
+          client.setQueriesData<IssueThreadInteraction[]>(late, used);
+          void client.invalidateQueries(late);
+        }, () => undefined);
+      }
       await client.cancelQueries(cards);
-      client.setQueriesData<IssueThreadInteraction[]>(cards,
-        rows => Array.isArray(rows) ? rows.map(row => row.id === interaction.id ? { ...row, canResumeReview: false } : row) : rows);
+      client.setQueriesData<IssueThreadInteraction[]>(cards, used);
       void client.invalidateQueries({ queryKey: ["issues"],
         predicate: query => query.queryKey[1] !== "interactions" || cards.predicate(query) });
     },
