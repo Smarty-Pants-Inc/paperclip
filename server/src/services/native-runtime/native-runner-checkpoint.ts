@@ -260,7 +260,13 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
   };
 }
 
-const authorities = new WeakMap<DurablePrpControlPlane, Map<string, { fence: string; write: ReturnType<typeof nativeRunnerCheckpointWriter> }>>();
+const authorities = new WeakMap<DurablePrpControlPlane, Map<string, { fence: string; owner: NativeRunnerCheckpointOwner;
+  write: ReturnType<typeof nativeRunnerCheckpointWriter> }>>();
+
+/** The exact owner this authority's journal writer was registered under for a run. */
+export function registeredNativeRunnerCheckpointOwner(authority: DurablePrpControlPlane, runId: string): NativeRunnerCheckpointOwner | null {
+  return authorities.get(authority)?.get(runId)?.owner ?? null;
+}
 
 export function nativeRunnerCheckpointPersistence(db: Db, bootId: string, authorityRunId: string | (() => string),
   detach: (runIds: readonly string[], leaseOwner?: string) => Promise<unknown>) {
@@ -309,10 +315,11 @@ export async function registerNativeRunnerCheckpoint(input: {
   }
   const fence = JSON.stringify([authorityRunId, input.bootId, owner.controllerGeneration, owner.leaseOwner]);
   if (writers.get(input.binding.runId)?.fence !== fence) {
-    const write = nativeRunnerCheckpointWriter(input.db, {
+    const writerOwner = {
       ...input.binding, authorityRunId, bootId: input.bootId, generation: owner.controllerGeneration, leaseOwner: owner.leaseOwner,
-    });
-    writers.set(input.binding.runId, { fence, write: async checkpoint => {
+    };
+    const write = nativeRunnerCheckpointWriter(input.db, writerOwner);
+    writers.set(input.binding.runId, { fence, owner: writerOwner, write: async checkpoint => {
       try { await write(checkpoint); }
       catch (error) {
         void input.onFailure?.(authorityRunId, owner.leaseOwner!).catch(() => undefined);
