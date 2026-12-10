@@ -99,14 +99,6 @@ async function takeAgentWorkLock(tx: Db, companyId: string, agentId: string, loc
 }
 
 /**
- * The same work lock, without refusing: for a caller that checks the agent's
- * status itself (and skips rather than fails). Returns the agent of this company.
- */
-export function holdAgentWork(tx: Db, companyId: string, agentId: string) {
-  return takeAgentWorkLock(tx, companyId, agentId);
-}
-
-/**
  * Serializes work given to an agent (a task assignment or a new report) with a
  * hiring manager's retirement of that agent (assertManagerMayRetire). Call it
  * inside the writing transaction, before any row lock on the agent. Refuses work

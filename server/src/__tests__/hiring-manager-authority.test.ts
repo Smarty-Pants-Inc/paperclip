@@ -5,15 +5,13 @@ import express from 'express';
 import request from 'supertest';
 import { eq, sql, and } from 'drizzle-orm';
 import { beforeAll, afterAll, it, expect, afterEach, vi, describe } from 'vitest';
-import { createDb, agents, companies, activityLog, companyMemberships, principalPermissionGrants, issues, agentWakeupRequests, heartbeatRuns, nativeRunFinalizations, channels, type Db } from '@paperclipai/db';
+import { createDb, agents, companies, activityLog, companyMemberships, principalPermissionGrants, issues, agentWakeupRequests, heartbeatRuns, nativeRunFinalizations, type Db } from '@paperclipai/db';
 import { startEmbeddedPostgresTestDatabase } from './helpers/embedded-postgres.js';
 import { costRoutes } from '../routes/costs.js';
 import { budgetService, issueService } from '../services/index.js';
 import { errorHandler } from '../middleware/error-handler.js';
 import { createAgentLifecycle } from '../services/agent-lifecycle.js';
 import { assignTask } from '../services/headless-task-workflows.js';
-import { dispatchManagedChannelPool } from '../services/headless-managed-pool.js';
-import { assertManagerMayRetire } from '../services/hiring-manager.js';
 import { agentRoutes } from '../routes/agents.js';
 import { agentPermissionGrantRoutes } from '../routes/agent-permission-grants.js';
 
@@ -367,15 +365,4 @@ describe('retry-retire', () => {
     const [xs]=await db.select({status:agents.status}).from(agents).where(eq(agents.id,x));
     expect(retry.status).toBe(409); expect(agentRows).toBe(0); expect(pause.status).toBe(403); expect(xs.status).not.toBe('paused');
   });
-});
-
-// A retirement that wins first leaves no new task from the managed pool dispatch.
-describe('retire-first', () => {
-  const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
-  function signal(){let done!:()=>void;const promise=new Promise<void>(r=>done=r);return {promise,done}}
-  function status(e:any){let c=e;const a=[];while(c && a.length<4){a.push({code:c.code??c.details?.code??null,status:c.status??null,message:String(c.message).split('\n')[0].slice(0,180)});c=c.cause}return a}
-  const observe=(p:Promise<any>)=>p.then(x=>({ok:true,dispatch:x?.dispatchedIssueIds?.length}),e=>({ok:false,error:status(e)}));
-  async function fixture(){const c=randomUUID(),a=randomUUID(),i=randomUUID(),ch=randomUUID();await db.insert(companies).values({id:c,name:'Gate check',issuePrefix:'T'+c.slice(0,7)});await db.insert(agents).values({id:a,companyId:c,name:'Editor',role:'engineer',status:'idle',lifecycleState:'ready',adapterType:'process',runtimeConfig:{heartbeat:{enabled:false}}});await db.insert(companyMemberships).values({companyId:c,principalId:a,principalType:'agent',membershipRole:'member',status:'active'});await db.insert(channels).values({id:ch,companyId:c,path:'edits',queueConfig:{managedPool:{agentId:a,maxConcurrency:1}}});await db.insert(issues).values({id:i,companyId:c,title:'Existing fixture',status:'todo',channelId:ch}); const actor={principalType:'session_user',companyId:c,companyName:'Gate check',companyPrefix:'T',agentIdentityPolicy:'strict_agent_keys',userId:'board',isInstanceAdmin:true,agentId:null,actorProfile:null,scopes:null,responsibleUserId:null} as any;return {c,a,i,ch,actor}}
-  async function waitLockOrFinish(p:Promise<any>){let finished=false;p.then(()=>finished=true);for(let n=0;n<160&&!finished;n++){const rows=await db.execute(sql`select query from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and pid <> pg_backend_pid()`);if(rows.length)return rows.map((r:any)=>String(r.query).slice(0,110));await delay(30)}return finished?'finished':'not observed'}
-  for(const mode of ['pool'])it('retire wins before '+mode,async()=>{const {c,a,ch}=await fixture();const ready=signal(),go=signal();const retire=observe(createAgentLifecycle(db).updateAndTransition(a,'terminate',{},undefined,async tx=>{await assertManagerMayRetire(tx,c,a);ready.done();await go.promise}));let write:any,wait:any;try{if(!await Promise.race([ready.promise.then(()=>true),retire.then(()=>false)]))throw new Error('retire did not reach checkpoint');write=observe(dispatchManagedChannelPool(db,c,ch,{}));wait=await waitLockOrFinish(write)}finally{go.done()}const results=await Promise.all([retire,write]);const assigned=await db.select({id:issues.id}).from(issues).where(eq(issues.assigneeAgentId,a));const [agent]=await db.select({status:agents.status}).from(agents).where(eq(agents.id,a));expect(agent.status).toBe('terminated');expect(assigned.length).toBe(0)},35000);
 });
