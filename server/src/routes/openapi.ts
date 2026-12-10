@@ -8655,7 +8655,6 @@ registry.registerPath({
           revision: z.string().min(1),
           targetRunId: z.string().uuid().nullable(),
         }).strict().optional(),
-        /** Legacy task queues still send a queue-wide Interrupt target. Chats require `target`. */
         targetRunId: z.string().uuid().nullable().optional(),
       }),
     ),

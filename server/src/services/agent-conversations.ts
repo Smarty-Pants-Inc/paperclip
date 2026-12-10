@@ -761,8 +761,6 @@ export async function deliverConversationComments(
       if (delivered === "delivered") {
         const { closeConversationResetHold, reconsiderQueuedCommentSteering } = await import("../modules/wake-queue/index.js");
         await closeConversationResetHold(db, { companyId: issue.companyId, issueId: issue.id });
-        // Start only after the outbox transaction has released its advisory lock.
-        // Do not join the provider ACK here: the POST can return with its saved receipt.
         reconsiderQueuedCommentSteering(db, {
           companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId!,
         });
