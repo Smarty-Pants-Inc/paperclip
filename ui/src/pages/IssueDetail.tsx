@@ -4015,8 +4015,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issue?.id ?? "pending",
     ),
   });
-  // A stopped reply must not offer a leaf pause while the tree read is unresolved.
-  const stoppedRunPauseScopeConfirmed =
+  const pauseScopeConfirmed =
     childIssuesSuccess && !childIssuesPlaceholder && childIssuesFetchStatus === "idle";
   const rawChildIssues: Issue[] = rawChildIssuesData ?? EMPTY_ISSUES;
   const createdTasksQuery = useQuery({
@@ -8705,10 +8704,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                 <TaskTreeControlMenuItems
                   scope={treeControlScope}
                   canPause={
-                    canPauseLeafWork ||
-                    (canShowSubtreeControls &&
-                      !activePauseHold &&
-                      !isTerminalIssue)
+                    pauseScopeConfirmed &&
+                    (canPauseLeafWork ||
+                      (canShowSubtreeControls &&
+                        !activePauseHold &&
+                        !isTerminalIssue))
                   }
                   canResume={canResumeLeafWork || canResumeSubtree}
                   canCancel={canShowSubtreeControls}
@@ -9552,7 +9552,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }
                   pauseWorkScope={treeControlScope}
                   onPauseWorkRun={
-                    canManageTreeControl && (classicTaskInterfaceEnabled || stoppedRunPauseScopeConfirmed)
+                    canManageTreeControl && (classicTaskInterfaceEnabled || pauseScopeConfirmed)
                       ? (runId, feedback) =>
                           executeTreeControl
                             .mutateAsync({
