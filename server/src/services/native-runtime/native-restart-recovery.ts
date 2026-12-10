@@ -1967,10 +1967,12 @@ export async function claimNativeRestartRecoveries(input: {
       // the review it was started for is still the task's pending review and
       // this run is the one holding the task's lock for it: a stale second
       // review run for the same pending card owns nothing.
+      const recoveringOwnRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
+        && row.coordinator.resultId === null && row.issueExecutionRunId === row.run.id;
       const ownsTask = row.issueAssigneeAgentId === row.run.agentId
         || await getNativeReviewAssignment(tx as unknown as Db, { companyId: row.run.companyId, issueId: issue.id,
           agentId: row.run.agentId, contextSnapshot: row.run.contextSnapshot,
-          actingRunId: row.run.id, issueExecutionRunId: row.issueExecutionRunId }) !== null;
+          actingRunId: row.run.id, issueExecutionRunId: row.issueExecutionRunId, recoveringOwnRetry }) !== null;
       const ownershipChanged = !ownsTask || ["done", "cancelled"].includes(row.issueStatus);
       if (needsResumptionAdmission && (!durableAuthority || ownershipChanged || classification.claimKind !== "reattach_remote_runner")) {
         if (!admission.exhausted) {
@@ -2068,7 +2070,7 @@ export async function claimNativeRestartRecoveries(input: {
         await notifyNativeStatusReassessment(tx, { companyId: row.run.companyId, issueId: row.coordinator.issueId });
         if (!preserveExecutionBinding) await tx
           .update(issues)
-          .set({ executionRunId: null, updatedAt: now })
+          .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
           .where(
             and(
               eq(issues.id, row.coordinator.issueId),
