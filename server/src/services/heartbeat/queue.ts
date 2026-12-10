@@ -5648,9 +5648,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
-          // That run's own automatic retry goes with its messages, in this transaction; never without them. The same for
-          // a person's message and a Retry: only the one source whose messages this run took, never another or an empty carry.
-          if (personRetryQuestionSource && retryQuestionCommentIds.length) await (await import("../native-runtime/native-status-retry-supersession.js"))
+          // That run's own automatic retry goes in this transaction, and only for the one source this run continues. A Retry of
+          // that failed run supersedes it whatever the carry; a person's message only together with the messages it took.
+          if (personRetryQuestionSource && (retryQuestionCommentIds.length || !personRetryQuestionSource.unstopped)) await (await import("../native-runtime/native-status-retry-supersession.js"))
             .retireNativeStatusRetriesContinuedBy(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunIds: [personRetryQuestionSource.sourceRunId] });
 
           // executionRunId is NOT stamped here (enqueueWakeup queues the run but
