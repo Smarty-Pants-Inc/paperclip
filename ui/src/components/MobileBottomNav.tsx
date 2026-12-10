@@ -152,7 +152,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
               key={item.label}
               to={item.to}
               state={SIDEBAR_SCROLL_RESET_STATE}
-              aria-label={item.ariaLabel ?? (item.badge != null && item.badge > 0 ? `${item.label}, ${item.badge} items need attention` : item.label)}
+              aria-label={"ariaLabel" in item ? item.ariaLabel : (item.badge != null && item.badge > 0 ? `${item.label}, ${item.badge} items need attention` : item.label)}
               className={({ isActive }) =>
                 cn(
                   "mobile-tab relative flex flex-col items-center justify-center font-medium transition-colors",
