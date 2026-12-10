@@ -2019,8 +2019,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return result;
   }, [comments, commentsById, requestCommentByRun]);
 
-  const stopMarkerIdsFromComments = useMemo(() => {
-    const ids = new Set<string>();
+  const savedStopMarkerOwners = useMemo(() => {
+    const owners = new Map<string, string>();
     for (const comment of projectedComments) {
       const receipt = comment.stoppedFinalReceipt;
       if (typeof receipt?.sourceEventId !== "string" || !receipt.sourceEventId.trim() || receipt.commentId !== comment.id ||
@@ -2034,9 +2034,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             completion.text !== "Stopped." || !completion.itemId?.endsWith(":stopped"))) ||
           hasConflictingStopMarkerOwner(comment, receipt.runId, resultJson, nativeReplyKeysByCommentId.get(comment.id)?.itemId,
             completion?.kind === "assistant" ? completion.itemId : undefined)) continue;
-      ids.add(comment.id);
+      owners.set(comment.id, receipt.runId);
     }
-    return ids;
+    return owners;
   }, [projectedComments, linkedRunMetaById, transcriptByRun, nativeReplyKeysByCommentId]);
 
   // A finished UNKNOWN run has no read boundary to recover. Its saved answer
@@ -2941,8 +2941,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         animateEntry: liveHandoffIds.has(handoff.id) }));
   }, [creationScope, conversationMode, recordedHandoffs, deletedTaskIds, props.createdTasks,
     taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
-  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds, stopMarkerCommentIds } = useMemo(() => {
-    const stopMarkerCommentIds = new Set(stopMarkerIdsFromComments);
+  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds, stopMarkerCommentIds, stopMarkerRunIds } = useMemo(() => {
+    const stopMarkerCommentIds = new Set(savedStopMarkerOwners.keys());
+    const stopMarkerRunIds = new Set(savedStopMarkerOwners.values());
     const embeddedHandoffIds = new Set<string>();
     // A native segment owns the same renderer in the chronological body while
     // streaming, after a steering bubble, and after persistence. No tail handoff.
@@ -3405,7 +3406,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // Keep the response shell and its MCP views even when activity is
           // unavailable. The run's own clocks, not the marker, end the footer.
           if (sourceIsPaperclipRunner && sourcePresentationIsStopMarker) runnerSegmentsById.set(turnId, {
-            runId: source.id, turnId, items: [], finalResponse: sourcePresentationItem, finalIsStopMarker: true,
+            runId: source.id, turnId, items: [], finalResponse: sourcePresentationItem, savedFinalIsStopMarker: true,
             status: source.status, startedAtMs: startedAtMs > 0 ? startedAtMs : null,
             finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
           });
@@ -3603,6 +3604,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           !hasConflictingStopMarkerOwner(compactStopComment, source.id, meta.resultJson,
             nativeReplyKeysByCommentId.get(compactStopComment.id)?.itemId, compactStopMarker.itemId)) {
         stopMarkerCommentIds.add(compactStopComment.id);
+        stopMarkerRunIds.add(source.id);
       }
       const authoredFinalTexts = new Set(authoredFinals.map(final => normalizedMessageText(final?.text ?? "")).filter(Boolean));
       const occurrences = new Map<string, number>();
@@ -3811,7 +3813,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnId,
           workHistory: segmentWorkHistory,
           finalResponse: finalResponse ?? null,
-          finalIsStopMarker,
+          savedFinalIsStopMarker,
           nativeStopMarkerId,
           savedStopMarkerId: continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
           finalCommentAnchorId: combinedBoardCommentAnchor,
@@ -4044,10 +4046,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       runnerSegmentsById,
       cutLogNoteRunIds,
       stopMarkerCommentIds,
+      stopMarkerRunIds,
     };
   }, [
     orderedEntries,
-    stopMarkerIdsFromComments,
+    savedStopMarkerOwners,
     taskHandoffItems,
     coveredAttemptIds,
     failureNoticeIds,
@@ -4200,12 +4203,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return [body, tail];
   }, [items, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById]);
-  // A saved comment can reach the backbone before either the transcript or
-  // its run row. Leave the shell (including MCP views and any attached turn)
-  // in place, and keep the real comment for placement and reconciliation.
-  const displayedThreadItems = useMemo(() => stopMarkerCommentIds.size ? threadItems.map(item =>
-    item.kind === "message" && stopMarkerCommentIds.has(item.id) ? { ...item, text: "" } : item,
-  ) : threadItems, [stopMarkerCommentIds, threadItems]);
   const tailStreaming = Boolean(liveRun) && !stoppingReply;
   const tailRunSource = tailRunId
     ? runs.find((run) => run.id === tailRunId)
@@ -4509,7 +4506,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Status is readable even when this viewer cannot Stop. Execution authority
   // and the existing Stop/Send controls remain unchanged; an ended attempt or
   // an answered turn must never light the working line.
-  const statusLineRun = liveRun && !tailEnded &&
+  // The session dock owns live feedback. An exact saved Stop marker retires
+  // only its own run's stale line, without changing execution or tail routing.
+  const statusLineRun = liveRun && !stopMarkerRunIds.has(liveRun.id) && !tailEnded &&
     !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun : null;
@@ -5700,7 +5699,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ) : (
                       <RunFileCardsContext.Provider value={runFileCards}>
                       <TaskChatThreadView
-                        items={requestPending ? displayedThreadItems.filter(item => runnerSegmentsById.has(item.id) || !requestChain.some(id => item.id.startsWith(`${id}:turn`) || item.id === `${id}:execution-wait`)) : displayedThreadItems}
+                        items={requestPending ? threadItems.filter(item => runnerSegmentsById.has(item.id) || !requestChain.some(id => item.id.startsWith(`${id}:turn`) || item.id === `${id}:execution-wait`)) : threadItems}
                         historyVisible={historyRevealed}
                         onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={scrollingHistory}
@@ -5777,7 +5776,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                         },
                                       } : undefined}
                                       items={tailItems}
-                                      finalIsStopMarker={tailIsStopMarker}
                                       nativeStopMarkerId={tailIsStopMarker ? tailFinalRef.current.item?.id : undefined}
                                       readReceipt={tailReadReceipt}
                                       startupStage={liveRun?.id === tailRunId && "startupStage" in liveRun ? liveRun.startupStage ?? null : null}
