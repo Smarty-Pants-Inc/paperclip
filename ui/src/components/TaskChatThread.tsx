@@ -5217,8 +5217,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   });
   const transcriptHistoryPending = pendingTranscriptRuns.length > 0;
   // Only these may stop holding the reveal after the budget. See
-  // selectBudgetedTranscriptRuns for the live, steered and settled rules.
-  const budgetedTranscriptRuns = selectBudgetedTranscriptRuns(pendingTranscriptRuns, {
+  // selectBudgetedTranscriptRuns for the live, steered and settled rules. A
+  // settled run a steer went into also holds it: without its read points the
+  // steer and answer would be drawn first, then moved when its work arrives.
+  const budgetedTranscriptRuns = selectBudgetedTranscriptRuns(pendingTranscriptRuns.filter(run =>
+    !isTerminalRunStatus(run.status) || !steeringAnchorsByRun.has(run.id)), {
     compactDeferral: compactTranscriptDeferral,
     hasTimelineAnchors: (run) => ((isNativePaperclipRunnerRun(run)
       ? steeringAnchorsByRun.get(run.id)
