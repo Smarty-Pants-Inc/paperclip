@@ -343,6 +343,7 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
+import { isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
@@ -1879,15 +1880,17 @@ export function agentRoutes(
   }
 
   /**
-   * Terminating an agent is a board-only governed action. The denial gives
-   * other actors a ready profile link, so they can send a person to the control.
+   * Terminating an agent is a governed action: the Board's, or (POST terminate
+   * only) the hiring manager's. The denial gives other actors a ready profile
+   * link, so they can send a person to the control.
    */
-  async function assertBoardCanTerminateAgent(req: Request, target: { id: string; companyId: string }) {
+  async function assertBoardCanTerminateAgent(req: Request, target: { id: string; companyId: string }, managerMayTerminate = false) {
     if (req.actor.type === "board") return;
     const [company] = await db.select({ issuePrefix: companies.issuePrefix }).from(companies)
       .where(eq(companies.id, target.companyId));
     const profile = company?.issuePrefix ? `[the agent's profile](/${company.issuePrefix}/agents/${target.id})` : "the agent's profile";
-    throw forbidden(`Board access required: only a board user can terminate an agent. Ask a person with board access to open ${profile} and choose Terminate from its actions menu.`);
+    const who = managerMayTerminate && req.actor.type === "agent" ? `, or its current hiring manager. ${NOT_CURRENT_HIRING_MANAGER}` : ".";
+    throw forbidden(`Board access required: only a board user can terminate an agent${who} Ask a person with board access to open ${profile} and choose Terminate from its actions menu.`);
   }
 
   async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
@@ -6421,11 +6424,19 @@ export function agentRoutes(
     if (!existing) {
       return;
     }
-    await assertBoardCanTerminateAgent(req, existing);
+    // The agent that hired a direct report may retire it. A pending hire stays
+    // a Board decision. Decide on one stored row and commit only if its
+    // configuration (reportsTo included) is unchanged under the row lock.
+    const [stored] = req.actor.type === "agent" && existing.status !== "pending_approval"
+      ? await db.select().from(agentsTable).where(eq(agentsTable.id, id)) : [];
+    const byHiringManager = await isHiringManagerOf(db, req.actor, stored);
+    if (!byHiringManager) await assertBoardCanTerminateAgent(req, existing, existing.status !== "pending_approval");
 
     const agent = existing.status === "pending_approval"
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
-      : await svcLifecycle.terminateAgent(id);
+      : byHiringManager && stored
+        ? await svcLifecycle.updateAndTransition(id, "terminate", {}, { expectedConfigurationRevision: agentConfigurationRevision(stored) })
+        : await svcLifecycle.terminateAgent(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -6447,10 +6458,12 @@ export function agentRoutes(
       AGENT_TERMINATED_STOP_REASON,
     );
 
+    const manager = byHiringManager ? getActorInfo(req) : null;
     await logActivity(db, {
       companyId: agent.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
+      actorType: manager ? "agent" : "user",
+      actorId: manager ? manager.actorId : req.actor.userId ?? "board",
+      ...(manager ? { agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId } : {}),
       action: "agent.terminated",
       entityType: "agent",
       entityId: agent.id,
