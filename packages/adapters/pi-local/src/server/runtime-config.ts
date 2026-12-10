@@ -107,10 +107,17 @@ function parseProviderConfig(
 // and repoints PI_CODING_AGENT_DIR at the in-sandbox copy.
 export async function preparePiRuntimeConfig(input: {
   env: Record<string, string>;
+  /**
+   * Fill what the run env leaves unset (PAPERCLIP_PI_PROVIDERS and {env:VAR}
+   * values) from the controller's own environment. Only a local target may do
+   * this; a remote guest gets only what is bound in the run env.
+   */
+  controllerEnvFallback?: boolean;
 }): Promise<PreparedPiRuntimeConfig> {
-  const resolveEnv = (name: string): string | undefined => input.env[name] ?? process.env[name];
+  const controllerEnv: NodeJS.ProcessEnv = input.controllerEnvFallback !== false ? process.env : {};
+  const resolveEnv = (name: string): string | undefined => input.env[name] ?? controllerEnv[name];
   const { providers, warning } = parseProviderConfig(
-    input.env.PAPERCLIP_PI_PROVIDERS ?? process.env.PAPERCLIP_PI_PROVIDERS,
+    input.env.PAPERCLIP_PI_PROVIDERS ?? controllerEnv.PAPERCLIP_PI_PROVIDERS,
     resolveEnv,
   );
   if (!providers) {
