@@ -79,8 +79,10 @@ export async function importStoppedFollowerRecovery(db: Db, input: {
     if (written) logger.info({ runId: input.currentRunId, sourceRunId: source.id, priorRunId: follower.inheritedFromRunId },
       "A follow-up stopped before its first turn now restores the session it inherited");
     return written;
-  } catch (error) {
-    logger.warn({ err: error, runId: input.currentRunId }, "stopped follow-up recovery record was not written");
+  } catch {
+    // The update binds the whole runner profile, so a database error can quote it: log no error text.
+    logger.warn({ code: "stopped_follower_recovery_not_written", runId: input.currentRunId },
+      "stopped follow-up recovery record was not written");
     return false;
   }
 }
