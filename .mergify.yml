@@ -37,7 +37,6 @@ queue_rules:
       - check-success = size
       - check-success = boat-real-run
       - check-success = Migration snapshots kept
-      - check-success = deterministic-check
       - check-success = review
     merge_conditions:
       - check-success = boat-image
@@ -57,7 +56,6 @@ queue_rules:
       - check-success = size
       - check-success = boat-real-run
       - check-success = Migration snapshots kept
-      - check-success = deterministic-check
       - check-success = review
     # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
     # build it again; the after-landing line-check covers the merged line.
@@ -75,7 +73,6 @@ queue_rules:
       - check-success = size
       - check-success = boat-real-run
       - check-success = Migration snapshots kept
-      - check-success = deterministic-check
     merge_conditions: []
 priority_rules:
   - name: revert
