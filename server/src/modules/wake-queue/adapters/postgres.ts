@@ -20,6 +20,7 @@ import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
+import { unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
@@ -60,7 +61,7 @@ import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } fr
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
-import { issueService } from "../../../services/issues.js";
+import { issueService, resolveChatOriginPublicationBindings } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation, undeliveredLegacyUserCommentIds } from "../../../services/explicit-native-continuation.js";
@@ -914,6 +915,33 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
   };
 }
 
+const RETRYABLE_FAILED_STATUSES = ["failed", "timed_out", "interrupted"];
+const RUN_STOP_RESULT_KEYS = ["personStop", "cancellation", "startupCancellation", "nativeCancellation", "executionCancellation"];
+async function ownRetryTheDrainPromotes(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
+  issue: IssueRow, isolationPending: boolean): Promise<string | null> {
+  if (run.runtimeMode !== "native" || !RETRYABLE_FAILED_STATUSES.includes(run.status) || isolationPending
+    || issue.assigneeAgentId !== run.agentId || ["done", "cancelled"].includes(issue.status)
+    || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run) || isGovernancePauseStop(run)
+    || RUN_STOP_RESULT_KEYS.some(key => run.resultJson?.[key] !== undefined)) return null;
+  const own = await unstartedNativeStatusRetryWhere(tx, { companyId: run.companyId, issueId: issue.id, agentId: run.agentId,
+    sourceRunIds: [run.id] });
+  const parked = own ? await tx.select({ id: agentWakeupRequests.id, own: sql<boolean>`coalesce(${own}, false)`,
+    actor: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(2) : [];
+  const w = parked.length === 1 && parked[0]!.own && parked[0]!.actor?.startsWith("native-status-wake-dispatch:") ? parked[0]! : null;
+  if (!w) return null;
+  const [held] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+    or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`))).limit(1);
+  if (held || await getExecutionBlocker(tx, issue.companyId, issue.id)) return null;
+  const agent = await buildTransaction(tx, deps, db, run).findInvokableAgent({ companyId: run.companyId, agentId: run.agentId });
+  if (agent?.invokable !== true || await issueTreeControlService(tx).getActivePauseHoldGate(run.companyId, issue.id)) return null;
+  if ((await resolveChatOriginPublicationBindings(tx, run.companyId, issue.id, run.id)).length) return null;
+  return w.id;
+}
+
 async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
   const applies =
     run.runtimeMode === "native" &&
@@ -1675,8 +1703,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
-        if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
-          && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
+        const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run);
+        const ownRetryId = holdBranch ? await ownRetryTheDrainPromotes(tx, deps, db, run, issueRow,
+          Boolean(isolatedReplacement && isolatedReplacement.continuationPending)) : null;
+        if (holdBranch && !ownRetryId && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
@@ -1703,6 +1733,9 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
           recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}) };
         const result = await fn(locked, { host: buildHost(tx, deps), transaction: buildTransaction(tx, deps, db, run) });
+        if (ownRetryId && (result.outcome.kind !== "promoted" || result.outcome.run.wakeupRequestId !== ownRetryId)) {
+          await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now);
+        }
         // Explicit retry admission requires the exact source's task claim.
         // Preserve it only when the existing queue-first recovery policy
         // requests that retry. The clear/restore stays inside this task lock.
