@@ -1,6 +1,7 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type { IssueChatBootstrap, IssueRecentComments } from "@paperclipai/shared";
 import type { RunForIssue } from "@/api/activity";
+import { markIssueReadComment } from "./issue-queued-comment-queue";
 import type { ActiveRunForIssue, LiveRunForIssue } from "@/api/heartbeats";
 import { seedIssueIdBatch } from "@/hooks/useIssueIdBatches";
 import { seedIssueDetailProjections } from "./issueDetailCache";
@@ -107,6 +108,7 @@ export function seedIssueChatBootstrap(
 ) {
   const { companyId, requestedAt } = options;
   if (!item?.issue || item.issue.companyId !== companyId) return false;
+  item.recentComments?.comments.forEach(markIssueReadComment);
   const inputCommentIds = item.recentComments ? issueInputCommentIds(item.recentComments.comments) : [];
   for (const ref of bootstrapRefs(item)) {
     seedKey(queryClient, coreKey(ref), item.issue, requestedAt, true);

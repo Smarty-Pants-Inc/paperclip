@@ -53,6 +53,7 @@ import { api, ApiError, detachInflightGet, type RequestOptions } from "./client"
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
+import { markIssueReadComment } from "../lib/issue-queued-comment-queue";
 
 function hasCommentReceipt(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -391,7 +392,11 @@ export const issuesApi = {
     api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
   deleteLabel: (id: string) => api.delete<IssueLabel>(`/labels/${id}`),
   getCore: (id: string, options?: RequestOptions) => api.get<Issue>(`/issues/${id}?view=core`, options),
-  recentComments: (id: string, options?: RequestOptions) => api.get<IssueRecentComments>(`/issues/${id}/recent-comments`, options),
+  recentComments: async (id: string, options?: RequestOptions) => {
+    const recent = await api.get<IssueRecentComments>(`/issues/${id}/recent-comments`, options);
+    recent.comments.forEach(markIssueReadComment);
+    return recent;
+  },
   get: (id: string, options?: RequestOptions) =>
     options
       ? api.get<Issue>(`/issues/${id}`, options)
@@ -566,10 +571,15 @@ export const issuesApi = {
     return api.get<IssueComment[]>(
       `/issues/${id}/comments${qs ? `?${qs}` : ""}`,
       options,
-    );
+    ).then(comments => comments.map(markIssueReadComment));
   },
-  getQueuedComments: (id: string) =>
-    api.get<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments`),
+  getQueuedComments: async (id: string) => {
+    const queue = await api.get<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments`);
+    if (Array.isArray(queue?.entries)) for (const entry of queue.entries) {
+      if (entry?.comment) markIssueReadComment(entry.comment);
+    }
+    return queue;
+  },
   editQueuedComment: (
     id: string,
     commentId: string,
@@ -701,7 +711,7 @@ export const issuesApi = {
       { verdicts },
     ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
-    api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options),
+    api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options).then(markIssueReadComment),
   listFeedbackVotes: (id: string) =>
     api.get<FeedbackVote[]>(`/issues/${id}/feedback-votes`),
   getCostSummary: (id: string, options: { excludeRoot?: boolean } = {}) => {

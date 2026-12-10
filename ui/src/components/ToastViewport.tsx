@@ -65,7 +65,7 @@ function AnimatedToast({
         <div className={cn("min-w-0 flex-1", ANALYTICS_MASK_CLASS)}>
           <p className="text-sm font-semibold leading-5">{toast.title}</p>
           {toast.body && (
-            <p className="mt-1 text-xs leading-4 opacity-70">
+            <p className={cn("mt-1 text-xs leading-4 opacity-70", toast.preserveWhitespace && "max-h-[50vh] overflow-auto whitespace-pre-wrap break-words select-text")}>
               {toast.body}
             </p>
           )}
