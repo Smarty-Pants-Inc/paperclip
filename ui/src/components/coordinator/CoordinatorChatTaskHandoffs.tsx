@@ -2,6 +2,7 @@ import { useMemo, useRef } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import type { ConversationTaskHandoff, ConversationTaskHandoffPage, IssueThreadInteraction } from "@paperclipai/shared";
 import { api, detachInflightGet } from "@/api/client";
+import { isAgentChatDraftId } from "@/lib/agent-chat-draft";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { Button } from "@/components/ui/button";
 import { CoordinatorCreatedTaskLink, CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
@@ -9,9 +10,10 @@ import { CoordinatorCreatedTaskLink, CoordinatorTaskMotion } from "./Coordinator
 /** Bounded, viewer-scoped source-chat projection, shared by chat and its Tasks tab. */
 export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversationMode = true) {
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
+  const handoffsEnabled = enabled && !!issueId && !isAgentChatDraftId(issueId) && !!userId && conversationMode;
   const query = useInfiniteQuery({
     queryKey: ["issues", "chat-handoffs", issueId, userId],
-    enabled: enabled && !!issueId && !!userId && conversationMode,
+    enabled: handoffsEnabled,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: "100" });
@@ -26,10 +28,10 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
     });
   const accessUnavailable = !!query.error && "status" in query.error && [401, 403, 404].includes(Number(query.error.status));
   const handoffs = useMemo(() => {
-    if (!enabled || !conversationMode || accessUnavailable) return [];
+    if (!handoffsEnabled || accessUnavailable) return [];
     return [...new Map((query.data?.pages ?? []).flatMap(page => page.items).map(item => [item.id, item])).values()];
-  }, [enabled, conversationMode, query.data, accessUnavailable]);
-  return { ...query, handoffs, enabled: enabled && conversationMode };
+  }, [handoffsEnabled, query.data, accessUnavailable]);
+  return { ...query, handoffs, enabled: handoffsEnabled };
 }
 
 export function standaloneChatHandoffs<T extends ConversationTaskHandoff>(handoffs: T[], interactions: IssueThreadInteraction[]) {
