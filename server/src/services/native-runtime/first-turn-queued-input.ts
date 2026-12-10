@@ -43,6 +43,8 @@ export type FirstTurnQueuedInputReceipt = {
   commentIds: string[];
   /** Card answers are typed receipts, not editable issue comments. Optional for v1 readers. */
   interactionIds?: string[];
+  /** Messages parked after a failed start that this run's assembled opening held (not rendered by this claim). */
+  openingCommentIds?: string[];
   claimedAt: string;
 };
 
@@ -73,6 +75,7 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
     wakeupRequestIds: stringIds(receipt.wakeupRequestIds),
     commentIds: stringIds(receipt.commentIds),
     interactionIds: stringIds(receipt.interactionIds),
+    openingCommentIds: stringIds(receipt.openingCommentIds),
     claimedAt,
   };
 }
@@ -81,7 +84,7 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
 export function firstTurnClaimedCommentIds(run: { id: string; status?: string | null; contextSnapshot?: unknown } | null | undefined): Set<string> {
   if (!run || (run.status !== undefined && run.status !== "running")) return new Set();
   const receipt = readFirstTurnQueuedInputReceipt(run);
-  return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? [])]);
+  return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...(receipt?.openingCommentIds ?? [])]);
 }
 
 /**
@@ -111,9 +114,9 @@ export function deferredWakeJoinsFirstTurn(
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester &&
-    // Ordinary Agent Chat wakes start their own runs. A passive handback has no such route.
-    (!issue?.conversationAgentId || (payload.preDispatchInputOnly === true &&
-      issue.conversationUserId === run.responsibleUserId && context.conversationSessionGeneration === issue.conversationSessionGeneration)) &&
+    // Ordinary Agent Chat wakes start their own runs. A message parked after a failed start goes into the opening of the
+    // turn that runs, at its preparation (native-predispatch-input.ts), never into a first turn here.
+    !issue?.conversationAgentId && payload.preDispatchInputOnly !== true &&
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
     !payload.queuedCommentInterrupt && context.resumeIntent !== true &&
@@ -272,7 +275,6 @@ export async function claimFirstTurnQueuedInput(
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
-    const handback = joining.some(wake => wake.payload?.preDispatchInputOnly === true);
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
@@ -283,7 +285,6 @@ export async function claimFirstTurnQueuedInput(
       commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
-    if (handback) taken.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
     const selected = await redact(taken);
     const text = renderFirstTurnQueuedInput(selected);
     // Seal even when nothing joined: later messages wait for the turn boundary.
@@ -293,11 +294,11 @@ export async function claimFirstTurnQueuedInput(
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
         .some(id => selected.some(message => message.id === id))).map(wake => wake.id),
       commentIds: selected.map(message => message.id),
+      openingCommentIds: stringIds(record(run.contextSnapshot).parkedInputOpening),
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({
-      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed,
-        ...(handback ? { preDispatchInputHandback: true } : {}) })}::jsonb`,
+      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed })}::jsonb`,
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, run.id));
     return text;

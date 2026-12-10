@@ -2366,6 +2366,8 @@ export async function buildPaperclipWakePayload(input: {
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
+  /** Receives the parked messages this wake holds, for the run's context (`parkedInputOpening`). */
+  onParkedInputOpening?: (commentIds: string[]) => void;
   continuationSummary?: {
     key: string;
     title: string | null;
@@ -2544,6 +2546,10 @@ export async function buildPaperclipWakePayload(input: {
     cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
   }
   const comments = selectedComments.reverse();
+  // The parked messages this run took into its opening (native-predispatch-input.ts) that this wake actually holds. The first
+  // turn's seal carries them: only these leave the board, and only an accepted first turn settles them.
+  const parkedTaken = extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: input.contextSnapshot.parkedInputCommentIds });
+  if (parkedTaken.length) input.onParkedInputOpening?.(comments.map(({ id }) => String(id)).filter(id => parkedTaken.includes(id)));
   const cutCount = cutExistingIds.length;
   const cutCommentIds = cutExistingIds
     .slice()
@@ -3007,8 +3013,6 @@ export async function buildPaperclipWakePayload(input: {
       : null,
     commentIds,
     latestCommentId: commentIds[commentIds.length - 1] ?? null,
-    // The carried messages in this wake, still unanswered, so the prompt can say they are owed; absent when none.
-    ...(carriedFirst.size ? { carriedCommentIds: commentIds.filter((id) => carriedFirst.has(id)) } : {}),
     comments,
     annotationDeltas,
     planReviewContext,

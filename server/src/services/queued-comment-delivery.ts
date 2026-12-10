@@ -295,7 +295,8 @@ export function acceptedFirstTurnCommentIdsSql(run: { id: typeof heartbeatRuns.i
     then (select jsonb_agg(sealed_comment.id::text order by sealed.position)
       from (select case when raw.id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           then raw.id::uuid end as id, raw.position
-        from jsonb_array_elements_text(${run.contextSnapshot} #> '{firstTurnQueuedInput,commentIds}')
+        from jsonb_array_elements_text(${run.contextSnapshot} #> '{firstTurnQueuedInput,commentIds}'
+          || coalesce(${run.contextSnapshot} #> '{firstTurnQueuedInput,openingCommentIds}', '[]'::jsonb))
           with ordinality as raw(id, position)) sealed
       join ${issueComments} sealed_comment on sealed_comment.id = sealed.id
         and sealed_comment.company_id = ${run.companyId}

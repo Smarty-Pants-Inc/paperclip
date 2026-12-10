@@ -166,6 +166,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     runId: run.id,
     contextSnapshot: context,
     wakeCommentRows,
+    onParkedInputOpening: opening => { context.parkedInputOpening = opening; },
     continuationSummary,
     issueSummary: issueRef
       ? {
