@@ -5,6 +5,7 @@ import { StrictMode, useEffect } from "react";
 import * as ReactDOM from "react-dom";
 import { BrowserRouter } from "@/lib/router";
 import { QueryClientProvider } from "@tanstack/react-query";
+import { FinishedReasoningDefault } from "@/components/task-chat/reasoning-display";
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { SentryGate } from "./components/SentryGate";
@@ -151,7 +152,9 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
                             <PluginLauncherProvider>
                               <DialogProvider>
                                 <TaskCancellationProvider>
-                                <DesignSandboxProvider><CompanyVoiceCalls><CompanyLinkPreviews><App /></CompanyLinkPreviews></CompanyVoiceCalls></DesignSandboxProvider>
+                                <DesignSandboxProvider><CompanyVoiceCalls><CompanyLinkPreviews>
+                                  <FinishedReasoningDefault.Provider value="inline"><App /></FinishedReasoningDefault.Provider>
+                                </CompanyLinkPreviews></CompanyVoiceCalls></DesignSandboxProvider>
                                 </TaskCancellationProvider>
                               </DialogProvider>
                             </PluginLauncherProvider>

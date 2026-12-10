@@ -721,6 +721,7 @@ function providerActivityItem(
       : undefined,
     outputTruncated,
     transcriptIndex: index,
+    eventSeq: entry.eventSeq,
     startedAt: entry.ts,
     startedAtMs: Date.parse(entry.ts),
     updatedAtMs: Date.parse(entry.ts),
@@ -771,6 +772,7 @@ function mergeProviderActivityItem(
     return {
       ...incoming,
       id: previous.id,
+      eventSeq: previous.eventSeq,
       startedAt: previous.startedAt ?? incoming.startedAt,
       ...(previous.startedAtMs != null ? { startedAtMs: previous.startedAtMs } : {}),
     };
@@ -807,6 +809,7 @@ function mergeProviderActivityItem(
   return {
     ...incoming,
     id: previous.id,
+    eventSeq: previous.eventSeq,
     startedAt: previous.startedAt ?? incoming.startedAt,
     startedAtMs: previous.startedAtMs ?? incoming.startedAtMs,
     summary: meaningfulProviderToolSummary(incoming.summary)

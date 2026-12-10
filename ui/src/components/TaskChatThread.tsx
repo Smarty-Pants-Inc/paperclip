@@ -196,6 +196,7 @@ import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { retryTransientOnly } from "@/lib/query-client";
 import { skipToken, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
@@ -874,6 +875,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onRestoreStoppedMessages,
   } = props;
   const queryClient = useQueryClient();
+  const { userId: reasoningViewerId } = useResolvedViewerId();
   // The draft key is stable even before the chat has its backing issue.
   const chatKey = conversationMode ? draftKey ?? issueId : null;
   const toolDisplayKey = chatKey == null ? null : JSON.stringify([currentUserId ?? null, companyId, chatKey]);
@@ -1633,6 +1635,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     isInitialHydrating: nativeEventsAreInitiallyHydrating,
     hydratedRunIds: hydratedNativeRunIds,
     terminalHydratedRunIds,
+    terminalFullRunIds,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
   const logRuns = useMemo(() => transcriptRuns.filter(run => {
@@ -1820,6 +1823,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   })), [runs, rawTranscriptByRun, nativeTranscriptByRun, activeRun, liveRuns, linkedRunMetaById]);
   // A missing ACK/question never suppresses later output, finals or terminal.
   const transcriptByRun = rawTranscriptByRun;
+  const compactReasoningByRun = useMemo(() => new Map(runs.flatMap(run => {
+    const marks = linkedRunMetaById.get(run.id)?.workPreview;
+    const read = !fullToolDisplay && (compactNativeRunIds.has(run.id) || deferredTranscriptRunIds.has(run.id));
+    if (!companyId || !reasoningViewerId || !isNativePaperclipRunnerRun(run) || run.status !== "succeeded" ||
+        placedWorkRunIds.has(run.id) || (!read && !inspectedRunIds.has(run.id)) ||
+        terminalFullRunIds?.has(run.id) || !marks?.some(mark => mark.kind === "reasoning") ||
+        transcriptByRun.get(run.id)?.some(entry => entry.kind === "thinking" && entry.text.trim())) return [];
+    return [[run.id, { marks, source: { companyId, viewerId: reasoningViewerId, runId: run.id, read } }] as const];
+  })), [runs, companyId, reasoningViewerId, linkedRunMetaById, compactNativeRunIds, deferredTranscriptRunIds,
+    fullToolDisplay, placedWorkRunIds, inspectedRunIds, terminalFullRunIds, transcriptByRun]);
 
   useCompanyLiveEvent((event) => {
     const { runId, status } = event.payload;
@@ -3661,10 +3674,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? Math.max(0, segmentFinishedMs - answerStartMs)
             : durationMs;
         const savedReplySegment = sourceIsPaperclipRunner && sourceHasPresentationComment && segmentIndex === replySegmentIndex;
+        const preview = compactReasoningByRun.get(source.id);
+        const startMs = segmentIndex === 0 ? -Infinity : segment.startMs;
+        const endMs = projectedSegments[segmentIndex + 1]?.segment.startMs ?? Infinity;
         const segmentWorkHistory = (savedReplySegment || finalResponse) && workHistory ? {
           ...workHistory,
-          label: compactWorkLabel(meta?.workPreview,
-            segmentIndex === 0 ? -Infinity : segment.startMs, projectedSegments[segmentIndex + 1]?.segment.startMs),
+          label: compactWorkLabel(meta?.workPreview, startMs, endMs),
+          compact: preview && { ...preview, startMs, endMs },
         } : undefined;
         const continuedAfterSteering = sourceIsPaperclipRunner && segmentIndex > 0 &&
           !completedSegmentFinals[segmentIndex - 1] &&
@@ -3910,6 +3926,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     failureNoticeIds,
     isUserStop,
     compactNativeRunIds,
+    compactReasoningByRun,
     visibleAgentCommentIdsByRun,
     inspectedRunIds,
     inspectRun,
@@ -4087,6 +4104,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (logTranscriptByRun.get(tailRunId)?.length ?? 0) === 0 &&
     !logsAreInitiallyHydrating,
   );
+  const tailHistoryPreview = tailRunId ? compactReasoningByRun.get(tailRunId) : undefined;
   const tailTimelineAnchors = tailRunId
     ? paperclipRunnerTail
       ? (steeringAnchorsByRun.get(tailRunId) ?? [])
@@ -5612,6 +5630,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       workHistory={tailRunId && compactNativeRunIds.has(tailRunId) ? {
                                         label: compactWorkLabel(linkedRunMetaById.get(tailRunId)?.workPreview, tailTimelineAnchors.at(-1)),
                                         inspect: () => inspectRun(tailRunId),
+                                        compact: tailHistoryPreview && {
+                                          ...tailHistoryPreview, startMs: tailTimelineAnchors.at(-1) ?? -Infinity, endMs: Infinity,
+                                        },
                                       } : undefined}
                                       items={tailItems}
                                       readReceipt={tailReadReceipt}
