@@ -6,8 +6,11 @@ import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNa
 import { useLocation, useNavigate } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { agentRouteRef } from "@/lib/utils";
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { agentsApi } from "@/api/agents";
+import { heartbeatsApi } from "@/api/heartbeats";
+import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
+import { collectLiveIssueIds, issueWaitingOf } from "@/lib/liveIssueIds";
 import { queryKeys } from "@/lib/queryKeys";
 import { resourceMembershipState, useResourceMemberships } from "@/hooks/useResourceMemberships";
 import { useDialogActions } from "@/context/DialogContext";
@@ -72,7 +75,18 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   // Prefer the latest visible message; chats without messages retain their title/role fallback.
   const listed = useMemo(() => detailed ? chats.data ?? [] : [], [detailed, chats.data]);
   const previews = useMemo(() => Object.fromEntries(listed.filter(chat => chat.latestMessagePreview != null || !chat.title.startsWith("Chat with ")).map(chat => [chat.conversationAgentId!, chat.latestMessagePreview || chat.title])), [listed]);
-  const chatActivity = useMemo(() => Object.fromEntries(listed.map(chat => [chat.conversationAgentId!, { at: chat.updatedAt }])), [listed]);
+  // A chat is working only while its own run has started and not ended: the company's live runs,
+  // read as the main sidebar reads them and kept current by LiveUpdatesProvider.
+  const liveRunsQueryKey = queryKeys.liveRuns(companyId!);
+  const sharedLiveRuns = useSharedPollingQuery({ companyId, resourceKey: "live-runs", queryKey: liveRunsQueryKey,
+    enabled: detailed && !!companyId, refetchInterval: false, leaderOnly: true });
+  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({ queryKey: liveRunsQueryKey,
+    queryFn: () => heartbeatsApi.liveRunsForCompany(companyId!),
+    enabled: sharedLiveRuns.enabled, refetchInterval: sharedLiveRuns.refetchInterval });
+  usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
+  const liveChatIds = useMemo(() => collectLiveIssueIds(liveRuns, listed), [liveRuns, listed]);
+  const chatActivity = useMemo(() => Object.fromEntries(listed.map(chat => [chat.conversationAgentId!,
+    { at: chat.updatedAt, working: liveChatIds.has(chat.id) && !issueWaitingOf(liveChatIds, chat.id) }])), [listed, liveChatIds]);
   const pinnedAgentIds = useMemo(() => {
     const prefix = `agent-chat:${companyId}:`;
     return agentChatPins.orderedKeys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));

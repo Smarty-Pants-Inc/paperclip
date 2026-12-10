@@ -28,8 +28,8 @@ export interface AgentConversationSidebarProps {
   activeAgent?: Agent;
   /** Per agent: server-projected plain text, up to two lines; the agent's role when absent. */
   previews?: Record<string, string>;
-  /** Per agent with a chat: when it last changed, not whether a turn is running. */
-  chatActivity?: Record<string, { at: Date | string }>;
+  /** Per agent with a chat: when it last changed, and whether that chat's own run is working now. */
+  chatActivity?: Record<string, { at: Date | string; working?: boolean }>;
   unreadAgentIds?: readonly string[];
   unreadMessageCounts?: ReadonlyMap<string, number>;
   loading?: boolean;
@@ -209,7 +209,12 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
                   <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
                     <span className="truncate text-sm font-medium">{agent.name}</span>
                     {agent.status === "terminated" && <span className="shrink-0 text-xs text-muted-foreground">Terminated</span>}
-                    {activity && <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">{relativeTime(activity.at)}</span>}
+                    {activity && <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+                      {activity.working && <span className="flex items-center gap-1.5 font-medium text-blue-600 dark:text-blue-400">
+                        <span aria-hidden="true" className="size-1.5 rounded-full bg-current motion-safe:animate-pulse" />Working
+                      </span>}
+                      {relativeTime(activity.at)}
+                    </span>}
                   </span>
                   <span className={cn("text-xs text-muted-foreground", activity ? "line-clamp-2 h-8 leading-4 wrap-anywhere" : "truncate")}>{previews[agent.id] || (agent.title ?? agent.role)}</span>
                 </span>
