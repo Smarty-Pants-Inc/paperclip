@@ -15,6 +15,7 @@ import { assertCaseHandoffSourceAuthority, lockCaseHandoffAuthorityRun } from ".
 import type { AuthorizationActor } from "../authorization.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { cleanupHeartbeatRunScratch, isRunScratchDirName, type HeartbeatRunScratch } from "../run-scratch.js";
+import { parseIssueExecutionState } from "../issue-execution-policy.js";
 
 const LEGACY_HANDOFF_CLEANUP_VERIFIED = "legacy.case_handoff_cleanup_verified";
 const LEGACY_HANDOFF_CLEANUP_SCHEMA = "paperclip.legacy-case-handoff-cleanup.v1";
@@ -186,8 +187,14 @@ export async function completeTerminalCaseHandoffsForIssue(db: Db, input: {
     eq(caseHandoffs.state, "awaiting_completion"), eq(caseHandoffs.destinationKind, "done"))).for("update");
   if (!row) return 0;
   let invalidReason: string | null = null;
+  // A completed review leaves the task with its last reviewer. The agent that
+  // asked to finish the case is then the one the policy would return it to.
+  const reviewed = parseIssueExecutionState(issue.executionState);
+  const reviewedFor = reviewed?.status === "completed" && reviewed.returnAssignee?.type === "agent" ? reviewed.returnAssignee.agentId : null;
+  const heldByRequester = (issue.assigneeAgentId === row.fromAgentId && !issue.assigneeUserId) ||
+    (!!row.fromAgentId && reviewedFor === row.fromAgentId);
   if (!caseRow || caseRow.workIssueId !== issue.id || caseRow.handoffVersion !== row.version ||
-      issue.assigneeAgentId !== row.fromAgentId || issue.assigneeUserId || issue.responsibleUserId !== row.responsibleUserId ||
+      !heldByRequester || issue.responsibleUserId !== row.responsibleUserId ||
       caseRow.status === "cancelled") {
     invalidReason = "Terminal handoff was superseded by a newer task or case decision";
   } else {
