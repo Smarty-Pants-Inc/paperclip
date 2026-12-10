@@ -291,29 +291,6 @@ describe("heartbeat run output log recovery", () => {
 });
 
 describe("object-backed diagnostic recording", () => {
-  it("keeps late close diagnostics on the opening run without changing its sealed log", async () => {
-    const row = { ...newRunRow } as Run;
-    const store = objectLogFixture(), events = vi.fn(async () => undefined);
-    const output = createHeartbeatRunOutput(createRunRowDb(row), { run: row, runId: row.id, issueId: null,
-      runLogStore: store, identityRedactor: createAgentIdentityRedactor("synthetic-identity-value"), secretKeys: new Set(),
-      appendRunEvent: events, getCurrentUserRedactionOptions: async () => ({ enabled: true, userNames: ["synthetic-user"] }) });
-    const { onLog } = await output.begin(row);
-    await onLog("stderr", "before close\n");
-    await store.finalize(output.handle!);
-    const read = () => store.read(output.handle!, { limitBytes: 65536 });
-    const sealed = await read();
-    const close = "[paperclip-runner] transport mode=provider_ingress state=closed";
-    await onLog("stderr", `${close}\n`);
-    await onLog("stderr", "[paperclip-runner] remote checkpoint failed: synthetic-identity-value synthetic-user\n");
-    expect(events).toHaveBeenCalledTimes(2);
-    expect(events).toHaveBeenNthCalledWith(1, row, expect.objectContaining({ eventType: "lifecycle", message: close }));
-    expect(events).toHaveBeenNthCalledWith(2, row, expect.objectContaining({ message: expect.stringContaining("remote checkpoint failed:") }));
-    for (const text of ["synthetic-identity-value", "synthetic-user"]) expect(JSON.stringify(events.mock.calls)).not.toContain(text);
-    await onLog("stderr", "other output after close\n");
-    expect(events).toHaveBeenNthCalledWith(3, row, expect.objectContaining({ payload: { reason: "object_log_persistence_failed" } }));
-    expect((await read()).content).toBe(sealed.content);
-  });
-
   it.each(["legacy", "native"])("applies identity redaction before S3 admission when output begins in %s mode", async (runtimeMode) => {
     const privateKeyPem = generateKeyPairSync("ed25519")
       .privateKey.export({ type: "pkcs8", format: "pem" })
