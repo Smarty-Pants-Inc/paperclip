@@ -91,7 +91,7 @@ export function ComposerAddMenu({
         <select className="min-w-0 flex-1 rounded-md bg-background text-foreground focus-visible:ring-2 focus-visible:ring-ring" value={sandbox.value ?? ""} onChange={(event) => { sandbox.onChange(event.target.value || undefined); setOpen(false); }}>
           {["", ...sandbox.options].map(size => <option key={size} value={size}>{sandboxLabel(size)}</option>)}
         </select>
-      </label>}</div>
+      </label>}{sandbox && <p className="px-2 pb-2 text-xs text-muted-foreground">A reused sandbox keeps its size.</p>}</div>
     </DialogContent>
   </Dialog>;
   return <DropdownMenu>
@@ -111,6 +111,7 @@ export function ComposerAddMenu({
           <DropdownMenuRadioGroup value={sandbox.value ?? ""} onValueChange={size => sandbox.onChange(size || undefined)}>
             {["", ...sandbox.options].map(size => <DropdownMenuRadioItem key={size} value={size}>{sandboxLabel(size)}</DropdownMenuRadioItem>)}
           </DropdownMenuRadioGroup>
+          <p className="px-2 py-1 text-xs text-muted-foreground">A reused sandbox keeps its size.</p>
         </DropdownMenuSubContent>
       </DropdownMenuSub>}
     </DropdownMenuContent>
