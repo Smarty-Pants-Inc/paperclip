@@ -13,6 +13,7 @@ import { issuesApi } from "../api/issues";
 import { MissingUserSecretsBanner } from "../pages/secrets/MissingUserSecretsBanner";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { environmentsApi } from "../api/environments";
+import { ApiError } from "../api/api-error";
 import { agentsApi } from "../api/agents";
 import { accessApi } from "../api/access";
 import { authApi } from "../api/auth";
@@ -607,7 +608,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
 
   const selectedAssignee = useMemo(() => parseAssigneeValue(assigneeValue), [assigneeValue]);
   const selectedAssigneeAgentId = selectedAssignee.assigneeAgentId;
-  const { data: environmentCapabilities } = useQuery({
+  const { data: environmentCapabilities, error: capabilitiesError } = useQuery({
     queryKey: [...queryKeys.environments.capabilities(effectiveCompanyId!), selectedAssigneeAgentId],
     queryFn: () => environmentsApi.capabilities(effectiveCompanyId!, selectedAssigneeAgentId!),
     enabled: Boolean(newIssueOpen && effectiveCompanyId && selectedAssigneeAgentId),
@@ -1582,7 +1583,11 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                 value: description,
                 onChange: handleDescriptionChange,
                 onSubmit: handleSubmit,
-                sandbox: sandboxSizes.length ? { options: sandboxSizes, value: sandboxSize, onChange: setSandboxSize } : undefined,
+                sandbox: selectedAssigneeAgentId && capabilitiesError ? {
+                  unavailableReason: capabilitiesError instanceof ApiError && capabilitiesError.status === 422 && capabilitiesError.code === "Environment is archived."
+                    ? "This agent's environment is archived. Choose an agent with an active environment."
+                    : describeError(capabilitiesError).body,
+                } : sandboxSizes.length ? { options: sandboxSizes, value: sandboxSize, onChange: setSandboxSize } : undefined,
                 privacy: parentPrivacyUnresolved ? undefined : {
                   private: effectivePrivate,
                   inherited: inheritedPrivacyReason,
