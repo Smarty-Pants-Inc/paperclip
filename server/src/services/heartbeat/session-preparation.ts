@@ -156,8 +156,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         : null,
     };
   const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
-  const storedFingerprint = taskSession ? readConfigFingerprintFromSessionParams(taskSession.sessionParamsJson)?.fingerprint : undefined;
-  const storedFingerprintDiffers = Boolean(taskSession) && storedFingerprint !== sessionConfigMetadata.fingerprint;
+  const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
+  const storedFingerprintDiffers = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
   const compatibleInputs: SessionMetadataInput[] = [];
   const importedManagedInstructions = Boolean(storedFingerprintDiffers && sessionConfigMetadataInput.managedInstructions?.contentHash);
   if (importedManagedInstructions) {
@@ -183,8 +183,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
+  const previousPiInputs = storedConfig && storedFingerprintDiffers && storedConfig.version === sessionConfigMetadata.version &&
+      agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc"
+    ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({
+        ...candidate, previousPiFingerprint: { fingerprint: storedConfig.fingerprint, agentConfig: agent.adapterConfig },
+      })) : [];
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
-    [...compatibleInputs, ...legacyInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
+    [...compatibleInputs, ...legacyInputs, ...previousPiInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);

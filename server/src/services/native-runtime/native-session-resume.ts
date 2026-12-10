@@ -616,11 +616,42 @@ export function isUnusedLegacyNativeRetryReplacement(input: {
   );
 }
 
-export function nativeSessionProvidersMatch(
-  previous: NativeExecutionInput["provider"],
-  current: NativeExecutionInput["provider"],
+type SessionProvider = NativeExecutionInput["provider"];
+type PiSessionProvider = Extract<SessionProvider, { kind: "pi_rpc" }>;
+export const PI_SESSION_THINKING_LEVELS: readonly NonNullable<PiSessionProvider["piRpcThinkingLevel"]>[] = [
+  "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+function hasCompatiblePiLevel(provider: SessionProvider): provider is PiSessionProvider {
+  return provider.kind === "pi_rpc" &&
+    (provider.piRpcThinkingLevel === undefined || PI_SESSION_THINKING_LEVELS.includes(provider.piRpcThinkingLevel));
+}
+
+function withoutPiThinkingLevel({ piRpcThinkingLevel: _level, ...provider }: PiSessionProvider) {
+  return provider;
+}
+
+/** Pi applies the level on process launch. Only saved session state, not live process identity, may cross levels. */
+export function nativeSessionProvidersMatchAcrossPiLevels(previous: SessionProvider, current: SessionProvider): boolean {
+  return hasCompatiblePiLevel(previous) && hasCompatiblePiLevel(current) &&
+    previous.piRpcThinkingLevel !== current.piRpcThinkingLevel &&
+    JSON.stringify(withoutPiThinkingLevel(previous)) === JSON.stringify(withoutPiThinkingLevel(current));
+}
+
+export function nativeSessionProvidersMatch(previous: SessionProvider, current: SessionProvider): boolean {
+  return JSON.stringify(previous) === JSON.stringify(current) || nativeSessionProvidersMatchAcrossPiLevels(previous, current);
+}
+
+/** After an exact digest miss, try the other legal Pi levels using the saved artifact's own digest. */
+export function matchesNativeSessionProviderLevelVariant(
+  provider: SessionProvider,
+  matches: (variant: SessionProvider) => boolean,
 ): boolean {
-  return JSON.stringify(previous) === JSON.stringify(current);
+  if (!hasCompatiblePiLevel(provider)) return false;
+  const withoutLevel = withoutPiThinkingLevel(provider);
+  // Some digest encoders distinguish an absent key from an own key set to undefined.
+  return (Object.hasOwn(provider, "piRpcThinkingLevel") && matches(withoutLevel)) ||
+    PI_SESSION_THINKING_LEVELS.some(level => level !== provider.piRpcThinkingLevel && matches({ ...withoutLevel, piRpcThinkingLevel: level }));
 }
 
 function nativeCheckpointWorkspaceScope(

@@ -30,6 +30,8 @@ function assertManifest(manifest: ProviderPackIdentity): void {
 export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentity>(input: {
   stateDirectory: string;
   binding: ProviderPackBinding;
+  /** Read-only fallback for a saved provider digest; every other binding field still matches exactly. */
+  matchesSavedProviderDigest?: (digest: string) => boolean;
   reattach: boolean;
   retainProviderPack?: boolean;
   current: () => T;
@@ -49,8 +51,15 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
       const stat = fstatSync(fd);
       if (!stat.isFile() || stat.size > maximumBytes) throw new Error("invalid authority file");
       const saved = JSON.parse(readFileSync(fd, "utf8"));
-      if (saved.schema !== schema || canonicalProviderPackJson(saved.binding) !== canonicalProviderPackJson(input.binding)) {
-        throw new Error("authority binding mismatch");
+      if (saved.schema !== schema) throw new Error("authority binding mismatch");
+      const savedBinding = canonicalProviderPackJson(saved.binding);
+      if (savedBinding !== canonicalProviderPackJson(input.binding)) {
+        const providerDigest = saved.binding?.providerDigest;
+        if (!input.matchesSavedProviderDigest || typeof providerDigest !== "string" ||
+          savedBinding !== canonicalProviderPackJson({ ...input.binding, providerDigest }) ||
+          !input.matchesSavedProviderDigest(providerDigest)) {
+          throw new Error("authority binding mismatch");
+        }
       }
       assertManifest(saved.manifest);
       if (typeof saved.runnerArtifact?.version !== "string" || !saved.runnerArtifact.version
