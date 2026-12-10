@@ -1003,6 +1003,8 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   .mobile-bottom-nav {
     left: var(--mobile-nav-inset);
     right: var(--mobile-nav-inset);
+    max-width: var(--sz-320px);
+    margin-inline: auto;
     bottom: var(--mobile-nav-bottom);
     transform: translateY(0);
     transition: transform var(--motion-mobile-nav-enter) var(--motion-ease-out-expo);

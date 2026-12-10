@@ -1,7 +1,7 @@
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
+import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hooks/useConversationHistoryPages";
@@ -8689,11 +8689,23 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </>
   );
 
+  const activeRecoveryAction = issue.activeRecoveryAction;
   const taskChatThreadHeader = taskChatShellEnabled ? (
     <>
       {ancestorsNav}
       {createdFromNote}
       {issueHeaderBlock}
+      {!issue.conversationAgentId && issue.status === "blocked" && boardDecisionAfterSuccess &&
+        activeRecoveryAction?.cause === "stranded_assigned_issue" &&
+        (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") && (
+          <IssueRecoveryActionCard
+            key={activeRecoveryAction.id}
+            variant="compact"
+            action={activeRecoveryAction}
+            agentMap={agentMap}
+            onResolve={canResolveBoardRecoveryAction ? handleResolveRecoveryAction : undefined}
+          />
+        )}
       <TaskDecisionRecord companyId={issue.companyId} issueId={issue.id} viewerId={currentUserId} agentMap={agentMap} />
       {pluginOutletsBlock}
     </>
