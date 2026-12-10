@@ -99,14 +99,36 @@ async function takeAgentWorkLock(tx: Db, companyId: string, agentId: string, loc
 }
 
 /**
- * Serializes work given to an agent (a task assignment or a new report) with a
- * hiring manager's retirement of that agent (assertManagerMayRetire). Call it
+ * Serializes work given to an agent with a hiring manager's retirement of that
+ * agent (assertManagerMayRetire), at writers that hold the company row first: an
+ * issue create or import, a hire, a hire approval, a reportsTo change. Call it
  * inside the writing transaction, before any row lock on the agent. Refuses work
- * for an agent of this company that is already retired.
+ * for an agent of this company that is already retired. Writers that lock a task
+ * or channel first re-read the assignee after the write instead
+ * (assertAssigneesNotRetired).
  */
 export async function lockAgentWork(tx: Db, companyId: string, agentId: string) {
   const agent = await takeAgentWorkLock(tx, companyId, agentId);
   if (agent?.status === "terminated") throw conflict("This agent is retired. Choose another agent.", { code: "agent_terminated" });
+}
+
+/**
+ * Call right AFTER the statement that assigns these agents, in the same
+ * transaction: re-reads each assignee with the row lock its foreign key already
+ * holds (FOR KEY SHARE). A hiring manager's retirement holds the agent row FOR
+ * UPDATE until it commits (assertManagerMayRetire), so exactly one side wins:
+ * the writer waits and then refuses a retired agent here, or the retirement
+ * waits and then finds the task. No lock is taken before the write, so each
+ * writer keeps its own lock order.
+ */
+export async function assertAssigneesNotRetired(tx: Pick<Db, "select">, companyId: string, agentIds: Array<string | null | undefined>) {
+  const ids = [...new Set(agentIds.filter((id): id is string => Boolean(id)))].sort();
+  if (!ids.length) return;
+  const rows = await tx.select({ status: agents.status }).from(agents)
+    .where(and(eq(agents.companyId, companyId), inArray(agents.id, ids))).orderBy(agents.id).for("key share");
+  if (rows.some((row) => row.status === "terminated")) {
+    throw conflict("This agent is retired. Choose another agent.", { code: "agent_terminated" });
+  }
 }
 
 /**
