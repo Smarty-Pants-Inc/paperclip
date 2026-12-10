@@ -2665,6 +2665,7 @@ function createSandboxEnvironmentDriver(
       return await environmentsSvc.releaseLease(input.lease.id, releaseStatus, {
         failureReason: input.status === "failed" ? "adapter_or_run_failure" : undefined,
         cleanupStatus,
+        expectedState: selectedLeaseState(input.lease),
       });
     },
 
@@ -3472,6 +3473,7 @@ function createSandboxEnvironmentDriver(
       failureReason,
       cleanupStatus,
       ...(cleanupStatus === "success" && termination ? { remoteExecutionTermination: termination } : {}),
+      expectedState: selectedLeaseState(input.lease),
     });
   }
 
@@ -3605,6 +3607,16 @@ function requestedExpiresAtParam(
 
 function pluginDriverProviderKey(config: PluginEnvironmentConfig): string {
   return `${config.pluginKey}:${config.driverKey}`;
+}
+
+/** The status and cleanup attempt a caller read a lease in. A guarded write lands only while both still hold. */
+function selectedLeaseState(lease: Pick<EnvironmentLease, "status" | "metadata">) {
+  return { status: lease.status, pendingCleanupAttemptId: readString(lease.metadata?.pendingCleanupAttemptId) };
+}
+
+function selectedLeaseStateSql(state: ReturnType<typeof selectedLeaseState>) {
+  return and(sql`${environmentLeases.status} = ${state.status}`,
+    sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${state.pendingCleanupAttemptId}`);
 }
 
 function readString(value: unknown): string | null {
@@ -3779,7 +3791,12 @@ function createPluginEnvironmentDriver(
 
   async function releasePluginRunLease(input: EnvironmentDriverReleaseInput, executionStopObserved = false) {
     const scope = and(eq(environmentLeases.id, input.lease.id), eq(environmentLeases.companyId, input.lease.companyId));
-    await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"pluginLeaseCleanupMethod":"release"}'::jsonb` }).where(scope);
+    // The method stamp and the release land only on the lease state this caller read. A claim
+    // that moved the lease on since (a destroy, a stop) wins; this release then lost.
+    const selected = selectedLeaseState(input.lease);
+    const stamped = await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"pluginLeaseCleanupMethod":"release"}'::jsonb` })
+      .where(and(scope, selectedLeaseStateSql(selected))).returning({ id: environmentLeases.id });
+    if (stamped.length === 0) throw new Error("Plugin lease release ownership changed");
     let receipt: Awaited<ReturnType<typeof cleanupPluginRunLease>>;
     try {
       receipt = await cleanupPluginRunLease(input, executionStopObserved);
@@ -3794,6 +3811,7 @@ function createPluginEnvironmentDriver(
     return await environmentsSvc.releaseLease(input.lease.id, input.status, {
       cleanupStatus: "success",
       remoteExecutionTermination: remoteTerminationReceipt(input.lease, receipt),
+      expectedState: selected,
     });
   }
 
@@ -4575,6 +4593,7 @@ export function environmentRuntimeService(
               const receipt = await requireDriverKey("plugin").retryPendingSandboxTeardown!({ environment: null, lease: leaseSnapshot });
               await environmentsSvc.releaseLease(leaseSnapshot.id, status, { cleanupStatus: "success",
                 remoteExecutionTermination: remoteTerminationReceipt(leaseSnapshot, receipt),
+                expectedState: selectedLeaseState(leaseSnapshot),
               });
             }
             continue;
