@@ -41,6 +41,7 @@ import { CoordinatorChatReceiptStatus, useCoordinatorChatDecisionReceipts } from
 import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { TaskChatExpansionState, ToolDisplayContext } from "@/components/task-chat/expansion-state";
+import { ReasoningDisplayAgentContext } from "@/components/task-chat/reasoning-display";
 import { TaskChatInitialOverflow, TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
   cloneElement,
@@ -5885,5 +5886,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatStatusContext.Provider>
     </TaskChatAnswerPlacementProvider>
   );
-  return toolDisplay ? <ToolDisplayContext.Provider value={toolDisplay}>{thread}</ToolDisplayContext.Provider> : thread;
+  const scoped = <ReasoningDisplayAgentContext.Provider value={issueAssigneeAgentId}>{thread}</ReasoningDisplayAgentContext.Provider>;
+  return toolDisplay ? <ToolDisplayContext.Provider value={toolDisplay}>{scoped}</ToolDisplayContext.Provider> : scoped;
 }
