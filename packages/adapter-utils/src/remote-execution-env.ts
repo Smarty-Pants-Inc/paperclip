@@ -28,24 +28,24 @@ function readEnvValueCaseInsensitive(env: NodeJS.ProcessEnv, key: string): strin
   return undefined;
 }
 
+/**
+ * Project only supplied adapter/runtime bindings. The caller keeps any
+ * host-merged map separate. The inherited baseline is only a compatibility
+ * filter for legacy identity entries; use an empty baseline when the caller
+ * has separated the sources, so explicit guest identity values survive.
+ */
 export function sanitizeRemoteExecutionEnv(
-  env: Record<string, string>,
+  explicitEnv: NodeJS.ProcessEnv,
   inheritedEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
-  const sanitized: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    const normalizedKey = key.toUpperCase();
-    if (!REMOTE_EXECUTION_ENV_IDENTITY_KEYS.has(normalizedKey)) {
-      sanitized[key] = value;
-      continue;
-    }
-    const inheritedValue = readEnvValueCaseInsensitive(inheritedEnv, key);
-    if (typeof inheritedValue === "string" && inheritedValue === value) {
-      continue;
-    }
-    sanitized[key] = value;
-  }
-  return sanitized;
+  return Object.fromEntries(Object.entries(explicitEnv).filter(
+    (entry): entry is [string, string] => {
+      const [key, value] = entry;
+      if (typeof value !== "string") return false;
+      return !REMOTE_EXECUTION_ENV_IDENTITY_KEYS.has(key.toUpperCase())
+        || readEnvValueCaseInsensitive(inheritedEnv, key) !== value;
+    },
+  ));
 }
 import path from "node:path";
 
