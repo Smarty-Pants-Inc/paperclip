@@ -140,6 +140,7 @@ import {
   completedPlanProposalIds,
   readCompletedAssistantMessageCandidate,
   selectHeartbeatRunFinalAgentMessage,
+  type CompletedFinalAgentMessageCandidate,
   type RunPresentationDecision,
 } from "../heartbeat-run-summary.js";
 import {
@@ -2513,6 +2514,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .select({
         seq: heartbeatRunEvents.seq,
         payload: heartbeatRunEvents.payload,
+        sourceEventId: heartbeatRunEvents.sourceEventId,
+        protocolSchemaVersion: heartbeatRunEvents.protocolSchemaVersion,
       })
       .from(heartbeatRunEvents)
       .where(
@@ -2524,12 +2527,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       )
       .orderBy(desc(heartbeatRunEvents.seq))
       .limit(200);
-    const candidates: Array<{
-      seq: number;
-      text: string;
-      sourceEventId: string | null;
-      channel: "final" | "unknown";
-    }> = [];
+    const candidates: CompletedFinalAgentMessageCandidate[] = [];
     const proposedItemIds = completedPlanProposalIds(await db
       .select({ payload: heartbeatRunEvents.payload })
       .from(heartbeatRunEvents)
@@ -2546,6 +2544,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       const candidate = readCompletedAssistantMessageCandidate({
         seq: row.seq,
         prpEvent,
+        nativeSource: { runId, sourceEventId: row.sourceEventId, protocolSchemaVersion: row.protocolSchemaVersion },
         proposedItemIds,
       });
       if (candidate) candidates.push(candidate);
