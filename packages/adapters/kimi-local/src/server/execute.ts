@@ -243,6 +243,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const kimiSkillEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
   const desiredKimiSkillNames = resolveLegacyPaperclipDesiredSkillNames(config, kimiSkillEntries);
   const envConfig = parseObject(config.env);
+  // Track the caller binding before workspace defaults are merged.
+  const hasConfiguredAgentHome = Object.prototype.propertyIsEnumerable.call(envConfig, "AGENT_HOME") &&
+    typeof envConfig.AGENT_HOME === "string";
 
   const hasExplicitApiKey =
     typeof envConfig.PAPERCLIP_API_KEY === "string" && envConfig.PAPERCLIP_API_KEY.trim().length > 0;
@@ -307,6 +310,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const kimiEffort = resolveKimiThinkingEffort(configuredEffort);
     if (kimiEffort) env.KIMI_MODEL_THINKING_EFFORT = kimiEffort;
   }
+  const guestEnv = buildKimiHeadlessEnv(env);
+  // Only a caller-configured AGENT_HOME belongs in remote command prep.
+  if (executionTargetIsRemote && !hasConfiguredAgentHome) delete guestEnv.AGENT_HOME;
   const runtimeEnv = buildKimiRuntimeEnv(env);
   const billingType = resolveKimiBillingType(runtimeEnv);
   const timeoutSec = resolveAdapterExecutionTargetTimeoutSec(
@@ -320,12 +326,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
     cwd,
-    env: runtimeEnv,
+    env: guestEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, guestEnv, {
+    localEnv: runtimeEnv,
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });
