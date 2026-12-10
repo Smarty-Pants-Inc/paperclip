@@ -61,6 +61,7 @@ import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS } from "../fresh-continuation-fallback.js";
 import { requestNativeStartupCleanup, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-startup-cleanup.js";
+import { readNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt,
   SystemRecoveryFailure, type SystemRecoveryState } from "../system-recovery-state.js";
 
@@ -109,6 +110,9 @@ export type NativeRestartRecoveryClaim =
       stagedAttachment?: Pick<NativeStagedAttachmentRecovery, "sourceIdentity" | "targetIdentity" | "templateDigest">;
       exitedBeforeSessionOpen?: true;
       replaceUnansweredRunner?: true;
+      /** The previous owner committed to stop this Runner incarnation. The
+       * executor never adopts it. */
+      retiredRunner?: NativeRetiredRunner;
     }
   | {
       kind: "resume_dead_runner";
@@ -2133,6 +2137,10 @@ export async function claimNativeRestartRecoveries(input: {
         : row.coordinator.attempt;
       const generation = row.coordinator.controllerGeneration + 1;
       const leaseOwner = `${controller.bootId}:${generation}:${randomUUID()}`;
+      // Read under this claim's coordinator lock. It stays, with any recorded exit, until a new
+      // incarnation is bound to the run, so a claim after a successor that died mid-recovery still sees it.
+      const retiredRunner = claimKind === "reattach_remote_runner" && !pluginTask
+        ? readNativeRunnerRetirement(row.coordinator.runnerRetirement, row.run.runnerInstanceId) : null;
       const event = historyEntry({
         now,
         restartKind: input.restartKind,
@@ -2185,6 +2193,7 @@ export async function claimNativeRestartRecoveries(input: {
           recoveryHistory: appendBoundedRecoveryHistory({
             ...event, progressWatermarkSeq, progressAttempt, noProgressRestarts: restartCredit.noProgressRestarts,
             interruptionStartedAt,
+            ...(retiredRunner ? { retiredRunnerCommandId: retiredRunner.commandId } : {}),
             ...(attemptKeptForProgress ? { attemptKeptForProgress } : {}),
           }),
           failureCode: null,
@@ -2284,6 +2293,7 @@ export async function claimNativeRestartRecoveries(input: {
             ? { exitedBeforeSessionOpen: true as const } : {}),
           ...(!pluginTask && row.coordinator.failureDetail?.adoptedRunnerUnanswered === true
             ? { replaceUnansweredRunner: true as const } : {}),
+          ...(retiredRunner ? { retiredRunner } : {}),
         } satisfies NativeRestartRecoveryClaim;
       }
       if (claimKind === "reattach_existing_runner") {

@@ -11893,7 +11893,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       : await executePaperclipNativeSessionWithinScope(await stageAttachments(), undefined, false, ownDiagnosticLease, clippedChatWakeComment);
   } catch (error) {
     executionFailure = error;
-    if (error instanceof NativeControllerRecoveryWaitingError) {
+    if (error instanceof NativeControllerRecoveryWaitingError && !(error instanceof NativeRetiredRunnerStopPendingError)) {
       await deferNativeControllerRecovery(input.db, { ...input.execution.binding,
         leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner });
     }
@@ -12021,6 +12021,11 @@ async function executePaperclipNativeSessionWithinScope(
   }
 }
 
+/** The run's Runner incarnation was retired by its previous owner, and this
+ * controller does not stop retired Runners: cleanup only. Restart recovery
+ * claims the run again once this claim's lease has lapsed. */
+class NativeRetiredRunnerStopPendingError extends NativeControllerRecoveryWaitingError {}
+
 async function executePaperclipNativeSessionAttempt(
   input: NativeSessionExecutionInput,
   prepareAfterClaim?: () => Promise<NativeSessionExecutionInput>,
@@ -12047,6 +12052,12 @@ async function executePaperclipNativeSessionAttempt(
   const restoredController = input.restartRecovery?.kind === "reattach_remote_runner"
     ? await restoreNativeRunnerCheckpoint(input.db, input.execution.binding, scopedRunnerdStateRoot(input.execution))
     : null;
+  // A Runner incarnation its previous owner retired is never adopted, not even
+  // by a Stop cleanup. The attempt ends before any launch or Runner signal.
+  if (input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.retiredRunner) {
+    await input.onLog?.("stderr", "[paperclip-runner] retired runner is not adopted; recovery waits\n").catch(() => undefined);
+    throw new NativeRetiredRunnerStopPendingError(new Date(Date.now() + REMOTE_CONTROLLER_LEASE_MS));
+  }
   // Keep the exact checkpoint, but a reboot receipt proves the old process
   // cannot be reattached. The stock dead-runner path preserves session identity.
   if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget) && !cleanupOnly) {
