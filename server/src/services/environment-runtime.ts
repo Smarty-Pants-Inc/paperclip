@@ -4166,6 +4166,13 @@ export function environmentRuntimeService(
     drivers.set(driver.driver, driver);
   }
 
+  // These flushers replay process-local orphan buffers and on-host spool files.
+  // They do not inspect or recover shared sandbox creation operations.
+  function flushLocalOrphanCleanups() {
+    return flushDeferredEnvironmentCleanup(db, Array.from(drivers.values())
+      .flatMap(driver => driver.flushDeferredOrphanCleanups ? [driver.flushDeferredOrphanCleanups] : []));
+  }
+
   function getDriver(driverKey: string): EnvironmentRuntimeDriver | null {
     return drivers.get(driverKey) ?? null;
   }
@@ -4797,6 +4804,8 @@ export function environmentRuntimeService(
       return driver.isPendingCleanupWorkerReady(input);
     },
 
+    flushLocalOrphanCleanups,
+
     // Recover committed creation operations before replaying legacy cleanup inputs.
     // New creation failures retain their database operation and do not make files.
     // Legacy buffers and files remain until their cleanup rows are durable.
@@ -4849,8 +4858,7 @@ export function environmentRuntimeService(
           const contextId = operation.metadata.runnerTaskCreationContextId;
           if (typeof contextId === "string") options.pluginWorkerManager?.recoverStartupAcquisition?.(contextId, operation.id);
         });
-        return flushDeferredEnvironmentCleanup(db, Array.from(drivers.values())
-          .flatMap(driver => driver.flushDeferredOrphanCleanups ? [driver.flushDeferredOrphanCleanups] : []));
+        return flushLocalOrphanCleanups();
       })().finally(() => { orphanRecoveryFlush = null; });
       return orphanRecoveryFlush;
     },
