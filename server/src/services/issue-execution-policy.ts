@@ -544,7 +544,7 @@ function buildStateWithCompletedStages(input: {
     currentStageIndex: input.previous?.currentStageIndex ?? null,
     currentStageType: input.previous?.currentStageType ?? null,
     currentParticipant: input.previous?.currentParticipant ?? null,
-    returnAssignee: input.returnAssignee,
+    returnAssignee: input.previous?.returnAssignee ?? input.returnAssignee,
     reviewRequest: input.previous?.reviewRequest ?? null,
     completedStageIds: input.completedStageIds,
     lastDecisionId: input.previous?.lastDecisionId ?? null,
@@ -565,7 +565,7 @@ function buildSkippedStageCompletedState(input: {
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
-    returnAssignee: input.returnAssignee,
+    returnAssignee: input.previous?.returnAssignee ?? input.returnAssignee,
     reviewRequest: null,
     completedStageIds: input.completedStageIds,
     lastDecisionId: input.previous?.lastDecisionId ?? null,
@@ -1057,11 +1057,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       : nextPendingStage(input.policy, existingState);
   if (!pendingStage) return { patch };
 
-  // Rebind rework to its current owner on resubmission. A requested assignee
-  // only expresses a preference for who reviews it.
-  const returnAssignee = existingState?.status === CHANGES_REQUESTED_STATUS
-    ? currentAssignee ?? existingState.returnAssignee
-    : existingState?.returnAssignee ?? currentAssignee;
+  const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     preferred:
@@ -1119,7 +1115,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   return {
     patch,
     workflowControlledAssignment: true,
-    forwardExecutionStage: true,
+    // Only the holder's own submission hands its work on; anyone else moving
+    // the task into review is a takeover.
+    ...(principalsEqual(currentAssignee, actor) ? { forwardExecutionStage: true as const } : {}),
   };
 }
 

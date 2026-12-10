@@ -12295,23 +12295,30 @@ export function issueService(db: Db) {
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
             reason: `Task was marked ${issueData.status}`, agentTransfersOnly: issueData.status === "done", publications: activityPublications });
         }
-        if ((patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
-          || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId)) {
-          // Only a forward policy transition can preserve the submitting worker's intent.
-          // A person picking the same reviewer explicitly is still a reassignment.
-          const stage = forwardExecutionStageVersion === receiptExisting.statusVersion ? parseIssueExecutionState(patch.executionState) : null;
-          const reviewer = stage?.status === "pending" ? stage.currentParticipant : null;
-          const nextAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : receiptExisting.assigneeAgentId;
-          const nextUserId = patch.assigneeUserId !== undefined ? patch.assigneeUserId : receiptExisting.assigneeUserId;
-          const stageHandOver = reviewer?.type === "agent" ? reviewer.agentId === nextAgentId && !nextUserId
-            : reviewer?.type === "user" ? reviewer.userId === nextUserId && !nextAgentId : false;
-          const previousStage = stageHandOver ? parseIssueExecutionState(receiptExisting.executionState) : null;
-          const keepTerminalIntentFromAgentId = previousStage?.status === "pending"
-            ? (previousStage.returnAssignee?.type === "agent" ? previousStage.returnAssignee.agentId : null)
-            : receiptExisting.assigneeAgentId;
+        const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
+          || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
+        // Only a forward policy transition can preserve the submitting worker's intent.
+        // A person picking the same reviewer explicitly is still a reassignment.
+        const nextStage = parseIssueExecutionState(patch.executionState);
+        const reviewer = nextStage?.status === "pending" && forwardExecutionStageVersion === receiptExisting.statusVersion
+          ? nextStage.currentParticipant : null;
+        const nextAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : receiptExisting.assigneeAgentId;
+        const nextUserId = patch.assigneeUserId !== undefined ? patch.assigneeUserId : receiptExisting.assigneeUserId;
+        const stageHandOver = reviewer?.type === "agent" ? reviewer.agentId === nextAgentId && !nextUserId
+          : reviewer?.type === "user" ? reviewer.userId === nextUserId && !nextAgentId : false;
+        // Entering review keeps only the outgoing holder's own request, also when
+        // the holder stays. A later stage keeps what entry kept, except a request
+        // the outgoing reviewer made for itself.
+        const enteringReview = nextStage?.status === "pending" && parseIssueExecutionState(receiptExisting.executionState)?.status !== "pending";
+        if (assigneeChanged || enteringReview) {
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
-            reason: "Task assignment changed", exceptId: caseHandoffId, agentTransfersOnly: stageHandOver,
-            keepTerminalIntentFromAgentId: stageHandOver ? keepTerminalIntentFromAgentId : undefined, publications: activityPublications });
+            reason: "Task assignment changed", exceptId: caseHandoffId,
+            agentTransfersOnly: stageHandOver || !assigneeChanged, terminalIntentsOnly: !assigneeChanged,
+            keepTerminalIntentFromAgentId: enteringReview && (stageHandOver || !assigneeChanged) ? receiptExisting.assigneeAgentId : undefined,
+            dropTerminalIntentFromAgentId: stageHandOver && !enteringReview ? receiptExisting.assigneeAgentId : undefined,
+            publications: activityPublications });
+        }
+        if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
