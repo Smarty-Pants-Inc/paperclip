@@ -88,7 +88,7 @@ import {
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
-import { ResumeReviewAction } from "@/components/ResumeReviewAction";
+import { hasResumeReviewCell, ResumeReviewFooter, useResumeReviewCell } from "@/components/ResumeReviewAction";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -293,10 +293,13 @@ function Details({ children }: { children?: ReactNode }) {
 function ActionRow({
   children,
   hint,
+  leading,
 }: {
   children: ReactNode;
   hint?: string | null;
+  leading?: ReactNode;
 }) {
+  if (leading) return <ResumeReviewFooter leading={leading}>{children}</ResumeReviewFooter>;
   return (
     <div className="mt-3 flex flex-wrap items-center gap-2">
       {hint ? (
@@ -936,6 +939,7 @@ function ConfirmationCard({
   const setRejecting = (revising: boolean) => revising ? updateDraft({ revising }) : clearReviseDraft(sharedKey);
   const setReason = (value: string) => updateDraft({ reason: value });
   const [actionError, setActionError] = useState<string | null>(null);
+  const resumeReview = useResumeReviewCell(interaction, working !== null);
   const [revisionUploading, setRevisionUploading] = useState(false);
   const isPlanConfirmation =
     interaction.payload.target?.type === "issue_document" &&
@@ -1111,9 +1115,9 @@ function ConfirmationCard({
           )}
         </div>
       ) : null}
-      <InteractionActionError message={actionError} />
+      <InteractionActionError message={actionError ?? resumeReview.error} />
       {preparingApproval ? <InteractionPreparationNotice /> : null}
-      <ActionRow>
+      <ActionRow leading={hasResumeReviewCell(interaction) ? resumeReview.cell : undefined}>
         {rejecting ? (
           <>
             <Button
@@ -1175,7 +1179,6 @@ function ConfirmationCard({
           </>
         )}
       </ActionRow>
-      <ResumeReviewAction interaction={interaction} disabled={working !== null} />
     </div>
   );
 }
@@ -2188,8 +2191,6 @@ export function TaskChatCompactInteractionCard({
           draftKey={draftKey}
         />
       )}
-      {interaction.status !== "pending" && interaction.kind === "request_confirmation"
-        ? <ResumeReviewAction interaction={interaction} /> : null}
     </InteractionShell>
   );
 }

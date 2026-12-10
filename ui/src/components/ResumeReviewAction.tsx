@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useMutationState, useQueryClient } from "@tanstack/react-query";
 import type { IssueThreadInteraction, RequestConfirmationInteraction } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
@@ -23,6 +24,17 @@ export function ResumeReviewAction({ interaction, disabled = false }: {
 function AllowedResumeReviewAction({ interaction, disabled }: {
   interaction: RequestConfirmationInteraction; disabled: boolean;
 }) {
+  const { pending, resume, press } = useResumeReview(interaction, disabled);
+  return <>
+    <Button type="button" size="sm" variant="outline" className="h-8 w-44 max-w-full shrink-0"
+      disabled={disabled || pending || resume.isSuccess} aria-busy={pending} onClick={press}>
+      {pending ? "Resuming review…" : resume.isSuccess ? "Review resumed" : "Resume review"}
+    </Button>
+    {resume.error ? <p role="alert" className="min-h-0 flex-1 overflow-y-auto text-sm text-destructive">{interactionResolutionErrorMessage(resume.error)}</p> : null}
+  </>;
+}
+
+function useResumeReview(interaction: RequestConfirmationInteraction, disabled: boolean) {
   const client = useQueryClient();
   const mutationKey = ["resume-review", interaction.companyId, interaction.issueId, interaction.id];
   // The card can be closed and reopened mid-request. Observe the shared cache
@@ -38,17 +50,44 @@ function AllowedResumeReviewAction({ interaction, disabled }: {
       void client.invalidateQueries({ queryKey: ["issues"] });
     },
   });
-  return <>
-    <Button type="button" size="sm" variant="outline" className="h-8 w-44 max-w-full shrink-0"
-      disabled={disabled || pending || resume.isSuccess} aria-busy={pending}
-      onClick={() => {
-        // Cache status changes synchronously in mutate(), before React rerenders:
-        // two presses in one event turn still create only one mutation per card.
-        if (disabled || client.getMutationCache().find({ mutationKey, exact: true, status: "pending" })) return;
-        resume.mutate();
-      }}>
-      {pending ? "Resuming review…" : resume.isSuccess ? "Review resumed" : "Resume review"}
-    </Button>
-    {resume.error ? <p role="alert" className="min-h-0 flex-1 overflow-y-auto text-sm text-destructive">{interactionResolutionErrorMessage(resume.error)}</p> : null}
-  </>;
+  const press = () => {
+    // Cache status changes synchronously in mutate(), before React rerenders:
+    // two presses in one event turn still create only one mutation per card.
+    if (disabled || client.getMutationCache().find({ mutationKey, exact: true, status: "pending" })) return;
+    resume.mutate();
+  };
+  return { pending, resume, press };
+}
+
+/** A pending native completion review has one action footer, and Resume owns its leading cell. */
+export function hasResumeReviewCell(interaction: RequestConfirmationInteraction): boolean {
+  const target = interaction.payload.target;
+  return interaction.status === "pending" && (interaction.canResumeReview === true
+    || (target?.type === "custom" && target.key === "native_completion_review"));
+}
+
+/** Narrow: the leading cell and the first action share a row at equal width, and the last action
+ * spans the row below. Wide: one row from the right edge. Either way the actions' places follow
+ * the footer's width alone, not what the leading cell holds. */
+export function ResumeReviewFooter({ leading, children }: { leading: ReactNode; children: ReactNode }) {
+  return <div className="@container mt-3" data-review-actions>
+    <div className="grid grid-cols-2 gap-2 @lg:flex @lg:justify-end [&>:last-child]:col-span-2">
+      {leading}{children}
+    </div>
+  </div>;
+}
+
+/** The cell is drawn whether or not Resume is offered, so the decisions beside it never move.
+ * What it shows follows the server's answer and the request in flight, never a past press. */
+export function useResumeReviewCell(interaction: RequestConfirmationInteraction, disabled: boolean) {
+  const { pending, resume, press } = useResumeReview(interaction, disabled);
+  const offered = interaction.status === "pending" && (interaction.canResumeReview === true || pending);
+  return {
+    cell: offered
+      ? <Button type="button" size="sm" variant="outline" disabled={disabled || pending} aria-busy={pending} onClick={press}>
+          {pending ? "Resuming review…" : "Resume review"}
+        </Button>
+      : <span aria-hidden="true" data-resume-review-slot />,
+    error: offered && resume.error ? interactionResolutionErrorMessage(resume.error) : null,
+  };
 }
