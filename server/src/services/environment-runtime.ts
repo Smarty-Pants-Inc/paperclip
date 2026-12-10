@@ -43,7 +43,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, prepareSupersededWarmSandboxStop, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -4258,16 +4258,15 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,
-  lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">,
-  failureReason: string): Promise<boolean> {
-  if (!(await warmSessionBackupOwed(db, lease))) return false;
+  lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "metadata">,
+  failureReason: string, condition?: ReturnType<typeof and>): Promise<boolean> {
+  // Decide on the current row: a warm close just before this destroy may have stamped a backup.
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
-  const stopping = !row || row.metadata?.pendingCleanupInFlight === true ? null
-    : row.status === "active" ? await prepareSandboxStopAndRetain(db, row, { warmSessionBackupOwed: true })
-      : row.status === "retained" ? await prepareSupersededWarmSandboxStop(db, row, { warmSessionBackupOwed: true })
-        : null;
-  logger.warn({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId, failureReason,
+  if (!row || !(await warmSessionBackupOwed(db, row))) return false;
+  const stopping = await prepareOwedWarmSandboxStop(db, row, {
+    claimAttemptId: lease.metadata?.pendingCleanupAttemptId, condition });
+  logger.warn({ leaseId: row.id, runId: row.heartbeatRunId, providerLeaseId: row.providerLeaseId, failureReason,
     stopAndKeep: Boolean(stopping) }, "refused to destroy a sandbox whose warm session has no backup newer than its run");
   return true;
 }
@@ -4413,7 +4412,7 @@ export function environmentRuntimeService(
     releasesKeptSandbox?: boolean;
   }): Promise<EnvironmentLease | null> {
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
-    if (await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason)) return null;
+    if (await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, input.scopeCondition)) return null;
     if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.leaseRow))) return null;
     const now = new Date();
     const attemptId = randomUUID();

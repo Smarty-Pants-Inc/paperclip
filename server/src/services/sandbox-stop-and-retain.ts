@@ -195,7 +195,7 @@ export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof 
 }
 
 async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, recovery: Record<string, unknown> = {},
-  retention?: { leasePolicy: string; metadata: Record<string, unknown> }) {
+  retention?: { leasePolicy: string; metadata: Record<string, unknown> }, condition?: SQL) {
   const requestId = randomUUID(), now = new Date();
   const intent = { schema: "paperclip.sandbox-stop-and-retain.v1", requestId,
     companyId: lease.companyId, runId: lease.heartbeatRunId, leaseId: lease.id,
@@ -205,7 +205,9 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
   const [updated] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: "pending_cleanup", cleanupStatus: "failed", failureReason: "sandbox_stop_pending", releasedAt: now, updatedAt: now,
     ...(retention ? { leasePolicy: retention.leasePolicy } : {}),
-    metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt') || ${JSON.stringify({
+    // A destroy claim turned into this stop drops its recorded destroy method.
+    metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'
+      - ${fromStatus === "pending_cleanup" ? "pluginLeaseCleanupMethod" : ""}::text) || ${JSON.stringify({
       [SANDBOX_STOP_AND_RETAIN_KEY]: intent, pendingCleanupAttemptId: requestId,
       ...(fromStatus === "active" && Object.keys(recovery).length
         ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { ...recovery, runId: lease.heartbeatRunId, recoveredAt: now.toISOString() } } : {}),
@@ -218,8 +220,28 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     sql`${environmentLeases.provider} is not distinct from ${lease.provider}`,
     sql`${environmentLeases.providerLeaseId} is not distinct from ${lease.providerLeaseId}`,
     sql`${environmentLeases.metadata} is not distinct from ${lease.metadata === null ? null : JSON.stringify(lease.metadata)}::jsonb`,
+    condition,
   )).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
   return updated ?? null;
+}
+
+/** A destroy refused because a warm session on the sandbox has no newer backup:
+ * stop and keep the sandbox instead, under the destroy's own scope condition.
+ * A destroy claim the caller holds (`pending_cleanup`, its attempt id) becomes
+ * the stop in place, so its retries dispatch a stop, never the destroy. */
+export async function prepareOwedWarmSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
+  options: { claimAttemptId?: unknown; condition?: SQL } = {}) {
+  if (!lease.heartbeatRunId || !lease.providerLeaseId || readStopOnlyCleanup(lease)) return null;
+  const recovery = { warmSessionBackupOwed: true };
+  if (lease.status === "active" || lease.status === "retained") {
+    if (lease.metadata?.pendingCleanupInFlight === true) return null;
+    return prepareStopAndRetain(db, lease, lease.status, recovery, undefined, options.condition);
+  }
+  if (lease.status === "pending_cleanup" && typeof options.claimAttemptId === "string"
+    && lease.metadata?.pendingCleanupAttemptId === options.claimAttemptId) {
+    return prepareStopAndRetain(db, lease, "pending_cleanup", recovery, undefined, options.condition);
+  }
+  return null;
 }
 
 export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { attemptId: string; receipt?: unknown }) {
