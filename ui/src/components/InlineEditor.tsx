@@ -26,19 +26,19 @@ interface InlineEditorProps {
   onDropFile?: (file: File) => Promise<void>;
   mentions?: MentionOption[];
   nullable?: boolean;
-  /** When true, long display-mode markdown is clipped with a fade curtain that expands on click. */
-  foldable?: boolean;
+  /**
+   * When set, long display-mode markdown is clipped with a fade curtain that expands on click.
+   * An object sets the curtain's collapsed height and activation buffer (px).
+   */
+  foldable?: boolean | { collapsedHeight?: number; activationBuffer?: number; className?: string };
+  /** Each change opens the editor, focused: for a host's own visible Edit button. */
+  editSignal?: number;
   /**
    * Optional host-resolved external object metadata. Forwarded to the read-mode
    * `MarkdownBody` so resolved URLs render with the inline status icon prefix.
    */
   externalReferences?: MarkdownExternalReferenceMap;
-  /**
-   * Mount the multiline editor already in edit mode, focused — for hosts whose
-   * own affordance opens the editor (the description bubble's pencil, PAP-375).
-   */
-  defaultEditing?: boolean;
-  /** Notified when the editor swaps between display and edit mode. */
+  /** Notified when a single-line edit opens or closes. */
   onEditingChange?: (editing: boolean) => void;
   /**
    * Keep unsaved edits in browser storage under this key, so a reload or an
@@ -93,12 +93,12 @@ function OwnedInlineEditor({
   mentions,
   foldable = false,
   externalReferences,
-  defaultEditing = false,
   onEditingChange,
   draftKey,
   readCurrentValue,
   draftOwner,
   replayContent,
+  editSignal,
 }: InlineEditorProps & { draftOwner: string | undefined }) {
   const [editing, setEditing] = useState(false);
   const editingChangeCallback = useRef(onEditingChange);
@@ -111,7 +111,7 @@ function OwnedInlineEditor({
     // account's edit on unmount, without a late save notifying its new owner.
     return () => notify?.(false);
   }, [editing, multiline]);
-  const [multilineEditing, setMultilineEditing] = useState(multiline && defaultEditing);
+  const [multilineEditing, setMultilineEditing] = useState(false);
   const [multilineFocused, setMultilineFocused] = useState(false);
   const [draft, setDraft] = useState(value);
   const unownedDraft = useRef<StoredInlineDraft | null>(null);
@@ -125,7 +125,7 @@ function OwnedInlineEditor({
   const autosaveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const blurCommitFrameRef = useRef<(() => void) | null>(null);
   const pendingFocusFrameRef = useRef<number | null>(null);
-  const justEnteredEditRef = useRef(multiline && defaultEditing);
+  const justEnteredEditRef = useRef(false);
   const hasBeenFocusedRef = useRef(false);
   const autosave = useDurableAutosave<string>({
     sourceId: `inline-editor:${useId()}`,
@@ -217,7 +217,6 @@ function OwnedInlineEditor({
     setDraft(stored.draft);
     if (multiline) {
       setMultilineEditing(true);
-      onEditingChange?.(true);
     } else {
       setEditing(true);
     }
@@ -276,6 +275,20 @@ function OwnedInlineEditor({
     };
   }, [multilineEditing, multiline]);
 
+  const seenEditSignal = useRef(editSignal);
+  useEffect(() => {
+    if (seenEditSignal.current === editSignal) return;
+    seenEditSignal.current = editSignal;
+    if (!multiline) {
+      setEditing(true);
+      return;
+    }
+    justEnteredEditRef.current = true;
+    setMultilineEditing(true);
+    // An empty description already shows its editor: focus it.
+    markdownRef.current?.focus();
+  }, [editSignal, multiline]);
+
   // Once the editor has been focused at least once, it's blurred, and any
   // autosave has settled, swap back to the MarkdownBody preview so inline
   // issue refs render with status + quicklook.
@@ -290,8 +303,7 @@ function OwnedInlineEditor({
     if (autosaveState !== "idle") return;
     hasBeenFocusedRef.current = false;
     setMultilineEditing(false);
-    onEditingChange?.(false);
-  }, [multiline, multilineEditing, multilineFocused, autosaveState, onEditingChange]);
+  }, [multiline, multilineEditing, multilineFocused, autosaveState]);
 
 
   // A single-line edit that waited for the connection closes once it saves.
@@ -361,7 +373,6 @@ function OwnedInlineEditor({
       if (multiline) {
         setMultilineFocused(false);
         setMultilineEditing(false);
-        onEditingChange?.(false);
         hasBeenFocusedRef.current = false;
         if (document.activeElement instanceof HTMLElement) {
           document.activeElement.blur();
@@ -407,7 +418,6 @@ function OwnedInlineEditor({
         if (multilineEditing) return;
         justEnteredEditRef.current = true;
         setMultilineEditing(true);
-        onEditingChange?.(true);
       };
       return (
         <div
@@ -432,7 +442,7 @@ function OwnedInlineEditor({
           tabIndex={0}
         >
           {foldable ? (
-            <FoldCurtain>
+            <FoldCurtain {...(typeof foldable === "object" ? foldable : {})}>
               <MarkdownBody
                 className={cn("paperclip-edit-in-place-content", className)}
                 externalReferences={externalReferences}

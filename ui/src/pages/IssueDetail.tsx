@@ -244,6 +244,7 @@ import { liveBlueBadge } from "../lib/status-colors";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { ProjectTile } from "../components/ProjectTile";
 import { InlineEditor } from "../components/InlineEditor";
+import { TaskPinnedBody } from "../components/task-detail/TaskPinnedBody";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
 import {
   IssueChatThread,
@@ -255,7 +256,6 @@ import { isTerminalRunStatus } from "../components/task-chat/transcript-adapter"
 import { TaskChatStatusProvider, TaskStatusBoundary } from "../components/task-chat/TaskChatStatusContext";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "../components/task-chat/queued-message-auto-steer";
 import { hasVisibleRunAnswer } from "@/lib/run-answer-visibility";
-import type { TaskChatIssueBrief } from "../components/task-chat/TaskChatDescriptionBubble";
 import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterfaceEnabled";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { workModeMetaFor } from "../lib/work-mode-meta";
@@ -1001,6 +1001,22 @@ function useTaskDetailInterfaceMode(conversationMode = false) {
   };
 }
 
+/**
+ * The chat-style page keeps the description under the title at the top of its
+ * thread, with its own Edit buttons. The classic page lays it out as before.
+ */
+function TaskDescriptionBox({ pinned, taskId, phone, onEditSubject, children }: {
+  pinned: boolean;
+  taskId: string;
+  phone: boolean;
+  onEditSubject: () => void;
+  children: (editSignal?: number) => ReactNode;
+}) {
+  return pinned
+    ? <TaskPinnedBody key={taskId} taskId={taskId} phone={phone} onEditSubject={onEditSubject}>{children}</TaskPinnedBody>
+    : <>{children()}</>;
+}
+
 export function IssueDetailLoadingState({
   headerSeed,
   titleEditor,
@@ -1302,10 +1318,10 @@ type IssueDetailChatTabProps = {
    */
   threadHeader?: ReactNode;
   /**
-   * The task description rendered as the requester's first chat bubble in the
-   * chat-style thread (PAP-375). Ignored by the classic thread.
+   * The task's title and description: the chat-style thread keeps them at the
+   * top of its scroll viewport. Ignored by the classic thread.
    */
-  issueBrief?: TaskChatIssueBrief;
+  pinnedThreadHeader?: ReactNode;
   footer?: ReactNode;
   feedbackVotes?: FeedbackVote[];
   feedbackDataSharingPreference: "allowed" | "not_allowed" | "prompt";
@@ -1461,7 +1477,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   composerRef,
   composerAccessory,
   threadHeader,
-  issueBrief,
+  pinnedThreadHeader,
   footer,
   feedbackVotes,
   feedbackDataSharingPreference,
@@ -2837,7 +2853,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                 </>
               ) : null
             }
-            issueBrief={issueBrief}
+            pinnedThreadHeader={classicTaskInterfaceEnabled ? undefined : pinnedThreadHeader}
             comments={classicTaskInterfaceEnabled ? commentsForThread.filter(comment => !hiddenThreadCommentIds.has(comment.id)) : commentsForThread}
             interactions={presentedInteractions}
             {...(onboardingWelcomeAnimation ? { onboardingWelcomeAnimation } : {})}
@@ -2997,7 +3013,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       <DesignSandboxTaskThread
         previewMode="playback"
         key={issueId}
-        header={threadHeader}
+        header={<>{pinnedThreadHeader}{threadHeader}</>}
         agentName={agentMap.get(issueAssigneeAgentId ?? "")?.name ?? "Preview agent"}
         agent={agentMap.get(issueAssigneeAgentId ?? "")}
         defaultConversation={issueQueryRef === "DES-1" || issueQueryRef === "DES-7"}
@@ -3385,6 +3401,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const isAgentChatRoute = Boolean(conversation);
   const persistedAgentChat = Boolean(conversation?.issue);
   const [loadingTitleIssueId, setLoadingTitleIssueId] = useState<string | null>(null);
+  const [subjectEditSignal, setSubjectEditSignal] = useState(0);
   useEffect(() => setLoadingTitleIssueId(null), [issueId, companyPrefix]);
   const [draftWorkMode, setDraftWorkMode] = useState<IssueWorkMode>("standard");
   const draftIssue = useMemo(() => conversation ? agentChatDraft(conversation.agent, draftWorkMode) : undefined, [conversation?.agent, draftWorkMode]);
@@ -8155,6 +8172,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     <div
       data-testid="issue-detail-header"
       className={cn(
+        "group/task-header",
         streamlinedTaskDetailEnabled ? "relative space-y-2" : "space-y-3",
         shellSectionClass,
       )}
@@ -8178,9 +8196,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onSave={(title) => updateIssue.mutateAsync({ title })}
               draftKey={`issue:${issue.id}:title`}
               readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).title}
+              editSignal={subjectEditSignal}
               as="h2"
               className={cn(
-                "min-w-0 text-balance",
+                // On a phone the title takes two lines at most until it is opened to
+                // edit, and one while a message or the description is being written.
+                "min-w-0 text-balance max-md:line-clamp-2 group-has-[[data-compact]]/task-header:line-clamp-1",
                 proposedTaskHeader ? "text-2xl font-normal text-foreground" : "text-xl font-semibold",
                 "leading-normal",
               )}
@@ -8621,6 +8642,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           onSave={(title) => updateIssue.mutateAsync({ title })}
           draftKey={`issue:${issue.id}:title`}
           readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).title}
+          editSignal={subjectEditSignal}
           as="h2"
           className={
             taskChatShellEnabled
@@ -8645,10 +8667,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         checkingNow={checkIssueMonitorNow.isPending}
       />
 
-      {taskChatShellEnabled ? null : (
-        <>
+      {/* The onboarding first task's description is agent instructions, not
+          something the person typed: the chat-style page keeps it out of view. */}
+      {taskChatShellEnabled && issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND ? null : (
+        <TaskDescriptionBox pinned={taskChatShellEnabled} taskId={issue.id} phone={isMobile} onEditSubject={() => setSubjectEditSignal((n) => n + 1)}>{(editSignal) => <>
           <InlineEditor
             value={issue.description ?? ""}
+            editSignal={editSignal}
             onSave={(description) => updateIssue.mutateAsync({ description })}
             draftKey={`issue:${issue.id}:description`}
             readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).description ?? ""}
@@ -8656,7 +8681,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             className="text-sm leading-7 text-foreground"
             placeholder="Add a description..."
             multiline
-            foldable
+            // Kept at the top of the chat-style thread: about six lines (four on a
+            // phone), so a long description leaves the messages in view until it is opened.
+            foldable={taskChatShellEnabled
+              ? { collapsedHeight: isMobile ? 100 : 144, activationBuffer: 28, className: "[&>div:last-child]:justify-start" }
+              : true}
             replayContent="work"
             mentions={mentionOptions}
             externalReferences={
@@ -8676,7 +8705,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             markdown={issue.description}
             schemaBlocks={issue.schemaBlocks}
           />
-        </>
+        </>}</TaskDescriptionBox>
       )}
     </div>
   );
@@ -8727,11 +8756,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const activeRecoveryAction = issue.activeRecoveryAction;
-  const taskChatThreadHeader = taskChatShellEnabled ? (
+  // The task's own title and description stay at the top of the chat-style
+  // thread; an agent conversation has no task header to keep there.
+  const taskChatPinnedHeader = taskChatShellEnabled && issueHeaderBlock ? (
     <>
       {ancestorsNav}
       {createdFromNote}
       {issueHeaderBlock}
+    </>
+  ) : undefined;
+  const taskChatThreadHeader = taskChatShellEnabled ? (
+    <>
+      {taskChatPinnedHeader ? null : ancestorsNav}
+      {taskChatPinnedHeader ? null : createdFromNote}
       {!issue.conversationAgentId && issue.status === "blocked" && boardDecisionAfterSuccess &&
         activeRecoveryAction?.cause === "stranded_assigned_issue" &&
         (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") && (
@@ -9148,42 +9185,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       </div>
                     )}
                   </>}
-                  issueBrief={
-                    // Suppress the seeded-description bubble for the onboarding first
-                    // task: its description is agent instructions, not something the
-                    // user typed. The user lands on a seeded agent greeting instead.
-                    taskChatShellEnabled && !issue.conversationAgentId &&
-                    issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND
-                      ? {
-                          description: issue.description ?? "",
-                          author: issue.createdByAgentId ? "agent" : "human",
-                          authorName: issue.createdByAgentId
-                            ? (agentMap.get(issue.createdByAgentId)?.name ??
-                              "Agent")
-                            : undefined,
-                          agent: issue.createdByAgentId ? agentMap.get(issue.createdByAgentId) ?? { id: issue.createdByAgentId } : undefined,
-                        agentIcon: issue.createdByAgentId
-                            ? agentMap.get(issue.createdByAgentId)?.icon
-                            : undefined,
-                          createdAt: issue.createdAt,
-                          onSave: (description) =>
-                            updateIssue.mutateAsync({ description }),
-                          mentions: mentionOptions,
-                          schemaBlocks: issue.schemaBlocks,
-                          externalReferences: externalObjectsState.isEnabled
-                            ? externalObjectsState.markdownReferences
-                            : undefined,
-                          imageUploadHandler: async (file) => {
-                            const attachment =
-                              await uploadAttachment.mutateAsync({ file, issueLevel: true });
-                            return attachment.contentPath;
-                          },
-                          onDropFile: async (file) => {
-                            await uploadAttachment.mutateAsync({ file, issueLevel: true });
-                          },
-                        }
-                      : undefined
-                  }
+                  pinnedThreadHeader={taskChatPinnedHeader}
                   issueId={conversation && !conversation.issue ? "" : issue.id}
                   companyId={issue.companyId}
                   projectId={issue.projectId ?? null}

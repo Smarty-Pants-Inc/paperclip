@@ -6,13 +6,13 @@ import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
 import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
 import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
-import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { motionTokenMs } from "./motion-tokens";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import type { IssueAttachment } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
-import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import type {
   TaskChatInteractionItem,
@@ -60,6 +60,13 @@ interface TaskChatThreadViewProps {
    * messages instead of staying pinned above the thread.
    */
   header?: ReactNode;
+  /**
+   * Keeps `header` at the top of the scroll viewport while the messages scroll
+   * under it (the task's title and description). `headerDetails` then holds
+   * the rest of the header, which still scrolls away.
+   */
+  stickyHeader?: boolean;
+  headerDetails?: ReactNode;
   onApprovalDecision?: (statusItemId: string, optionId: string) => void;
   onRuntimeRequestDecision?: (
     item: TaskChatRuntimeRequestItem,
@@ -71,18 +78,7 @@ interface TaskChatThreadViewProps {
    * items render nothing without it — the harness has no control plane.
    */
   renderInteraction?: (item: TaskChatInteractionItem) => ReactNode;
-  /**
-   * Renders the description-as-first-bubble placeholder (PAP-375). The live
-   * thread binds TaskChatDescriptionBubble to the issue; brief items render
-   * nothing without it.
-   */
-  renderBrief?: () => ReactNode;
-  /**
-   * Session replay: mask every header, item and tail row, except the brief
-   * (the task description), which is work content and shows only when the
-   * company holds no Google or Slack data. The live thread sets it because
-   * its own container carries no mask.
-   */
+  /** Mask the header, transcript rows and tail for session replay. */
   replayMask?: boolean;
   /**
    * Renders the copy/👍/👎 action cluster prepended to an agent bubble's footer
@@ -162,7 +158,6 @@ function renderItem(
   item: TaskChatItem,
   onApprovalDecision?: (statusItemId: string, optionId: string) => void,
   renderInteraction?: (item: TaskChatInteractionItem) => ReactNode,
-  renderBrief?: () => ReactNode,
   renderMessageActions?: (item: TaskChatMessageItem) => ReactNode,
   renderQueuedAction?: (item: TaskChatMessageItem) => ReactNode,
   onRuntimeRequestDecision?: (
@@ -227,7 +222,6 @@ function renderItem(
             renderItem(
               child,
               onApprovalDecision,
-              undefined,
               undefined,
               undefined,
               undefined,
@@ -336,8 +330,6 @@ function renderItem(
           }
         />
       );
-    case "brief":
-      return renderBrief ? renderBrief() : null;
     case "subagent_group":
       return <TaskChatSubagentTree subagents={item.subagents} />;
     case "turn":
@@ -349,7 +341,6 @@ function renderItem(
             renderItem(
               child,
               onApprovalDecision,
-              undefined,
               undefined,
               undefined,
               undefined,
@@ -419,10 +410,11 @@ export function TaskChatThreadView({
   inputHeardPoints,
   runOutputRuns,
   header,
+  stickyHeader = false,
+  headerDetails,
   onApprovalDecision,
   onRuntimeRequestDecision,
   renderInteraction,
-  renderBrief,
   replayMask = false,
   renderMessageActions,
   renderQueuedAction,
@@ -512,7 +504,7 @@ export function TaskChatThreadView({
         return <TypewrittenWelcome item={item} historyVisible={historyVisible} onComplete={onboardingWelcomeAnimation.onComplete} />;
       }
       return renderItem(
-        item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions,
+        item, onApprovalDecision, renderInteraction, renderMessageActions,
         renderQueuedAction, onRuntimeRequestDecision, "classic",
         runRetry ?? onTryAgainNoLiveExecutionPath,
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
@@ -520,9 +512,6 @@ export function TaskChatThreadView({
         false, renderStoppedRunPause,
       );
     };
-    const replayClass = (item: TaskChatItem) => replayMask
-      ? (item.kind === "brief" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS)
-      : undefined;
     const questionGroupEnds = new Map<string, string>();
     const questionByItemId = new Map<string, string | undefined>();
     let questionId: string | undefined;
@@ -563,7 +552,7 @@ export function TaskChatThreadView({
                 className={cn(
                   taskChatItemSpacingClass(item, renderedItems[index - 1]?.item ?? null),
                   item.kind === "turn" && "[&:has([data-testid=task-chat-runner-turn]:empty):not(:has([data-saved-answer-slot]:not(:empty)))]:mt-0",
-                  replayClass(item),
+                  replayMask && ANALYTICS_MASK_CLASS,
                 )}
                 data-thread-item-kind={
                   item.kind === "message" ? item.author : item.kind
@@ -591,7 +580,7 @@ export function TaskChatThreadView({
                     item.kind === "interaction" &&
                     item.interaction.status !== "pending" &&
                     "-mt-3",
-                  replayClass(item),
+                  replayMask && ANALYTICS_MASK_CLASS,
                 )}
               >
                 <TaskChatAnswerFooterScope questionId={questionByItemId.get(item.id)}><TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
@@ -605,11 +594,27 @@ export function TaskChatThreadView({
     );
   }, [
     visibleItems, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
-    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, renderStoppedRunPause, executionNotice, onboardingWelcomeAnimation, historyVisible,
+    renderInteraction, renderMessageActions, renderQueuedAction, renderTurn, renderStoppedRunPause, executionNotice, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
     replayMask,
   ]);
+  const headerRef = useRef<HTMLDivElement>(null);
+  const hasHeader = Boolean(header);
+  useLayoutEffect(() => {
+    const pinned = stickyHeader ? headerRef.current : null;
+    const viewport = pinned?.closest<HTMLElement>(".task-chat-scroll-viewport");
+    if (!pinned || !viewport || typeof ResizeObserver === "undefined") return;
+    // A link to a message on this page, or a focus move, lands below the pinned header, not under it.
+    const sync = () => { viewport.style.scrollPaddingTop = `${pinned.offsetHeight}px`; };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(pinned);
+    return () => {
+      observer.disconnect();
+      viewport.style.scrollPaddingTop = "";
+    };
+  }, [stickyHeader, hasHeader]);
   const body = (
     <div
       className={cn(
@@ -620,10 +625,24 @@ export function TaskChatThreadView({
     >
       {header ? (
         <div
-          className={cn("flex flex-col gap-6", streamlined ? "pb-4" : "pb-2", replayMask && ANALYTICS_MASK_CLASS)}
+          className={cn(
+            "flex flex-col gap-6",
+            streamlined ? "pb-4" : "pb-2",
+            // Opaque and above the messages. The height cap is a guard: a header
+            // taller than the viewport would leave no room to read the thread.
+            stickyHeader && "sticky top-0 z-10 mb-4 max-h-(--sz-70vh) overflow-y-auto border-b border-border bg-background pt-3",
+            replayMask && ANALYTICS_MASK_CLASS,
+          )}
+          ref={headerRef}
           data-testid="task-chat-thread-header"
+          data-pinned-thread-header={stickyHeader ? "" : undefined}
         >
           {header}
+        </div>
+      ) : null}
+      {headerDetails ? (
+        <div className={cn("flex flex-col gap-6 empty:hidden", streamlined ? "pb-4" : "pb-2", replayMask && ANALYTICS_MASK_CLASS)}>
+          {headerDetails}
         </div>
       ) : null}
       <TaskChatQuestionOrder items={visibleItems}>
@@ -632,7 +651,7 @@ export function TaskChatThreadView({
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{executionNotice.content}</div> : null}
       {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-thread-item-kind="human" className={cn(streamlined && taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null), replayMask && ANALYTICS_MASK_CLASS)}>
         <TaskChatQuestionGroup questionId={item.id}>
-          {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true, renderStoppedRunPause)}
+          {renderItem(item, onApprovalDecision, renderInteraction, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true, renderStoppedRunPause)}
         </TaskChatQuestionGroup>
       </div>)}
       </TaskChatQuestionOrder>

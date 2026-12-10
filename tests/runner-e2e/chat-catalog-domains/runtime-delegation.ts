@@ -106,7 +106,7 @@ async function renderedDescriptionLinks(ctx: ChatCatalogContext, task: Entity): 
   const page = ctx.input.page, source = page.url();
   try {
     await page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${task.identifier ?? task.id}`, { waitUntil: "domcontentloaded" });
-    const bubble = page.getByTestId("task-chat-description-bubble").first();
+    const bubble = page.getByTestId("issue-detail-header").getByRole("textbox", { name: "Add a description..." }).first();
     await expect(bubble).toBeVisible();
     let links: string[] = [];
     // Issue references link once the company's prefixes load; give the render a moment, then read it.

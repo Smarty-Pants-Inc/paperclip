@@ -5,11 +5,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { REPLAY_WORK_CONTENT_ATTRIBUTE } from "@/lib/analytics/privacy";
 import { replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
 import { ThemeProvider } from "../../context/ThemeContext";
+import { MarkdownBody } from "../MarkdownBody";
 import { TaskChatThreadView } from "./TaskChatThreadView";
 import type { TaskChatInteractionItem, TaskChatItem } from "./task-chat-model";
 
 const items: TaskChatItem[] = [
-  { id: "brief", kind: "brief" },
   { id: "reply", kind: "message", author: "agent", authorName: "CEO", text: "Drafted the launch checklist" },
   { id: "inbound", kind: "message", author: "human", authorName: "Sam", sourceChannel: "imessage-photon", text: "Texted from my phone" },
   { id: "live", kind: "message", author: "agent", authorName: "CEO", streaming: true, text: "Writing the rollout notes" },
@@ -24,8 +24,8 @@ function render(replayMask: boolean) {
       items={items}
       scroll={false}
       replayMask={replayMask}
-      header={<p>Header from Slack</p>}
-      renderBrief={() => <p>Ship the Q3 launch plan</p>}
+      stickyHeader
+      header={<><p>Header from Slack</p><MarkdownBody replayContent="work">Ship the Q3 launch plan</MarkdownBody></>}
       renderInteraction={() => <p>Grant access to the Globex drive</p>}
       tail={<p>Live tail output</p>}
     />

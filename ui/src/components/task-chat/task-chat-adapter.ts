@@ -57,7 +57,7 @@ function authorKind(comment: IssueChatComment): TaskChatAuthorKind {
 // one through Date.toLocaleTimeString for every row repeats locale setup.
 let timestampFormatter: Intl.DateTimeFormat | undefined;
 
-/** Shared bubble-footer time format ("2:34 PM") — also used by the description bubble (PAP-375). */
+/** Shared time format for messages and notices ("2:34 PM"). */
 export function formatTaskChatTimestamp(value: unknown): string | undefined {
   if (!value) return undefined;
   const d = value instanceof Date ? value : new Date(value as string);

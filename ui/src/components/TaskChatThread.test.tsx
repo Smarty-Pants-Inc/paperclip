@@ -7161,13 +7161,7 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
 
     renderThread({
       issueId: "bot-13",
-      issueBrief: {
-        description: "Provide the letter A",
-        author: "human",
-        authorName: "User",
-        createdAt: "2026-12-05T18:47:47.000Z",
-        onSave: () => {},
-      },
+      pinnedThreadHeader: <p>Provide the letter A</p>,
       agentMap: new Map([[ponytail.id, ponytail]]),
       queuedCommentQueue,
       comments: [

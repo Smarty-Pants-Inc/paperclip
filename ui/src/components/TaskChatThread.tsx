@@ -100,7 +100,6 @@ import {
   paperclipRunnerFinalResponse,
   paperclipRunnerAcceptedResponseWake,
   paperclipRunnerTimelineItems,
-  prependIssueBrief,
   providerActivityKey,
   settledCompactionMarkers,
   settledRunChildren,
@@ -115,7 +114,6 @@ import {
   reconcileSegmentRuntimeRequests,
   type SettledTurnMergeMeta,
 } from "@/components/task-chat/transcript-adapter";
-import { TaskChatDescriptionBubble } from "@/components/task-chat/TaskChatDescriptionBubble";
 import {
   TaskChatLiveRunPill,
   toolCountSummaryFromEntries,
@@ -511,7 +509,6 @@ const LONG_THREAD_BLOCKER_REPEAT_COUNT = 4;
 export function shouldRepeatTaskChatBlockers(items: TaskChatItem[]): boolean {
   const conversationItems = items.filter(
     (item) =>
-      item.kind === "brief" ||
       item.kind === "interaction" ||
       (item.kind === "message" && !item.interstitial),
   );
@@ -838,10 +835,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onSubmitInteractionVerdicts,
     externalReferences,
     threadHeader,
+    pinnedThreadHeader,
     browsers = EMPTY_BROWSERS,
     onOpenBrowser,
     hasOlderComments = false,
-    issueBrief,
     feedbackVotes,
     feedbackDataSharingPreference = "prompt",
     feedbackTermsUrl = null,
@@ -2781,10 +2778,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return anchorsByRun;
   }, [activeRun, linkedRuns, liveRuns, orderedEntries]);
 
-  // Boolean gate (stable across the host's per-render brief objects) so the
-  // heavy assembly memo doesn't recompute on every parent render.
-  const hasBrief = Boolean(issueBrief);
-
   const recordedHandoffs = useMemo(() => conversationMode ? recordedTaskHandoffs(
     [logTranscriptByRun, transcriptByRun], taskHandoffs.handoffs, props.creationActivity ?? [],
   ) : [], [conversationMode, logTranscriptByRun, transcriptByRun, taskHandoffs.handoffs, props.creationActivity]);
@@ -3865,20 +3858,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // Round 9: a settled turn directly following its own agent's reply bubble
     // then attaches to that bubble — the "Worked · …" summary renders on the
     // bubble's always-visible timestamp line instead of as a standalone row.
-    // PAP-375: the description-as-first-bubble placeholder prepends LAST, after
-    // every assembly/merge pass, so nothing can ever sort above it.
     return {
-      items: prependIssueBrief(
-        attachSettledTurns(
-          coalesceSettledTurns(
-            coordinatorEnabled
-              ? orderTaskCreationItems(out.filter(item => !embeddedHandoffIds.has(item.id)), sourceRunByItemId)
-              : out.filter(item => !embeddedHandoffIds.has(item.id)),
-            turnMergeMetaById,
-          ),
+      items: attachSettledTurns(
+        coalesceSettledTurns(
+          coordinatorEnabled
+            ? orderTaskCreationItems(out.filter(item => !embeddedHandoffIds.has(item.id)), sourceRunByItemId)
+            : out.filter(item => !embeddedHandoffIds.has(item.id)),
           turnMergeMetaById,
         ),
-        hasBrief,
+        turnMergeMetaById,
       ),
       settledRunIds,
       settledReplyRunIds,
@@ -3942,7 +3930,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     replyCommentsByRun,
     commentsById,
     legacyTimelineAnchorsByRun,
-    hasBrief,
     planDocument,
     planDocumentSourceRunId,
     planTurnItem,
@@ -5088,10 +5075,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? <Button type="button" variant="ghost" size="sm" onClick={props.onExpandHistory}>More run output</Button>
       : null
   );
-  const renderBrief = useCallback(
-    () => issueBrief ? <><TaskChatDescriptionBubble brief={issueBrief} />{historyControl}</> : null,
-    [issueBrief, historyControl],
-  );
 
   const assignedAgentForNotice = useMemo(() => {
     if (!currentAssigneeValue?.startsWith("agent:")) return null;
@@ -5294,7 +5277,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   ].filter(Boolean);
   const historyError = failedHistorySources.length > 0;
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(undefined);
-  const revealCachedHeader = connectionStatus !== "online" && Boolean(threadHeader);
+  const revealCachedHeader = connectionStatus !== "online" && Boolean(threadHeader || pinnedThreadHeader);
+  const threadHeaderRest = <>{threadHeaderWithBlockers}{historyControl}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>;
   const historyRevealed = revealedHistoryKey === historyKey || revealCachedHeader;
   // Fetched histories may still be mounting placement portals. Restore/follow
   // once, in the reveal commit's layout effects, before that commit can paint.
@@ -5489,7 +5473,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       <div
                         className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
                       >
-                        {threadHeaderWithBlockers || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
+                        {pinnedThreadHeader || threadHeaderWithBlockers || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
                           <div
                             className={cn(
                               "mx-auto flex w-full max-w-(--tc-shell-max-w) flex-col gap-6 px-4",
@@ -5498,6 +5482,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             )}
                             data-testid="task-chat-thread-header"
                           >
+                            {pinnedThreadHeader}
                             {threadHeaderWithBlockers}
                             <CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} />
                             <CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} />
@@ -5528,9 +5513,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         inputHeardPoints={inputHeardPoints}
                         runOutputRuns={placementItemRuns}
                         attachments={attachments}
-                        header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
+                        header={pinnedThreadHeader ?? threadHeaderRest}
+                        stickyHeader={Boolean(pinnedThreadHeader)}
+                        headerDetails={pinnedThreadHeader ? threadHeaderRest : undefined}
                         renderInteraction={renderInteraction}
-                        renderBrief={renderBrief}
                         replayMask
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
