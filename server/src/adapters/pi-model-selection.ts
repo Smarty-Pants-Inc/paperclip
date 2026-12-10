@@ -1,10 +1,11 @@
 import type { Db } from "@paperclipai/db";
 import { aiConnectionMetadataSchema, aiRoutingBaseUrl, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { HttpError, unprocessable } from "../errors.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { listGatewayModels } from "../services/gateway-models.js";
 import { parseObject } from "./utils.js";
 import { isUnchosenPiTaskLevel, PI_TASK_LEVEL_KEYS, PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
+import { assertModelPolicy, loadModelPolicy, MODEL_POLICY_EXCEPTION_KEY, type ModelPolicyPoint } from "../services/model-policy.js";
 
 export const PI_MODEL_PROVIDER_REQUIRED = "pi_model_provider_required";
 
@@ -39,6 +40,55 @@ export function normalizePiHireConfig(adapterConfig: Record<string, unknown>, co
 }
 
 const PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** True for a native Pi agent (Paperclip Runner with the pi_rpc provider), the agents the model policy covers. */
+export function isNativePiAgent(agent: { adapterType: string; adapterConfig: unknown } | null | undefined): boolean {
+  return agent?.adapterType === "paperclip_runner" && parseObject(agent.adapterConfig).provider === "pi_rpc";
+}
+
+/** A new native Pi agent (hire, create, approval) against the deployment's model policy, when it sets one. */
+export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>): void {
+  const policy = loadModelPolicy();
+  if (!policy) return;
+  assertModelPolicy(policy, { point: "hire", role: typeof role === "string" ? role : null, model: config.model,
+    thinking: config.piRpcThinkingLevel, exceptionId: config[MODEL_POLICY_EXCEPTION_KEY] });
+}
+
+/** The native create_task and reassign_task tools carry no model or level (their input contracts are generated
+ * and closed), so under a model policy they cannot give a native Pi agent new work: refused before any write,
+ * wake or stop, pointing to the REST routes that can name both. */
+export function assertNativeToolModelPolicy(
+  assignee: { adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  point: Exclude<ModelPolicyPoint, "hire">,
+): void {
+  if (!isNativePiAgent(assignee)) return;
+  const policy = loadModelPolicy();
+  if (!policy) return;
+  try {
+    assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: undefined, thinking: undefined });
+  } catch (error) {
+    if (!(error instanceof HttpError)) throw error;
+    throw unprocessable(`${error.message} This tool cannot name them: use POST /api/companies/{companyId}/issues or `
+      + "PATCH /api/issues/{issueId} with assigneeAdapterOverrides.adapterConfig.model and .piRpcThinkingLevel.", error.details);
+  }
+}
+
+/** A new assignment of a native Pi agent by another agent: under a model policy the submitted override itself
+ * names both the provider/model and the level (nothing is inherited from the assignee), checked against the
+ * assignee's role. Other assignees and servers without a policy keep stock behavior. */
+export function assertAgentTaskModelPolicy(
+  assignee: { adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  overrides: unknown,
+  point: Exclude<ModelPolicyPoint, "hire">,
+): void {
+  if (!isNativePiAgent(assignee)) return;
+  const policy = loadModelPolicy();
+  if (!policy) return;
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  const thinking = PI_TASK_LEVEL_KEYS.map(key => config[key]).find(value => !isUnchosenPiTaskLevel(value));
+  assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: config.model, thinking,
+    exceptionId: config[MODEL_POLICY_EXCEPTION_KEY] });
+}
 
 /** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761): an incomplete request
  * is sent back with where to look. Callers pass an agent's SUBMITTED override and the agent that will hold

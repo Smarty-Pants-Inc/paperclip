@@ -1,7 +1,8 @@
 import { agents, type Db } from "@paperclipai/db";
 import { createAgentHireSchema } from "@paperclipai/shared";
 import { and, eq } from "drizzle-orm";
-import { normalizePiHireConfig, piHireChoiceError } from "../adapters/pi-model-selection.js";
+import { assertPiHireModelPolicy, normalizePiHireConfig, piHireChoiceError } from "../adapters/pi-model-selection.js";
+import { MODEL_POLICY_EXCEPTION_KEY } from "./model-policy.js";
 import { unprocessable } from "../errors.js";
 import { isPlainRecord, type AgentHireRecord } from "../lib/agent-records.js";
 import { secretService } from "./secrets.js";
@@ -42,7 +43,11 @@ export async function resolveApprovedHireRunner(_db: Db, _companyId: string, pay
   // A linked proposal whose agent is gone cannot be decided, whatever its adapter. The decision also refuses any
   // approval that does not activate its pending agent.
   if (target === null) throw unavailableTarget();
-  if (classify(payload, target) === "native") normalizePiHireConfig(toActivate(payload, target, fresh).config);
+  if (classify(payload, target) !== "native") return;
+  const { config } = toActivate(payload, target, fresh);
+  const normalized = normalizePiHireConfig(config);
+  // Approval activates an agent: the same model policy as a direct hire, against the proposal's role.
+  assertPiHireModelPolicy(payload.role, { ...normalized, [MODEL_POLICY_EXCEPTION_KEY]: config[MODEL_POLICY_EXCEPTION_KEY] });
 }
 
 /**

@@ -168,6 +168,7 @@ import {
   type SchemaBlocksResponseBudget,
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
+import { assertNativeToolModelPolicy } from "../../adapters/pi-model-selection.js";
 
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
@@ -2615,6 +2616,12 @@ export class PaperclipRunnerToolAuthority {
           },
         };
       }
+      if (assigneeAgentId) {
+        // Under a deployment model policy this tool cannot give a native Pi agent work: it names no model or level.
+        const [assignee] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
+          .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
+        assertNativeToolModelPolicy(assignee ?? null, "task_create");
+      }
       const resolvedChannel = authorizedChannel
         ? await materializeRunnerTaskChannel(tx, this.binding.companyId, channelActor, authorizedChannel)
         : null;
@@ -2804,6 +2811,13 @@ export class PaperclipRunnerToolAuthority {
     }
     if (taskId === this.binding.issueId) {
       throw new Error("paperclip_runner_reassignment_current_task: delegate with create_task; this tool cannot interrupt its own caller");
+    }
+    if (assigneeAgentId && !receiptOnly) {
+      // Before the old holder is stopped: under a deployment model policy this tool cannot give a native Pi agent
+      // work, since it names no model or level.
+      const [assignee] = await this.db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
+        .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
+      assertNativeToolModelPolicy(assignee ?? null, "task_reassign");
     }
     const durableKey = `reassign:${this.binding.issueId}:${key}`;
     const fingerprint = createHash("sha256").update(canonicalJson(input)).digest("hex");
