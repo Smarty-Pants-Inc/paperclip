@@ -325,7 +325,7 @@ import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
 } from "./native-runner-file-handoff.js";
-import { NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, nativeSessionProviderDigests, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import { NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
@@ -19042,7 +19042,6 @@ async function createRunnerdBackendWithinSessionClaim(
     return requiresRemoteProviderPack ? resolveRemoteProviderPackAuthority({
       stateDirectory: root,
       binding: providerPackAuthorityBinding(),
-      compatibleProviderDigests: nativeSessionProviderDigests(input.execution.provider),
       reattach,
       retainProviderPack: !providerArtifacts && (reattach || retainProviderPack),
       runnerArtifact: () => readRunnerdArtifactBinding(controllerRunnerBinary),
