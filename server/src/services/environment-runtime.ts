@@ -4702,6 +4702,7 @@ export function environmentRuntimeService(
                   reason: "sandbox stopped and kept after its run",
                   forceStopUnsettled: false,
                   retryIdleCloseOnFailure: true,
+                  redactCloseFailures: true,
                 })
                 .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
               // A failed close is retried by the deferred release. Only failed closes on
