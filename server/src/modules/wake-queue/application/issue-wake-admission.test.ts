@@ -10,7 +10,6 @@ function recordEffects(trace: string[]): IssueWakeAdmissionEffects<Run> {
   return {
     saved: () => { trace.push("saved"); },
     publishIssueActivity: () => { trace.push("issue activity"); },
-    publishQueuedComments: () => { trace.push("queued comments event"); },
     executeIssueActions: async () => { trace.push("issue actions"); },
     cancelledRuns: [{ ...queuedRun, status: "cancelled" }],
     emitCancelledRun: (run) => {
@@ -74,21 +73,16 @@ describe("issue wake preflight", () => {
 });
 
 describe("issue wake admission handoff", () => {
-  it.each<{ outcome: IssueWakeAdmissionOutcome<Run>; returned: Run | null; handoff: string[] }>([
-    { outcome: { kind: "queued", run: queuedRun }, returned: queuedRun,
-      handoff: ["saved", "issue activity", "issue actions", "cancelled", "queued event", "attach setup", "dispatch"] },
-    { outcome: { kind: "deferred", admitted: true }, returned: null,
-      handoff: ["issue activity", "queued comments event", "issue actions", "cancelled"] },
-  ])("waits for commit before handing off a $outcome.kind wake and leaves telemetry in the background", async ({ outcome, returned, handoff }) => {
+  it("waits for commit before publishing or dispatching and leaves telemetry in the background", async () => {
     const trace: string[] = [];
     let commit!: (outcome: IssueWakeAdmissionOutcome<Run>) => void;
     const transaction = new Promise<IssueWakeAdmissionOutcome<Run>>((resolve) => { commit = resolve; });
     const result = admitIssueWake(() => transaction, recordEffects(trace));
     expect(trace).toEqual([]);
 
-    commit(outcome);
-    await expect(result).resolves.toBe(returned);
-    expect(trace).toEqual(handoff);
+    commit({ kind: "queued", run: queuedRun });
+    await expect(result).resolves.toBe(queuedRun);
+    expect(trace).toEqual(["saved", "issue activity", "issue actions", "cancelled", "queued event", "attach setup", "dispatch"]);
   });
 
   it.each<{ outcome: IssueWakeAdmissionOutcome<Run>; returned: Run | null; handoff: string[] }>([
@@ -97,11 +91,12 @@ describe("issue wake admission handoff", () => {
     { outcome: { kind: "replayed", run: runningRun }, returned: runningRun, handoff: [] },
     { outcome: { kind: "durable", receipt: { runId: "run" } }, returned: runningRun, handoff: ["read run"] },
     { outcome: { kind: "durable", receipt: { runId: null } }, returned: null, handoff: [] },
+    { outcome: { kind: "deferred", admitted: true }, returned: null, handoff: [] },
     { outcome: { kind: "skipped" }, returned: null, handoff: [] },
   ])("hands off $outcome.kind with the persisted run or receipt", async ({ outcome, returned, handoff }) => {
     const trace: string[] = [];
     await expect(admitIssueWake(async () => outcome, recordEffects(trace))).resolves.toBe(returned);
-    const saved = outcome.kind === "skipped" ? [] : ["saved"];
+    const saved = outcome.kind === "deferred" || outcome.kind === "skipped" ? [] : ["saved"];
     expect(trace).toEqual([...saved, "issue activity", "issue actions", "cancelled", ...handoff]);
   });
 
