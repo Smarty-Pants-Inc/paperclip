@@ -2640,6 +2640,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     async (commentId: string, revision: string) => {
       const queueId = effectiveQueuedCommentQueue?.entries.some(entry => entry.comment.id === commentId)
         ? effectiveQueuedCommentQueue.queueId : null;
+      // Your own ordinary waiting text stays copyable from a toast for a moment after the delete. Nothing else is written.
+      const row = [...(effectiveQueuedCommentQueue?.entries ?? []), ...(effectiveQueuedCommentQueue?.pendingQueue?.entries ?? [])].find(entry => entry.comment.id === commentId);
+      let text = row && !row.source && !commentId.startsWith("interaction-response:") && currentUserId && row.comment.authorUserId === currentUserId ? row.comment.body : "";
+      const offer = (title: string) => {
+        const body = text; text = ""; // one offer per Trash
+        const refused = () => pushToast({ title: "Couldn’t copy it", body: `Your message (copy it): ${body}`, tone: "error", ttlMs: 15_000, dedupe: false });
+        if (body.trim()) pushToast({ title, ttlMs: 15_000, dedupe: false, action: { label: "Copy its text", onClick: () => void copyTextToClipboard(body).catch(refused) } });
+      };
       try {
         if (queueId) {
           storeQueuedCommentQueue(
@@ -2649,8 +2657,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }),
           );
         } else {
-          await issuesApi.cancelComment(issueId, commentId);
+          const removed = await issuesApi.cancelComment(issueId, commentId);
+          if (text) text = removed?.body ?? text; // the reply is the text the server removed
         }
+        offer("Message discarded");
         setDiscardedQueuedCommentIds((current) =>
           new Set(current).add(commentId),
         );
@@ -2666,6 +2676,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           queryKey: queryKeys.issues.comments(issueId),
         });
       } catch (error) {
+        if (!(error instanceof ApiError)) offer("Discard not confirmed");
         const responseBody =
           error instanceof ApiError &&
           typeof error.body === "object" &&
@@ -2698,6 +2709,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     },
     [
       effectiveQueuedCommentQueue,
+      currentUserId,
       issueId,
       onRemoveCommentFromCache,
       pushToast,
