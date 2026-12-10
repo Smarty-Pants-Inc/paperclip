@@ -1,9 +1,8 @@
 import type { ReactNode } from "react";
 import { useMutationState, useQueryClient } from "@tanstack/react-query";
-import type { IssueThreadInteraction, RequestConfirmationInteraction } from "@paperclipai/shared";
+import type { RequestConfirmationInteraction } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
-import { queryKeys } from "@/lib/queryKeys";
 import { interactionResolutionErrorMessage } from "@/lib/interaction-resolution-error";
 import { Button } from "@/components/ui/button";
 
@@ -34,7 +33,7 @@ function AllowedResumeReviewAction({ interaction, disabled }: {
   </>;
 }
 
-function useResumeReview(interaction: RequestConfirmationInteraction, disabled: boolean) {
+function useResumeReview(interaction: RequestConfirmationInteraction, disabled: boolean, onPress?: () => void) {
   const client = useQueryClient();
   const mutationKey = ["resume-review", interaction.companyId, interaction.issueId, interaction.id];
   // The card can be closed and reopened mid-request. Observe the shared cache
@@ -44,16 +43,20 @@ function useResumeReview(interaction: RequestConfirmationInteraction, disabled: 
   const resume = useAccountBoundMutation({
     mutationKey,
     mutationFn: () => issuesApi.resumeReview(interaction.issueId, interaction.id),
-    onSuccess: () => {
-      client.setQueryData<IssueThreadInteraction[]>(queryKeys.issues.interactions(interaction.issueId),
-        rows => rows?.map(row => row.id === interaction.id ? { ...row, canResumeReview: false } : row));
+    // The request stays in flight until the page has read the card again, under whichever key it
+    // watches. A second press cannot go out against the answer from before this one.
+    onSuccess: async () => {
+      await client.invalidateQueries({ queryKey: ["issues", "interactions"] });
       void client.invalidateQueries({ queryKey: ["issues"] });
     },
+    // A refused Resume means this page's answer is old: read the card again.
+    onError: () => void client.invalidateQueries({ queryKey: ["issues", "interactions"] }),
   });
   const press = () => {
     // Cache status changes synchronously in mutate(), before React rerenders:
     // two presses in one event turn still create only one mutation per card.
     if (disabled || client.getMutationCache().find({ mutationKey, exact: true, status: "pending" })) return;
+    onPress?.();
     resume.mutate();
   };
   return { pending, resume, press };
@@ -79,8 +82,8 @@ export function ResumeReviewFooter({ leading, children }: { leading: ReactNode; 
 
 /** The cell is drawn whether or not Resume is offered, so the decisions beside it never move.
  * What it shows follows the server's answer and the request in flight, never a past press. */
-export function useResumeReviewCell(interaction: RequestConfirmationInteraction, disabled: boolean) {
-  const { pending, resume, press } = useResumeReview(interaction, disabled);
+export function useResumeReviewCell(interaction: RequestConfirmationInteraction, disabled: boolean, onPress?: () => void) {
+  const { pending, resume, press } = useResumeReview(interaction, disabled, onPress);
   const offered = interaction.status === "pending" && (interaction.canResumeReview === true || pending);
   return {
     cell: offered
@@ -89,5 +92,6 @@ export function useResumeReviewCell(interaction: RequestConfirmationInteraction,
         </Button>
       : <span aria-hidden="true" data-resume-review-slot />,
     error: offered && resume.error ? interactionResolutionErrorMessage(resume.error) : null,
+    clearError: resume.reset,
   };
 }

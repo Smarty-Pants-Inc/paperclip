@@ -939,7 +939,8 @@ function ConfirmationCard({
   const setRejecting = (revising: boolean) => revising ? updateDraft({ revising }) : clearReviseDraft(sharedKey);
   const setReason = (value: string) => updateDraft({ reason: value });
   const [actionError, setActionError] = useState<string | null>(null);
-  const resumeReview = useResumeReviewCell(interaction, working !== null);
+  // The error region belongs to the latest action: a Resume press clears a decision's error, and a decision clears Resume's.
+  const resumeReview = useResumeReviewCell(interaction, working !== null, () => setActionError(null));
   const [revisionUploading, setRevisionUploading] = useState(false);
   const isPlanConfirmation =
     interaction.payload.target?.type === "issue_document" &&
@@ -971,6 +972,7 @@ function ConfirmationCard({
       return;
     if (!claimReviseDraftWork(sharedKey, action)) return;
     setActionError(null);
+    resumeReview.clearError();
     try {
       if (action === "accept") await onAcceptInteraction?.(interaction);
       else await onRejectInteraction?.(interaction, reason.trim() || undefined);
