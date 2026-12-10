@@ -86,8 +86,10 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
   const parked = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
     .filter(isUuidLike);
   const copiedTake = parseObject(context.parkedInputTaken);
-  const copiedAdded = (key: string) => copiedTake.runId !== run.id && Array.isArray(copiedTake[key])
+  const recorded = (key: string) => Array.isArray(copiedTake[key])
     ? (copiedTake[key] as unknown[]).filter((id): id is string => typeof id === "string") : [];
+  const copiedAdded = (key: string) => copiedTake.runId !== run.id ? recorded(key) : [];
+  const ownAdded = (key: string) => copiedTake.runId === run.id ? recorded(key) : [];
   const addedInput = copiedAdded("inputAdded"), addedMarks = copiedAdded("marksAdded");
   const own = [...queuedCommentIdsFromRunContext(context), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : [])]
     .filter(id => !addedInput.includes(id));
@@ -105,8 +107,9 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
   if (!taken.length) return copiedAdditions ? ownInputOnly() : null;
   const ids = [...taken, ...new Set(own.filter(id => !taken.includes(id)))];
   return { ...withQueuedCommentIdsInRunContext(context, ids), carriedQuestionCommentIds: [...new Set([...taken, ...carried])],
-    parkedInputTaken: { runId: run.id, commentIds: taken, inputAdded: taken.filter(id => !own.includes(id)),
-      marksAdded: taken.filter(id => !carried.includes(id)) } };
+    parkedInputTaken: { runId: run.id, commentIds: taken,
+      inputAdded: [...new Set([...ownAdded("inputAdded"), ...taken.filter(id => !own.includes(id))])],
+      marksAdded: [...new Set([...ownAdded("marksAdded"), ...taken.filter(id => !carried.includes(id))])] } };
 }
 
 /** Issue-release hook: settle proved Pi input, or park input from a failed start. */
