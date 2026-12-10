@@ -1605,8 +1605,13 @@ async function startServerWithDatabaseTeardown(
   });
   // Its stop also removes the run-status listener that wakes resume delivery.
   server.on("close", () => { void budgetEnforcementWorker.stop(); });
-  const instanceScanLease = crossProcessWork ? createInstanceScanLease(db) : undefined;
-  const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting, instanceScanLease);
+  // Each shared scan has its own lease, so a controller that stops running one scan (cleanup pauses in
+  // an idle drain, accounting does not) hands that scan on without keeping it from its peers.
+  const accountingScanLease = crossProcessWork
+    ? createInstanceScanLease(db, "accounting", config.heartbeatSchedulerIntervalMs) : undefined;
+  const cleanupScanLease = crossProcessWork
+    ? createInstanceScanLease(db, "environment_cleanup", config.heartbeatSchedulerIntervalMs) : undefined;
+  const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting, accountingScanLease);
   server.on("close", accountingWorker.stop);
   const personCommentWaitWorker = registerPersonCommentWaitWork(db, deliveryWork);
   server.on("close", personCommentWaitWorker.stop);
@@ -1667,7 +1672,7 @@ async function startServerWithDatabaseTeardown(
   const startEnvironmentCleanup = async () => {
     const worker = registerEnvironmentCleanupWork(db, deliveryWork, {
       sweepPending: runEnvironmentLeaseCleanupSweep,
-      instanceScanLease,
+      instanceScanLease: cleanupScanLease,
       flushLocalOrphanCleanups: cleanupInspectionRuntime.flushLocalOrphanCleanups,
       historical: isCloudManagedInstance() ? historicalCleanup : undefined,
       canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,

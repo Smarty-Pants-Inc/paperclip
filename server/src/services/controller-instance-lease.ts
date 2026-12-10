@@ -450,10 +450,14 @@ export async function fenceBootWithoutInstanceRow(db: Db, bootId: string,
 /** A process claim whose owner a fence decision may rely on being an `api` process. */
 export type ApiProcessClaim = { id: string } & ({ transferRunId: string } | { pluginJobRunId: string });
 
+/** When a controller's dispatch lease ends; null when it is not dispatching. */
+export function controllerInstanceDispatchExpirySql(): SQL {
+  return sql`case when ${controllerInstances.dispatchingAt} is not null then ${controllerInstances.dispatchLeaseExpiresAt} end`;
+}
+
 /** In split-process mode a live dispatch lease also covers controllers that hold no stamped work. */
 export function controllerInstanceEffectiveExpirySql(): SQL {
-  return sql`greatest(${controllerInstances.leaseExpiresAt},
-    case when ${controllerInstances.dispatchingAt} is not null then ${controllerInstances.dispatchLeaseExpiresAt} end)`;
+  return sql`greatest(${controllerInstances.leaseExpiresAt}, ${controllerInstanceDispatchExpirySql()})`;
 }
 
 export async function proveControllerInstance(db: Db, bootId: string, touchedAt: Date | null,
