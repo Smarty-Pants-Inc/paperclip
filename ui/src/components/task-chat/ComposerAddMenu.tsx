@@ -22,7 +22,7 @@ import "./composer-run-settings.css";
 const MOBILE_SHELL_QUERY = "(max-width: 767px)";
 const sandboxLabels = new Map([["", "Use environment default"], ["small", "Small"], ["default", "Medium"], ["large", "Large"], ["xlarge", "Extra large"]]);
 const sandboxLabel = (size: string) => sandboxLabels.get(size) ?? size;
-export type ComposerSandboxSize = { options: string[]; value?: string; onChange: (size: string | undefined) => void };
+export type ComposerSandboxSize = { options: string[]; value?: string; onChange: (size: string | undefined) => void } | { unavailableReason: string };
 
 interface ComposerAddMenuProps {
   mode: IssueWorkMode;
@@ -39,7 +39,7 @@ interface ComposerAddMenuProps {
 }
 
 export function ComposerAddMenu({
-  mode, onModeChange, onAttachFile, attachDisabled, onGoal, privacy, sandbox, disabled, mobile: mobileProp, triggerTestId, menuTestId,
+  mode, onModeChange, onAttachFile, attachDisabled, onGoal, privacy, sandbox: sandboxState, disabled, mobile: mobileProp, triggerTestId, menuTestId,
 }: ComposerAddMenuProps) {
   const [open, setOpen] = useState(false);
   const mobileViewportStyle = useMobileEntityPickerViewportStyle(open);
@@ -53,7 +53,13 @@ export function ComposerAddMenu({
     return () => query.removeEventListener("change", update);
   }, []);
   const mobile = mobileProp ?? narrow;
-  if (!onModeChange && !onAttachFile && !onGoal && !privacy && !sandbox) return null;
+  if (!onModeChange && !onAttachFile && !onGoal && !privacy && !sandboxState) return null;
+  const sandbox = sandboxState && "options" in sandboxState ? sandboxState : undefined;
+  const sandboxNotice = sandboxState && "unavailableReason" in sandboxState && (
+    <p role="status" className="px-2 py-1 text-sm text-muted-foreground">
+      Sandbox size unavailable. {sandboxState.unavailableReason}
+    </p>
+  );
   const actions: Array<{ id: string; label: string; detail?: string; Icon: LucideIcon; select: () => void; disabled?: boolean; selected?: boolean }> = [
     ...(onAttachFile ? [{ id: "composer-add-file", label: "Files and images", Icon: Paperclip, select: onAttachFile, disabled: attachDisabled }] : []),
     ...(privacy ? [{ id: "composer-add-private", label: "Private task", detail: privacy.inherited, Icon: Lock, select: () => privacy.onChange(!privacy.private), selected: privacy.private, disabled: Boolean(privacy.inherited) }] : []),
@@ -86,7 +92,7 @@ export function ComposerAddMenu({
         onClick={() => { goalFocusRef.current = action.id === "composer-add-goal"; action.select(); setOpen(false); }}
         className="flex min-h-11 w-full items-center gap-3 rounded-md px-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
         {content(action)}
-      </button>)}{sandbox && <label className="flex min-h-11 items-center gap-3 px-2 text-sm">
+      </button>)}{sandboxNotice}{sandbox && <label className="flex min-h-11 items-center gap-3 px-2 text-sm">
         <Server className="size-4 shrink-0 text-muted-foreground" aria-hidden /> Sandbox size
         <select className="min-w-0 flex-1 rounded-md bg-background text-foreground focus-visible:ring-2 focus-visible:ring-ring" value={sandbox.value ?? ""} onChange={(event) => { sandbox.onChange(event.target.value || undefined); setOpen(false); }}>
           {["", ...sandbox.options].map(size => <option key={size} value={size}>{sandboxLabel(size)}</option>)}
@@ -102,6 +108,7 @@ export function ComposerAddMenu({
       {actions.map((action) => <DropdownMenuItem key={action.id} onSelect={action.select} disabled={action.disabled} data-testid={action.id}>
         {content(action)}
       </DropdownMenuItem>)}
+      {sandboxNotice}
       {sandbox && <DropdownMenuSub>
         <DropdownMenuSubTrigger data-testid="composer-add-sandbox-size">
           <Server className="size-4 text-muted-foreground" aria-hidden /> Sandbox size
