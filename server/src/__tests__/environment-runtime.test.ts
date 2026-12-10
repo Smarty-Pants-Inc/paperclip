@@ -5431,6 +5431,66 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(f.call.mock.calls.filter(call => call[1] === "environmentAcquireLease")).toHaveLength(1);
   });
 
+  async function seedBusyWarmSession(f: Awaited<ReturnType<typeof seedSettlingWarmLease>>) {
+    const { warmNativeSessionsForTests } = await import("../services/native-runtime/native-session-executor.js");
+    const key = randomUUID(), closes: string[] = [];
+    warmNativeSessionsForTests.set(key, { runId: f.predecessorRunId, companyId: f.input.companyId, agentId: f.input.agentId,
+      issueId: null, environmentId: f.input.environment.id, providerLeaseId: f.predecessor.lease.providerLeaseId!,
+      busy: true, idleTimer: null, lastActivityAt: new Date().toISOString(),
+      session: { close: async () => { closes.push("close"); } } } as never);
+    return { closes, forget: () => warmNativeSessionsForTests.delete(key) };
+  }
+
+  it("stops and keeps the sandbox at once when a person stops a run whose warm session is busy", async () => {
+    const f = await seedSettlingWarmLease(new Date(), "succeeded");
+    const busy = await seedBusyWarmSession(f);
+    try {
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.predecessorRunId));
+      const startedAt = performance.now();
+      await f.runtime.releaseRunLeases(f.predecessorRunId, "expired", undefined, "stop_and_retain", true);
+      expect(performance.now() - startedAt).toBeLessThan(2_000);
+      expect(await remoteExecutionHasStopped(db, f.input.companyId, f.predecessorRunId)).toBe(true);
+      expect(f.call.mock.calls.filter(call => call[1] === "environmentStopLease")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(call => call[1] === "environmentDestroyLease")).toHaveLength(0);
+      expect(busy.closes).toEqual([]);
+    } finally { busy.forget(); }
+  });
+
+  it("keeps a finished run's sandbox running for its busy warm session only until the hold from the first pass ends", async () => {
+    const f = await seedSettlingWarmLease(new Date(), "succeeded");
+    const busy = await seedBusyWarmSession(f);
+    try {
+      await f.runtime.releaseRunLeases(f.predecessorRunId, "released", undefined, "stop_and_retain");
+      const held = (await environmentService(db).getLeaseById(f.predecessor.lease.id))!;
+      expect(held.status).toBe("active");
+      const owed = held.metadata?.warmCloseOwed as { leaseId: string; since: string };
+      expect(owed.leaseId).toBe(held.id);
+      // A second pass inside the hold keeps the first mark: the deadline is never renewed.
+      await f.runtime.releaseRunLeases(f.predecessorRunId, "released", undefined, "stop_and_retain");
+      const again = (await environmentService(db).getLeaseById(f.predecessor.lease.id))!;
+      expect(again.status).toBe("active");
+      expect((again.metadata?.warmCloseOwed as { since: string }).since).toBe(owed.since);
+      expect(f.call.mock.calls.filter(call => call[1] === "environmentStopLease")).toHaveLength(0);
+      // The pass after the hold's end (as the deferred retry finds it) stops and keeps the sandbox.
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+        warmCloseOwed: { ...owed, since: new Date(Date.now() - 5 * 60_000 - 1).toISOString() } })}::jsonb` })
+        .where(eq(environmentLeases.id, held.id));
+      await f.runtime.releaseRunLeases(f.predecessorRunId, "released", undefined, "stop_and_retain");
+      expect(await remoteExecutionHasStopped(db, f.input.companyId, f.predecessorRunId)).toBe(true);
+      expect(f.call.mock.calls.filter(call => call[1] === "environmentStopLease")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(call => call[1] === "environmentDestroyLease")).toHaveLength(0);
+    } finally { busy.forget(); }
+  });
+
+  it("owes no close for a mark that a provider echoed from an earlier lease of the same sandbox", async () => {
+    const f = await seedSettlingWarmLease(new Date(), "succeeded");
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+      warmCloseOwed: { leaseId: randomUUID(), since: new Date().toISOString(), failedCloses: 5 } })}::jsonb` })
+      .where(eq(environmentLeases.id, f.predecessor.lease.id));
+    await f.runtime.releaseRunLeases(f.predecessorRunId, "released", undefined, "stop_and_retain");
+    expect(await remoteExecutionHasStopped(db, f.input.companyId, f.predecessorRunId)).toBe(true);
+  });
+
   it("does not wait for a warm lease that a predecessor finished long ago and never released", async () => {
     const f = await seedSettlingWarmLease(new Date(Date.now() - 10 * 60_000));
     const startedAt = Date.now();

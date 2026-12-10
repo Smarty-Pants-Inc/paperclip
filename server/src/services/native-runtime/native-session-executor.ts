@@ -1073,6 +1073,8 @@ async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
 }
 
 const warmNativeSessions = new Map<string, WarmNativeSession>();
+/** Tests seed a host-held warm session here, as a finished turn leaves it (its session handle is theirs). */
+export const warmNativeSessionsForTests = warmNativeSessions;
 // Launch/recovery identifies the OS process; session publication binds that receipt to the
 // authenticated Runner. A controller restart or replacement session never inherits a hint.
 const preparationProcesses = new WeakMap<AdapterExecutionTarget, { check: string; generation: string }>();
