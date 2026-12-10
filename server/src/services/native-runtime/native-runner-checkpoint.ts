@@ -273,9 +273,11 @@ export function nativeRunnerCheckpointPersistence(db: Db, bootId: string, author
   return { db, bootId, authorityRunId, onFailure: async (runId: string, leaseOwner: string) => {
     try { await detach([runId], leaseOwner); }
     finally {
+      // End only a live lease. Setting a lapsed one to the current time would
+      // move its expiry past a restart claim's earlier time sample.
       await db.update(nativeRunFinalizations).set({ leaseExpiresAt: sql`clock_timestamp()` })
         .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.controllerBootId, bootId), eq(nativeRunFinalizations.leaseOwner, leaseOwner),
-          isNull(nativeRunFinalizations.resultId)));
+          isNull(nativeRunFinalizations.resultId), gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`)));
     }
   } };
 }
