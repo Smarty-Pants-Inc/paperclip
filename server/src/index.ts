@@ -405,6 +405,19 @@ async function startServerWithDatabaseTeardown(
   ): Promise<MigrationSummary> {
     const autoApply = opts?.autoApply === true;
     let state = await inspectMigrations(connectionString);
+    // A deployment that rolls back across migrations can refuse to serve a
+    // schema newer than this build, instead of mis-reading what it adds.
+    if (state.newerApplied && process.env.PAPERCLIP_MIGRATION_REFUSE_NEWER_SCHEMA === "true") {
+      const { newerApplied: newer } = state;
+      const applied = newer.name ?? `hash ${newer.hash?.slice(0, 12) ?? "unknown"}`;
+      throw new Error(
+        `${label} has an applied migration newer than this build: ${applied}, recorded at ` +
+          `${new Date(newer.createdAt).toISOString()}. This build's newest migration is ${newer.newestKnown.fileName} ` +
+          `(${new Date(newer.newestKnown.folderMillis).toISOString()}). Refusing to start against a newer schema ` +
+          "(PAPERCLIP_MIGRATION_REFUSE_NEWER_SCHEMA=true). Roll forward to a build that has that migration, or set " +
+          "PAPERCLIP_MIGRATION_REFUSE_NEWER_SCHEMA=false deliberately after draining running work.",
+      );
+    }
     if (state.status === "needsMigrations" && state.reason === "pending-migrations") {
       const repair = await reconcilePendingMigrationHistory(connectionString);
       if (repair.repairedMigrations.length > 0) {

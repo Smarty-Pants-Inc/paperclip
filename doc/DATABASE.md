@@ -345,6 +345,18 @@ array lists every packed migration in journal order with `idx`, `tag`,
 `compatibility`, `classified` (the classifier's verdict before an override),
 `override`, `overrideJustification`, and `reasons`.
 
+### Refusing a newer schema
+
+By default a build starts against a database that has migrations it does not
+have, so the previous release keeps serving after an `online_compatible`
+migration. A deployment that rolls back across migrations can make that a
+refusal instead. With `PAPERCLIP_MIGRATION_REFUSE_NEWER_SCHEMA=true`, the server
+refuses to start when the database has an applied migration that this build
+has no file for, recorded after this build's newest migration. The message
+names both migrations. Roll forward to a build that has the newer migration, or
+set the flag to `false` deliberately after draining running work. Builds from
+before this check do not refuse.
+
 ## Migration authoring checklist
 
 Older embedded databases can use `SQL_ASCII`. Test encoding-sensitive SQL on
