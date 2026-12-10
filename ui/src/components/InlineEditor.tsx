@@ -14,7 +14,7 @@ interface InlineEditorProps {
   value: string;
   /** Session replay treatment of the rendered markdown (see `MarkdownBody`). Editing always masks. */
   replayContent?: "customer" | "work";
-  onSave: (value: string, editBase?: string) => void | Promise<unknown>;
+  onSave: (value: string, editBase?: { read: () => string; confirm: (saved: string) => void }) => void | Promise<unknown>;
   as?: "h1" | "h2" | "p" | "span";
   className?: string;
   placeholder?: string;
@@ -124,7 +124,7 @@ function OwnedInlineEditor({
   const [multilineFocused, setMultilineFocused] = useState(false);
   const [draft, setDraft] = useState(value);
   // A refresh must not silently rebase text under the person's hands. Advance only on our own save.
-  const bodyBase = useRef<{ value: string } | null>(null);
+  const bodyBase = useRef<{ value: string; storedDraft?: string } | null>(null);
   const editValue = bodyEditor && multilineEditing ? bodyBase.current?.value ?? value : value;
   const unownedDraft = useRef<StoredInlineDraft | null>(null);
   const lastPropValueRef = useRef(value);
@@ -139,15 +139,24 @@ function OwnedInlineEditor({
   const pendingFocusFrameRef = useRef<number | null>(null);
   const justEnteredEditRef = useRef(multiline && defaultEditing);
   const hasBeenFocusedRef = useRef(false);
+  const storageKey = draftKey && draftOwner !== undefined ? `paperclip:inline-draft:v2:${draftOwner}:${draftKey}` : null;
   const autosave = useDurableAutosave<string>({
     sourceId: `inline-editor:${useId()}`,
     targetKey: draftKey ?? undefined,
     save: async (next) => {
       const base = bodyBase.current;
-      if (base) {
-        await onSave(next, base.value);
-        base.value = next;
-      } else await onSave(next);
+      await onSave(next, base ? {
+        read: () => base.value,
+        confirm: (saved) => {
+          if (storageKey && bodyBase.current === base && base.storedDraft !== undefined) {
+            const stored = loadStructuredDraft<StoredInlineDraft | null>(storageKey, null);
+            if (stored && stored.base === base.value && stored.draft === base.storedDraft && stored.draft.trim() !== saved) {
+              saveStructuredDraft(storageKey, { ...stored, base: saved });
+            }
+          }
+          base.value = saved;
+        },
+      } : undefined);
     },
   });
   const { markDirty, clearDirty, reset, run: runAutosave } = autosave;
@@ -170,7 +179,6 @@ function OwnedInlineEditor({
   // Unsaved edits are stored with the value they were based on, so a restored
   // edit never silently overwrites a newer server value, and per signed-in
   // account, so another account in this browser never sees or saves them.
-  const storageKey = draftKey && draftOwner !== undefined ? `paperclip:inline-draft:v2:${draftOwner}:${draftKey}` : null;
   const clearStoredDraft = useCallback(() => {
     if (!storageKey) return;
     try {
@@ -193,8 +201,11 @@ function OwnedInlineEditor({
     setDraft(next);
     if (draftOwner === undefined) unownedDraft.current = { version: 1, draft: next, base: editValue };
     if (!storageKey) return;
-    if (next.trim() === editValue.trim()) clearStoredDraft();
-    else saveStructuredDraft(storageKey, { version: 1, draft: next, base: editValue } satisfies StoredInlineDraft);
+    const base = bodyBase.current;
+    if (base) base.storedDraft = next;
+    const saved = base?.value ?? editValue;
+    if (next.trim() === saved.trim()) clearStoredDraft();
+    else saveStructuredDraft(storageKey, { version: 1, draft: next, base: saved } satisfies StoredInlineDraft);
   }, [clearStoredDraft, draftOwner, storageKey, editValue]);
 
   useEffect(() => {
@@ -230,7 +241,7 @@ function OwnedInlineEditor({
       return;
     }
     restoredBaseRef.current = stored;
-    if (bodyEditor) bodyBase.current = { value: stored.base };
+    if (bodyEditor) bodyBase.current = { value: stored.base, storedDraft: stored.draft };
     setDraft(stored.draft);
     if (multiline) {
       setMultilineEditing(true);

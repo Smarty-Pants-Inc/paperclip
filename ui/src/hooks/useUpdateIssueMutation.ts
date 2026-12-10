@@ -17,8 +17,8 @@ import { applyOptimisticIssueFieldUpdate, matchesIssueRef } from "@/lib/optimist
 import { queryKeys } from "@/lib/queryKeys";
 
 export interface UpdateIssueVariables {
-  /** Client-only preflight for body edits; never sent as a PATCH field. */
-  expectedDescription?: string;
+  /** Read and confirm the edit's base in its existing issue write turn. Client-only. */
+  expectedDescription?: { read: () => string; confirm: (saved: string) => void };
   /** Issue id or identifier. */
   id: string;
   data: Record<string, unknown>;
@@ -206,7 +206,7 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
       if (expectedDescription !== undefined) {
         const current = await issuesApi.getCore(id, { cache: "no-store", fresh: true });
         assertCurrentAccount();
-        if ((current.description ?? "") !== expectedDescription) {
+        if ((current.description ?? "") !== expectedDescription.read()) {
           throw new ApiError("The body changed elsewhere. Your text is still here.", 409, {});
         }
       }
@@ -234,6 +234,7 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
       };
     },
     onSuccess: (result: IssueUpdateResponse, variables: UpdateIssueVariables) => {
+      variables.expectedDescription?.confirm(result.description ?? "");
       onSuccess?.(result, variables);
     },
     onError: (error: Error, _variables: UpdateIssueVariables, context: UpdateIssueContext | undefined) => {
