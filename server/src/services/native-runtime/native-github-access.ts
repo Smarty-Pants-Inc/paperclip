@@ -10,6 +10,7 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
+import { BRIDGE_QUEUE_WAIT_HEADER, bridgeQueueWaitMs } from "@paperclipai/adapter-utils/bridge-transport-contract";
 import { gitHubRepositoryHint } from "../git-credentials.js";
 
 type Binding = { companyId: string; agentId: string; issueId: string; runId: string };
@@ -29,7 +30,8 @@ export async function createNativeGitHubAccess(input: {
   target: LauncherInput["target"];
   cwd: string;
   env: NodeJS.ProcessEnv;
-  resolveCredentials: (binding: Binding & { repository?: string }) => Promise<unknown>;
+  /** `receivedAt` (ms since epoch) is when a file-bridge request was queued; the launcher's 10 s count from it. */
+  resolveCredentials: (binding: Binding & { repository?: string; receivedAt?: number }) => Promise<unknown>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   launcherKey?: string;
   /** Times one part of the setup. Diagnostic only: it must return what the work returns. */
@@ -64,6 +66,9 @@ export async function createNativeGitHubAccess(input: {
     bridge = null;
   };
   const server = createServer(async (req, res) => {
+    // The file bridge found this request on a poll, up to its idle wait after the launcher sent it.
+    const queueWait = req.headers[BRIDGE_QUEUE_WAIT_HEADER];
+    const receivedAt = queueWait === undefined ? undefined : Date.now() - bridgeQueueWaitMs(queueWait);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Type", "application/json");
     req.resume();
@@ -104,7 +109,8 @@ export async function createNativeGitHubAccess(input: {
         reply(403, { error: "Invalid GitHub repository hint" });
         return;
       }
-      const result = await input.resolveCredentials({ ...binding, ...(repository ? { repository } : {}) });
+      const result = await input.resolveCredentials({ ...binding, ...(repository ? { repository } : {}),
+        ...(receivedAt === undefined ? {} : { receivedAt }) });
       if (active !== binding || stopped) {
         reply(403, { error: "GitHub run ended during credential acquisition" });
         return;

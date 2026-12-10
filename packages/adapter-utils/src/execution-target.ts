@@ -61,6 +61,7 @@ import {
   type SandboxRunLogTailFactory,
 } from "./sandbox-run-log-stream.js";
 import {
+  BRIDGE_QUEUE_WAIT_HEADER,
   DEFAULT_DUPLEX_BROKER_BUDGETS,
   DUPLEX_CHANNEL_LOST_ERROR_CODE,
   isSafeBridgeMethod,
@@ -4946,6 +4947,8 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
        * buffers count toward the same host process ceiling as request buffers.
        */
       reservation?: BridgeBodyReservation;
+      /** File bridge only: the host time before which the request was not in its queue. */
+      notQueuedBefore?: number;
     },
   ): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> => {
     const method = request.method.trim().toUpperCase() || "GET";
@@ -4966,6 +4969,12 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     }
     headers.set("authorization", `Bearer ${hostApiToken}`);
     headers.set("x-paperclip-run-id", input.runId);
+    // A file-bridge request waited in its queue until a poll found it: up to the worker's idle wait, before any
+    // receiver's clock starts. Say how long at most, so a receiver with a caller deadline counts from the queueing.
+    headers.delete(BRIDGE_QUEUE_WAIT_HEADER);
+    if (options?.notQueuedBefore !== undefined) {
+      headers.set(BRIDGE_QUEUE_WAIT_HEADER, String(Math.max(0, Date.now() - options.notQueuedBefore)));
+    }
     // Abort the forward when the caller aborts the request (its per-iteration
     // timeout or watchdog fired, or the broker's forward budget ended), or after
     // the forward budget here, whichever comes first.
@@ -5395,6 +5404,7 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       // The worker encodes binary bodies only at the queue boundary.
       handleRequest: (request, options) => forwardBridgeRequest(request, options?.signal, {
         reservation: options?.reservation,
+        notQueuedBefore: options?.notQueuedBefore,
       }),
     });
     server = await startSandboxCallbackBridgeServer({

@@ -19,6 +19,7 @@ import type { heartbeatService } from "../services/heartbeat.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
 import { gitHubRepositoryHint } from "../services/git-credentials.js";
+import { BRIDGE_QUEUE_WAIT_HEADER, bridgeQueueWaitMs } from "@paperclipai/adapter-utils/bridge-transport-contract";
 
 function bearer(req: Request) {
   const value = req.header("authorization") ?? "";
@@ -40,9 +41,9 @@ function resultContent(value: unknown) {
 
 const githubCredentialArrivals = new WeakMap<Request, number>();
 /** The app mounts this on POST /runtime-tools/github/credentials before any other middleware, so the launcher's 10 s
- * per request also cover admission and a slow body. */
+ * per request also cover admission, a slow body and the time a file-bridge request waited in its queue. */
 export const stampGitHubCredentialArrival: RequestHandler = (req, _res, next) => {
-  githubCredentialArrivals.set(req, Date.now());
+  githubCredentialArrivals.set(req, Date.now() - bridgeQueueWaitMs(req.headers[BRIDGE_QUEUE_WAIT_HEADER]));
   next();
 };
 

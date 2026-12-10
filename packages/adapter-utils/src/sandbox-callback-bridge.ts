@@ -862,9 +862,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
   // The handler then finalizes with its own error response, so the request does
   // not strand with no response. A handler that ignores the signal keeps its
   // earlier behavior.
+  // `options.notQueuedBefore` is a host time (ms since epoch): when the worker began its last listing that did not
+  // show this request. The request was queued after it, so it has waited in the queue at most since then.
   handleRequest: (
     request: Omit<SandboxCallbackBridgeRequest, "body" | "bodyEncoding"> & { body: string | Buffer },
-    options?: { signal: AbortSignal; reservation: BridgeBodyReservation },
+    options?: { signal: AbortSignal; reservation: BridgeBodyReservation; notQueuedBefore: number },
   ) => Promise<{
     status: number;
     headers?: Record<string, string>;
@@ -1007,7 +1009,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
   };
   const inFlightRequestGuards = new Map<string, RequestFinalizeGuard>();
 
-  const processRequestFile = async (fileName: string) => {
+  const processRequestFile = async (fileName: string, notQueuedBefore: number) => {
     // Skip a request that already has an active attempt. The guard map holds only
     // in-flight attempts; the attempt's finally removes its guard when it ends. A
     // file that still has a guard is in flight, or it waits for its aborted-handler
@@ -1191,7 +1193,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         const { bodyEncoding, ...forwardRequest } = request;
         const result = await input.handleRequest({ ...forwardRequest,
           body: bodyEncoding === "base64" ? decodeSandboxBridgeBody(request, maxBodyBytes) : request.body,
-        }, { signal: guard.controller.signal, reservation });
+        }, { signal: guard.controller.signal, reservation, notQueuedBefore });
         handlerReturned = true;
         const responseBytes = Buffer.byteLength(result.body ?? "");
         if (responseBytes > maxBodyBytes) throw new Error("Bridge response body exceeded the configured size limit.");
@@ -1570,8 +1572,12 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // keeps probing for recovery.
       let consecutivePollFailures = 0;
       let idleWaitMs = pollIntervalMs;
+      // When the last listing began. A request that a later listing shows first was queued after it; the idle
+      // wait is before that listing, so the request's handler is told this time, not the time it was found.
+      let lastListingAt = Date.now();
       while (true) {
         let fileNames: string[];
+        const listingAt = Date.now();
         try {
           fileNames = await withTimeout(
             input.client.listJsonFiles(directories.requestsDir),
@@ -1599,6 +1605,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
           await new Promise((resolve) => setTimeout(resolve, backoffMs));
           continue;
         }
+        const notQueuedBefore = lastListingAt;
+        lastListingAt = listingAt;
         // A file whose attempt is still in flight (or waiting on its 504
         // backstop) is not actionable: `processRequestFile` would skip it via
         // the guard map. Treat an all-guarded listing like an empty one and
@@ -1643,10 +1651,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
             await withTimeout(
               input.runtimeSpan
                 ? input.runtimeSpan(CALLBACK_BRIDGE_RELAY_REQUEST_SPAN, () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, notQueuedBefore),
                   )
                 : runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, notQueuedBefore),
                   ),
               iterationTimeoutMs,
               `Sandbox callback bridge process request ${fileName}`,

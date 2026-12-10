@@ -49,6 +49,19 @@ export const DEFAULT_DUPLEX_BROKER_BUDGETS: DuplexBrokerBudgets = {
 };
 
 /**
+ * Request header the file bridge puts on each forward: the longest the request can have waited in the bridge's
+ * queue, in milliseconds. The host polls that queue, so a request waits there before the host sees it. A receiver
+ * that must answer inside its caller's deadline counts from then. Only the host sets it: the forward drops a
+ * value the sandbox sent.
+ */
+export const BRIDGE_QUEUE_WAIT_HEADER = "x-paperclip-bridge-queue-wait-ms";
+
+/** The header's value in milliseconds; 0 when it is absent or not a plain number. */
+export function bridgeQueueWaitMs(value: unknown): number {
+  return typeof value === "string" && /^\d{1,7}$/.test(value) ? Number(value) : 0;
+}
+
+/**
  * The safe HTTP methods. RFC 7231 section 4.2.1 defines this set. A safe method
  * does not change host state, so the host applies no mutation for it. A caller
  * can retry a safe method after a forward failure without a double-apply risk.
