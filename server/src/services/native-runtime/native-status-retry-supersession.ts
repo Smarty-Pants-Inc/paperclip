@@ -1,5 +1,7 @@
-import { agentWakeupRequests, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 
@@ -87,4 +89,53 @@ export async function nativeStatusRetryTakenOver(db: Db, input: {
         and jsonb_typeof(successor.context_snapshot->'carriedQuestionCommentIds') = 'array'
         and jsonb_array_length(successor.context_snapshot->'carriedQuestionCommentIds') > 0)`)).limit(1);
   return Boolean(taken);
+}
+
+/** Caller is claiming the run the dispatcher made for a status retry. True only on positive proof that the run would
+ * only answer again: it is the certified, input-free retry of an applied status decision for a failed turn of the
+ * owner's chat; that failed run's presented reply is saved and is one the agent wrote, not the Runner's fixed
+ * sentence for a turn in which the agent wrote nothing; no message waits on a receipt for a first turn to claim; and
+ * every message the failed run was handed has an answer. Anything short of that proof keeps the retry. */
+export async function nativeStatusRetryOwesNothing(db: Db, run: { companyId: string; agentId: string; contextSnapshot: unknown },
+  issueId: string) {
+  const context = run.contextSnapshot && typeof run.contextSnapshot === "object" ? run.contextSnapshot as Record<string, unknown> : {};
+  const retry = context.nativeStatusRetry && typeof context.nativeStatusRetry === "object" ? context.nativeStatusRetry as Record<string, unknown> : {};
+  const intentId = context.nativeStatusWakeIntentId, sourceRunId = retry.sourceRunId;
+  if (context.source !== "native_status_decision" || typeof intentId !== "string" || !isUuidLike(intentId)
+    || typeof sourceRunId !== "string" || !isUuidLike(sourceRunId) || context.wakeCommentId || context.commentId
+    || context.interactionId || queuedCommentIdsFromRunContext(context).length) return false;
+  const [certified] = await db.select({ userId: issues.conversationUserId }).from(agentWakeupRequests)
+    .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.companyId, agentWakeupRequests.companyId),
+      sql`${statusDecisionEffects.targetId} = ${agentWakeupRequests.id}::text`, eq(statusDecisionEffects.targetType, "agent_wakeup_request"),
+      eq(statusDecisionEffects.effectKind, "schedule_retry"), eq(statusDecisionEffects.deliveryState, "delivered")))
+    .innerJoin(statusDecisions, and(eq(statusDecisions.companyId, statusDecisionEffects.companyId),
+      eq(statusDecisions.issueId, statusDecisionEffects.issueId), eq(statusDecisions.id, statusDecisionEffects.decisionId)))
+    .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId), eq(issues.id, statusDecisions.issueId)))
+    .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, intentId),
+      eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.source, "automation"),
+      eq(agentWakeupRequests.requestedByActorType, "system"), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, eq(statusDecisions.issueId, issueId),
+      eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.runId, sourceRunId),
+      sql`${agentWakeupRequests.idempotencyKey} = 'native-status:' || ${statusDecisions.id}::text || ':retry'`,
+      inputFreeRetry(issueId, [intentId]), eq(issues.assigneeAgentId, run.agentId), eq(issues.conversationAgentId, run.agentId),
+      isNotNull(issues.conversationUserId))).limit(1);
+  if (!certified?.userId) return false;
+  const [saved] = await db.select({ id: issueComments.id }).from(heartbeatRuns).innerJoin(issueComments, and(
+    eq(issueComments.companyId, heartbeatRuns.companyId), eq(issueComments.createdByRunId, heartbeatRuns.id),
+    sql`${issueComments.id}::text = ${heartbeatRuns.resultJson}#>>'{presentationDecision,commentId}'`))
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.status, "failed"),
+      eq(issueComments.issueId, issueId), eq(issueComments.authorType, "agent"), isNull(issueComments.deletedAt),
+      sql`btrim(${issueComments.body}) <> ''`,
+      sql`btrim(${issueComments.body}) !~ '^The .+ run (failed|stopped) before it completed[.]$'`)).limit(1);
+  if (!saved) return false;
+  const [parked] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`)).limit(1);
+  if (parked) return false;
+  const { personRetryOwedQuestionIds } = await import("../fresh-continuation-retry-fold.js");
+  const owed = await personRetryOwedQuestionIds(db, { companyId: run.companyId, issueId, agentId: run.agentId, sourceRunId,
+    userId: certified.userId, unstopped: true });
+  return owed !== null && owed.length === 0;
 }

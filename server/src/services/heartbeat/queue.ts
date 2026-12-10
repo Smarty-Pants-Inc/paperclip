@@ -960,6 +960,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   const CLOSED_TASK_CONTINUATION = { error: "The task was closed before this continuation started.",
     errorCode: "issue_closed_before_start" };
+  const STATUS_RETRY_NOTHING_OWED = { error: "The failed turn had already answered every message it was handed.",
+    errorCode: "native_status_retry_nothing_owed" };
   const RECOVERY_NO_LONGER_NEEDED = { error: "The task no longer needed this recovery run when its turn came.",
     errorCode: "recovery_no_longer_needed" };
 
@@ -1194,6 +1196,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // follow-up, which may reopen the task through the normal path.
         if (closed.kind !== "carries_person_message") return null;
       }
+    }
+    // A failed chat turn's automatic retry, when that turn already saved the agent's answer to every message it was
+    // handed: its run would only answer again. Cancelled before it starts, on that proof only; asked again under the lock.
+    if (continuedIssueId && runContext.source === "native_status_decision" && await (await import(
+      "../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryOwesNothing(db, run, continuedIssueId)) {
+      const closed = await cancelClosedTaskContinuation(run, continuedIssueId, STATUS_RETRY_NOTHING_OWED);
+      if (closed.kind === "cancelled") {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: closed.run.finishedAt ?? new Date(),
+          error: STATUS_RETRY_NOTHING_OWED.errorCode });
+        await releaseIssueExecutionAndPromote(closed.run, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
+      if (closed.kind !== "carries_person_message") return null;
     }
     const interactionDelivery = await recheckQueuedRunInteractions(db, run);
     if (interactionDelivery.run.status !== "queued") return null;
@@ -1630,6 +1644,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const owes = await finishedChatTurnOwes(run, issueId, tx);
         if (owes === false || (owes && !sourceTurnSeen)) return declined("recovery_source_turn_finished", run.retryOfRunId ?? undefined);
       }
+      // The failed turn's reply can be saved between the question before this claim and this lock: leave the retry
+      // queued, and the next pass cancels it.
+      if (issueId && context.source === "native_status_decision" && await (await import(
+        "../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryOwesNothing(tx, run, issueId))
+        return declined("native_status_retry_nothing_owed");
       return { ownsIssue, blocked: false };
     }
     async function bindClaimedIssueExecution(tx: Db, ownsIssue: boolean, claimedRun: typeof heartbeatRuns.$inferSelect | null | undefined) {
