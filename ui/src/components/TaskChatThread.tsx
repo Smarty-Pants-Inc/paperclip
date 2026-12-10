@@ -1514,14 +1514,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return chains;
   }, [runs, linkedRuns, liveRuns, activeRun, requestCommentByRun, linkedRunMetaById, comments, replyCommentsByRun, isUserStop]);
 
-  // Pi's Stop (Esc): the messages it hadn't taken go back into the stopping person's input box, once.
-  // Keyed on state (his returned messages still exist), so a reload or another of his devices restores too.
+  // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
+  // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
+  // first stopper. Keyed on state (the returned messages still exist), so a reload or another of the
+  // author's devices restores too.
   const restoredStopCommentIds = useRef(new Set<string>());
   useLayoutEffect(() => {
     const availableIds = new Set(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => comment.id));
     for (const meta of linkedRunMetaById.values()) {
-      const stop = meta.resultJson?.personStop as { userId?: unknown; returned?: unknown } | undefined;
-      if (!onRestoreStoppedMessages || !currentUserId || stop?.userId !== currentUserId) continue;
+      const stop = meta.resultJson?.personStop as { returned?: unknown } | undefined;
+      if (!onRestoreStoppedMessages || !currentUserId) continue;
       const orderedIds = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
       const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
       if (!returned.length) continue;
