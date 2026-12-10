@@ -369,6 +369,7 @@ import {
 import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 import {
   cleanupGitHubOperationLaunchers,
+  hasQualifiedGitHubLauncherTemplates,
   prepareGitHubExecutionEnvironment,
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
@@ -410,6 +411,7 @@ import { conflict, HttpError, notFound } from "../errors.js";
 
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
+import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 
 import {
   queuedCommentIdsFromRunContext,
@@ -587,6 +589,7 @@ import {
 } from "./environment-runtime.js";
 import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { runAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
 
 import {
@@ -2008,7 +2011,7 @@ export function heartbeatService(
   ) {
     const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
       activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
-      try { await executeRunAttempt(runId, runOptions); }
+      try { await runInRunAttemptScope(() => executeRunAttempt(runId, runOptions)); }
       finally {
         const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
         if (remaining) activeRunEntryScopes.set(runId, remaining);
@@ -2541,19 +2544,77 @@ export function heartbeatService(
           agentId: agent.id,
         })
       ) {
-        try {
-          await timePreparation("issue_checkout", () => issuesSvc.checkout(
-            issueId,
-            agent.id,
-            typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
-            run.id,
-          ));
-          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
-        } catch (error) {
-          if (!isCheckoutConflictError(error)) throw error;
-          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+        const skipRedundantConversationCheckout =
+          agent.adapterType === "paperclip_runner" &&
+          preparedConversation.conversation === true &&
+          context.source === "issue.comment" &&
+          context.conversationMode === true &&
+          context.wakeReason === "issue_commented" &&
+          context.wakeSource === "on_demand" &&
+          context.wakeTriggerDetail === "manual" &&
+          issueContext.status === "in_progress" &&
+          issueContext.assigneeAgentId === agent.id &&
+          issueContext.parentId === null &&
+          issueContext.executionRunId === run.id &&
+          (issueContext.checkoutRunId === null || issueContext.checkoutRunId === run.id);
+        // Empty checkout locks still need adopting so the Runner prompt can
+        // keep its checked-out marker without the full checkout repair path.
+        let checkedOutOnFastPath = false;
+        if (
+          skipRedundantConversationCheckout &&
+          issueContext.checkoutRunId === null
+        ) {
+          const [adopted] = await db.transaction(async (tx) => {
+            await notifyStatusCardIssueChange(tx, agent.companyId);
+            return tx
+              .update(issues)
+              .set({
+                checkoutRunId: run.id,
+                executionRunId: run.id,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(issues.id, issueId),
+                  eq(issues.companyId, agent.companyId),
+                  eq(issues.status, "in_progress"),
+                  eq(issues.assigneeAgentId, agent.id),
+                  isNull(issues.checkoutRunId),
+                  or(
+                    isNull(issues.executionRunId),
+                    eq(issues.executionRunId, run.id),
+                  ),
+                ),
+              )
+              .returning({ id: issues.id });
+          });
+          checkedOutOnFastPath = adopted !== undefined;
+          if (checkedOutOnFastPath) {
+            issueContext.checkoutRunId = run.id;
+            issueContext.executionRunId = run.id;
+          }
         }
-        issueContext = await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
+
+        if (
+          skipRedundantConversationCheckout &&
+          (checkedOutOnFastPath || issueContext.checkoutRunId === run.id)
+        ) {
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+        } else {
+          try {
+            await timePreparation("issue_checkout", () => issuesSvc.checkout(
+              issueId,
+              agent.id,
+              typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
+              run.id,
+            ));
+            context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+          } catch (error) {
+            if (!isCheckoutConflictError(error)) throw error;
+            context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+          }
+          issueContext = await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
+        }
       }
       if (
         issueId &&
@@ -3378,6 +3439,52 @@ export function heartbeatService(
       if (issueId && (!executionTarget || executionTarget.kind === "local")) {
         await recordLegacyCaseHandoffCleanupIntent(db, { runId: run.id, issueId, controllerBootId: legacyControllerBootId, scratch: runScratch });
       }
+      const freshManagedPiSandboxStart = !previousSessionParams && !run.nativeSessionId && !taskSessionForRun?.lastRunId
+        && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery
+        && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
+        && executionTarget.sandboxLeaseAcquisition?.outcome === "created"
+        && !executionTarget.sandboxLeaseAcquisition.restoredFromSnapshotAt
+        && !executionTarget.sandboxLeaseAcquisition.handledProcessRestartKey;
+      let freshManagedPiRuntimeResolution: ReturnType<typeof resolveHeartbeatNativeRuntimeMode> | null = null;
+      if (freshManagedPiSandboxStart) {
+        try {
+          // This optional decision uses the run's persisted selection. The authoritative runtime
+          // resolver runs again after the agent is marked running; probe elision never blocks a run.
+          freshManagedPiRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+            persisted: run,
+            enabled: resolvedInstanceSettings.experimental.enableNativeRunner === true,
+            museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+            grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+            dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
+            runtimeConfig: agent.runtimeConfig,
+            adapterConfig: agent.adapterConfig,
+            // Model the state accepted by the atomic execution-start invokability gate.
+            agent: { id: agent.id, companyId: agent.companyId, status: "running", adapterType: agent.adapterType },
+            issue: issueRef,
+            target: executionTarget,
+            workspaceId: persistedExecutionWorkspace?.id ?? null,
+          });
+        } catch {
+          // Probe elision is an optimization; an ineligible early resolution keeps the normal probe.
+        }
+      }
+      // This reads only the already-loaded environment config; it never probes the sandbox.
+      const launcherTemplatesQualified = selectedEnvironment?.driver === "sandbox"
+        && hasQualifiedGitHubLauncherTemplates(selectedEnvironment?.config);
+      const launcherTarget = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
+        && launcherTemplatesQualified
+        ? {
+            ...executionTarget,
+            githubLauncherTemplatesQualified: true,
+            onGitHubLauncherTemplateFallback: async () => {
+              await appendRunEvent(run, {
+                eventType: "lifecycle", stream: "system", level: "warn",
+                message: "Prepared GitHub launcher template was unavailable or invalid; using the full launcher staging batch.",
+                payload: { code: "github_launcher_template_fallback", environmentId: selectedEnvironment?.id ?? null },
+              }).catch((error) => logger.warn({ err: error, runId: run.id }, "Could not record GitHub launcher template fallback"));
+            },
+          }
+        : executionTarget;
       const gitExecutionEnv = await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
         target: executionTarget,
         cwd: executionWorkspace.cwd,
@@ -3387,6 +3494,12 @@ export function heartbeatService(
           ),
         ),
         hostCredentials: useHostGitHub,
+        // The managed Pi connector does not consume the Codex Runner's Git/network roots.
+        skipExecutionTargetContextProbe: freshManagedPiSandboxStart
+          && agent.adapterType === "paperclip_runner"
+          && freshManagedPiRuntimeResolution !== null
+          && freshManagedPiRuntimeResolution.kind === "native"
+          && freshManagedPiRuntimeResolution.profile.backend === "pi_rpc",
         // Networking is a controller-owned trust decision, independent of
         // whether GitHub is configured or a credential can be acquired.
         networkAccess:
@@ -3403,7 +3516,7 @@ export function heartbeatService(
           warmProcess: warmReturnPreparationProcess(executionTarget, agent.companyId, agent.id, taskSessionForRun?.lastRunId),
           agentId: agent.id,
           runId: run.id,
-          target: executionTarget,
+          target: launcherTarget,
           cwd: executionWorkspace.cwd,
           env: gitExecutionEnv,
           brokerUrl: configuredPaperclipApiBaseUrl() ?? "",
@@ -4432,14 +4545,24 @@ export function heartbeatService(
           }
           // A retained or unverified process stays above this release boundary.
           // If no stopped-copy capture occurred, preserve an explicit loss report.
-          await instructionWorkingCopy?.releaseWarmInstructionPreparation?.();
-          const uncapturedInstructions = await instructionCopies.reportUnavailable(run.companyId, run.id);
+          // Never let instruction-copy cleanup errors skip environment lease release.
+          await instructionWorkingCopy?.releaseWarmInstructionPreparation?.().catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to release warm instruction preparation during teardown");
+          });
+          const uncapturedInstructions = await instructionCopies.reportUnavailable(run.companyId, run.id).catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to report unavailable instruction copy during teardown");
+            return null;
+          });
           if (uncapturedInstructions?.state === "unavailable") {
             await appendRunEvent(run, { eventType: "instruction_save", stream: "system", level: "warn",
               message: "Instruction edits could not be recovered before environment release. No instruction save is claimed.",
-              payload: { state: "unavailable", code: uncapturedInstructions.errorCode } });
+              payload: { state: "unavailable", code: uncapturedInstructions.errorCode } }).catch((err) => {
+              logger.warn({ err, runId: run.id }, "failed to append unavailable instruction save event during teardown");
+            });
           }
-          await withAdapterExecutionPhase(executionPhaseContext, "instruction_cleanup", releaseInstructionCopy);
+          await withAdapterExecutionPhase(executionPhaseContext, "instruction_cleanup", releaseInstructionCopy).catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to clean up instruction copy during teardown");
+          });
           // Only this preparation owner knows the dispatch gate was never
           // entered. Persist that proof before releasing a reused allocation;
           // Stop must return the predecessor's box, not archive its session.
@@ -4589,7 +4712,8 @@ export function heartbeatService(
         if (caseHandoffCleanupSettled && latestRun?.resultJson?.preDispatchCancellationSettledAt) {
           await settlePreDispatchStopRecovery(db, run.companyId, run.id);
         }
-        await db.update(heartbeatRuns).set({
+        // A legacy row only. An attempt that claimed a remote native run has none to settle.
+        if (!runAttemptOwner(run.id)) await db.update(heartbeatRuns).set({
           executionStage: sql`case when ${heartbeatRuns.status} = 'cancelled' then 'settled' else ${heartbeatRuns.executionStage} end`,
           controllerLeaseExpiresAt: null,
         }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.runtimeMode, "legacy"),

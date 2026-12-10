@@ -40,7 +40,8 @@ import { CoordinatorChatHandoffStatus, CoordinatorChatTaskHandoff, standaloneCha
 import { CoordinatorChatReceiptStatus, useCoordinatorChatDecisionReceipts } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
 import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
-import { TaskChatExpansionState } from "@/components/task-chat/expansion-state";
+import { TaskChatExpansionState, ToolDisplayContext } from "@/components/task-chat/expansion-state";
+import { ReasoningDisplayAgentContext } from "@/components/task-chat/reasoning-display";
 import { TaskChatInitialOverflow, TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
   cloneElement,
@@ -194,7 +195,7 @@ import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { retryTransientOnly } from "@/lib/query-client";
-import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
@@ -638,7 +639,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
-  onRestoreStoppedMessages?: (commentIds: readonly string[]) => Promise<boolean>;
+  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[]) => Promise<boolean>;
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
   hiddenThreadCommentIds?: ReadonlySet<string>;
@@ -776,6 +777,9 @@ const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation
   previous.onRuntimeRequestDecision === next.onRuntimeRequestDecision &&
   sameProjection(previous.agent, next.agent) && sameProjection(previous.presentation, next.presentation));
 
+// One bounded, in-memory preference list per app instance, independent of thread remounts.
+const FULL_TOOL_CHATS = ["agent-chat-full-tool-chats"] as const;
+
 export function TaskChatThread(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
@@ -869,6 +873,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onOpenSkill,
     onRestoreStoppedMessages,
   } = props;
+  const queryClient = useQueryClient();
+  // The draft key is stable even before the chat has its backing issue.
+  const chatKey = conversationMode ? draftKey ?? issueId : null;
+  const toolDisplayKey = chatKey == null ? null : JSON.stringify([currentUserId ?? null, companyId, chatKey]);
+  const { data: fullToolDisplay = false } = useQuery<string[], Error, boolean>({
+    queryKey: FULL_TOOL_CHATS,
+    queryFn: skipToken,
+    gcTime: Infinity,
+    select: keys => toolDisplayKey !== null && keys.includes(toolDisplayKey),
+  });
+  const toolDisplay = useMemo(() => toolDisplayKey === null ? null : {
+    full: fullToolDisplay,
+    setFull: (full: boolean) => queryClient.setQueryData<string[]>(FULL_TOOL_CHATS, (old = []) => {
+      const otherChats = old.filter(key => key !== toolDisplayKey);
+      return full ? [...otherChats, toolDisplayKey].slice(-128) : otherChats;
+    }),
+  }, [toolDisplayKey, fullToolDisplay, queryClient]);
   // A reply's question can be on an unfetched history page. Fetch that exact
   // row, without gating the whole transcript on its availability. Admission,
   // ACK and save time are not a substitute for the question's send time.
@@ -986,7 +1007,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? undefined
       : onRetryFailedRun && ((runId: string) => retryRefusedRunIds.has(runId) ? Promise.resolve() : onRetryFailedRun(runId));
   const canRetryFailedRun = Boolean(retryFailedRunHandler);
-  const queryClient = useQueryClient();
   const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, conversationMode);
   const pendingQuestions = useCoordinatorChatPendingQuestions(issueId, conversationMode);
   const taskHandoffs = useCoordinatorChatTaskHandoffs(issueId, conversationMode === true);
@@ -1502,13 +1522,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const meta of linkedRunMetaById.values()) {
       const stop = meta.resultJson?.personStop as { userId?: unknown; returned?: unknown } | undefined;
       if (!onRestoreStoppedMessages || !currentUserId || stop?.userId !== currentUserId) continue;
-      const returned = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string =>
-        typeof id === "string" && availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`)) : [];
+      const orderedIds = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
+      const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
       if (!returned.length) continue;
       // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
       const keys = returned.map(id => `${issueId}:${id}`);
       keys.forEach(key => restoredStopCommentIds.current.add(key));
-      void onRestoreStoppedMessages(returned).then(done => {
+      void onRestoreStoppedMessages(returned, orderedIds).then(done => {
         if (!done) keys.forEach(key => restoredStopCommentIds.current.delete(key));
       }, () => { keys.forEach(key => restoredStopCommentIds.current.delete(key)); });
     }
@@ -1579,18 +1599,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const id of placedWorkRunIds) if (id) deferred.delete(id);
     return deferred;
   }, [inspectedRunIds, placedWorkRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
-  const transcriptRuns = useMemo(() => runs.filter(run =>
-    !deferredTranscriptRunIds.has(run.id) &&
-    !(deferSavedCompletedTranscripts &&
-      initialHistoryPending && isTerminalRunStatus(run.status) && !requestedTranscripts.current.ids.has(run.id)),
-  ), [issueId, runs, deferredTranscriptRunIds, deferSavedCompletedTranscripts, initialHistoryPending]);
+  const transcriptRuns = useMemo(() => runs.filter(run => {
+    // In Agent Chat, deferred runs already have a reply in the loaded window.
+    if (deferredTranscriptRunIds.has(run.id)) return fullToolDisplay;
+    return !(deferSavedCompletedTranscripts &&
+      initialHistoryPending && isTerminalRunStatus(run.status) && !requestedTranscripts.current.ids.has(run.id));
+  }), [issueId, runs, deferredTranscriptRunIds, fullToolDisplay, deferSavedCompletedTranscripts, initialHistoryPending]);
   useLayoutEffect(() => {
-    for (const run of transcriptRuns) requestedTranscripts.current.ids.add(run.id);
-  }, [transcriptRuns]);
+    // Full-only reads must not turn off Condensed's normal deferral.
+    for (const run of transcriptRuns) {
+      if (!deferredTranscriptRunIds.has(run.id)) requestedTranscripts.current.ids.add(run.id);
+    }
+  }, [transcriptRuns, deferredTranscriptRunIds]);
+  // Use the standard event and log readers in Full, without expanding the comment window.
+  const compactRunHistory = props.compactHistory && !fullToolDisplay;
   const compactNativeRunIds = useMemo(() => new Set(runs.filter(run =>
-    props.compactHistory && run.runtimeMode === "native" && !placedWorkRunIds.has(run.id) &&
+    compactRunHistory && run.runtimeMode === "native" && !placedWorkRunIds.has(run.id) &&
     !inspectedRunIds.has(run.id) && (!run.createdAt || toMs(run.createdAt) <= openedAt),
-  ).map(run => run.id)), [runs, props.compactHistory, placedWorkRunIds, inspectedRunIds, openedAt]);
+  ).map(run => run.id)), [runs, compactRunHistory, placedWorkRunIds, inspectedRunIds, openedAt]);
   const nativeRuns = useMemo(
     () => transcriptRuns.filter(run => run.runtimeMode === "native").map(run => ({
       ...run, conversationOnly: compactNativeRunIds.has(run.id),
@@ -1628,7 +1654,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     incompleteRunIds: incompleteLogRunIds,
     errorsByRun: logErrorsByRun,
     retry: retryLogs,
-  } = useLiveRunTranscripts({ runs: logRuns, companyId, settledNativeRunIds, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
+  } = useLiveRunTranscripts({ runs: logRuns, companyId, settledNativeRunIds, logReadLimitBytes: compactRunHistory ? COMPACT_RUN_LOG_READ_LIMIT_BYTES : undefined });
   const nativeHydrated = (id: string) => hydratedNativeRunIds ? hydratedNativeRunIds.has(id) : !nativeEventsAreInitiallyHydrating;
   const logHydrated = (id: string) => hydratedLogRunIds ? hydratedLogRunIds.has(id) : !logsAreInitiallyHydrating;
   const historyKey = conversationMode && draftKey ? draftKey : issueId;
@@ -3238,7 +3264,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         message: historyReadFailed ? "Couldn’t load activity." : historyLoaded ? undefined : "Loading activity…",
       } : undefined;
       const deferredAnswer = sourceHasPresentationComment && Boolean(workHistory) && entries.length === 0;
-      if (entries.length === 0 && !deferredAnswer &&
+      // A cold Stop can retain setup logs until reload without ever producing a display item.
+      const stoppedBeforeOutput = source.runtimeMode === "legacy" && source.status === "cancelled" &&
+        emptyStoppedRunIds.has(source.id) && parsedSource.length === 0;
+      if ((entries.length === 0 || stoppedBeforeOutput) && !deferredAnswer &&
         !(sourceIsPaperclipRunner && (openSegments || steeringAnchorsByRun.has(source.id) || handoffs.length))) {
         if (sourceIsPaperclipRunner && sourceYielded) {
           settledRunIds.add(source.id);
@@ -3466,6 +3495,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       for (const replies of repliesByText.values()) replies.sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
       let combinedBoardFinalId: string | undefined;
+      let combinedBoardCommentAnchor: string | undefined;
       const settledSegmentFinalResponse = (
         segmentIndex: number,
         parsed: readonly TaskChatItem[],
@@ -3507,9 +3537,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               !progressCommentIds.has(comment.id) &&
               !replyPlacementByCommentId.has(comment.id) &&
               (decidedCommentId === undefined || decidedCommentId === comment.id) && comment.body === body);
-            const saved = matches.length === 1 ? messageItemsById.get(matches[0]!.id) : undefined;
-            if (saved) {
+            const comment = matches.length === 1 ? matches[0] : undefined;
+            const saved = comment && messageItemsById.get(comment.id);
+            if (comment && saved) {
               combinedBoardFinalId = final.id;
+              // A standalone row retained under a different client key keeps its anchor.
+              if ((comment.clientId ?? saved.id) === saved.id) combinedBoardCommentAnchor = saved.id;
               return { ...saved, completedAtMs: final.completedAtMs, atMs: final.atMs ?? toMs(saved.createdAtIso) };
             }
           }
@@ -3627,6 +3660,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnId,
           workHistory: segmentWorkHistory,
           finalResponse: finalResponse ?? null,
+          finalCommentAnchorId: combinedBoardCommentAnchor,
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
@@ -4475,6 +4509,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     },
     [interactions, onSubmitInteractionAnswers, onCancelInteraction],
   );
+  const renderStoppedRunPause = (item: TaskChatTurnItem) => {
+    const runId = newestLinkedRun?.runId;
+    if (!runId || item.id.split(":turn")[0] !== runId || !item.summary.personStopped ||
+      conversationMode || liveRun || composerPause || isTerminalIssueStatus(issueStatus) ||
+      props.stopRunVariant !== "pause" || !props.onStopRun || !props.stopRunLabel) return undefined;
+    return <Button type="button" variant="outline" size="xs"
+      disabled={stopPending || props.stoppingRunId === runId}
+      onClick={() => { void Promise.resolve().then(() => props.onStopRun?.(runId)).catch(() => undefined); }}>
+      {props.stoppingRunId === runId ? props.stoppingRunLabel : props.stopRunLabel}
+    </Button>;
+  };
   const renderRunnerSegment = (item: TaskChatTurnItem) => {
     const segment = runnerSegmentsById.get(item.id);
     if (!segment) return undefined;
@@ -4503,7 +4548,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       {(retryMarker?.runId ? retryFailedRunId === retryMarker.runId : tryAgainNoLiveExecutionPathPending) ? "Trying again..." : "Try again"}</Button> : undefined);
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
       <TaskChatRunnerSegment presentation={presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-        personStopped={item.summary.personStopped === true} footerNotice={item.footerNotice} footerRetry={footerRetry}
+        personStopped={item.summary.personStopped === true} footerNotice={item.footerNotice} footerRetry={footerRetry ?? renderStoppedRunPause(item)}
         onRuntimeRequestDecision={handleRuntimeRequestDecision} />
     </div>;
   };
@@ -5212,8 +5257,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   });
   const transcriptHistoryPending = pendingTranscriptRuns.length > 0;
   // Only these may stop holding the reveal after the budget. See
-  // selectBudgetedTranscriptRuns for the live, steered and settled rules.
-  const budgetedTranscriptRuns = selectBudgetedTranscriptRuns(pendingTranscriptRuns, {
+  // selectBudgetedTranscriptRuns for the live, steered and settled rules. A
+  // settled run a steer went into also holds it: without its read points the
+  // steer and answer would be drawn first, then moved when its work arrives.
+  const budgetedTranscriptRuns = selectBudgetedTranscriptRuns(pendingTranscriptRuns.filter(run =>
+    !isTerminalRunStatus(run.status) || !steeringAnchorsByRun.has(run.id)), {
     compactDeferral: compactTranscriptDeferral,
     hasTimelineAnchors: (run) => ((isNativePaperclipRunnerRun(run)
       ? steeringAnchorsByRun.get(run.id)
@@ -5377,7 +5425,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ) : undefined}
   />;
 
-  return (
+  const thread = (
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
@@ -5487,6 +5535,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
                         renderTurn={renderRunnerSegment}
+                        renderStoppedRunPause={renderStoppedRunPause}
                         executionNotice={answerNotice && failureNotice ? { ...failureNotice, content: null } : failureNotice}
                         onTryAgainNoLiveExecutionPath={
                           retryAllowed && issueStatus === "blocked" &&
@@ -5791,4 +5840,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatStatusContext.Provider>
     </TaskChatAnswerPlacementProvider>
   );
+  const scoped = <ReasoningDisplayAgentContext.Provider value={issueAssigneeAgentId}>{thread}</ReasoningDisplayAgentContext.Provider>;
+  return toolDisplay ? <ToolDisplayContext.Provider value={toolDisplay}>{scoped}</ToolDisplayContext.Provider> : scoped;
 }

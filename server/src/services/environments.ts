@@ -1750,6 +1750,8 @@ export function environmentService(db: Db) {
       status: Extract<EnvironmentLeaseStatus, "released" | "expired" | "failed" | "retained" | "pending_cleanup"> = "released",
       options?: {
         expectedPendingCleanupAttemptId?: string;
+        /** The status and cleanup attempt the caller selected the lease in; the release lands only while both still hold. */
+        expectedState?: { status: string; pendingCleanupAttemptId: string | null };
         failureReason?: string;
         cleanupStatus?: EnvironmentLeaseCleanupStatus;
         remoteExecutionTermination?: Record<string, unknown>;
@@ -1775,6 +1777,9 @@ export function environmentService(db: Db) {
         const condition = and(eq(environmentLeases.id, id), options?.expectedPendingCleanupAttemptId
           ? and(eq(environmentLeases.status, "pending_cleanup"),
               sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${options.expectedPendingCleanupAttemptId}`)
+          : undefined, options?.expectedState
+          ? and(sql`${environmentLeases.status} = ${options.expectedState.status}`,
+              sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${options.expectedState.pendingCleanupAttemptId}`)
           : undefined);
         const [previous] = await tx.select({ companyId: environmentLeases.companyId, issueId: environmentLeases.issueId,
           heartbeatRunId: environmentLeases.heartbeatRunId, status: environmentLeases.status,
@@ -1909,10 +1914,14 @@ export function environmentService(db: Db) {
     updateLeaseMetadata: async (
       id: string,
       metadata: Record<string, unknown> | null,
+      // A writer that read a cleanup attempt writes only while that attempt still holds the lease.
+      expected?: { pendingCleanupAttemptId: string | null },
     ): Promise<EnvironmentLease | null> => {
       const row = await db.transaction(async tx => {
         const [lease] = await tx.select({ companyId: environmentLeases.companyId, heartbeatRunId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
-          .from(environmentLeases).where(eq(environmentLeases.id, id)).for("update");
+          .from(environmentLeases).where(expected
+            ? and(eq(environmentLeases.id, id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${expected.pendingCleanupAttemptId}`)
+            : eq(environmentLeases.id, id)).for("update");
         if (!lease) return null;
         await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });
         return tx.update(environmentLeases)

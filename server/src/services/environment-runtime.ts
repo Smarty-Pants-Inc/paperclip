@@ -52,7 +52,7 @@ import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
+import { companySecrets, companySecretVersions, environmentLeases, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import type {
   Environment,
   EnvironmentLease,
@@ -1585,7 +1585,10 @@ function createSandboxEnvironmentDriver(
       const metadata = { ...lease.metadata, failedCreateCleanup: observed };
       // A failed write must stop here; no destructive call is permitted until
       // the provider identity can survive a host or worker restart.
-      if (!await environmentsSvc.updateLeaseMetadata(lease.id, metadata)) throw error;
+      // A successor can claim the lease after the read above. Write only while the lease still
+      // carries the attempt read there; otherwise this attempt lost and must not destroy again.
+      if (!await environmentsSvc.updateLeaseMetadata(lease.id, metadata,
+        { pendingCleanupAttemptId: readString(lease.metadata?.pendingCleanupAttemptId) })) throw error;
       return await input.teardown(metadata);
     }
   };
@@ -2238,6 +2241,7 @@ function createSandboxEnvironmentDriver(
                 workspaceMode: input.executionWorkspaceMode ?? undefined,
                 agentId: input.agentId ?? undefined,
                 executionWorkspaceId: input.executionWorkspaceId ?? undefined,
+                ...(input.executionWorkspaceSettings?.sandboxSize && { executionWorkspaceSettings: { sandboxSize: input.executionWorkspaceSettings.sandboxSize } }),
                 // The agent's harness for THIS run, so the plugin picks the matching
                 // runtime image (per-run adapter, mixed-harness environments).
                 // NOTE: environment-runtime.ts has TWO drivers calling
@@ -3956,7 +3960,18 @@ function createPluginEnvironmentDriver(
     },
 
     async destroyRunLease(input) {
-      await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"pluginLeaseCleanupMethod":"destroy"}'::jsonb` }).where(and(eq(environmentLeases.id, input.lease.id), eq(environmentLeases.companyId, input.lease.companyId)));
+      // The method stamp steers whichever attempt tears the sandbox down next, so it lands only
+      // while this caller's cleanup attempt still holds the lease. Otherwise this attempt lost.
+      const attemptId = readString(input.lease.metadata?.pendingCleanupAttemptId);
+      const stamped = await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"pluginLeaseCleanupMethod":"destroy"}'::jsonb` }).where(and(eq(environmentLeases.id, input.lease.id), eq(environmentLeases.companyId, input.lease.companyId),
+        attemptId ? and(eq(environmentLeases.status, "pending_cleanup"),
+          sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attemptId}`,
+          sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+          sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+            then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric > extract(epoch from clock_timestamp()) * 1000
+            else false end`)
+          : undefined)).returning({ id: environmentLeases.id });
+      if (attemptId && stamped.length === 0) throw new Error("Plugin lease cleanup ownership changed");
       const taskStopped = await settleDispatchedEnvironmentTask(db, workerManager, input.lease) ||
         (input.lease.metadata?.runnerTaskLease === true && input.lease.metadata?.runnerTaskDispatched !== true && !input.lease.metadata?.runnerTaskStartup && !input.lease.metadata?.runnerTaskStartupCleanup);
       const { pluginKey, driverKey, driverConfig } = await resolvePluginDriverForRelease(input);
@@ -4163,6 +4178,13 @@ export function environmentRuntimeService(
 
   for (const driver of options.drivers ?? defaultDrivers) {
     drivers.set(driver.driver, driver);
+  }
+
+  // These flushers replay process-local orphan buffers and on-host spool files.
+  // They do not inspect or recover shared sandbox creation operations.
+  function flushLocalOrphanCleanups() {
+    return flushDeferredEnvironmentCleanup(db, Array.from(drivers.values())
+      .flatMap(driver => driver.flushDeferredOrphanCleanups ? [driver.flushDeferredOrphanCleanups] : []));
   }
 
   function getDriver(driverKey: string): EnvironmentRuntimeDriver | null {
@@ -4566,10 +4588,13 @@ export function environmentRuntimeService(
             // finished: keep the entry's trace identity, not the run.
             const parent = runExecParentByLeaseId.get(leaseRow.id);
             if (parent !== undefined) runExecParentByLeaseId.set(leaseRow.id, detachExecParent(parent));
+            // Release only the lease state selected above. A claim that moved the lease
+            // on since (a stop or a destroy) wins, and this release changes nothing.
             const lease = await environmentsSvc.releaseLease(
               leaseRow.id,
               "retained",
-              { cleanupStatus: "success" },
+              { cleanupStatus: "success", expectedState: { status: leaseRow.status,
+                pendingCleanupAttemptId: readString(leaseRow.metadata?.pendingCleanupAttemptId) } },
             );
             if (lease) {
               released.push({
@@ -4796,6 +4821,8 @@ export function environmentRuntimeService(
       return driver.isPendingCleanupWorkerReady(input);
     },
 
+    flushLocalOrphanCleanups,
+
     // Recover committed creation operations before replaying legacy cleanup inputs.
     // New creation failures retain their database operation and do not make files.
     // Legacy buffers and files remain until their cleanup rows are durable.
@@ -4848,8 +4875,7 @@ export function environmentRuntimeService(
           const contextId = operation.metadata.runnerTaskCreationContextId;
           if (typeof contextId === "string") options.pluginWorkerManager?.recoverStartupAcquisition?.(contextId, operation.id);
         });
-        return flushDeferredEnvironmentCleanup(db, Array.from(drivers.values())
-          .flatMap(driver => driver.flushDeferredOrphanCleanups ? [driver.flushDeferredOrphanCleanups] : []));
+        return flushLocalOrphanCleanups();
       })().finally(() => { orphanRecoveryFlush = null; });
       return orphanRecoveryFlush;
     },
@@ -4859,6 +4885,12 @@ export function environmentRuntimeService(
       issueId?: string | null;
       executionWorkspaceId?: string | null;
       failureReason?: string;
+      /**
+       * A deferred destroy: limit the teardown to this one lease, and claim it
+       * only while its issue is still done or cancelled (or its workspace still
+       * archived), checked in the claim itself so a reopen that commits first wins.
+       */
+      leaseId?: string;
     }): Promise<EnvironmentRuntimeLeaseRecord[]> {
       const scopeConditions = [
         input.issueId ? eq(environmentLeases.issueId, input.issueId) : undefined,
@@ -4875,6 +4907,7 @@ export function environmentRuntimeService(
             eq(environmentLeases.leasePolicy, "reuse_by_environment"),
             inArray(environmentLeases.status, ["active", "released", "retained", "failed", "pending_cleanup"]),
             ...scopeConditions,
+            input.leaseId ? eq(environmentLeases.id, input.leaseId) : undefined,
           ),
         );
 
@@ -4915,10 +4948,49 @@ export function environmentRuntimeService(
           ? await environmentsSvc.getById(leaseRow.environmentId)
           : null;
         if (!environment) continue;
+        // A settled warm turn leaves its runner idle on this sandbox, and its
+        // close is what saves the session. Close it before teardown; keep the
+        // sandbox when the close is busy or fails, as the run-release road does.
+        // A refused suspend is a failed close here, never a forced stop (also on
+        // its retries), and a failed close keeps its bounded idle-close retry so
+        // it can still save. Once a later close has saved, this one lease is
+        // destroyed, but only while its task (or workspace) is still terminal.
+        if (leaseRow.providerLeaseId) {
+          const failureReason = input.failureReason ?? "reusable_lease_destroyed";
+          const warmSessions = await (await import("./native-runtime/native-session-executor.js"))
+            .closeWarmNativeSessionsForEnvironment({
+              environmentId: environment.id,
+              providerLeaseId: leaseRow.providerLeaseId,
+              ...(leaseRow.heartbeatRunId ? { runId: leaseRow.heartbeatRunId } : {}),
+              reason: failureReason,
+              forceStopUnsettled: false,
+              retryIdleCloseOnFailure: true,
+              onLaterClose: () => {
+                void this.destroyReusableSandboxLeases({ ...input, leaseId: leaseRow.id }).catch((err) => {
+                  logger.warn({ err, leaseId: leaseRow.id }, "reusable sandbox lease destroy after its warm close failed");
+                });
+              },
+            })
+            .catch((err) => {
+              logger.warn({ err, leaseId: leaseRow.id }, "failed to close warm native sessions before reusable lease destruction");
+              return { closed: 0, busy: 0, failed: 1, failures: [] };
+            });
+          if (warmSessions.busy > 0 || warmSessions.failed > 0) {
+            logger.warn({ leaseId: leaseRow.id, failureReason, warmNativeSessions: warmSessions },
+              "kept reusable sandbox lease until its warm native session closes");
+            continue;
+          }
+        }
+        const stillTerminal = !input.leaseId ? undefined : input.issueId
+          ? sql`EXISTS (SELECT 1 FROM ${issues} WHERE ${issues.id} = ${input.issueId}
+              AND ${issues.companyId} = ${input.companyId} AND ${issues.status} IN ('done', 'cancelled') FOR SHARE)`
+          : sql`EXISTS (SELECT 1 FROM ${executionWorkspaces} WHERE ${executionWorkspaces.id} = ${input.executionWorkspaceId}
+              AND ${executionWorkspaces.companyId} = ${input.companyId}
+              AND ${executionWorkspaces.status} IN ('archived', 'cleanup_failed') FOR SHARE)`;
         const lease = await destroyClaimedSandboxLease({
           environment,
           leaseRow,
-          scopeCondition: and(...scopeConditions),
+          scopeCondition: and(...scopeConditions, stillTerminal),
           failureReason: input.failureReason ?? "reusable_lease_destroyed",
         });
         if (!lease) continue;

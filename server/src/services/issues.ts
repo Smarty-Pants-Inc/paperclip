@@ -231,11 +231,14 @@ import {
 } from "./native-runtime/native-chat-review-presentation.js";
 import {
   applyIssueExecutionPolicyTransition,
+  assertExpectedExecutionStageMatch,
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
 } from "./issue-execution-policy.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { sandboxProviderForAssignee } from "./agent-runner-selection.js";
+import { resolvePluginSandboxProviderConfigSchema } from "./plugin-environment-driver.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { redactSensitiveText } from "../redaction.js";
 import {
@@ -10533,6 +10536,8 @@ export function issueService(db: Db) {
         runIds: [actorRunId, issueData.originRunId],
       });
       issueData.title = resolvedTitle;
+      const { sandboxSize, ...workspaceSettings } = issueData.executionWorkspaceSettings ?? {};
+      if (sandboxSize !== undefined) issueData.executionWorkspaceSettings = Object.keys(workspaceSettings).length ? workspaceSettings : undefined;
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
@@ -10670,6 +10675,13 @@ export function issueService(db: Db) {
         }
         // Internal callers only, as assertCanCreateIssue: a keyed replay above skips it.
         if (!existingIssue && typeof assertNewIssueAllowed === "function") await assertNewIssueAllowed();
+        if (!existingIssue && sandboxSize !== undefined) {
+          if (workspaceSelectionActor?.type !== "board") throw forbidden("Only board users can choose a sandbox size.");
+          const provider = issueData.assigneeAgentId && await sandboxProviderForAssignee(tx as unknown as Db, companyId, issueData.assigneeAgentId);
+          const schema = provider ? await resolvePluginSandboxProviderConfigSchema({ db: tx as unknown as Db, driverKey: provider }) : null;
+          const declared = schema?.["x-paperclip-task-sandbox-sizes"];
+          if (!Array.isArray(declared) || !declared.includes(sandboxSize)) throw unprocessable("The selected sandbox size isn't offered by this task's provider.");
+        }
         if (!existingIssue && deduplicateByTitle) {
           [existingIssue] = await tx
             .select()
@@ -11141,7 +11153,7 @@ export function issueService(db: Db) {
           projectWorkspaceId,
           executionWorkspaceId,
           executionWorkspacePreference,
-          executionWorkspaceSettings,
+          executionWorkspaceSettings: sandboxSize === undefined ? executionWorkspaceSettings : { ...executionWorkspaceSettings, sandboxSize },
           companyId,
           issueNumber,
           identifier,
@@ -11622,6 +11634,8 @@ export function issueService(db: Db) {
         companyGuard?: string;
         workspaceSelectionActor?: AuthorizationActor;
         expectedExecutionPolicy?: typeof issues.$inferInsert.executionPolicy;
+        expectedExecutionStageId?: string;
+        expectedExecutionStageAttemptId?: string | null;
         expectedStatusVersion?: number;
         /**
          * The execution lock the caller checked before allowing a status change
@@ -11728,6 +11742,8 @@ export function issueService(db: Db) {
         companyGuard,
         workspaceSelectionActor,
         expectedExecutionPolicy,
+        expectedExecutionStageId,
+        expectedExecutionStageAttemptId,
         expectedStatusVersion,
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
@@ -11736,9 +11752,12 @@ export function issueService(db: Db) {
         originIssueId: _originIssueId,
         ...issueData
       } = data;
+      if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
+        throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
+      }
       if (expectedStatusVersion !== undefined && (
         issueData.status !== "todo" || Object.keys(issueData).some(key => key !== "status") ||
-        nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
+        nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined || expectedExecutionStageId !== undefined || expectedExecutionStageAttemptId !== undefined
       )) {
         throw unprocessable("expectedStatusVersion requires a status-only backlog-to-todo promotion");
       }
@@ -11778,6 +11797,11 @@ export function issueService(db: Db) {
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
+      const savedSandboxSize = existing.executionWorkspaceSettings?.sandboxSize;
+      const requestedSandboxSize = issueData.executionWorkspaceSettings?.sandboxSize;
+      if (requestedSandboxSize !== undefined && requestedSandboxSize !== savedSandboxSize) {
+        throw unprocessable("Sandbox size can only be set when creating a task.");
+      }
       if (options.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
         if (!workspaceId) {
@@ -11943,9 +11967,9 @@ export function issueService(db: Db) {
               existing.executionWorkspaceSettings,
             );
       if (issueData.executionWorkspaceSettings !== undefined) {
-        patch.executionWorkspaceSettings = nextExecutionWorkspaceSettings
-          ? { ...nextExecutionWorkspaceSettings }
-          : null;
+        patch.executionWorkspaceSettings = savedSandboxSize !== undefined
+          ? { ...nextExecutionWorkspaceSettings, sandboxSize: savedSandboxSize }
+          : nextExecutionWorkspaceSettings ? { ...nextExecutionWorkspaceSettings } : null;
       }
       if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId, dbOrTx);
       if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId, dbOrTx);
@@ -12111,6 +12135,14 @@ export function issueService(db: Db) {
         )) {
           throw conflict("The task execution settings changed. Try cancelling the monitor again.", {
             code: "execution_policy_changed",
+          });
+        }
+        if (expectedExecutionStageId !== undefined) {
+          assertExpectedExecutionStageMatch({
+            executionState: receiptExisting.executionState,
+            expectedStageId: expectedExecutionStageId,
+            expectedStageAttemptId: expectedExecutionStageAttemptId,
+            actor: { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
           });
         }
         if (changesPrivacy) {

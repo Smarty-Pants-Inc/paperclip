@@ -1,4 +1,5 @@
 import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
+import { crossProcessLiveEventKey } from "./cross-process-live-events.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
@@ -268,26 +269,32 @@ export function setupLiveEventsWebSocketServer(
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);
   // Reads for one event, shared by the sockets delivering it and dropped after
-  // 250 ms. A viewer's permission read is joined only while in flight, by an
-  // identical authorization context: a completed allow is never handed to
-  // another socket, and a joined read is not kept for that socket's later events.
+  // 250 ms. A viewer's permission read is joined only by an identical authorization
+  // context, and only before it is sent: it is sent on the next turn, in its own read
+  // scope, so every permission input it uses is read after the last socket joined it,
+  // never taken from an earlier read of the socket that opened it. A socket that asks
+  // later makes its own read. A joined read is not kept for that socket's later events.
   // A failed read is not handed on either: each joining socket then makes its own read.
-  const eventReads = new Map<number, LiveDeliveryReads>();
+  const eventReads = new Map<number | string, LiveDeliveryReads>();
   function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
     const own = reads.get(key) as Promise<T> | undefined;
     if (own) return own;
-    const opened = eventReads.get(event.id);
+    // With cross-process live events another publisher's event can carry the same id: key by publisher and id.
+    const eventKey = opts.subscribeLiveEvents ? crossProcessLiveEventKey(event) : event.id;
+    if (eventKey === null) return sharedDeliveryRead(reads, key, read);
+    const opened = eventReads.get(eventKey);
     const shared = opened ?? new Map() as LiveDeliveryReads;
     if (!opened) {
-      eventReads.set(event.id, shared);
-      setTimeout(() => eventReads.delete(event.id), 250).unref();
+      eventReads.set(eventKey, shared);
+      setTimeout(() => eventReads.delete(eventKey), 250).unref();
     }
     const sharedKey = viewer ? `${viewer}:${key}` : key;
     let started = false as boolean;
     const pending = sharedDeliveryRead(shared, sharedKey, () => {
       started = true;
-      const ownRead = sharedDeliveryRead(reads, key, read);
-      return viewer ? ownRead.finally(() => shared.delete(sharedKey)) : ownRead;
+      return sharedDeliveryRead(reads, key, viewer
+        ? () => new Promise<void>(resolve => setImmediate(resolve)).then(() => { shared.delete(sharedKey); return withFreshAuthorizationReads(read); })
+        : read);
     });
     return started ? pending : pending.catch(() => sharedDeliveryRead(reads, key, read));
   }
@@ -316,10 +323,8 @@ export function setupLiveEventsWebSocketServer(
     const viewer = JSON.stringify([context.actor, context.apiKeyId, context.companyId]);
     // Only a signed-in page outside privacy shadow mode shares reads with the
     // person's other pages. Agent-key, delegated, cloud-header and shadow-mode
-    // sockets keep their own reads. Reads are shared only for events this process
-    // published itself: with cross-process live events, another publisher's event
-    // can carry the same id, so every socket then keeps its own reads.
-    const sharesEventReads = !opts.subscribeLiveEvents && context.actor.source === "session";
+    // sockets keep their own reads.
+    const sharesEventReads = context.actor.source === "session";
     const eventRead = <T,>(reads: LiveDeliveryReads, event: LiveEvent, sharedAs: string | null, key: string, read: () => Promise<T>) =>
       sharesEventReads && issuePrivacyMode() !== "shadow"
         ? sharedEventRead(reads, event, sharedAs, key, read)

@@ -918,17 +918,25 @@ export async function saveRemoteWorkspace(input: {
     if (existingUpload) timing.reusedUpload = true;
     const seed = operation.metadata?.initialSeed === undefined ? null : readInitialWorkspaceSeed(operation.metadata.initialSeed);
     if (seed) { timing.initialSeed = true; timing.byteSize = seed.byteSize; timing.entries = seed.entries; }
+    const storage = input.storage ?? getStorageService();
+    const storageTiming = timing.storage ??= newWorkspaceSnapshotStorageTiming();
+    // An archive identical to the committed parent is not saved again. Decide that from the
+    // sandbox's capture receipt, before the archive is downloaded; the same check runs either way.
+    let unchanged: Awaited<ReturnType<typeof findUnchangedWorkspaceSnapshot>> = null, unchangedChecked = false;
+    const findUnchanged = async (receipt: { manifestDigest: string; sha256: string; byteSize: number }) => {
+      unchangedChecked = true;
+      return unchanged = await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: receipt.manifestDigest,
+        archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
+    };
+    const reusable = readSaveWork(operation.metadata)?.unknown === false;
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing });
+      operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();
-    const storage = input.storage ?? getStorageService();
-    const storageTiming = timing.storage ??= newWorkspaceSnapshotStorageTiming();
-    const unchanged = captured && readSaveWork(operation.metadata)?.unknown === false
-      ? await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: captured.manifestDigest,
-        archiveSha256: captured.sha256, archiveBytes: captured.byteSize, timing: storageTiming }) : null;
+    if (captured && reusable && !unchangedChecked) await findUnchanged(captured);
+    if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
     const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
       companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
       manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,

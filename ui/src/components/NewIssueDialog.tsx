@@ -12,6 +12,7 @@ import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { issuesApi } from "../api/issues";
 import { MissingUserSecretsBanner } from "../pages/secrets/MissingUserSecretsBanner";
 import { instanceSettingsApi } from "../api/instanceSettings";
+import { environmentsApi } from "../api/environments";
 import { agentsApi } from "../api/agents";
 import { accessApi } from "../api/access";
 import { authApi } from "../api/auth";
@@ -40,13 +41,14 @@ import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folde
 import type { MentionOption } from "./MarkdownEditor";
 import { TaskChatComposer } from "./task-chat/TaskChatComposer";
 import { ComposerWorktreePicker } from "./task-chat/ComposerWorktreePicker";
+import { sandboxLabel } from "./task-chat/ComposerAddMenu";
 import { TaskChatPresentationProvider } from "./task-chat/presentation-mode";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { useSidebar } from "../context/SidebarContext";
 import { InlineBanner } from "./InlineBanner";
 import { PendingSendNotice } from "./PendingSendNotice";
 import { useBackgroundSubmitQueue } from "../hooks/useBackgroundSubmitQueue";
-import { describeError, type ErrorDescription } from "../api/errors";
+import { describeError, isClientError, type ErrorDescription } from "../api/errors";
 import { clearPendingSend, pendingSendKeyFor, readPendingSend, writePendingSend, PendingSendAccountChangedError, type PendingSend } from "../lib/pending-send";
 import { useDraftOwner, useDraftOwnerReader } from "../hooks/useDraftOwner";
 import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySelector";
@@ -206,6 +208,7 @@ interface IssueDraft {
   executionWorkspaceMode?: string;
   selectedExecutionWorkspaceId?: string;
   useIsolatedExecutionWorkspace?: boolean;
+  sandboxSize?: string;
   workMode?: IssueWorkMode;
   composerSettings?: ComposerRunSettings | null;
 }
@@ -488,6 +491,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const [selectedExecutionWorkspaceId, setSelectedExecutionWorkspaceId] = useState("");
   const [workMode, setWorkMode] = useState<IssueWorkMode>("standard");
   const [isPrivate, setIsPrivate] = useState(false);
+  const [sandboxSize, setSandboxSize] = useState<string>();
   const { isMobile } = useSidebar();
   const [composerSettings, setComposerSettings] = useState<ComposerRunSettings | null>(null);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -604,6 +608,18 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
 
   const selectedAssignee = useMemo(() => parseAssigneeValue(assigneeValue), [assigneeValue]);
   const selectedAssigneeAgentId = selectedAssignee.assigneeAgentId;
+  const { data: environmentCapabilities, error: capabilitiesError } = useQuery({
+    queryKey: [...queryKeys.environments.capabilities(effectiveCompanyId!), selectedAssigneeAgentId],
+    queryFn: () => environmentsApi.capabilities(effectiveCompanyId!, selectedAssigneeAgentId!),
+    enabled: Boolean(newIssueOpen && effectiveCompanyId && selectedAssigneeAgentId),
+  });
+  const declaredSizes = environmentCapabilities?.sandboxProviders[environmentCapabilities.sandboxProvider ?? ""]?.configSchema?.["x-paperclip-task-sandbox-sizes"];
+  const sandboxSizes = Array.isArray(declaredSizes) ? declaredSizes.filter((size): size is string => typeof size === "string" && size.length > 0) : [];
+  // The read never changes the chosen size. Only a definite refusal holds Create; pending or failed reads leave it to the server.
+  const sandboxSizeRefusal = !sandboxSize ? undefined
+    : capabilitiesError ? (isClientError(capabilitiesError) ? describeError(capabilitiesError).body : undefined)
+    : environmentCapabilities && (!environmentCapabilities.sandboxProvider || (Array.isArray(declaredSizes) && !sandboxSizes.includes(sandboxSize)))
+      ? "Their environment doesn't offer this size." : undefined;
   const selectedAssigneeUserId = selectedAssignee.assigneeUserId;
 
   const selectedAssigneeAgent = useMemo(
@@ -882,6 +898,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         selectedExecutionWorkspaceId,
         workMode,
         isPrivate,
+        sandboxSize,
         composerSettings,
       });
     },
@@ -904,6 +921,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       selectedExecutionWorkspaceId,
       workMode,
       isPrivate,
+      sandboxSize,
       composerSettings,
     ],
   );
@@ -958,11 +976,11 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     setComposerSettings(draft.composerSettings ?? null);
     setStatus(draft.status || "todo");
     setPriority(draft.priority);
-    setAssigneeValue(
-      defaults.assigneeAgentId || defaults.assigneeUserId
-        ? assigneeValueFromSelection(defaults)
-        : (draft.assigneeValue ?? draft.assigneeId ?? ""),
-    );
+    const draftAssignee = draft.assigneeValue ?? draft.assigneeId ?? "";
+    const restoredAssignee = defaults.assigneeAgentId || defaults.assigneeUserId
+      ? assigneeValueFromSelection(defaults) : draftAssignee;
+    setAssigneeValue(restoredAssignee);
+    setSandboxSize(restoredAssignee === draftAssignee && typeof draft.sandboxSize === "string" ? draft.sandboxSize : undefined);
     setReviewerValue(draft.reviewerValue ?? "");
     setApproverValue(draft.approverValue ?? "");
 
@@ -1038,6 +1056,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     defaultAssigneePendingRef.current = !newIssueDefaults.assigneeAgentId && !newIssueDefaults.assigneeUserId;
     setComposerSettings(null);
     setIsPrivate(false);
+    setSandboxSize(undefined);
     createIssue.reset();
     if (newIssueDefaults.parentId) {
       const nextWorkMode = isIssueWorkMode(newIssueDefaults.workMode) ? newIssueDefaults.workMode : "standard";
@@ -1168,7 +1187,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   async function handleSubmit(body: string, mode: IssueWorkMode, settings: ComposerRunSettings | null) {
     const currentTitle = titleRef.current.trim();
     const currentDescription = body.trim();
-    if (!effectiveCompanyId || filesRestoring || (!currentTitle && !currentDescription) || visiblePending || worktreeSelectionIncomplete || parentPrivacyUnresolved) return;
+    if (!effectiveCompanyId || filesRestoring || (!currentTitle && !currentDescription) || visiblePending || worktreeSelectionIncomplete || parentPrivacyUnresolved || sandboxSizeRefusal) return;
     const inheritedOverrides = buildAssigneeAdapterOverrides({
       adapterType: assigneeAdapterType,
       lane: assigneeChrome ? "custom" : assigneeModelLane,
@@ -1189,8 +1208,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       executionWorkspaceMode === "reuse_existing"
         ? issueExecutionWorkspaceModeForExistingWorkspace(selectedReusableExecutionWorkspace?.mode)
         : executionWorkspaceMode;
-    const executionWorkspaceSettings = executionWorkspacePolicy?.enabled
-      ? { mode: requestedExecutionWorkspaceMode }
+    const executionWorkspaceSettings = executionWorkspacePolicy?.enabled || sandboxSize
+      ? { ...(executionWorkspacePolicy?.enabled && { mode: requestedExecutionWorkspaceMode }), ...(sandboxSize && { sandboxSize }) }
       : null;
     const workspaceLaunch = savedLaunch ?? newIssueDefaults;
     const requestedProjectWorkspaceId = !workspaceIsolationControlsVisible
@@ -1259,7 +1278,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       draft: { title: currentTitle, description: currentDescription, status, priority, assigneeValue,
         reviewerValue, approverValue, watchdogAgentId, watchdogInstructions, projectId, projectWorkspaceId,
         assigneeModelLane, assigneeModelOverride, assigneeThinkingEffort, assigneeChrome,
-        executionWorkspaceMode, selectedExecutionWorkspaceId, workMode: mode, isPrivate: effectivePrivate, composerSettings: settings },
+        executionWorkspaceMode, selectedExecutionWorkspaceId, sandboxSize, workMode: mode, isPrivate: effectivePrivate, composerSettings: settings },
       ...(stagedFiles.length ? { stagedFileNames: stagedFiles.map(file => file.file.name) } : {}),
     };
     if (request.recovering) {
@@ -1556,6 +1575,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
               onPendingAssigneeChange={(value) => {
                 if (value === null) return;
                 defaultAssigneePendingRef.current = false;
+                if (value !== assigneeValue) setSandboxSize(undefined);
                 setAssigneeValue(value);
                 setComposerSettings(null);
                 setAssigneeModelLane("primary");
@@ -1568,6 +1588,10 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                 value: description,
                 onChange: handleDescriptionChange,
                 onSubmit: handleSubmit,
+                sandbox: selectedAssigneeAgentId || sandboxSize ? {
+                  options: capabilitiesError ? [] : sandboxSizes, value: sandboxSize, onChange: setSandboxSize, refused: Boolean(sandboxSizeRefusal),
+                  unavailableReason: capabilitiesError ? describeError(capabilitiesError).body : undefined,
+                } : undefined,
                 privacy: parentPrivacyUnresolved ? undefined : {
                   private: effectivePrivate,
                   inherited: inheritedPrivacyReason,
@@ -1673,6 +1697,11 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                       <p role="alert" className="mb-2 text-xs text-destructive">
                         {worktreesError ? "Couldn't check the selected worktree. Retry in Worktrees or choose New worktree."
                           : "The selected worktree is no longer available. Choose another worktree or start a new one."}
+                      </p>
+                    ) : null}
+                    {sandboxSize && sandboxSizeRefusal ? (
+                      <p role="alert" className="mb-2 text-xs text-destructive">
+                        {sandboxLabel(sandboxSize)} sandbox isn't available for {selectedAssigneeAgent?.name ?? "this agent"}. {sandboxSizeRefusal} Remove it or choose another agent.
                       </p>
                     ) : null}
                     {stagedDocuments.length > 0 || stagedAttachments.length > 0 ? (
@@ -1800,7 +1829,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     ) : null}
                   </>
                 ),
-                submitDisabled: filesRestoring || worktreeSelectionIncomplete || parentPrivacyUnresolved || Boolean(visiblePending),
+                submitDisabled: filesRestoring || worktreeSelectionIncomplete || parentPrivacyUnresolved || Boolean(visiblePending) || Boolean(sandboxSizeRefusal),
                 readOnly: filesRestoring || Boolean(visiblePending),
                 contextBar: (
                   <>

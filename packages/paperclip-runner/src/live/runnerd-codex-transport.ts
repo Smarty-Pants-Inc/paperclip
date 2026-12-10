@@ -1911,6 +1911,13 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Provider turn recorded by the owner checkpoint when restoring an active run. */
   resumeActiveTurnId?: string | null;
   /**
+   * Exact reattach only: which of the given agent message item ids of one
+   * provider turn the run's own transcript already holds any completion record
+   * for. The Runner's ACK can be ahead of that transcript when the previous
+   * controller was lost before its append committed.
+   */
+  recordedTurnItemIds?: (providerTurnId: string, itemIds: readonly string[]) => Promise<readonly string[]>;
+  /**
    * Exact provider identity from the database checkpoint. A verified adopted
    * runner may use this when its original identity event has left the bounded
    * PRP replay window. Recovery remains blocked until an authenticated live
@@ -4263,6 +4270,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #warmRecoveryCompletionInFlight: Promise<void> | null = null;
   #deferredTurnStartEvents: DurableRecoveryCommittedEvent[] = [];
   #recoveryTurnBindingPending = false;
+  /** The Runner ACK an exact reattach resumed after, until thread/read binds its turn. */
+  #reattachedThroughSourceSeq: number | null = null;
   #threadId = "";
   #observedProviderModel: string | undefined;
   #sessionId: string | null = null;
@@ -4823,6 +4832,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         activeProviderTurnId === null
           ? []
           : [{ id: activeProviderTurnId, status: "inProgress" }];
+      let endedProviderTurnId: string | null = null;
       if (activeProviderTurnId === null && this.#turnId.length > 0) {
         const recoveryDeadline = Date.now() + 5_000;
         let terminal: RunnerdRecoveredTurnTerminal | null = null;
@@ -4838,6 +4848,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }
         if (terminal !== null) {
           recoveredTurns.push({ id: this.#turnId, ...terminal });
+          endedProviderTurnId = this.#turnId;
         }
       }
       if (restoreRuntimeRequests && activeProviderTurnId !== null) {
@@ -4856,6 +4867,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const priorTerminals = runnerdPriorTurnTerminals(
         this.#core?.store.state.committedEvents ?? [], this.#core?.store.state.identity.runId, this.#turnId);
       recoveredTurns.unshift(...priorTerminals.values());
+      // Only the turn this controller's checkpoint names, live or just ended.
+      // A different live turn has not been accepted by the driver yet.
+      const reattachedTurnId = activeProviderTurnId ?? endedProviderTurnId;
+      await this.#redeliverUnrecordedTurnItems(
+        reattachedTurnId !== null && reattachedTurnId === this.options.resumeActiveTurnId ? reattachedTurnId : null);
       this.#recoveryTurnBindingPending = false;
       this.#pumpEvents();
       const prepared = this.#preparedThreadWorkingDirectory();
@@ -5909,6 +5925,28 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return ticket;
   }
 
+  async #refreshWarmTransitionBootstrapTicket(
+    core: DurablePrpControlPlane,
+    warmRecovery: {
+      transitionId: string;
+      runnerState: Record<string, unknown>;
+    },
+  ): Promise<string> {
+    this.#assertStartupOpen();
+    await this.options.authorizeWarmTransitionRecovery?.("before_spawn");
+    this.#assertStartupOpen();
+    const ticket = core.issueWarmTransitionBootstrapTicket(
+      {
+        transitionId: warmRecovery.transitionId,
+        runnerState: warmRecovery.runnerState,
+      },
+      RUNNER_BOOTSTRAP_TICKET_TTL_MS,
+    );
+    await core.flushCheckpoint();
+    this.#assertStartupOpen();
+    return ticket;
+  }
+
   #assertStartupOpen(): void {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
@@ -6849,7 +6887,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await release?.();
     }
     this.#assertStartupOpen();
-    const admissionDeadline = this.#coldAdmissionDeadline();
     const bootstrapTicket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
     await core.flushCheckpoint();
     this.#assertStartupOpen();
@@ -6904,6 +6941,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#startPump();
     await this.#waitCommand("run.prepare", undefined, undefined, true);
     this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
+    // Compute the cold admission deadline after registration and run.prepare so
+    // remote runtime staging does not spend the session.open budget.
+    const admissionDeadline = this.#coldAdmissionDeadline();
     await this.#waitCommand("session.open", undefined, admissionDeadline, true);
     await this.#waitForProviderIdentity(undefined, admissionDeadline);
     this.#startupSteps?.end();
@@ -7534,6 +7574,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
           1
         : core.store.state.ackedSourceSeq;
+    this.#reattachedThroughSourceSeq =
+      warmRecovery === null && exactAuthority && runAttachment === null &&
+      !sourceAttachmentTarget && this.options.recordedTurnItemIds
+        ? this.#eventSourceSeq
+        : null;
     const adoptedProviderIdentityIndex =
       latestProviderIdentityEventIndex(committedEvents);
     if (
@@ -7722,9 +7767,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     // A replacement executor restores its cold provider before acknowledging recovery.
     this.#assertStartupOpen();
-    const admissionDeadline = this.#sourceAttachmentDeadline === null
-      ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
-      : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     // An adopted runner is already live: no launch step (a launch span means a fresh process).
     if (adoptedRunner) this.#startupSteps?.end();
     else this.#startupSteps?.begin("runner.process.launch");
@@ -7768,7 +7810,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           diagnosticsDirectory: resolve(this.#root, "diagnostics"),
           processLauncher: this.options.runnerProcessLauncher,
           isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
-          ...(warmRecovery ? {} : { refreshBootstrapTicket: () => this.#refreshBootstrapTicket(core) }),
+          refreshBootstrapTicket: () => warmRecovery
+            ? this.#refreshWarmTransitionBootstrapTicket(core, warmRecovery)
+            : this.#refreshBootstrapTicket(core),
         });
     if (handle) {
       this.#handle = handle;
@@ -7881,6 +7925,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     // Only a replacement executor can be restoring a cold Pi process. Share
     // one deadline across every recovery barrier; live adoption stays at 30 s.
+    // Compute after registration readiness so remote runtime staging does not
+    // spend the cold recovery admission budget.
+    const admissionDeadline = this.#sourceAttachmentDeadline === null
+      ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
+      : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     if (runAttachment) {
       try {
         await this.#waitCommand("run.attach", runAttachment.commandId, admissionDeadline, true);
@@ -8646,6 +8695,42 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#pendingDriverTraceInterpretations.length > 0,
       remaining === "held" ? PUMP_HELD_RETRY_MS : TRACE_CORRELATION_RETRY_MS,
     );
+  }
+
+  /**
+   * An exact reattach resumes delivery after the Runner's ACK. The previous
+   * controller can have journaled and acknowledged an agent message whose
+   * completion never reached the run's transcript. Queue the reattached turn's
+   * agent message completions up to that ACK for which the transcript holds no
+   * completion record at all, whether the turn is live or has just ended, ahead
+   * of later events and in source order, so they take the normal delivery path
+   * to this run once. Other items are not delivered again: their completion
+   * can leave several records, and a partly saved one must not repeat any.
+   */
+  async #redeliverUnrecordedTurnItems(providerTurnId: string | null): Promise<void> {
+    const through = this.#reattachedThroughSourceSeq;
+    this.#reattachedThroughSourceSeq = null;
+    const core = this.#core;
+    const recorded = this.options.recordedTurnItemIds;
+    if (through === null || providerTurnId === null || !core || !recorded) return;
+    const runId = core.store.state.identity.runId;
+    const completions = new Map<string, DurableRecoveryCommittedEvent>();
+    let observedTurn = "";
+    for (const event of core.store.state.committedEvents) {
+      if (event.sourceSeq > through) break;
+      if (event.envelope.runId !== runId) continue;
+      const payload = record(record(event.envelope.payload).payload);
+      if (event.eventType === "turn.started") observedTurn = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
+      if (event.eventType !== "item.completed" || observedTurn !== providerTurnId) continue;
+      const item = record(rehydrateRunnerdItemNotification(payload, this.#threadId, observedTurn).item);
+      if (item.type === "agentMessage" && typeof item.id === "string" && item.id.length > 0) completions.set(item.id, event);
+    }
+    if (completions.size === 0) return;
+    for (const itemId of await recorded(providerTurnId, [...completions.keys()])) completions.delete(itemId);
+    if (completions.size === 0) return;
+    const missing = [...completions.values()].sort((a, b) => a.sourceSeq - b.sourceSeq);
+    this.#deferredTurnStartEvents.unshift(...missing.map(event => structuredClone(event)));
+    this.#diagnostic(`redelivering ${missing.length} acknowledged item completion(s) missing from the run transcript after reattach`);
   }
 
   /**
