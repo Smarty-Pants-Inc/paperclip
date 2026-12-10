@@ -251,7 +251,7 @@ import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { getDefaultCompanyGoal } from "./goals.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
-import { lockAgentWork } from "./hiring-manager.js";
+import { assertAssigneesNotRetired, lockAgentWork } from "./hiring-manager.js";
 import {
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
   isExternalChatPresentationContext,
@@ -12027,7 +12027,6 @@ export function issueService(db: Db) {
       }
 
       const runUpdate = async (tx: any) => {
-        if (issueData.assigneeAgentId && issueData.assigneeAgentId !== existing.assigneeAgentId) await lockAgentWork(tx, existing.companyId, issueData.assigneeAgentId);
         const changesPrivacy = issueData.visibility !== undefined || issueData.parentId !== undefined || issueData.projectId !== undefined || issueData.channelId !== undefined;
         if (changesPrivacy) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existing.companyId}`}, 0))`);
         if (issueData.parentId) await assertParentInCompany(tx, existing.companyId, issueData.parentId);
@@ -12452,6 +12451,11 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        // A hiring manager's retirement of the new assignee cannot interleave (see the helper). It runs after
+        // the write, so a caller that locked the task row first (an agent's PATCH with a comment) keeps one order.
+        if (updated.assigneeAgentId && updated.assigneeAgentId !== receiptExisting.assigneeAgentId) {
+          await assertAssigneesNotRetired(tx, updated.companyId, [updated.assigneeAgentId]);
+        }
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             priorReviewDecisionId: receiptExisting.status === "in_review"

@@ -414,7 +414,10 @@ export async function dispatchManagedChannelPool(
           ne(agents.status, "paused"),
         ),
       )
-      .limit(1);
+      .limit(1)
+      // The assignee foreign key's own lock, taken before the read: a hiring
+      // manager's retirement in progress makes this wait, then skip the agent.
+      .for("key share");
 
     if (!agentRow || !(await isAgentEligibleForChannelPool(tx, ch, agentRow))) {
       return {
