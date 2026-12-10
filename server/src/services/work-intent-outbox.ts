@@ -7,6 +7,7 @@ import { deliveredQueuedCommentIds, recordedSwarmRequestSql } from "./queued-com
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
 /**
  * Work-intent outbox (durable ownership plan, section E; invariant 4).
@@ -81,16 +82,20 @@ export async function promoteDeferredWorkIntents(tx: object, input: {
   await notifyDeferredExecutionEligibility(tx, { companyId: input.companyId });
   if (!scope) await notifyIssueRecovery(tx, { companyId: input.companyId, everyTask: liftsHold });
   if (input.issueId) await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: input.issueId });
-  const db = tx as Pick<Db, "update">;
-  await db.update(agentWakeupRequests).set({
-    updatedAt: sql`least(${agentWakeupRequests.updatedAt}, now() - ${DEFERRED_RETRY_BACKOFF})`,
-  }).where(and(
+  const db = tx as Pick<Db, "select" | "update">;
+  const due = and(
     eq(agentWakeupRequests.companyId, input.companyId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
     sql`${agentWakeupRequests.updatedAt} > now() - ${DEFERRED_RETRY_BACKOFF}`,
     input.issueId ? sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}` : undefined,
-  ));
+  );
+  // A routed Stop locks a task's queued wakes in id order: take them in that order too.
+  if (crossProcessWorkEnabled()) await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(due)
+    .orderBy(agentWakeupRequests.id).for("update");
+  await db.update(agentWakeupRequests).set({
+    updatedAt: sql`least(${agentWakeupRequests.updatedAt}, now() - ${DEFERRED_RETRY_BACKOFF})`,
+  }).where(due);
 }
 
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
