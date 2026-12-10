@@ -1329,13 +1329,6 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   } };
 }
 
-/**
- * Close idle native sessions before an operator destroys their remote
- * environment. A warm runner owns a long-lived sandbox command stream, so the
- * provider cannot safely delete that sandbox until the session has closed the
- * stream. Busy sessions are reported instead of interrupted; the environment
- * delete guard can then fail closed while their heartbeat run is still live.
- */
 /** Whether a host-held warm session lives on this sandbox, so a stop of it owes that session's close first. */
 export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; providerLeaseId: string }): boolean {
   for (const entry of warmNativeSessions.values()) {
@@ -1344,6 +1337,13 @@ export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; p
   return false;
 }
 
+/**
+ * Close idle native sessions before an operator destroys their remote
+ * environment. A warm runner owns a long-lived sandbox command stream, so the
+ * provider cannot safely delete that sandbox until the session has closed the
+ * stream. Busy sessions are reported instead of interrupted; the environment
+ * delete guard can then fail closed while their heartbeat run is still live.
+ */
 export async function closeWarmNativeSessionsForEnvironment(input: {
   environmentId: string;
   providerLeaseId?: string;
