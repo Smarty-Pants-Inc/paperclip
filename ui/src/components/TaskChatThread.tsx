@@ -194,7 +194,7 @@ import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { retryTransientOnly } from "@/lib/query-client";
-import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
@@ -776,6 +776,9 @@ const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation
   previous.onRuntimeRequestDecision === next.onRuntimeRequestDecision &&
   sameProjection(previous.agent, next.agent) && sameProjection(previous.presentation, next.presentation));
 
+// One bounded, in-memory preference list per app instance, independent of thread remounts.
+const FULL_TOOL_CHATS = ["agent-chat-full-tool-chats"] as const;
+
 export function TaskChatThread(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
@@ -869,14 +872,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onOpenSkill,
     onRestoreStoppedMessages,
   } = props;
-  // Agent Chat's draft key is stable even before its backing issue exists.
-  const toolDisplayKey = conversationMode ? draftKey ?? issueId : null;
-  const [fullToolDisplayKey, setFullToolDisplayKey] = useState<string | null>(null);
-  const fullToolDisplay = toolDisplayKey !== null && fullToolDisplayKey === toolDisplayKey;
+  const queryClient = useQueryClient();
+  // The draft key is stable even before the chat has its backing issue.
+  const chatKey = conversationMode ? draftKey ?? issueId : null;
+  const toolDisplayKey = chatKey == null ? null : JSON.stringify([currentUserId ?? null, companyId, chatKey]);
+  const { data: fullToolDisplay = false } = useQuery<string[], Error, boolean>({
+    queryKey: FULL_TOOL_CHATS,
+    queryFn: skipToken,
+    gcTime: Infinity,
+    select: keys => toolDisplayKey !== null && keys.includes(toolDisplayKey),
+  });
   const toolDisplay = useMemo(() => toolDisplayKey === null ? null : {
     full: fullToolDisplay,
-    setFull: (full: boolean) => setFullToolDisplayKey(full ? toolDisplayKey : null),
-  }, [toolDisplayKey, fullToolDisplay]);
+    setFull: (full: boolean) => queryClient.setQueryData<string[]>(FULL_TOOL_CHATS, (old = []) => {
+      const otherChats = old.filter(key => key !== toolDisplayKey);
+      return full ? [...otherChats, toolDisplayKey].slice(-128) : otherChats;
+    }),
+  }, [toolDisplayKey, fullToolDisplay, queryClient]);
   // A reply's question can be on an unfetched history page. Fetch that exact
   // row, without gating the whole transcript on its availability. Admission,
   // ACK and save time are not a substitute for the question's send time.
@@ -994,7 +1006,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? undefined
       : onRetryFailedRun && ((runId: string) => retryRefusedRunIds.has(runId) ? Promise.resolve() : onRetryFailedRun(runId));
   const canRetryFailedRun = Boolean(retryFailedRunHandler);
-  const queryClient = useQueryClient();
   const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, conversationMode);
   const pendingQuestions = useCoordinatorChatPendingQuestions(issueId, conversationMode);
   const taskHandoffs = useCoordinatorChatTaskHandoffs(issueId, conversationMode === true);
