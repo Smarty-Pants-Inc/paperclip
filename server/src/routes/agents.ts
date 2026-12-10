@@ -7740,8 +7740,7 @@ export function agentRoutes(
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, withoutRunLogBookkeeping(current), getActorInfo(req).actorId));
         return;
       }
-      await claim(); // Any claim still pending when the answer is sent (an error, or the fall-through to cancelRun) is released then.
-      res.once("finish", () => void settle(false).catch(error => logger.warn({ error, runId }, "person Stop could not release its claim")));
+      await claim(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       // Attached with no live turn and a result already accepted: the run is finishing, so Stop is a no-op.
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
@@ -7789,6 +7788,8 @@ export function agentRoutes(
         res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, withoutRunLogBookkeeping(stopped), getActorInfo(req).actorId));
         return;
       }
+      await cancelStoppedRun(); return; // An unconfirmed send: the real cancellation, while this press's claim still holds the transfer.
+      } finally { await settle(false).catch(error => logger.warn({ error, runId }, "person Stop could not release its claim")); }
     }
     // Seam 0254: a Stop on a run still waiting in line returns the messages that woke it (never received), like 0247.
     if (existing.status === "queued") await returnWakeComments(db, existing);
