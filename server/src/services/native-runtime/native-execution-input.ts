@@ -2,6 +2,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
+import type { PiOpeningRenderReporter } from "./admitted-pi-opening.js";
 import {
   caseExecutionMarkdown,
   caseProjectionBootstrapPrefix,
@@ -69,6 +70,7 @@ export interface BuildNativeExecutionInput {
    * a failed resume with the bootstrap envelope after this point.
    */
   onDeliveredContinuationMessages?: (prompt: string, delivered: Record<string, string>, bootstrapDelivered: Record<string, string>) => void;
+  onPiOpeningRendered?: PiOpeningRenderReporter;
   companyId: string;
   runId: string;
   issue: {
@@ -439,6 +441,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     credentialBindings: [],
     runtimeContext,
   };
+  if (input.provider === "pi_rpc") input.onPiOpeningRendered?.(prepared, bootstrapWakePayload, renderedContinuation);
   // Report the messages this turn delivers whole, from the structures it sends:
   // the compact resume delta when present, else the bounded bootstrap history.
   if (input.onDeliveredContinuationMessages) {

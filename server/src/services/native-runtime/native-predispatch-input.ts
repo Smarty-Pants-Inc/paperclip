@@ -8,6 +8,7 @@ import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql } from "../queued-comment-delivery.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
+import { matchesAnsweredPiOpeningSql, readAnsweredPiOpening } from "./pi-opening-settlement-proof.js";
 
 /** Settle passive receipts on delivery proof, independently of the run outcome. */
 async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update">,
@@ -33,6 +34,7 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   )).orderBy(asc(agentWakeupRequests.id)).for("update");
   const ids = [...new Set(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(isUuidLike);
   if (!ids.length) return;
+  const opening = await readAnsweredPiOpening(tx, issue.id, run, ids);
   // Requested opening IDs, an unaccepted seal, and an uncited history read
   // do not prove delivery. A later Stop does not revoke an accepted seal,
   // whether its own release or a later run's release settles the receipt.
@@ -50,7 +52,8 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
       sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
         ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
       sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
-        or ${readAndCitedCommentSql(heartbeatRuns)})`,
+        or ${readAndCitedCommentSql(heartbeatRuns)}
+        ${opening ? sql`or ${matchesAnsweredPiOpeningSql(opening)}` : sql.empty()})`,
     )).orderBy(issueComments.id, heartbeatRuns.id);
   const owners = new Map(delivered.map(row => [row.id, row.runId]));
   const now = new Date();

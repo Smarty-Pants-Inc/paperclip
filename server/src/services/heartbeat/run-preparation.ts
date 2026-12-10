@@ -4,6 +4,7 @@ import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package
 import { skillAccessService } from "../skill-access.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
+import { ordinaryPiOpeningRevisionSql, rememberPiOpeningSources, type PiOpeningWakeCommentRow } from "../native-runtime/admitted-pi-opening.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
@@ -2237,6 +2238,7 @@ export async function attestReviewedExternalChatRun(input: {
   throw new ReviewedChatBindingNotReadyError();
 }
 
+export function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]): Promise<PiOpeningWakeCommentRow[]>;
 export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]) {
   if (commentIds.length === 0) return [];
   return db
@@ -2258,6 +2260,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
       deletedByRunId: issueComments.deletedByRunId,
       sourceTrust: issueComments.sourceTrust,
       createdAt: issueComments.createdAt,
+      piOpeningRevision: ordinaryPiOpeningRevisionSql(),
     })
     .from(issueComments)
     .where(
@@ -3016,6 +3019,7 @@ export async function buildPaperclipWakePayload(input: {
         issueId,
         payload,
       )
+      .then((safePayload) => rememberPiOpeningSources(safePayload, commentRows, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId }))
     : payload;
 }
 
