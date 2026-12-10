@@ -43,7 +43,11 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
  * Ordinary person comments have a null generation; generated session context
  * has a generation and must not be mistaken for new input. Select the newest
  * eligible person comment before checking its receipts: settling that input
- * must not revive older unmapped comments. */
+ * must not revive older unmapped comments. Only the carry's question of one
+ * handed message (`only`) skips a failed run's own failure notice; the
+ * newest-only readers (the failure banner, the finished-turn check) still count
+ * it, so a failed chat whose automatic retry waits behind the person's hold still
+ * offers Retry. */
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
@@ -78,9 +82,9 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                 where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
               else (not coalesce(answer_run.result_json ? 'presentationDecision', false)
                 or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text) end)
-            and not coalesce(answer_run.status = 'failed'
+            ${only ? sql`and not coalesce(answer_run.status = 'failed'
               and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
-              and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text, false)
+              and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text, false)` : sql``}
             and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
               then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
               where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = reply.id::text))
