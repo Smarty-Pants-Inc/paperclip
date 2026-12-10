@@ -6452,6 +6452,7 @@ export function agentRoutes(
     // later failure to stop the hire's runs cannot lose it.
     const manager = byHiringManager ? getActorInfo(req) : null;
     const managerPublications: ActivityPublication[] = [];
+    let managerRecordId: string | null = null;
     const agent = existing.status === "pending_approval"
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
       : manager && stored
@@ -6459,13 +6460,14 @@ export function agentRoutes(
           async tx => {
             managerPublications.length = 0;
             await assertManagerMayRetire(tx, existing.companyId, id);
-            await logActivity(tx, {
+            // The stop's scope and outcome are filled in below, once the runs are stopped.
+            managerRecordId = (await logActivity(tx, {
               companyId: existing.companyId, actorType: "agent", actorId: manager.actorId,
               agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId,
               action: "agent.terminated", entityType: "agent", entityId: id,
-              // No live report remains (the held-work check), so no chain becomes invalid.
-              details: { invalidOrgChain: { descendantCount: 0, descendantIds: [], state: "none" } },
-            }, managerPublications);
+              details: { cancellation: { state: "pending",
+                note: "Filled in once the hire's runs and wakes are stopped. Still pending means the server stopped before that." } },
+            }, managerPublications)).id;
           })
         : await svcLifecycle.terminateAgent(id);
     for (const publication of managerPublications) publishActivity(publication);
@@ -6485,32 +6487,51 @@ export function agentRoutes(
       .from(agentsTable)
       .where(eq(agentsTable.companyId, agent.companyId));
     const invalidOrgChainDescendantIds = listInvalidOrgChainDescendantIds(id, companyAgentRows);
-    const cancellation = await heartbeat.cancelInvocationsForAgents(
-      [id, ...invalidOrgChainDescendantIds],
-      AGENT_TERMINATED_STOP_REASON,
-    );
+    const invalidOrgChain = {
+      descendantCount: invalidOrgChainDescendantIds.length,
+      descendantIds: invalidOrgChainDescendantIds,
+      state: invalidOrgChainDescendantIds.length > 0 ? "descendants_invalid_under_terminated_manager" : "none",
+    };
+    let cancellation: Awaited<ReturnType<typeof heartbeat.cancelInvocationsForAgents>>;
+    try {
+      cancellation = await heartbeat.cancelInvocationsForAgents(
+        [id, ...invalidOrgChainDescendantIds],
+        AGENT_TERMINATED_STOP_REASON,
+      );
+    } catch (error) {
+      // The retirement stands; the manager's record says why the stop did not complete.
+      if (managerRecordId) {
+        const reason = error instanceof HttpError
+          ? `${error.status} ${String((error.details as { code?: unknown } | undefined)?.code ?? error.message)}` : "stop failed";
+        await db.update(activityLog).set({ details: { invalidOrgChain, cancellation: { state: "not_completed", reason } } })
+          .where(eq(activityLog.id, managerRecordId));
+      }
+      throw error;
+    }
 
-    // The Board's record follows the cancellation; a manager's committed with the retirement.
-    if (!manager) await logActivity(db, {
-      companyId: agent.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
-      action: "agent.terminated",
-      entityType: "agent",
-      entityId: agent.id,
-      details: {
-        invalidOrgChain: {
-          descendantCount: invalidOrgChainDescendantIds.length,
-          descendantIds: invalidOrgChainDescendantIds,
-          state: invalidOrgChainDescendantIds.length > 0 ? "descendants_invalid_under_terminated_manager" : "none",
-        },
-        cancellation: {
-          agentIds: cancellation.agentIds,
-          runsCancelled: cancellation.runsCancelled,
-          wakeupsCancelled: cancellation.wakeupsCancelled,
-        },
+    const terminationDetails = {
+      invalidOrgChain,
+      cancellation: {
+        agentIds: cancellation.agentIds,
+        runsCancelled: cancellation.runsCancelled,
+        wakeupsCancelled: cancellation.wakeupsCancelled,
       },
-    });
+    };
+    // A manager's record committed with the retirement; it now gets the stop's
+    // scope and outcome. The Board's record is written here, as before.
+    if (managerRecordId) {
+      await db.update(activityLog).set({ details: terminationDetails }).where(eq(activityLog.id, managerRecordId));
+    } else {
+      await logActivity(db, {
+        companyId: agent.companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "agent.terminated",
+        entityType: "agent",
+        entityId: agent.id,
+        details: terminationDetails,
+      });
+    }
 
     res.json(redactAgentRowForResponse(agent));
   });
