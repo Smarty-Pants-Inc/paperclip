@@ -86,6 +86,8 @@ import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issues as issuesTable, nativeRunFinalizations, projects as projectsTable } from "@paperclipai/db";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput } from "../services/person-stop-before-turn.js";
+import { cancelCaseHandoffsForIssue } from "../services/heartbeat/case-handoff-lifecycle.js";
+import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { and, desc, eq, inArray, not, or, sql } from "drizzle-orm";
 import { sha256Digest } from "../services/feedback-redaction.js";
 import {
@@ -7709,6 +7711,16 @@ export function agentRoutes(
         const userId = req.actor.userId;
         if (typeof issueId !== "string" || !userId) return;
         await db.transaction(tx => returnQueuedStopInput(tx, { id: runId, companyId: existing.companyId, agentId: existing.agentId, issueId }, { userId, pressedAt })); };
+      // The run outlives this Stop, so apply cancelRun's own pending-intent fence here, under the task lock:
+      // a case hand-over bound to this run is cancelled, not released when the run ends.
+      const fenceHandoffs = async () => { const issueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
+        if (typeof issueId !== "string") return;
+        const publications: ActivityPublication[] = [];
+        await db.transaction(async tx => {
+          await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, issueId), eq(issuesTable.companyId, existing.companyId))).for("update");
+          await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: existing.companyId, issueId, sourceRunId: runId, reason: "Cancelled by a board operator", publications });
+        });
+        publications.forEach(publishActivity); };
       if (crossProcessWorkEnabled()) {
         // One transaction records this press with its own target: the live turn, a hold for the
         // first turn, or a no-op. The owner works from that record; this process only answers.
@@ -7727,7 +7739,7 @@ export function agentRoutes(
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
       const landed = typeof outcome === "object" && outcome !== null;
-      if (landed) await returnQueued().catch(error => logger.warn({ error, runId }, "person Stop could not return queued messages"));
+      if (landed) { await returnQueued().catch(error => logger.warn({ error, runId }, "person Stop could not return queued messages")); await fenceHandoffs(); }
       const hasTurn = async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, ["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]))).limit(1)).length > 0;
       if (outcome === "no_turn" && !finishing?.resultId && !await hasTurn()) {
         // Before the first provider turn, Stop returns the prompt instead of delivering it.
@@ -7743,6 +7755,7 @@ export function agentRoutes(
         }
         await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running")));
+        await fenceHandoffs();
         res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId));
         if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" = "turn";
         void (async () => { for (;;) {
