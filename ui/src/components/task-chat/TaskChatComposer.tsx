@@ -94,7 +94,7 @@ import { TaskChatPausedTakeover, type TaskComposerPause } from "./TaskChatPaused
 import { ComposerImageAttachments, type ComposerImageAttachment } from "./ComposerImageAttachments";
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
-import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip } from "./ComposerAddMenu";
+import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip, type ComposerSandboxSize } from "./ComposerAddMenu";
 import { supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import type { Agent, IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
@@ -147,6 +147,7 @@ interface TaskChatComposerProps {
     /** Lock the editor, e.g. while a submitted create waits to resend. */
     readOnly?: boolean;
     privacy?: { private: boolean; inherited?: string; onChange: (value: boolean) => void };
+    sandbox?: ComposerSandboxSize;
     onSelectFiles: (files: File[]) => void;
     images?: ComposerImageAttachment[];
     onRemoveImage?: (id: string) => void;
@@ -506,10 +507,21 @@ export function TaskChatComposer({
   }
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
-    restoreStoppedMessages: (comments) => {
+    restoreStoppedMessages: (comments, captureRollback) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
-      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments);
+      const before = bodyRef.current;
+      const restored = restoreStoppedCommentDrafts(draftKey, before, comments);
       if (!restored) return [];
+      const appended = restored.body.slice(before.length);
+      if (appended) captureRollback?.(() => {
+        const current = bodyRef.current;
+        const at = current.startsWith(restored.body) ? before.length : current.indexOf(appended);
+        const next = at >= 0 && (at === before.length || current.lastIndexOf(appended) === at)
+          ? current.slice(0, at) + current.slice(at + appended.length) : current;
+        discardStoppedCommentDrafts(draftKey, restored.commentIds);
+        changeBody(next);
+        saveDraft(draftKey, next);
+      });
       changeBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
@@ -1718,6 +1730,7 @@ export function TaskChatComposer({
             ) : null}
             <ComposerAddMenu
               privacy={creation?.privacy}
+              sandbox={creation?.sandbox}
               mode={pendingMode}
               onModeChange={!queuedEdit && onWorkModeChange ? changeMode : undefined}
               onAttachFile={canAcceptFiles ? () => fileInputRef.current?.click() : undefined}

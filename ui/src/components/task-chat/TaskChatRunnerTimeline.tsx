@@ -1,7 +1,7 @@
-import { useId, type ReactNode } from "react";
+import { useContext, useId, type ReactNode } from "react";
 import { Terminal } from "lucide-react";
 import { ActivityDisclosureButton, CompletedActivityLabel, ExpandedActivity } from "./TaskChatRunnerActivityGroup";
-import { useTaskChatExpansion } from "./expansion-state";
+import { ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { humanizeToolName } from "./tool-taxonomy";
 import { groupImageResources } from "./image-resources";
@@ -44,7 +44,8 @@ export function TaskChatRunnerTimeline({ turnId, rows, completed, history, rende
   onExpandedChange?: (expanded: boolean) => void;
 }) {
   const [localExpanded, setLocalExpanded] = useTaskChatExpansion(`${turnId}:work`, false);
-  const expanded = controlledExpanded ?? localExpanded;
+  const full = useContext(ToolDisplayContext)?.full;
+  const expanded = full || (controlledExpanded ?? localExpanded);
   const updateExpanded = (value: boolean) => {
     if (controlledExpanded !== undefined) onExpandedChange?.(value);
     else setLocalExpanded(value);
@@ -63,7 +64,7 @@ export function TaskChatRunnerTimeline({ turnId, rows, completed, history, rende
   if (!rows.length && !fold) return null;
   return (
     <div className="flex min-w-0 flex-col gap-2" data-testid="task-chat-turn-timeline" data-work-disclosure={fold ? "" : undefined}>
-      {fold && <ActivityDisclosureButton expanded={expanded} controls={controls} onToggle={() => {
+      {fold && !full && <ActivityDisclosureButton expanded={expanded} controls={controls} onToggle={() => {
         if (!expanded) history?.inspect();
         updateExpanded(!expanded);
       }}>
@@ -79,7 +80,7 @@ export function TaskChatRunnerTimeline({ turnId, rows, completed, history, rende
               {row.interstitial && <TaskChatMessageBody item={row.interstitial} testId="task-chat-phase-interstitial" />}
               {expanded && <ol className="flex min-w-0 flex-col gap-1 pl-2" aria-label="Activity history">
                 {row.items.map(item => <ExpandedActivity key={item.id} item={item} active={false}
-                  showDetails={single && (Boolean(callName(item)) || activities.length === 1)} />)}
+                  showDetails={!full && single && (Boolean(callName(item)) || activities.length === 1)} />)}
               </ol>}
             </> : renderChild(row)}
           </div>

@@ -40,7 +40,7 @@ import { CoordinatorChatHandoffStatus, CoordinatorChatTaskHandoff, standaloneCha
 import { CoordinatorChatReceiptStatus, useCoordinatorChatDecisionReceipts } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
 import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
-import { TaskChatExpansionState } from "@/components/task-chat/expansion-state";
+import { TaskChatExpansionState, ToolDisplayContext } from "@/components/task-chat/expansion-state";
 import { TaskChatInitialOverflow, TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
   cloneElement,
@@ -869,6 +869,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onOpenSkill,
     onRestoreStoppedMessages,
   } = props;
+  // Agent Chat's draft key is stable even before its backing issue exists.
+  const toolDisplayKey = conversationMode ? draftKey ?? issueId : null;
+  const [fullToolDisplayKey, setFullToolDisplayKey] = useState<string | null>(null);
+  const fullToolDisplay = toolDisplayKey !== null && fullToolDisplayKey === toolDisplayKey;
+  const toolDisplay = useMemo(() => toolDisplayKey === null ? null : {
+    full: fullToolDisplay,
+    setFull: (full: boolean) => setFullToolDisplayKey(full ? toolDisplayKey : null),
+  }, [toolDisplayKey, fullToolDisplay]);
   // A reply's question can be on an unfetched history page. Fetch that exact
   // row, without gating the whole transcript on its availability. Admission,
   // ACK and save time are not a substitute for the question's send time.
@@ -1577,18 +1585,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const id of placedWorkRunIds) if (id) deferred.delete(id);
     return deferred;
   }, [inspectedRunIds, placedWorkRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
-  const transcriptRuns = useMemo(() => runs.filter(run =>
-    !deferredTranscriptRunIds.has(run.id) &&
-    !(deferSavedCompletedTranscripts &&
-      initialHistoryPending && isTerminalRunStatus(run.status) && !requestedTranscripts.current.ids.has(run.id)),
-  ), [issueId, runs, deferredTranscriptRunIds, deferSavedCompletedTranscripts, initialHistoryPending]);
+  const transcriptRuns = useMemo(() => runs.filter(run => {
+    // In Agent Chat, deferred runs already have a reply in the loaded window.
+    if (deferredTranscriptRunIds.has(run.id)) return fullToolDisplay;
+    return !(deferSavedCompletedTranscripts &&
+      initialHistoryPending && isTerminalRunStatus(run.status) && !requestedTranscripts.current.ids.has(run.id));
+  }), [issueId, runs, deferredTranscriptRunIds, fullToolDisplay, deferSavedCompletedTranscripts, initialHistoryPending]);
   useLayoutEffect(() => {
-    for (const run of transcriptRuns) requestedTranscripts.current.ids.add(run.id);
-  }, [transcriptRuns]);
+    // Full-only reads must not turn off Condensed's normal deferral.
+    for (const run of transcriptRuns) {
+      if (!deferredTranscriptRunIds.has(run.id)) requestedTranscripts.current.ids.add(run.id);
+    }
+  }, [transcriptRuns, deferredTranscriptRunIds]);
+  // Use the standard event and log readers in Full, without expanding the comment window.
+  const compactRunHistory = props.compactHistory && !fullToolDisplay;
   const compactNativeRunIds = useMemo(() => new Set(runs.filter(run =>
-    props.compactHistory && run.runtimeMode === "native" && !placedWorkRunIds.has(run.id) &&
+    compactRunHistory && run.runtimeMode === "native" && !placedWorkRunIds.has(run.id) &&
     !inspectedRunIds.has(run.id) && (!run.createdAt || toMs(run.createdAt) <= openedAt),
-  ).map(run => run.id)), [runs, props.compactHistory, placedWorkRunIds, inspectedRunIds, openedAt]);
+  ).map(run => run.id)), [runs, compactRunHistory, placedWorkRunIds, inspectedRunIds, openedAt]);
   const nativeRuns = useMemo(
     () => transcriptRuns.filter(run => run.runtimeMode === "native").map(run => ({
       ...run, conversationOnly: compactNativeRunIds.has(run.id),
@@ -1626,7 +1640,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     incompleteRunIds: incompleteLogRunIds,
     errorsByRun: logErrorsByRun,
     retry: retryLogs,
-  } = useLiveRunTranscripts({ runs: logRuns, companyId, settledNativeRunIds, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
+  } = useLiveRunTranscripts({ runs: logRuns, companyId, settledNativeRunIds, logReadLimitBytes: compactRunHistory ? COMPACT_RUN_LOG_READ_LIMIT_BYTES : undefined });
   const nativeHydrated = (id: string) => hydratedNativeRunIds ? hydratedNativeRunIds.has(id) : !nativeEventsAreInitiallyHydrating;
   const logHydrated = (id: string) => hydratedLogRunIds ? hydratedLogRunIds.has(id) : !logsAreInitiallyHydrating;
   const historyKey = conversationMode && draftKey ? draftKey : issueId;
@@ -5420,7 +5434,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ) : undefined}
   />;
 
-  return (
+  const thread = (
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
@@ -5835,4 +5849,5 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatStatusContext.Provider>
     </TaskChatAnswerPlacementProvider>
   );
+  return toolDisplay ? <ToolDisplayContext.Provider value={toolDisplay}>{thread}</ToolDisplayContext.Provider> : thread;
 }
