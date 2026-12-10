@@ -8384,9 +8384,9 @@ export function agentRoutes(
     const limit = Number(req.query.limit ?? 200);
     const cursor = Number.isFinite(afterSeq) ? afterSeq : 0;
     const pageLimit = Number.isFinite(limit) ? limit : 200;
-    const events = await (req.query.view === "conversation"
-      ? heartbeat.listEvents(runId, cursor, pageLimit, true)
-      : heartbeat.listEvents(runId, cursor, pageLimit));
+    const view = req.query.view;
+    const events = await heartbeat.listEvents(runId, cursor, pageLimit,
+      view === "conversation" || view === "reasoning" ? view : undefined);
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const redactedEvents = events.map((event) =>
       redactCurrentUserValue({

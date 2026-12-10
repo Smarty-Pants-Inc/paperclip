@@ -95,6 +95,12 @@ This settles excluded activity without recurring reads or downloading the full
 event stream. A later notification cannot be covered by an older in-flight scan;
 its catch-up must still recover any intervening conversation rows.
 
+For completed replies, Inline reasoning uses a separate `view=reasoning` read on
+the run-events route for visible runs whose work preview has a reasoning mark.
+The preview never contains reasoning text. The read uses the same authorization
+and redaction as other event reads and returns only reasoning starts and
+completions. It does not open tool activity or fetch logs.
+
 Native publication signals carry a committed sequence without a PRP body. They
 trigger a canonical read through that sequence, including consecutive signals,
 and never enter the transcript merge. A delayed signal cannot replace complete

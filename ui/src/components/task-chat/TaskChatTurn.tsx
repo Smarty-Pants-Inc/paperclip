@@ -1,4 +1,4 @@
-import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
+import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { useState, type ReactNode } from "react";
@@ -85,6 +85,17 @@ export function TaskChatTurn(props: TaskChatTurnProps) {
   </TaskChatRunStatusScope>;
 }
 
+function SavedWork({ item, completed }: { item: TaskChatTurnItem; completed: boolean }) {
+  const rows = useTaskChatCompactWork(item.workHistory, item.settled && completed);
+  const history = item.workHistory;
+  if (!history) return null;
+  if (!rows) return history.label ? <TaskChatRunnerTimeline turnId={item.id} rows={[]} completed={completed}
+    history={history} renderChild={() => null} /> : null;
+  return rows.length ? <div className="flex min-w-0 flex-col gap-2">
+    {rows.map(row => <TaskChatCompactWorkRow key={row.id} row={row} turnId={item.id} history={history} />)}
+  </div> : null;
+}
+
 function TaskChatTurnContent({
   item,
   renderChild,
@@ -129,8 +140,7 @@ function TaskChatTurnContent({
           ) : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        {item.workHistory?.label ? <TaskChatRunnerTimeline turnId={item.id} rows={[]} completed={completed}
-          history={item.workHistory} renderChild={() => null} /> : null}
+        {item.workHistory && <SavedWork item={item} completed={completed} />}
         {item.items.length > 0 ? (
           <div
             className="flex min-w-0 flex-col gap-2 py-1"
