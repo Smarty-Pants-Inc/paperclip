@@ -43,7 +43,7 @@ import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
 import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
-import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused, isPersonStoppedRun } from "../components/ExecutionBlockerNotice";
+import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused } from "../components/ExecutionBlockerNotice";
 import { WorkspaceReconstructionRecovery } from "../components/WorkspaceReconstructionRecovery";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
@@ -4129,8 +4129,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // names; never a person's Stop, nor a run whose agent no longer has the task.
   const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
     ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status));
-  const observedRunRefused = isPersonStoppedRun(interruptionRun) ||
-    !!interruptionRun?.agentId && !!issue?.assigneeAgentId && interruptionRun.agentId !== issue.assigneeAgentId;
+  const observedRunRefused = isObservedRunRefused(issue?.interruption, interruptionRun, issue?.assigneeAgentId);
   const inlineRetryRunId = verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
     !observedRunRefused && verifiedRetry.runId === interruptionRunId ? verifiedRetry.runId : null;
   // Like the page's Retry: pressable again once a press is taking longer; the same request (same key) is sent.
