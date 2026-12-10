@@ -317,11 +317,11 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const messageContinues = blocker?.canContinue === true;
   // The task's verdict decides the recovery Retry; a hold's own canRetry does
   // not veto it. A person's Stop is never a Retry, and only the run's own record
-  // carries the Stop mark: a caller that reads that record holds the offer until
-  // its copy shows the ending the verdict names. The server refuses a Retry of a
-  // run whose agent no longer has the task.
+  // carries the Stop mark: a caller that reads that record holds the offer, drawn
+  // disabled, until its copy shows the ending the verdict names. The server
+  // refuses a Retry of a run whose agent no longer has the task.
   const observedRunOwned = !observedAgentId || !assigneeAgentId || observedAgentId === assigneeAgentId;
-  const recoveryRetryAllowed = canRetry && presentation?.canRetry === true && !observedRunPending && observedRunOwned && !personStopped;
+  const recoveryRetryAllowed = canRetry && presentation?.canRetry === true && observedRunOwned && !personStopped;
   const cannotContinue = blocker?.canContinue === false && blocker.canRetry === false && !messageContinues;
   const newSession = !retryRefused && !messageContinues && !cannotContinue && conversationMode && presentation?.state === "failed" && !(canRetry && presentation.canRetry)
     ? <> Send <code>/new</code> to start a fresh session, then send your message again.</> : null;
@@ -363,7 +363,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const retryTime = !optimistic ? formatTaskChatTimestamp(presentation.nextRetryAt) : undefined;
     const calmText = retryTime ? `Trying again at ${retryTime}` : "Preparing your reply…";
     if (recovering && !decisive && heldVisible && !retryTime) return null;
-    const retryEnabled = retryRequired && !(optimistic && !takingLonger);
+    const retryEnabled = retryRequired && !(optimistic && !takingLonger) && !observedRunPending && !retryWaiting;
     const failureText = retryInstructionText(typeof recoveryFailure === "string" ? recoveryFailure
       : `This conversation paused after a problem on our side.${savedPersonInput}${newSession ? " Send /new to start a fresh session, then send your message again." : ""}`, retryEnabled);
     // The specific server instruction owns Retry; retain all other base facts.
@@ -395,7 +395,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
           {alternative ? <span className="block">{alternative}</span> : null}
         </span>
         {retryRequired &&
-          <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" disabled={(optimistic && !takingLonger) || retryWaiting} onClick={onRetry} data-testid="task-execution-retry">{optimistic && !takingLonger ? "Retrying…" : "Retry"}</Button>}
+          <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" disabled={(optimistic && !takingLonger) || retryWaiting || observedRunPending} onClick={onRetry} data-testid="task-execution-retry">{optimistic && !takingLonger ? "Retrying…" : "Retry"}</Button>}
       </div>
     </div>);
   }
