@@ -18417,16 +18417,23 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
   prepareRetryInput?(execution: NativeExecutionInput, liveSession?: ReturnType<NativeSession["identity"]>): Promise<NativeExecutionInput>;
 };
 
-/** The item ids of one provider turn that this run's transcript holds from its Runner. */
-async function recordedRunnerTurnItemIds(db: Db, binding: { companyId: string; runId: string }, providerTurnId: string) {
-  const rows = await db.select({ itemId: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,itemId}'` })
-    .from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.companyId, binding.companyId),
-      eq(heartbeatRunEvents.runId, binding.runId),
-      eq(heartbeatRunEvents.eventType, "item.completed"),
-      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,sourceKind}' = 'runner'`,
-      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${providerTurnId}`,
-    ));
+/**
+ * Which of the given agent message items of one provider turn this run's transcript holds any completion
+ * record for from its Runner: the item's completion, or a plan or memory citation its completion derives.
+ */
+async function recordedRunnerTurnItemIds(db: Db, binding: { companyId: string; runId: string },
+  providerTurnId: string, itemIds: readonly string[]) {
+  if (itemIds.length === 0) return [];
+  const itemId = sql<string | null>`coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,messageItemId}',
+    ${heartbeatRunEvents.payload} #>> '{prpEvent,itemId}')`;
+  const rows = await db.selectDistinct({ itemId }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, binding.companyId),
+    eq(heartbeatRunEvents.runId, binding.runId),
+    inArray(heartbeatRunEvents.eventType, ["item.completed", "plan.proposed", "memory.citation.referenced"]),
+    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,sourceKind}' = 'runner'`,
+    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${providerTurnId}`,
+    inArray(itemId, [...itemIds]),
+  ));
   return rows.flatMap(row => row.itemId ? [row.itemId] : []);
 }
 
@@ -18670,7 +18677,8 @@ async function createRunnerdBackendWithinSessionClaim(
   // A lost controller can leave the Runner's ACK ahead of this run's transcript.
   // Reattaching, the transport asks which of a turn's items the transcript holds.
   const reattachTransportOptions = input.restartRecovery?.kind === "reattach_remote_runner" ? {
-    recordedTurnItemIds: (providerTurnId: string) => recordedRunnerTurnItemIds(input.db, input.execution.binding, providerTurnId),
+    recordedTurnItemIds: (providerTurnId: string, itemIds: readonly string[]) =>
+      recordedRunnerTurnItemIds(input.db, input.execution.binding, providerTurnId, itemIds),
   } : {};
   const effectiveRunnerInstanceId =
     durableBinding?.runnerInstanceId ?? input.runnerInstanceId;
