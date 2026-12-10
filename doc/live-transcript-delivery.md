@@ -160,11 +160,9 @@ before. Volume-free deployment notifications do not change.
 
 During normal operation, a busy publisher sends at most one event-batch commit
 per 100 ms, using at most 32 notifications in that commit. Each JSON item is bounded to 7,000 bytes after
-escaping. A frame that fits one item travels inline, so the receiver reads
-nothing back for it. A larger activity or run-event frame travels as a
-reference to its stored row, which carries the same redacted content, and the
-receiver reads referenced rows with one company-scoped statement per batch when
-local sockets need them. Status transitions travel inline. The
+escaping. The receiver reads referenced activity and run-event rows with one
+company-scoped statement per batch when local sockets need those rows. Status
+transitions and other frames without an immutable source travel inline. The
 same statement reads each transition's run status, and the receiver drops a
 transition that a later committed one has already replaced, so batches from two
 processes arriving out of order cannot show a stopped run as running again. A frame
