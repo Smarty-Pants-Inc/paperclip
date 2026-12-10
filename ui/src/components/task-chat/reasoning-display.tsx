@@ -10,8 +10,10 @@ let detachedClient: QueryClient | undefined;
 const InlineReasoningContext = createContext(false);
 export const useInlineReasoning = () => useContext(InlineReasoningContext);
 const FinishedInlineReasoningContext = createContext(false);
-/** A finished reply keeps the stock work disclosure unless the viewer has saved Inline. */
+/** A finished reply keeps the stock work disclosure unless the viewer's choice, or the app's default, is Inline. */
 export const useFinishedInlineReasoning = () => useContext(FinishedInlineReasoningContext);
+/** Set by the app shell for a viewer who has not chosen. The bare component has none. */
+export const FinishedReasoningDefault = createContext<ReasoningDisplay | null>(null);
 /** The agent a thread belongs to: its turns follow the viewer's choice for that agent. */
 export const ReasoningDisplayAgentContext = createContext<string | null>(null);
 
@@ -46,6 +48,7 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
   const client = contextClient ?? (detachedClient ??= new QueryClient());
   const { userId } = useResolvedViewerId({ client, enabled: Boolean(contextClient) });
   const threadAgentId = useContext(ReasoningDisplayAgentContext);
+  const finishedDefault = useContext(FinishedReasoningDefault);
   const viewerKey = userId ? `paperclip.reasoning-display.${userId}` : null;
   const agent = agentId ?? threadAgentId;
   const key = viewerKey && agent ? `${viewerKey}.${agent}` : viewerKey;
@@ -55,7 +58,7 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
   return {
     supported,
     display: supported ? preference ?? "inline" : "folded",
-    chosen: supported ? preference : null,
+    finished: supported ? preference ?? finishedDefault : null,
     canSave: Boolean(key),
     setDisplay(display: ReasoningDisplay) {
       if (!key) return;
@@ -67,8 +70,8 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
 }
 
 export function RunnerReasoningDisplay({ children }: { children: ReactNode }) {
-  const { display, chosen } = useReasoningDisplay("paperclip_runner");
+  const { display, finished } = useReasoningDisplay("paperclip_runner");
   return <InlineReasoningContext.Provider value={display === "inline"}>
-    <FinishedInlineReasoningContext.Provider value={chosen === "inline"}>{children}</FinishedInlineReasoningContext.Provider>
+    <FinishedInlineReasoningContext.Provider value={finished === "inline"}>{children}</FinishedInlineReasoningContext.Provider>
   </InlineReasoningContext.Provider>;
 }
