@@ -3379,34 +3379,34 @@ export function heartbeatService(
       if (issueId && (!executionTarget || executionTarget.kind === "local")) {
         await recordLegacyCaseHandoffCleanupIntent(db, { runId: run.id, issueId, controllerBootId: legacyControllerBootId, scratch: runScratch });
       }
-      // Runtime selection is immutable once persisted. In particular, turning the instance flag
-      // off prevents new native runs without changing the recovery path for an already-native run.
-      // Resolve it here so the probe decision follows this run's backend, not a later agent edit.
-      const nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
-        persisted: run,
-        enabled:
-          resolvedInstanceSettings.experimental.enableNativeRunner === true,
-        museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
-        grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
-        dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
-        runtimeConfig: agent.runtimeConfig,
-        adapterConfig: agent.adapterConfig,
-        agent: {
-          id: agent.id,
-          companyId: agent.companyId,
-          status: runningAgent.status,
-          adapterType: agent.adapterType,
-        },
-        issue: issueRef,
-        target: executionTarget,
-        workspaceId: persistedExecutionWorkspace?.id ?? null,
-      });
       const freshManagedPiSandboxStart = !previousSessionParams && !run.nativeSessionId && !taskSessionForRun?.lastRunId
         && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery
         && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
         && executionTarget.sandboxLeaseAcquisition?.outcome === "created"
         && !executionTarget.sandboxLeaseAcquisition.restoredFromSnapshotAt
         && !executionTarget.sandboxLeaseAcquisition.handledProcessRestartKey;
+      let freshManagedPiRuntimeResolution: ReturnType<typeof resolveHeartbeatNativeRuntimeMode> | null = null;
+      if (freshManagedPiSandboxStart) {
+        try {
+          // This optional decision uses the run's persisted selection. The authoritative runtime
+          // resolver runs again after the agent is marked running; probe elision never blocks a run.
+          freshManagedPiRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+            persisted: run,
+            enabled: resolvedInstanceSettings.experimental.enableNativeRunner === true,
+            museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+            grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+            dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
+            runtimeConfig: agent.runtimeConfig,
+            adapterConfig: agent.adapterConfig,
+            agent: { id: agent.id, companyId: agent.companyId, status: agent.status, adapterType: agent.adapterType },
+            issue: issueRef,
+            target: executionTarget,
+            workspaceId: persistedExecutionWorkspace?.id ?? null,
+          });
+        } catch {
+          // Probe elision is an optimization; an ineligible early resolution keeps the normal probe.
+        }
+      }
       // This reads only the already-loaded environment config; it never probes the sandbox.
       const launcherTemplatesQualified = selectedEnvironment?.driver === "sandbox"
         && hasQualifiedGitHubLauncherTemplates(selectedEnvironment?.config);
@@ -3436,8 +3436,9 @@ export function heartbeatService(
         // The managed Pi connector does not consume the Codex Runner's Git/network roots.
         skipExecutionTargetContextProbe: freshManagedPiSandboxStart
           && agent.adapterType === "paperclip_runner"
-          && nativeRuntimeResolution.kind === "native"
-          && nativeRuntimeResolution.profile.backend === "pi_rpc",
+          && freshManagedPiRuntimeResolution !== null
+          && freshManagedPiRuntimeResolution.kind === "native"
+          && freshManagedPiRuntimeResolution.profile.backend === "pi_rpc",
         // Networking is a controller-owned trust decision, independent of
         // whether GitHub is configured or a credential can be acquired.
         networkAccess:
@@ -3766,6 +3767,27 @@ export function heartbeatService(
           }
           throw new Error("direct_adapter_goal_controller_unavailable");
         }
+        // Runtime selection is immutable once persisted. In particular, turning the instance flag
+        // off prevents new native runs without changing the recovery path for an already-native run.
+        const nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+          persisted: run,
+          enabled:
+            resolvedInstanceSettings.experimental.enableNativeRunner === true,
+          museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+          grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+          dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
+          runtimeConfig: agent.runtimeConfig,
+          adapterConfig: agent.adapterConfig,
+          agent: {
+            id: agent.id,
+            companyId: agent.companyId,
+            status: runningAgent.status,
+            adapterType: agent.adapterType,
+          },
+          issue: issueRef,
+          target: executionTarget,
+          workspaceId: persistedExecutionWorkspace?.id ?? null,
+        });
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
           ? adapter.supportsInstructionsBundle === true
           : nativeRuntimeHasInstructionFilesystem(nativeRuntimeResolution.profile.backend);

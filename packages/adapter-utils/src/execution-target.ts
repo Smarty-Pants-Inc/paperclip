@@ -193,6 +193,10 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
   kind: "remote";
   transport: "sandbox";
   providerKey?: string | null;
+  /** This sandbox environment identity has a verified launcher-template qualification record. */
+  githubLauncherTemplatesQualified?: boolean;
+  /** Best-effort run-log diagnostic when a qualified template cannot be used. */
+  onGitHubLauncherTemplateFallback?: () => Promise<void>;
   /** Host-bound plugin task RPC. expectedTaskId pins an owner to its physical task after startup. */
   runnerTask?: (operation: unknown, context?: { executionContext?: unknown; expectedTaskId?: string }) => Promise<unknown>;
   runnerTaskProjectIds?: readonly string[];
