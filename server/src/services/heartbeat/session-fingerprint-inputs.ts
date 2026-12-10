@@ -220,14 +220,31 @@ export function* previousPiSessionLevelInputs(adapterConfig: Record<string, unkn
   const inherited = Object.fromEntries(inheritedKeys.map(key => [key, agentConfig[key]]));
   const inheritedAlias = inheritedKeys.find(key => key !== "piRpcThinkingLevel");
   const taskKeys = PI_TASK_LEVEL_KEYS.filter(key => overrides[key] !== undefined);
-  if (taskKeys.length > 1 || (inheritedKeys.length > 1 && !(inheritedKeys.length === 2 && inheritedAlias &&
-      !isUnchosenPiTaskLevel(inherited[inheritedAlias]) &&
-      inherited.piRpcThinkingLevel === piRpcThinking({ [inheritedAlias]: inherited[inheritedAlias] })))) return;
+  if (taskKeys.length > 1) return;
   const merged = { ...inherited, ...overrides };
   if (PI_TASK_LEVEL_KEYS.some(key => merged[key] !== adapterConfig[key])) return;
 
   const base = omitKeys(adapterConfig, PI_TASK_LEVEL_KEYS);
   const task = omitKeys(overrides, PI_TASK_LEVEL_KEYS);
+  const replayTask = (levels: Record<string, unknown>) => ({
+    adapterConfig: { ...base, ...inherited, ...levels },
+    issueOverrides: withPiTaskConfig(issueOverrides, { ...task, ...levels }),
+  });
+  // After the composer writes one canonical task level, replay only the documented raw tuples.
+  if (PI_SESSION_THINKING_LEVELS.some(level => level === taskLevel)) {
+    if (inheritedKeys.length === 1 && PI_SESSION_THINKING_LEVELS.some(level => level === inherited.piRpcThinkingLevel)) {
+      yield replayTask({ effort: "auto", piRpcThinkingLevel: "low" });
+      yield replayTask({ effort: "none", piRpcThinkingLevel: "off" });
+      yield replayTask({ effort: " " });
+    } else if (inheritedKeys.length === 2 && inherited.piRpcThinkingLevel === "off" && inherited.effort === null) {
+      yield replayTask({ piRpcThinkingLevel: "none" });
+    }
+  }
+
+  if (inheritedKeys.length > 1 && !(inheritedKeys.length === 2 && inheritedAlias &&
+      !isUnchosenPiTaskLevel(inherited[inheritedAlias]) &&
+      inherited.piRpcThinkingLevel === piRpcThinking({ [inheritedAlias]: inherited[inheritedAlias] }))) return;
+
   const noTaskLevel = withPiTaskConfig(issueOverrides, task);
   yield { adapterConfig: { ...base, ...inherited }, issueOverrides: noTaskLevel };
   if (!taskKeys.length) yield { adapterConfig: base, issueOverrides: noTaskLevel };
@@ -236,7 +253,7 @@ export function* previousPiSessionLevelInputs(adapterConfig: Record<string, unkn
   for (const key of PI_TASK_LEVEL_KEYS) {
     for (const level of historicalLevels) {
       const choice = { [key]: level };
-      yield { adapterConfig: { ...base, ...inherited, ...choice }, issueOverrides: withPiTaskConfig(issueOverrides, { ...task, ...choice }) };
+      yield replayTask(choice);
       if (!taskKeys.length) {
         yield { adapterConfig: { ...base, ...choice }, issueOverrides: noTaskLevel };
         if (key !== "piRpcThinkingLevel" && !isUnchosenPiTaskLevel(level)) {
