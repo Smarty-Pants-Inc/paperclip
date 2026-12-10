@@ -867,7 +867,6 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
       return { queue, turnId: acknowledgement.turnId, duplicate: false };
     } catch (error) {
       if (reservation && !steeringDeliveryIsUncertain(error, attempted)) await clearLocalSteeringReservation(db, input, reservation);
-      // A refused retry must not reject the pending identity of the original dispatch.
       if (identity && !alreadyDispatching && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
       throw error;
     }

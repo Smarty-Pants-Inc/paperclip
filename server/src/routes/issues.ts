@@ -530,7 +530,6 @@ const queuedCommentInterruptTargetSchema = queuedCommentMutationTargetSchema.ext
     revision: z.string().min(1),
     targetRunId: z.string().uuid().nullable(),
   }).strict().optional(),
-  /** Older task-queue clients still use the queue-wide Interrupt action. Chat requires target. */
   targetRunId: z.string().uuid().nullable().optional(),
 });
 const editQueuedCommentSchema = queuedCommentMutationTargetSchema.extend({
@@ -18763,8 +18762,6 @@ export function issueRoutes(
       if (input.fromSavedIntent) {
         const agentId = input.issue.conversationAgentId;
         if (!agentId) return null;
-        // Find C and check for an existing handoff under the same issue lock
-        // as admission. Its marker can be on an older (even adopted) wake.
         const [issue] = await tx.select({ id: issueRows.id }).from(issueRows).where(and(
           eq(issueRows.id, input.issue.id), eq(issueRows.companyId, input.issue.companyId),
         )).for("no key update");
@@ -18831,8 +18828,6 @@ export function issueRoutes(
           await runAcceptsFirstTurnQueuedInput(tx, locked.activeRun)) {
         return { queueId, firstTurnRunId: locked.activeRun.id };
       }
-      // C supplies the exact stop target. The FIFO head owns continuation,
-      // so its normal admission can cross the stopped run's recovery hold.
       const older = input.issue.conversationAgentId ? await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, input.issue.companyId), eq(agentWakeupRequests.agentId, locked.wake.agentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -19032,9 +19027,6 @@ export function issueRoutes(
       if (issue.conversationAgentId) {
         throw conflict("An exact message target is required to interrupt a chat", { code: "queued_comment_stale_target" });
       }
-      // Preserve the queue-wide action for existing task clients. Conversation
-      // messages use the comment-bound target above so a withdrawn Interrupt
-      // cannot stop a run because another item is still queued.
       const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{ firstTurnRunId: string } | { runToInterrupt: string | null }> => {
         const locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
