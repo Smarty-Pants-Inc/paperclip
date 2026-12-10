@@ -66,7 +66,11 @@ export function useVerifiedTaskRetry(queryClient: QueryClient, issue: Issue | un
       seedIssueDetailProjections(queryClient, fresh, issueId);
       seedIssueDetailCache(queryClient, fresh, { issueRef: issueId });
       setVerdict({ runId, held: sentHeld, result: offeredRunId(fresh) === runId ? "enabled" : "removed" });
-    }, () => { if (live) setVerdict({ runId, held: sentHeld, result: "error" }); });
+    }, () => {
+      if (!live) return;
+      if (heldNow.current !== sentHeld) return setReadAgain((n) => n + 1); // superseded like a late success
+      setVerdict({ runId, held: sentHeld, result: "error" });
+    });
     return () => { live = false; };
   }, [queryClient, runId, issueId, refsKey, drawnRunId, current, readAgain]);
   const state = !runId ? "none" : current === "enabled" || current === "removed" ? current : "waiting";

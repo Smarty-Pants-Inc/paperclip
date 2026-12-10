@@ -4101,12 +4101,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     issue?.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status);
   const inlineRetryRunId = verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
     verifiedRetry.runId === interruptionRunId ? verifiedRetry.runId : null;
-  const inlineRetryEnabled = verifiedRetry.state === "enabled" && !taskRetry.optimistic && issue?.executionBlocker?.canRetry !== false;
+  // Like the page's Retry: pressable again once a press is taking longer; the same request (same key) is sent.
+  const inlineRetryPending = taskRetry.optimistic && !taskRetry.takingLonger;
+  const inlineRetryEnabled = verifiedRetry.state === "enabled" && !inlineRetryPending && issue?.executionBlocker?.canRetry !== false;
   const retryRunRef = useRef(taskRetry.retryRun);
   useEffect(() => { retryRunRef.current = taskRetry.retryRun; });
   const taskRetryControl = useMemo(() => inlineRetryRunId ? { runId: inlineRetryRunId, enabled: inlineRetryEnabled,
-    pending: taskRetry.optimistic, onRetry: () => retryRunRef.current(inlineRetryRunId), onDrawn: verifiedRetry.onDrawn } : null,
-  [inlineRetryRunId, inlineRetryEnabled, taskRetry.optimistic, verifiedRetry.onDrawn]);
+    pending: inlineRetryPending, onRetry: () => retryRunRef.current(inlineRetryRunId), onDrawn: verifiedRetry.onDrawn } : null,
+  [inlineRetryRunId, inlineRetryEnabled, inlineRetryPending, verifiedRetry.onDrawn]);
   // The break-glass override reconcile is `runtime:manage`-gated server-side, not gated on the
   // recovery-resolution permission — so hide its affordance behind the matching client check.
   const canManageBoardRuntime = canBoardManageRuntime(
