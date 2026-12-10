@@ -141,7 +141,9 @@ export function taskStatusIconProps(task: TaskStatusPresentationInput & { metada
   return {
     id: task.id,
     status: task.status,
-    ...(task.status === "in_review" && (task.assigneeUserId ?? metadataAssignee) ? { personReview: true } : {}),
+    // An explicit assignment (null included) decides; a second projection without one keeps the bit.
+    ...(task.status === "in_review" && (task.assigneeUserId !== undefined ? task.assigneeUserId
+      : typeof metadataAssignee === "string" || task.personReview) ? { personReview: true } : {}),
     displayStatus: task.displayStatus ?? null,
     externalConversationState: task.externalConversationState ?? null,
     blockerAttention: task.blockerAttention ?? null,
