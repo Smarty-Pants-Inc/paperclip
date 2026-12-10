@@ -1494,6 +1494,18 @@ suite("fresh-continuation fallback", () => {
     expect((await taskAutomaticAttempts(db, companyId, fourth.issueId, new Date())).started).toHaveLength(4);
     // So the fourth failure inside the hour continues.
     expect(await ensureFreshContinuation(db, { companyId, runId: fourth.runId, trigger: "recovery_refused" })).toMatchObject({ kind: "continued" });
+    // A continuation whose record has left the window still counts once while its later-delivered run is in it.
+    const late = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    const [lateRun] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: late.issueId,
+      runtimeMode: "legacy", status: "succeeded", startedAt: new Date(Date.now() - 50 * 60_000), finishedAt: new Date(Date.now() - 50 * 60_000),
+      createdAt: new Date(Date.now() - 50 * 60_000), scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure",
+      contextSnapshot: { issueId: late.issueId, wakeReason: "issue_recovery_action_restored" } }).returning();
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: late.issueId, kind: "active_run_watchdog", status: "resolved",
+      outcome: "restored", ownerType: "system", cause: "fresh_continuation", fingerprint: `fresh-continuation:${randomUUID()}`,
+      nextAction: "continued", evidence: { runId: randomUUID(), continuationDelivery: "delivered", continuationRunId: lateRun!.id,
+        freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: randomUUID(), recordedAt: new Date(Date.now() - 61 * 60_000).toISOString() } } });
+    expect(await sharedContinuationAttempts(db, companyId, late.issueId, new Date())).toHaveLength(1);
+    expect((await taskAutomaticAttempts(db, companyId, late.issueId, new Date())).started).toHaveLength(1);
     // Six earlier continuations reach the cap: the seventh waits until the first is an hour old.
     const seventh = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
     const firstAt = await continuedEarlier(seventh.issueId, 6);
