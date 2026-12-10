@@ -3845,6 +3845,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     data: rawChildIssuesData,
     isLoading: childIssuesLoading,
     isError: childIssuesError,
+    isSuccess: childIssuesSuccess,
+    isPlaceholderData: childIssuesPlaceholder,
+    fetchStatus: childIssuesFetchStatus,
     refetch: refetchChildIssues,
   } = useQuery({
     queryKey:
@@ -3861,6 +3864,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issue?.id ?? "pending",
     ),
   });
+  // A stopped reply must not offer a leaf pause while the tree read is unresolved.
+  const stoppedRunPauseScopeConfirmed =
+    childIssuesSuccess && !childIssuesPlaceholder && childIssuesFetchStatus === "idle";
   const rawChildIssues: Issue[] = rawChildIssuesData ?? EMPTY_ISSUES;
   const createdTasksQuery = useQuery({
     queryKey: queryKeys.issues.listCreatedFromIssue(
@@ -9248,7 +9254,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }
                   pauseWorkScope={treeControlScope}
                   onPauseWorkRun={
-                    canManageTreeControl
+                    canManageTreeControl && (classicTaskInterfaceEnabled || stoppedRunPauseScopeConfirmed)
                       ? (runId, feedback) =>
                           executeTreeControl
                             .mutateAsync({
