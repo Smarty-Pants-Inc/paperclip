@@ -187,11 +187,14 @@ export async function resolveGitHubOperationCredentials(
     agentId: string;
     runId: string;
     repository?: string;
+    /** When the broker request arrived (ms since epoch); defaults to now, for brokers that call on receipt. */
+    receivedAt?: number;
   },
 ) {
+  const receivedAt = input.receivedAt ?? Date.now();
   const { run, context } = await captureRunIdentity(db, input, { readScope: "github_credentials" });
   if (!context) throw forbidden("This run predates managed GitHub credentials");
-  return resolveCapturedGitHubCredentials(db, run, context, { repository: input.repository });
+  return resolveCapturedGitHubCredentials(db, run, context, { repository: input.repository, receivedAt });
 }
 
 /**
@@ -646,6 +649,8 @@ async function resolveCapturedGitHubCredentials(
     allowAbsentFallback?: boolean;
     /** Operation repository (owner/name) used to route a shared GitHub App installation. */
     repository?: string;
+    /** When the broker request arrived (ms since epoch), so the App bot wait fits the launcher's budget. */
+    receivedAt?: number;
   },
 ) {
   const saveSummary = options?.saveSummary !== false;
@@ -681,6 +686,7 @@ async function resolveCapturedGitHubCredentials(
         agentId: run.agentId,
         heartbeatRunId: run.id,
         repository,
+        receivedAt: options?.receivedAt,
         allowStandingDelegation: false,
         responsibleUserId:
           context?.cause === "company_default"
