@@ -1,0 +1,98 @@
+name: Fork Daytona runner image
+
+# Fork-only workflow: upstream has no file of this name, so upstream merges never conflict with it.
+# Builds docker/daytona-runner/Dockerfile the way runner-full-stack-e2e.yml does, from the commit pushed to
+# the fork-daytona-runner-image branch, and pushes ghcr.io/<owner>/paperclip-daytona-runner:content-<runner
+# content id>. The restart-chaos harness takes the pushed digest as --daytona-image. To build, push the wanted
+# fix-line commit to that branch; nothing else triggers this workflow. The build gets only the four public
+# identity build arguments; the job token is used to push and must not appear in the published image.
+
+on:
+  push:
+    branches: [fork-daytona-runner-image]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-daytona-runner-image-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Build and push the Daytona runner image
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          version: 9.15.4
+
+      - name: Runner content id and lockfile digest
+        id: identity
+        run: |
+          set -euo pipefail
+          # GHCR names are lower case.
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/paperclip-daytona-runner" >> "$GITHUB_ENV"
+          pnpm install --frozen-lockfile
+          content_id="$(pnpm --silent test:e2e:runner:image-id)"
+          [[ "$content_id" =~ ^[0-9a-f]{64}$ ]]
+          echo "content_id=$content_id" >> "$GITHUB_OUTPUT"
+          echo "lock_sha256=$(sha256sum pnpm-lock.yaml | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: push
+        env:
+          CONTENT_ID: ${{ steps.identity.outputs.content_id }}
+          LOCK_SHA256: ${{ steps.identity.outputs.lock_sha256 }}
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:content-$CONTENT_ID"
+          docker buildx build \
+            --platform linux/amd64 \
+            --build-arg "PAPERCLIP_RUNNER_CONTENT_ID=$CONTENT_ID" \
+            --build-arg "PAPERCLIP_RUNNER_SOURCE_REVISION=$GITHUB_SHA" \
+            --build-arg "PAPERCLIP_RUNNER_LOCK_SHA256=$LOCK_SHA256" \
+            --build-arg "PAPERCLIP_RUNNER_CANDIDATE_PROVIDERS=" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --file docker/daytona-runner/Dockerfile \
+            --tag "$tag" \
+            --push \
+            .
+          digest="$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Check the published image
+        env:
+          REF: ${{ steps.push.outputs.ref }}
+          CONTENT_ID: ${{ steps.identity.outputs.content_id }}
+          JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          config="$(docker buildx imagetools inspect "$REF" --format '{{json .Image}}')"
+          test "$(jq -r '.config.Labels["io.paperclip.runner.content-id"] // empty' <<< "$config")" = "$CONTENT_ID"
+          test "$(jq -r '.config.Labels["org.opencontainers.image.revision"] // empty' <<< "$config")" = "$GITHUB_SHA"
+          if grep -qF "$JOB_TOKEN" <<< "$config"; then
+            echo "The job token reached the published image configuration" >&2
+            exit 1
+          fi
+          echo "Image: \`$REF\` (runner content id \`$CONTENT_ID\`)" >> "$GITHUB_STEP_SUMMARY"
