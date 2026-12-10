@@ -3286,7 +3286,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         message: historyReadFailed ? "Couldn’t load activity." : historyLoaded ? undefined : "Loading activity…",
       } : undefined;
       const deferredAnswer = sourceHasPresentationComment && Boolean(workHistory) && entries.length === 0;
-      if (entries.length === 0 && !deferredAnswer &&
+      // A cold Stop can retain setup logs until reload without ever producing a display item.
+      const stoppedBeforeOutput = source.runtimeMode === "legacy" && source.status === "cancelled" &&
+        emptyStoppedRunIds.has(source.id) && parsedSource.length === 0;
+      if ((entries.length === 0 || stoppedBeforeOutput) && !deferredAnswer &&
         !(sourceIsPaperclipRunner && (openSegments || steeringAnchorsByRun.has(source.id) || handoffs.length))) {
         if (sourceIsPaperclipRunner && sourceYielded) {
           settledRunIds.add(source.id);
@@ -4536,6 +4539,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     },
     [interactions, onSubmitInteractionAnswers, onCancelInteraction],
   );
+  const renderStoppedRunPause = (item: TaskChatTurnItem) => {
+    const runId = newestLinkedRun?.runId;
+    if (!runId || item.id.split(":turn")[0] !== runId || !item.summary.personStopped ||
+      conversationMode || liveRun || composerPause || isTerminalIssueStatus(issueStatus) ||
+      props.stopRunVariant !== "pause" || !props.onStopRun || !props.stopRunLabel) return undefined;
+    return <Button type="button" variant="outline" size="xs"
+      disabled={stopPending || props.stoppingRunId === runId}
+      onClick={() => { void Promise.resolve().then(() => props.onStopRun?.(runId)).catch(() => undefined); }}>
+      {props.stoppingRunId === runId ? props.stoppingRunLabel : props.stopRunLabel}
+    </Button>;
+  };
   const renderRunnerSegment = (item: TaskChatTurnItem) => {
     const segment = runnerSegmentsById.get(item.id);
     if (!segment) return undefined;
@@ -4565,7 +4579,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       {(retryMarker?.runId ? retryFailedRunId === retryMarker.runId : tryAgainNoLiveExecutionPathPending) ? "Trying again..." : "Try again"}</Button> : undefined);
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
       <TaskChatRunnerSegment presentation={presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-        personStopped={item.summary.personStopped === true} footerNotice={item.footerNotice} footerRetry={footerRetry}
+        personStopped={item.summary.personStopped === true} footerNotice={item.footerNotice} footerRetry={footerRetry ?? renderStoppedRunPause(item)}
         onRuntimeRequestDecision={handleRuntimeRequestDecision} />
     </div>;
   };
@@ -5555,6 +5569,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
                         renderTurn={renderRunnerSegment}
+                        renderStoppedRunPause={renderStoppedRunPause}
                         executionNotice={answerNotice && failureNotice ? { ...failureNotice, content: null } : failureNotice}
                         onTryAgainNoLiveExecutionPath={
                           retryAllowed && issueStatus === "blocked" &&
