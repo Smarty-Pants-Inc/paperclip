@@ -309,9 +309,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Capabilities own permission; server prose is displayed, never parsed.
   const messageContinues = blocker?.canContinue === true;
   const cannotContinue = blocker?.canContinue === false && blocker.canRetry === false && !messageContinues;
-  // A hold that names no way on cannot veto the task's own Retry: the server
-  // still accepts it, e.g. after a started run was cancelled without a Stop.
-  const recoveryRetryAllowed = canRetry && presentation?.canRetry === true && (blocker?.canRetry !== false || cannotContinue);
+  // A run cancelled without a person's Stop leaves a hold that names no way on.
+  // The server still accepts the task's own Retry, so that hold cannot veto it.
+  const cancelledWithoutStop = cannotContinue && blocker?.runStatus === "cancelled" && !personStopped;
+  const recoveryRetryAllowed = canRetry && presentation?.canRetry === true && (blocker?.canRetry !== false || cancelledWithoutStop);
   const newSession = !retryRefused && !messageContinues && !cannotContinue && conversationMode && presentation?.state === "failed" && !(canRetry && presentation.canRetry)
     ? <> Send <code>/new</code> to start a fresh session, then send your message again.</> : null;
   // Recovered files do not prove an unanswered person message is saved.
