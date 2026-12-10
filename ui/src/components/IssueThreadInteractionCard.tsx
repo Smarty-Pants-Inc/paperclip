@@ -1,6 +1,6 @@
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
-import { ResumeReviewAction, usesNativeReviewFooter } from "./ResumeReviewAction";
+import { ResumeReviewAction } from "./ResumeReviewAction";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { appTabHref } from "@/pages/apps/app-tabs";
@@ -2567,7 +2567,6 @@ function ConfirmationActionRow({
   compact = false,
   showReject = true,
   sendLabel = "Send revision",
-  resumeReview,
 }: {
   footerSlot?: ReactNode;
   /** A Needs You card (PAP-775): ghost, outline, then the one primary on the right. */
@@ -2575,7 +2574,6 @@ function ConfirmationActionRow({
   /** Offer the bare reject; a card can route every "no" through the reason box instead. */
   showReject?: boolean;
   sendLabel?: string;
-  resumeReview?: RequestConfirmationInteraction;
   /** Changing this (interaction id + status) collapses the revise panel and
    * clears its draft text — the row is reused across interaction updates. */
   resetKey: string;
@@ -2656,7 +2654,7 @@ function ConfirmationActionRow({
   const reviseButton = allowRevise ? (
     <Button
       size="sm"
-      variant={resumeReview ? "ghost" : "outline"}
+      variant="outline"
       className={stackActionsOnMobile && !compact ? "w-full sm:w-auto" : undefined}
       disabled={!canReject || working !== null}
       onClick={() => {
@@ -2686,50 +2684,25 @@ function ConfirmationActionRow({
     </Button>
   ) : null;
 
-  const cancelRevision = (
-    <Button size="sm" variant="ghost" disabled={working !== null} onClick={() => {
-      // Clear the shared draft in both views; keep a local draft for reopening.
-      if (draftKey) updateSharedDraft({ revising: false, reason: "" });
-      else setRevising(false);
-      setAttempted(false);
-    }}>
-      Cancel
-    </Button>
-  );
-  const sendRevision = (
-    <Button size="sm" variant={compact ? "default" : "outline"}
-      disabled={!canReject || working !== null} onClick={submitRevision}>
-      {working === "reject" ? <><Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />Sending…</> : sendLabel}
-    </Button>
-  );
-  const replaceMainActions = coordinatorEnabled && revising;
-
   return (
     <div className="space-y-3" data-decision-action-row>
       {preparingApproval ? <InteractionPreparationNotice /> : null}
-      {resumeReview ? (!replaceMainActions ? (
-        <div data-testid="confirmation-actions">
-          {footerSlot ? <DecisionCardFooter leading={footerSlot} /> : null}
-          <ResumeReviewAction interaction={resumeReview} available={resumeReview.canResumeReview === true} disabled={working !== null} secondary={<>{rejectButton}{reviseButton}</>} primary={approveButton} />
+      <DecisionCardFooter leading={footerSlot} className={coordinatorEnabled && revising ? "hidden" : undefined}>
+        <div
+          data-testid="confirmation-actions"
+          hidden={coordinatorEnabled && revising}
+          data-mobile-layout={stackActionsOnMobile ? "stacked" : "inline"}
+          className={cn(
+            stackActionsOnMobile && !compact
+              ? "grid grid-cols-2 items-stretch gap-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end"
+              : "flex flex-wrap items-center justify-end gap-2",
+            primaryActionOnRight && !compact && "flex-row-reverse justify-start",
+            coordinatorEnabled && revising && "hidden",
+          )}
+        >
+          {compact ? <>{rejectButton}{reviseButton}{approveButton}</> : <>{approveButton}{reviseButton}{rejectButton}</>}
         </div>
-      ) : null) : (
-        <DecisionCardFooter leading={footerSlot} className={replaceMainActions ? "hidden" : undefined}>
-          <div
-            data-testid="confirmation-actions"
-            hidden={replaceMainActions}
-            data-mobile-layout={stackActionsOnMobile ? "stacked" : "inline"}
-            className={cn(
-              stackActionsOnMobile && !compact
-                ? "grid grid-cols-2 items-stretch gap-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end"
-                : "flex flex-wrap items-center justify-end gap-2",
-              primaryActionOnRight && !compact && "flex-row-reverse justify-start",
-              replaceMainActions && "hidden",
-            )}
-          >
-            {compact ? <>{rejectButton}{reviseButton}{approveButton}</> : <>{approveButton}{reviseButton}{rejectButton}</>}
-          </div>
-        </DecisionCardFooter>
-      )}
+      </DecisionCardFooter>
 
       {revising ? (
         <div className={compact ? "space-y-3" : "space-y-3 rounded-sm border border-border/70 bg-background/75 p-3"}>
@@ -2748,16 +2721,39 @@ function ConfirmationActionRow({
             <p className="text-xs text-destructive">Add a note describing the changes you want.</p>
           ) : null}
           {revisePanelChildren}
-          {resumeReview && replaceMainActions ? (
-            <>
-              {footerSlot ? <DecisionCardFooter leading={footerSlot} /> : null}
-              <ResumeReviewAction interaction={resumeReview} available={resumeReview.canResumeReview === true} disabled={working !== null} secondary={cancelRevision} primary={sendRevision} />
-            </>
-          ) : (
-            <DecisionCardFooter leading={footerSlot}>
-              <div className="flex flex-wrap justify-end gap-2">{cancelRevision}{sendRevision}</div>
-            </DecisionCardFooter>
-          )}
+          <DecisionCardFooter leading={footerSlot}>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={working !== null}
+                onClick={() => {
+                  // A shared draft is cleared on Cancel so neither view keeps
+                  // stale text; a local one keeps its text like before.
+                  if (draftKey) updateSharedDraft({ revising: false, reason: "" });
+                  else setRevising(false);
+                  setAttempted(false);
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant={compact ? "default" : "outline"}
+                disabled={!canReject || working !== null}
+                onClick={submitRevision}
+              >
+                {working === "reject" ? (
+                  <>
+                    <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+                    Sending…
+                  </>
+                ) : (
+                  sendLabel
+                )}
+              </Button>
+            </div>
+          </DecisionCardFooter>
         </div>
       ) : null}
 
@@ -3252,9 +3248,7 @@ function RequestConfirmationCard({
           approveVariant={isPlan ? "cta" : "default"}
           primaryActionOnRight={primaryActionOnRight}
           compact={compact}
-          resumeReview={usesNativeReviewFooter(interaction) ? interaction : undefined}
-          reviseLabel={compact ? compactActions.reviseLabel : usesNativeReviewFooter(interaction) ? interaction.payload.rejectLabel ?? undefined : undefined}
-          {...(compact ? { showReject: compactActions.showReject, sendLabel: compactActions.sendLabel } : {})}
+          {...(compact ? { reviseLabel: compactActions.reviseLabel, showReject: compactActions.showReject, sendLabel: compactActions.sendLabel } : {})}
           allowRevise={compact ? compactActions.allowRevise : allowRevise}
           rejectRequiresReason={rejectRequiresReason}
           reasonPlaceholder={reasonPlaceholder}
@@ -3337,6 +3331,9 @@ function RequestConfirmationCard({
       ) : (
         <RequestConfirmationResolution interaction={interaction} />
       )}
+      {/* ConfirmationActionRow can draw its footer twice while revising. This
+          card-owned slot is mounted once and remains reserved when unavailable. */}
+      <ResumeReviewAction interaction={interaction} disabled={working !== null} />
     </div>
   );
 }
