@@ -648,6 +648,9 @@ export function caseHandoffService(db: Db) {
         const [caseRow] = await tx.select().from(cases).where(eq(cases.id, snapshot.caseId)).for("update");
         const [row] = await tx.select().from(caseHandoffs).where(eq(caseHandoffs.id, handoffId)).for("update");
         if (!row || row.state !== "awaiting_release") return row ?? null;
+        // Seam 0233: a person's Stop on the source run has not settled yet; the transfer waits, unchanged.
+        if (row.sourceRunId && (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, row.sourceRunId),
+          sql`jsonb_array_length(coalesce(${heartbeatRuns.resultJson}#>'{personStop,pending}', '[]'::jsonb)) > 0`))).length) return row;
         if (!issue || !caseRow) throw notFound("Case work no longer exists");
         const updated = await apply(tx, row, caseRow, issue, publications, undefined, cloudAuthority);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.caseHandoffs, row.id);

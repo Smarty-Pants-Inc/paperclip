@@ -132,6 +132,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
+import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
@@ -999,6 +1000,13 @@ function isOperatorCancelledRun(
       CHAT_CONTROL_RECOVERY_STOP_CODE,
       CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
     ].includes(latestRun.errorCode ?? "")
+  )
+    return true;
+  // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
+  if (
+    latestRun?.agentId === currentAgentId &&
+    latestRun.status === "succeeded" &&
+    personStopOutcome(latestRun.resultJson) === "confirmed"
   )
     return true;
   if (!latestRun || latestRun.status !== "cancelled") return false;
@@ -5415,6 +5423,9 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // Seam 0260: a person's Stop still settling (0233) is neither the person's move nor stranding yet; look again next pass.
+      if (executionRecoverySource?.agentId === agentId && executionRecoverySource.status === "succeeded" &&
+        personStopOutcome(executionRecoverySource.resultJson) === "pending") { result.skipped += 1; continue; }
       if (isOperatorCancelledRun(executionRecoverySource, agentId)) {
         result.operatorCancelExempted += 1;
         continue;
