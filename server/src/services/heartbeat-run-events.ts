@@ -6,7 +6,7 @@ import { isNativeResponseEvidence, notifyNativeResponsePresentation } from "./na
 import { isSafeNativeChatProgressEventType } from "./safe-native-chat-progress.js";
 import { chatNativeProgressCommitNotification, notifyChatNativeProgress, publishChatNativeProgressSettled } from "./chat-native-progress-notifications.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
-import { and, asc, eq, getTableColumns, is, sql } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, is, sql, type SQL } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId } from "@paperclipai/db";
@@ -58,6 +58,30 @@ export interface AppendHeartbeatRunEventInput {
    * wrapping the append in a transaction of its own.
    */
   assertWritable?: () => void;
+  /**
+   * Cross-process work, a remote run: the controller writing its events. A native source event then
+   * commits only while the run's coordinator still names this boot and generation; a takeover
+   * rewrites both. The append locks that row FOR SHARE in its own statement, so a takeover either
+   * waits for the append or commits first and refuses it. A refused append writes nothing and fails
+   * with native_session_lease_lost.
+   */
+  owner?: RunEventOwner;
+}
+
+export type RunEventOwner = { authorityRunId: string; bootId: string; generation: number };
+
+function ownerHeldSql({ owner, companyId }: AppendHeartbeatRunEventInput): SQL {
+  return owner ? sql` and exists (select 1 from native_run_finalizations owner_row
+    where owner_row.run_id = ${owner.authorityRunId}::uuid and owner_row.company_id = ${companyId}::uuid
+      and owner_row.controller_boot_id = ${owner.bootId}::text
+      and owner_row.controller_generation = ${owner.generation}::integer for share)` : sql.empty();
+}
+
+/** A guarded append matched no row. With the run's binding intact, the coordinator no longer names this writer. */
+async function ownerLost(tx: Db, input: AppendHeartbeatRunEventInput): Promise<never> {
+  const [run] = await tx.execute(sql`select 1 from heartbeat_runs
+    where id = ${input.runId} and company_id = ${input.companyId} and agent_id = ${input.agentId}`);
+  throw new Error(run ? "native_session_lease_lost" : "heartbeat_run_event_binding_mismatch");
 }
 
 type NativeSourceEventInput = AppendHeartbeatRunEventInput & Required<Pick<AppendHeartbeatRunEventInput, "nativeSource">>;
@@ -264,7 +288,8 @@ async function appendRunEventBatch(
   }
   if (inputs.some(input => !input.nativeSource || input.runUpdate || input.retryExhaustion
     || input.companyId !== first.companyId || input.runId !== first.runId || input.agentId !== first.agentId
-    || input.nativeSource.sourceInstanceId !== source.sourceInstanceId)) {
+    || input.nativeSource.sourceInstanceId !== source.sourceInstanceId
+    || input.owner !== first.owner)) {
     throw new Error("heartbeat_run_event_batch_unsupported");
   }
   if (inputs.length === 1) return [await appendRunEvent(db, assertWritable ? { ...first, assertWritable } : first)];
@@ -287,7 +312,8 @@ async function appendRunEventBatch(
     if (wakes.some(wake => Object.values(wake).some(Boolean))) return finish(await appendOneByOne());
     const [run] = await tx.execute<{ company_id: string; agent_id: string; source_cursor: string | number | null }>(
       sql`select "company_id", "agent_id", ("native_source_cursors" ->> ${source.sourceInstanceId})::bigint as "source_cursor"
-        from "heartbeat_runs" where "id" = ${first.runId} for no key update`);
+        from "heartbeat_runs" where "id" = ${first.runId}${ownerHeldSql(first)} for no key update`);
+    if (!run && first.owner) await ownerLost(tx, first);
     if (!run || run.company_id !== first.companyId || run.agent_id !== first.agentId) {
       throw new Error("heartbeat_run_event_binding_mismatch");
     }
@@ -417,6 +443,19 @@ const APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL = `
   select inserted.*, allocated.wake_runtime_mode, allocated.wake_issue_id, (select count(*) from notified) as wake_notified
   from inserted cross join allocated`;
 
+/** The same statement, whose allocation also requires `owner` (see AppendHeartbeatRunEventInput.owner). */
+function withOwnerHeld(statement: string, firstParameter: number): string {
+  const anchor = "\n    returning next_event_seq - $6::integer as first_seq";
+  if (statement.split(anchor).length !== 2) throw new Error("run_event_owner_anchor_missing");
+  const [run, boot, generation] = [0, 1, 2].map(index => `$${firstParameter + index}`);
+  return statement.replace(anchor, `
+      and exists (select 1 from native_run_finalizations owner_row where owner_row.run_id = ${run}::uuid
+        and owner_row.company_id = $2::uuid and owner_row.controller_boot_id = ${boot}::text
+        and owner_row.controller_generation = ${generation}::integer for share)${anchor}`);
+}
+const APPEND_NEW_NATIVE_SOURCE_EVENTS_OWNED_SQL = withOwnerHeld(APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, 10);
+const APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_OWNED_SQL = withOwnerHeld(APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, 12);
+
 async function appendNewNativeSourceEvents(
   db: Db,
   inputs: readonly NativeSourceEventInput[],
@@ -438,12 +477,16 @@ async function appendNewNativeSourceEvents(
   })));
   const parameters = [first.runId, first.companyId, first.agentId, source.sourceInstanceId, String(firstSeq), String(inputs.length),
     new Date().toISOString(), eventIds, rows];
+  // An owned statement that matches no row returns null; the transaction path then finds out why.
+  const owner = first.owner ? [first.owner.authorityRunId, first.owner.bootId, String(first.owner.generation)] : [];
   let inserted: Record<string, unknown>[];
   try {
     inserted = progressWake
-      ? await db.$client.unsafe<Record<string, unknown>[]>(APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters,
-        chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL])
-      : await db.$client.unsafe<Record<string, unknown>[]>(APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, parameters);
+      ? await db.$client.unsafe<Record<string, unknown>[]>(first.owner ? APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_OWNED_SQL
+        : APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters, chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL,
+        ...owner])
+      : await db.$client.unsafe<Record<string, unknown>[]>(first.owner ? APPEND_NEW_NATIVE_SOURCE_EVENTS_OWNED_SQL
+        : APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, [...parameters, ...owner]);
   } catch (error) {
     if (isUniqueViolation(error)) return null;
     throw error;
@@ -508,11 +551,12 @@ async function appendNativeSourceEvent(
   const [run] = await tx.execute<{ company_id: string; agent_id: string; source_cursor: string | number | null;
     runtime_mode?: string | null; issue_id?: string | null; xid?: string; probe_current?: boolean; replay_found?: boolean }>(probes
     ? sql`with "snapshot_run" as (select "next_event_seq" from "heartbeat_runs" where "id" = ${input.runId}),
-        "locked_run" as (select ${columns}, "next_event_seq" from "heartbeat_runs" where "id" = ${input.runId} for no key update)
+        "locked_run" as (select ${columns}, "next_event_seq" from "heartbeat_runs" where "id" = ${input.runId}${ownerHeldSql(input)} for no key update)
       select "locked_run".*, "locked_run"."next_event_seq" = (select "next_event_seq" from "snapshot_run") as "probe_current",
         exists (select 1 from heartbeat_run_events where ${replayed}) as "replay_found"
       from "locked_run"`
-    : sql`select ${columns} from "heartbeat_runs" where "id" = ${input.runId} for no key update`);
+    : sql`select ${columns} from "heartbeat_runs" where "id" = ${input.runId}${ownerHeldSql(input)} for no key update`);
+  if (!run && input.owner) await ownerLost(tx, input);
   if (!run || run.company_id !== input.companyId || run.agent_id !== input.agentId) {
     throw new Error("heartbeat_run_event_binding_mismatch");
   }
