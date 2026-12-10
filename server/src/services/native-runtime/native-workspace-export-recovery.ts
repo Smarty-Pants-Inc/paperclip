@@ -40,13 +40,16 @@ async function recoverCandidate(db: Db, candidate: { runId: string; companyId: s
   const owned = await withNativeWorkspaceFinalizationOwnership({ db, ...candidate }, async ownership => {
     await ownership.assertHeld();
     return db.transaction(async tx => {
-      const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.issueId))).for("update").limit(1);
+      // NO KEY UPDATE on the issue and run: no key column changes and neither row is deleted, so a
+      // foreign-key check (FOR KEY SHARE) may pass; FOR UPDATE could deadlock with an insert that
+      // checks its run before its issue.
+      const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.issueId))).for("no key update").limit(1);
       const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
         eq(nativeRunFinalizations.companyId, candidate.companyId), eq(nativeRunFinalizations.runId, candidate.runId),
       )).for("update").limit(1);
       if (!coordinator || coordinator.phase !== "terminal_failure" || coordinator.failureCode !== UNSAFE_EXPORT
         || !coordinator.resultId || coordinator.leaseOwner || coordinator.issueId !== issue?.id) return null;
-      const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.id, candidate.runId))).for("update").limit(1);
+      const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.id, candidate.runId))).for("no key update").limit(1);
       if (!issue || !run || run.runtimeMode !== "native" || run.nativeIssueId !== issue.id) return null;
       const [result] = await tx.select().from(nativeRunResults).where(and(
         eq(nativeRunResults.id, coordinator.resultId), eq(nativeRunResults.companyId, run.companyId),

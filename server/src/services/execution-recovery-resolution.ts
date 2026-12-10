@@ -828,7 +828,10 @@ export async function settleUnrecoverableExecutions(
         await tx.execute(
           sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
         );
-        // Same issue -> coordinator -> run ordering as replacement/finalization.
+        // Same issue -> coordinator -> run ordering as replacement/finalization. NO KEY UPDATE on the
+        // issue and run: this changes no key column and deletes neither row, and the weaker lock lets
+        // a foreign-key check through, so an insert that checks its run before its issue (a failing
+        // run's workspace operation) cannot deadlock with it.
         const [task] = await tx
           .select()
           .from(issues)
@@ -838,7 +841,7 @@ export async function settleUnrecoverableExecutions(
               eq(issues.id, candidate.sourceIssueId),
             ),
           )
-          .for("update");
+          .for("no key update");
         const [coordinator] = await tx
           .select()
           .from(nativeRunFinalizations)
@@ -858,7 +861,7 @@ export async function settleUnrecoverableExecutions(
               eq(heartbeatRuns.id, runId),
             ),
           )
-          .for("update");
+          .for("no key update");
         const [action] = await tx
           .select()
           .from(issueRecoveryActions)
