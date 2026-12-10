@@ -343,7 +343,7 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
-import { isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
+import { isHiringManagerOf, listHeldWork, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
@@ -6290,11 +6290,14 @@ export function agentRoutes(
   });
 
   router.post("/agents/:id/pause", async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
-    if (!(await getAccessibleAgent(req, res, id))) {
+    const existing = await getAccessibleAgent(req, res, id);
+    if (!existing) {
       return;
     }
+    // Besides the Board, the agent that hired a direct report may pause it.
+    const manager = await isHiringManagerOf(db, req.actor, existing) ? getActorInfo(req) : null;
+    if (!manager) assertBoard(req);
     const agent = await svcLifecycle.pauseAgent(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
@@ -6305,8 +6308,9 @@ export function agentRoutes(
 
     await logActivity(db, {
       companyId: agent.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
+      actorType: manager ? "agent" : "user",
+      actorId: manager ? manager.actorId : req.actor.userId ?? "board",
+      ...(manager ? { agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId } : {}),
       action: "agent.paused",
       entityType: "agent",
       entityId: agent.id,
@@ -6431,6 +6435,15 @@ export function agentRoutes(
       ? await db.select().from(agentsTable).where(eq(agentsTable.id, id)) : [];
     const byHiringManager = await isHiringManagerOf(db, req.actor, stored);
     if (!byHiringManager) await assertBoardCanTerminateAgent(req, existing, existing.status !== "pending_approval");
+    if (byHiringManager) {
+      // A manager hands the hire's open tasks and reports back before retiring it.
+      const held = await listHeldWork(db, existing);
+      if (held.issueIds.length > 0 || held.reportIds.length > 0) {
+        throw conflict("This agent still holds open tasks or reports. Reassign each task (PATCH /api/issues/:id "
+          + "{assigneeAgentId}) and re-point each report (PATCH /api/agents/:id {reportsTo}), then retire it.", {
+          code: "agent_holds_open_work", ...held });
+      }
+    }
 
     const agent = existing.status === "pending_approval"
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
