@@ -11,9 +11,11 @@ type PreparedOpenCodeRuntimeConfig = {
   cleanup: () => Promise<void>;
 };
 
-function resolveXdgConfigHome(env: Record<string, string>): string {
+function resolveXdgConfigHome(env: Record<string, string>, controllerEnvFallback: boolean): string | null {
+  const bound = typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim();
+  if (bound) return bound;
+  if (!controllerEnvFallback) return null;
   return (
-    (typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim()) ||
     (typeof process.env.XDG_CONFIG_HOME === "string" && process.env.XDG_CONFIG_HOME.trim()) ||
     path.join(os.homedir(), ".config")
   );
@@ -134,31 +136,41 @@ export async function prepareOpenCodeRuntimeConfig(input: {
    * remote targets get the copied dir shipped instead.
    */
   useSourceGlobalPaths?: boolean;
+  /**
+   * Fill what the run env leaves unset (the source config dir and provider
+   * settings) from the controller's own environment. Only a local target may
+   * do this; a remote guest gets only what is bound in the run env.
+   */
+  controllerEnvFallback?: boolean;
   sandboxToolOomPreference?: boolean;
 }): Promise<PreparedOpenCodeRuntimeConfig> {
   const skipPermissions = asBoolean(input.config.dangerouslySkipPermissions, true);
   const aliasedEnv = applyOpenCodeProviderEnvAliases(input.env);
+  const controllerEnvFallback = input.controllerEnvFallback !== false;
 
-  const sourceConfigDir = path.join(resolveXdgConfigHome(aliasedEnv), "opencode");
+  const sourceConfigHome = resolveXdgConfigHome(aliasedEnv, controllerEnvFallback);
+  const sourceConfigDir = sourceConfigHome ? path.join(sourceConfigHome, "opencode") : null;
   const runtimeConfigHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-config-"));
   const runtimeConfigDir = path.join(runtimeConfigHome, "opencode");
   const runtimeConfigPath = path.join(runtimeConfigDir, "opencode.json");
 
   await fs.mkdir(runtimeConfigDir, { recursive: true });
-  try {
-    await fs.cp(sourceConfigDir, runtimeConfigDir, {
-      recursive: true,
-      force: true,
-      errorOnExist: false,
-      dereference: false,
-    });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
-      throw err;
+  if (sourceConfigDir) {
+    try {
+      await fs.cp(sourceConfigDir, runtimeConfigDir, {
+        recursive: true,
+        force: true,
+        errorOnExist: false,
+        dereference: false,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+        throw err;
+      }
     }
   }
 
-  const sourcePaths = input.useSourceGlobalPaths
+  const sourcePaths = input.useSourceGlobalPaths && sourceConfigDir
     ? await detachSourcePathEntries(sourceConfigDir, runtimeConfigDir)
     : { instructions: [], skills: [] };
   const existingConfig = await readJsonObject(runtimeConfigPath);
@@ -173,9 +185,10 @@ export async function prepareOpenCodeRuntimeConfig(input: {
   // gateway model (e.g. an EU LLM gateway exposing OpenAI-compatible /v1) requires a
   // custom provider with an explicit models map. We accept it as config (not
   // hard-coded) so the gateway URL, key env, and model list stay declarative.
-  const resolveEnv = (name: string): string | undefined => input.env[name] ?? process.env[name];
+  const controllerEnv: NodeJS.ProcessEnv = controllerEnvFallback ? process.env : {};
+  const resolveEnv = (name: string): string | undefined => input.env[name] ?? controllerEnv[name];
   const gatewayProviders = parseProviderConfig(
-    input.env.PAPERCLIP_OPENCODE_PROVIDERS ?? process.env.PAPERCLIP_OPENCODE_PROVIDERS,
+    input.env.PAPERCLIP_OPENCODE_PROVIDERS ?? controllerEnv.PAPERCLIP_OPENCODE_PROVIDERS,
     resolveEnv,
     notes,
   );
@@ -229,7 +242,7 @@ export async function prepareOpenCodeRuntimeConfig(input: {
   if (sourcePaths.instructions.length > 0 || sourcePaths.skills.length > 0) {
     notes.push("Loaded OpenCode global instructions and skills from their source paths, so the prompt does not change between runs.");
   }
-  const inlineContent = input.env.OPENCODE_CONFIG_CONTENT ?? process.env.OPENCODE_CONFIG_CONTENT;
+  const inlineContent = input.env.OPENCODE_CONFIG_CONTENT ?? controllerEnv.OPENCODE_CONFIG_CONTENT;
   let inlineConfig: Record<string, unknown> | undefined;
   if (inlineContent) {
     try {
@@ -251,7 +264,7 @@ export async function prepareOpenCodeRuntimeConfig(input: {
   // for the anthropic provider); when that provider is repointed at a gateway that
   // does not serve that exact model, the title-gen call fails and aborts the run.
   // Setting small_model to a gateway-served model keeps every call on supported models.
-  const smallModel = (input.env.PAPERCLIP_OPENCODE_SMALL_MODEL ?? process.env.PAPERCLIP_OPENCODE_SMALL_MODEL)?.trim();
+  const smallModel = (input.env.PAPERCLIP_OPENCODE_SMALL_MODEL ?? controllerEnv.PAPERCLIP_OPENCODE_SMALL_MODEL)?.trim();
   if (smallModel) {
     nextConfig.small_model = smallModel;
     notes.push(`Pinned OpenCode small_model to ${smallModel}.`);
