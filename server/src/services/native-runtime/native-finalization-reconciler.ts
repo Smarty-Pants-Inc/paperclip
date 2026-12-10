@@ -3,6 +3,7 @@ import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import { appendBoundedRecoveryHistory } from "./native-restart-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
@@ -327,17 +328,18 @@ export async function claimNativeSessionResumptions(input: {
       const leaseExpiresAt = new Date(now.getTime() + 20 * 60_000);
       await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
       const stamp = currentControllerProcessStamp();
+      // Across processes, a new generation, as a restart claim takes: the failed attempt can still be finishing
+      // in this process, and its owned writes name the old generation. The coordinator row is locked above.
+      const controllerGeneration = crossProcessWorkEnabled() ? row.coordinator.controllerGeneration + 1 : undefined;
       const resumeClaim = sameRunResumeClaimEntry({ at: now, controllerBootId: stamp.bootId,
-        providerAttempt: row.coordinator.attempt, failureDetail: row.coordinator.failureDetail });
+        providerAttempt: row.coordinator.attempt, failureDetail: row.coordinator.failureDetail, controllerGeneration });
       const updated = await tx.update(nativeRunFinalizations).set({
         phase: "observed",
         leaseOwner,
         leaseExpiresAt,
         controllerBootId: stamp.bootId, controllerPid: stamp.pid, controllerHostHash: stamp.hostHash,
         controllerProcessStartedAt: stamp.processStartedAt ? new Date(stamp.processStartedAt) : null,
-        // A new generation, as a restart claim takes: the failed attempt can still be
-        // finishing in this process, and its owned writes name the old generation.
-        controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1`,
+        ...(controllerGeneration === undefined ? {} : { controllerGeneration }),
         recoveryHistory: appendBoundedRecoveryHistory(resumeClaim),
         failureCode: null,
         failureDetail: null,

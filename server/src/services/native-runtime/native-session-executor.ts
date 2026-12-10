@@ -12758,12 +12758,13 @@ async function executePaperclipNativeSessionAttempt(
               && record(coordinator.failureDetail).recoveryMode === "exact_checkpoint_resume")
             logger.warn({ runId: input.execution.binding.runId, attempt: nextAttempt, reason: scheduledResumeDecision.reason },
               "scheduled same-run resume will not continue the interrupted provider turn");
-          // Every admitted attempt has its own boot and generation. Only a claim already
-          // taken for this attempt (a same-run resume claim names its lease owner and took
-          // the new generation) keeps it, as a restart claim's is kept.
+          // Across processes every admitted attempt has its own boot and generation: only a claim
+          // already taken for this attempt (a same-run resume claim names its lease owner and took the
+          // new generation) keeps it, as a restart claim's is kept.
           const nextControllerGeneration = recovering
             ? recovering.controllerGeneration
-            : coordinator.controllerBootId === controller.bootId && coordinator.leaseOwner === leaseOwner
+            : coordinator.controllerBootId === controller.bootId
+              && (!crossProcessWorkEnabled() || coordinator.leaseOwner === leaseOwner)
               ? Math.max(1, coordinator.controllerGeneration)
               : coordinator.controllerGeneration + 1;
           const target = input.runnerExecutionTarget;
