@@ -5324,6 +5324,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(undefined);
   const revealCachedHeader = connectionStatus !== "online" && Boolean(threadHeader);
   const historyRevealed = revealedHistoryKey === historyKey || revealCachedHeader;
+  // The still-loading notice reports a first load that outlived its reveal
+  // budget. Once that load has finished, the short reads of a later turn (a
+  // new run's first activity read, a finished run's refresh) are not a stall.
+  const settledHistoryRef = useRef<{ historyKey: typeof historyKey } | null>(null);
+  useEffect(() => {
+    if (historyRevealed && !historyPending) settledHistoryRef.current = { historyKey };
+  }, [historyRevealed, historyPending, historyKey]);
+  const historySettled = settledHistoryRef.current !== null && settledHistoryRef.current.historyKey === historyKey;
+  const historyStalled = historyPending && historyWaitExpired && !historySettled;
   // Fetched histories may still be mounting placement portals. Restore/follow
   // once, in the reveal commit's layout effects, before that commit can paint.
   // Detached comment lists retain their immediate content-follow lifecycle.
@@ -5489,7 +5498,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               )}
               aria-busy={!historyRevealed}
             >
-              {connectionStatus === "online" && !historyRecoveryGrace && (historyError || (historyPending && historyWaitExpired)) ? (
+              {connectionStatus === "online" && !historyRecoveryGrace && (historyError || historyStalled) ? (
                 <div
                   role="status"
                   className={cn("absolute inset-x-0 top-0 z-20 mx-auto flex w-full max-w-(--tc-shell-max-w) items-center gap-2 border border-border bg-background px-4 py-2 text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}
