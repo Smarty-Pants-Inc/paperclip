@@ -149,7 +149,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       // The receipt of an acknowledged attempt has already handed back the queued messages of the presses
       // it had; a press that joins it later hands back its own here, up to its own press time.
       if (joined?.state === "acknowledged" && typeof issueId === "string" && input.userId) await returnQueuedStopInput(tx, { id: run.id,
-        companyId: run.companyId, agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt }, { cutoff: "press" });
+        companyId: run.companyId, agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt }, { cutoff: "press", waitForWakes: true });
       return { kind: "turn", pressId: press.pressId, attemptId: attempt.attemptId, turnId, state: attempt.state };
     }
     const [ended] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id),
@@ -163,7 +163,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
         await writeRecords(tx, run.companyId, run.id, settled.resultJson, { mark: readRecords(settled.resultJson, run.id).mark, attempts,
           presses: [...presses, { ...press, target: "startup", attemptId: null }] });
         if (typeof issueId === "string" && input.userId) await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId,
-          agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt });
+          agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt }, { waitForWakes: true });
         return { kind: "startup", run: settled };
       }
       // Dispatch is reserved and no turn is published yet: hold for the first turn.
@@ -215,6 +215,7 @@ export async function answerPersonStop(db: Db, companyId: string, runId: string,
 async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expected: (attempt: Attempt) => boolean,
   change: (attempt: Attempt, presses: Press[]) => Attempt, after?: (tx: Tx, run: Run, presses: Press[]) => Promise<void>,
   settled?: (run: Run) => boolean) {
+  const refused = new Error("person_stop_owner_refused");
   return db.transaction(async tx => {
     const owned = await lockNativeCommandOwner(tx, target);
     if (!owned && !settled) return null;
@@ -228,8 +229,10 @@ async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expe
     await writeRecords(tx, target.companyId, target.runId, run.resultJson,
       { ...records, attempts: records.attempts.map(attempt => attempt === current ? changed : attempt) });
     await after?.(tx, run, own);
+    // The callback can wait for more locks (a wake another writer holds): the lease again after them.
+    if (after && !settled?.(run) && !await nativeCommandOwnerLive(tx, target)) throw refused;
     return changed;
-  });
+  }).catch(error => { if (error === refused) return null; throw error; });
 }
 
 async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, state: Attempt["state"]) {
@@ -244,7 +247,7 @@ async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, 
   }, state !== "acknowledged" ? undefined : async (tx, run, presses) => {
     // Each press hands back its own person's queued messages, up to its own press time.
     for (const press of presses) if (press.userId) await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId,
-      agentId: run.agentId, issueId: target.issueId }, { userId: press.userId, pressedAt: press.pressedAt }, { cutoff: "press" });
+      agentId: run.agentId, issueId: target.issueId }, { userId: press.userId, pressedAt: press.pressedAt }, { cutoff: "press", waitForWakes: true });
   });
 }
 
