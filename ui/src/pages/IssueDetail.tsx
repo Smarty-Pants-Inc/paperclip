@@ -347,6 +347,7 @@ import { Button } from "@/components/ui/button";
 import { useTaskMentionPicker } from "@/context/EditorAutocompleteContext";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { describeError, isTransientError } from "@/api/errors";
+import { errorCodes, errorStatus } from "@/api/errors";
 import {
   Sheet,
   SheetContent,
@@ -5169,6 +5170,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       runId?: string;
       wakeAgents?: boolean;
       feedback?: "composer";
+      pauseScopeIssueId?: string;
     }) => {
       if (mode === "resume") {
         const pauseHoldId = treeControlState?.activePauseHold?.holdId;
@@ -5204,6 +5206,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ? { metadata: { source: "issue_active_run_control", runId } }
           : {}),
         ...(mode === "restore" ? { metadata: { wakeAgents } } : {}),
+        ...(mode === "pause" && scope === "leaf" && !runId ? { expectedScope: "leaf" as const } : {}),
       });
       if (mode === "pause") {
         // Show the hold promptly; keep Stop pending until termination is verified.
@@ -8190,6 +8193,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     activePauseHold?.isRoot === true;
   const treeControlScope: "leaf" | "subtree" =
     childIssues.length === 0 ? "leaf" : "subtree";
+  const pauseScopeChanged =
+    !activePauseHold &&
+    executeTreeControl.variables?.pauseScopeIssueId === issue.id &&
+    errorStatus(executeTreeControl.error) === 409 &&
+    errorCodes(executeTreeControl.error).includes("tree_hold_scope_changed");
   const previewAffectedIssueCount = treePreviewAffectedIssues.length;
   const previewAffectedAgentCount =
     treeControlPreview?.totals.affectedAgents ?? 0;
@@ -8704,6 +8712,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                 {privacyMenuItems}
                 <TaskTreeControlMenuItems
                   scope={treeControlScope}
+                  {...(pauseScopeChanged ? { scope: "subtree" as const } : {})}
                   canPause={
                     canPauseLeafWork ||
                     (canShowSubtreeControls &&
@@ -8718,6 +8727,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     executeTreeControl.mutate({
                       mode: "pause",
                       scope: treeControlScope,
+                      ...(pauseScopeChanged ? { scope: "subtree" as const } : {}),
+                      pauseScopeIssueId: issue.id,
                     });
                     setMoreOpen(false);
                   }}

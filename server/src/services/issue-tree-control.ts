@@ -782,6 +782,7 @@ export function issueTreeControlService(db: Db) {
       mode: IssueTreeControlMode;
       reason?: string | null;
       releasePolicy?: IssueTreeHoldReleasePolicy | null;
+      expectedScope?: "leaf";
       actor: ActorInput;
     },
   ): Promise<{
@@ -800,6 +801,9 @@ export function issueTreeControlService(db: Db) {
       mode: input.mode,
       releasePolicy: holdReleasePolicy,
     });
+    if (input.expectedScope === "leaf" && holdPreview.issues.length > 1) {
+      throw conflict("The task scope changed. No changes were made.", { code: "tree_hold_scope_changed" });
+    }
 
     if (input.mode === "resume") {
       const issueIds = [...new Set(holdPreview.issues.map((issue) => issue.id))];
