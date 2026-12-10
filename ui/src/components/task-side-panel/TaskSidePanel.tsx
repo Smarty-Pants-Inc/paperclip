@@ -1,5 +1,6 @@
 import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
@@ -312,6 +313,8 @@ function TaskSidePanelForScope({
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
   const conversationAgentId = agentChatEnabled ? issue.conversationAgentId ?? null : null;
+  const resolvedViewer = useResolvedViewerId({ enabled: Boolean(conversationAgentId && issue.conversationUserId) });
+  const canReadConversationDetails = !conversationAgentId || !issue.conversationUserId || resolvedViewer.userId === issue.conversationUserId;
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
@@ -862,7 +865,9 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "agent-tasks") {
     content = conversationAgentId ? (
       coordinatorWorkspaceEnabled
-        ? <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
+        ? canReadConversationDetails
+          ? <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
+          : <p role="status" className="p-4 text-sm text-muted-foreground">Task details are only available to the conversation owner.</p>
         : <AgentTasksPanel companyId={issue.companyId} agentId={conversationAgentId} excludeIssueId={issue.id} />
     ) : null;
   } else if (activeTab.payload.kind === "artifacts" && conversationAgentId) {

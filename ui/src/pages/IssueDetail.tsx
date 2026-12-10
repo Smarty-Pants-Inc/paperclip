@@ -8,6 +8,7 @@ import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hoo
 import { taskChatHashAnchor } from "@/components/task-chat/scroll-navigation";
 import { AgentChatReadProvider } from "@/hooks/useAgentChatRead";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
@@ -1325,6 +1326,7 @@ type IssueDetailChatTabProps = {
   suggestedAssigneeValue: string;
   mentions: MentionOption[];
   conversationMode?: boolean;
+  conversationUserId?: string | null;
   onboardingAnalyticsUserId?: string;
   composerPause?: TaskComposerPause | null;
   composerAvailability?: { available: boolean; reason?: string };
@@ -1478,6 +1480,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   suggestedAssigneeValue,
   mentions,
   conversationMode,
+  conversationUserId,
   onboardingAnalyticsUserId,
   composerPause,
   composerAvailability,
@@ -1523,6 +1526,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   externalReferences,
   linkCaseReferences,
 }: IssueDetailChatTabProps) {
+  const resolvedViewer = useResolvedViewerId({ enabled: Boolean(conversationMode && conversationUserId) });
+  const canReadConversationDetails = !conversationMode || !conversationUserId || resolvedViewer.userId === conversationUserId;
+  const conversationReadOnlyNotice = conversationMode && conversationUserId
+    ? !resolvedViewer.userId
+      ? "Checking access to this chat…"
+      : resolvedViewer.userId === conversationUserId
+        ? null
+        : `${userLabelMap?.get(conversationUserId) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
+    : null;
   const welcome = useContext(OnboardingWelcomeContext);
   const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
   const firstUserComment = welcome ? comments.find(comment =>
@@ -2906,6 +2918,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             issueAssigneeAgentId={issueAssigneeAgentId}
             agentMap={agentMap}
             currentUserId={currentUserId}
+            canReadConversationDetails={canReadConversationDetails}
             userLabelMap={userLabelMap}
             userProfileMap={userProfileMap}
             draftKey={draftKey}
@@ -2917,8 +2930,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             suggestedAssigneeValue={suggestedAssigneeValue}
             mentions={mentions}
             composerPause={composerPause}
-            showComposer={!composerAvailability || composerAvailability.available === true}
-            composerDisabledReason={composerAvailability?.reason ?? composerDisabledReason}
+            showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
+            composerDisabledReason={conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason}
             composerHint={composerHint}
             onVote={onVote}
             onAdd={onAdd}
@@ -9343,6 +9356,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
+                  conversationUserId={issue.conversationUserId ?? null}
                   onboardingAnalyticsUserId={conversation && session?.browserAnalytics && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
                   composerPause={activePauseHold ? {
