@@ -448,24 +448,35 @@ async function findAncestorBin(startDir: string, binName: string): Promise<strin
   }
 }
 
+function readCodexAcpGuestEnv(env: unknown): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(parseObject(env)).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+  );
+}
+
 async function commandIsResolvable(
   command: string,
-  input?: CodexEngineResolutionInput,
+  input: CodexEngineResolutionInput,
+  guestEnv: Record<string, string>,
 ): Promise<boolean> {
   const trimmed = command.trim();
   if (!trimmed) return false;
   if (looksLikeShellCommand(trimmed)) return true;
   const target = readAdapterExecutionTarget({
-    executionTarget: input?.executionTarget,
-    legacyRemoteExecution: input?.executionTransport?.remoteExecution,
+    executionTarget: input.executionTarget,
+    legacyRemoteExecution: input.executionTransport?.remoteExecution,
   });
   if (target?.kind === "remote") {
     try {
+      const isSsh = target.transport === "ssh";
       await ensureAdapterExecutionTargetCommandResolvable(
         trimmed,
         target,
-        resolveAdapterExecutionTargetCwd(target, asString(input?.config.cwd, ""), process.cwd()),
-        target.transport === "ssh" ? { PATH: process.env.PATH } : process.env,
+        resolveAdapterExecutionTargetCwd(target, asString(input.config.cwd, ""), process.cwd()),
+        isSsh ? {} : guestEnv,
+        // SSH resolves only the local client. For sandbox lookup the guest
+        // map is already separate, so don't compare it to controller values.
+        { localEnv: isSsh ? { PATH: process.env.PATH } : {} },
       );
       return true;
     } catch {
@@ -521,7 +532,8 @@ async function codexAcpUnavailableReason(
     return `Node ${process.version} (${process.execPath}) does not satisfy Codex ACP's Node >=${MIN_ACP_NODE_VERSION} prerequisite.`;
   }
   const command = await resolveCodexAcpCommandForTarget(input.config, target);
-  if (!(await commandIsResolvable(command, input))) {
+  const guestEnv = readCodexAcpGuestEnv(input.config.env);
+  if (!(await commandIsResolvable(command, input, guestEnv))) {
     return `Codex ACP server command is not available: ${command}.`;
   }
   return null;
@@ -590,11 +602,12 @@ export async function testCodexAcpEnvironment(
       : `Run Codex ACP with Node >=${MIN_ACP_NODE_VERSION} or switch engine=cli.`,
   });
 
+  const guestEnv = readCodexAcpGuestEnv(config.env);
   const command = await resolveCodexAcpCommandForTarget(config, target);
   const commandResolvable = await commandIsResolvable(command, {
     config,
     executionTarget: ctx.executionTarget,
-  });
+  }, guestEnv);
   checks.push({
     code: commandResolvable ? "codex_acp_command_resolvable" : "codex_acp_command_missing",
     level: commandResolvable ? "info" : "error",
@@ -689,17 +702,13 @@ export async function testCodexAcpEnvironment(
     // buildCodexAcpConfig), so the probe gets the same ones. An agent that
     // selects its Codex install through PATH is then measured against that
     // install rather than the image default.
-    const probeEnv: Record<string, string> = {};
-    for (const [key, value] of Object.entries(envConfig)) {
-      if (typeof value === "string") probeEnv[key] = value;
-    }
     const versionCheck = await checkCodexCliVersionForModel({
       runId: `codex-acp-envtest-${Date.now()}-${Math.random().toString(16).slice(2)}`,
       model: asString(config.model, ""),
       command: "codex",
       target,
       cwd: resolveAdapterExecutionTargetCwd(target, asString(config.cwd, ""), process.cwd()),
-      env: probeEnv,
+      env: guestEnv,
     });
     if (versionCheck) checks.push(versionCheck.check);
   }
