@@ -124,6 +124,7 @@ import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type Nati
 import { childReviewOutcomes } from "./child-review-outcomes.js";
 import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
 import { captureRunIdentity } from "../run-identity.js";
+import { projectedReceiptKey } from "../tool-access/connections/content-cleaning.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import {
@@ -3055,14 +3056,19 @@ export class PaperclipRunnerToolAuthority {
       const { target, actor } = await authorizeTarget(tx, context);
       // The task lock also serializes retries after a new run resumes the task.
       // Keep the durable receipt in the existing run ledger, without a new table.
+      // A connection-data deletion keeps an earlier run's receipt only under the hash of its key, without its input.
+      const projectedKey = projectedReceiptKey(input.idempotencyKey);
       const [earlier] = await tx.select({
         receipt: sql<ToolReceipt>`${heartbeatRuns.resultJson}->'semanticToolReceipts'->${input.idempotencyKey}`,
+        projected: sql<boolean>`not coalesce(${heartbeatRuns.resultJson}->'semanticToolReceipts' ? ${input.idempotencyKey}, false)`,
       }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, this.binding.companyId),
         eq(heartbeatRuns.agentId, this.binding.agentId),
         eq(heartbeatRuns.nativeIssueId, this.binding.issueId),
-        sql`${heartbeatRuns.resultJson}->'semanticToolReceipts' ? ${input.idempotencyKey}`,
+        sql`${heartbeatRuns.resultJson}->'semanticToolReceipts' ?| array[${input.idempotencyKey}::text, ${projectedKey}::text]`,
       )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+      // Its input can no longer be compared, so the retry is refused without a change, as a mismatched input is.
+      if (earlier?.projected) throw new Error("paperclip_runner_tool_idempotency_conflict");
       if (earlier?.receipt) {
         if (earlier.receipt.operationId !== "set_task_monitor" || canonicalJson(earlier.receipt.input) !== canonicalJson(input)) {
           throw new Error("paperclip_runner_tool_idempotency_conflict");

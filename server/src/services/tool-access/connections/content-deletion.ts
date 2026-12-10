@@ -25,7 +25,7 @@ import { logActivity, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
-import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RECEIPT_KEPT_FIELDS, RESULT_TEXT_KEYS, RUN_RESULT_KEPT_KEYS, withOnlyKeptRunKeys, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
+import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RECEIPT_PROJECTION_KEY, RECEIPT_PROJECTION_VERSION, RESULT_TEXT_KEYS, RUN_RESULT_KEPT_KEYS, withOnlyKeptRunKeys, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
 import { abandonedInvocationSql, listSql, openInvocationSql, settledRunSql, UNSETTLED_ACTION_REQUEST_STATUSES } from "./tool-invocation-liveness.js";
 import { forgetRunCopies, forgetRunInTrainingExamples, runCopiesRemainSql } from "./run-copies.js";
 import { forgetRunSessions, RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
@@ -181,10 +181,11 @@ export function runsWithStoredContentSql(scope: Scope): SQL {
   const keptKeys = [...RUN_RESULT_KEPT_KEYS, RUN_CONTENT_DELETED_MARKER, RUN_ANSWER_COPIES_DELETED_MARKER];
   const otherResultKeySql = sql`exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
       then ${heartbeatRuns.resultJson} else '{}'::jsonb end) as result_key(name) where result_key.name not in (${listSql(keptKeys)}))`;
-  // A kept key can still hold text, also on a run an earlier deletion marked: a receipt field outside RECEIPT_KEPT_FIELDS,
-  // or a recovered failure's error text.
-  const keptKeyTextSql = sql.raw(`(jsonb_path_exists(coalesce("heartbeat_runs"."result_json", '{}'::jsonb), 'lax $.semanticToolReceipts.*.** ? (@.type() == "object").keyvalue() ? (!(@.key like_regex "^(${[...RECEIPT_KEPT_FIELDS].join("|")})$"))')
-    or jsonb_path_exists(coalesce("heartbeat_runs"."result_json", '{}'::jsonb), 'lax $.recoveredExecutionFailure.error ? (@.type() == "string")'))`);
+  // A kept key can still hold text, also on a run an earlier deletion marked: receipts not yet reduced to their
+  // projection (no current projection marker), or a recovered failure's error text.
+  const keptKeyTextSql = sql`((coalesce(${heartbeatRuns.resultJson} ? 'semanticToolReceipts', false)
+      and coalesce(${heartbeatRuns.resultJson}->>${RECEIPT_PROJECTION_KEY}, '') <> ${RECEIPT_PROJECTION_VERSION})
+    or jsonb_typeof(${heartbeatRuns.resultJson}#>'{recoveredExecutionFailure,error}') = 'string')`;
   return sql`${heartbeatRuns.companyId} = ${scope.companyId}
     and ${inScope}
     and (${savedResultSql(sql`${heartbeatRuns.id}`)} or ${heartbeatRuns.logRef} is not null or ${heartbeatRuns.logStore} is not null
