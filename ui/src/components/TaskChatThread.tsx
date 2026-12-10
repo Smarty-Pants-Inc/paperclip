@@ -1379,6 +1379,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     previousLinkedRunMeta.current = linkedRunMetaById;
     if (recoveredIds.size) setTerminalStatuses(current => new Map([...current].filter(([id]) => !recoveredIds.has(id))));
   }, [linkedRunMetaById]);
+  const [settlingRun, setSettlingRun] = useState<{
+    id: string;
+    startedAtMs: number | null;
+    source: RunTranscriptSource;
+  } | null>(null);
   // Every run we might need a transcript for (history + live), deduped by id.
   const runs = useMemo<RunTranscriptSource[]>(() => {
     const map = new Map<string, RunTranscriptSource>();
@@ -1416,12 +1421,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         lastOutputBytes: activeRun.lastOutputBytes,
       });
     }
+    if (settlingRun && !isTerminalRunStatus(map.get(settlingRun.id)?.status ?? "")) {
+      map.set(settlingRun.id, { ...settlingRun.source, hasStoredOutput: map.get(settlingRun.id)?.hasStoredOutput });
+    }
     return [...map.values()].map((run) => {
       // A stale live snapshot must not restart a settled segment's clock or tail.
       const status = terminalStatuses.get(run.id) ?? linkedRunMetaById.get(run.id)?.status;
       return status && isTerminalRunStatus(status) ? { ...run, status } : run;
     });
-  }, [linkedRuns, liveRuns, activeRun, linkedRunMetaById, terminalStatuses]);
+  }, [linkedRuns, liveRuns, activeRun, linkedRunMetaById, terminalStatuses, settlingRun]);
 
   const requestCommentByRun = useMemo(() => {
     const byRun = new Map((linkedRuns ?? []).map(run => { const request = run as typeof run & { wakeCommentId?: string; contextCommentId?: string };
@@ -1858,10 +1866,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // canonical comment and settled activity are both ready. This state is
   // established in a layout effect so the live lane never disappears for a
   // paint between `liveRun` ending and the persistence handoff beginning.
-  const [settlingRun, setSettlingRun] = useState<{
-    id: string;
-    startedAtMs: number | null;
-  } | null>(null);
   const prevLiveRunRef = useRef<typeof liveRun>(null);
   useLayoutEffect(() => {
     if (liveRun) {
@@ -1878,6 +1882,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       id: prev.id,
       startedAtMs:
         prev.startedAt ? toMs(prev.startedAt) : null,
+      source: {
+        id: prev.id,
+        createdAt: prev.createdAt,
+        status: prev.status,
+        adapterType: prev.adapterType,
+        runtimeMode: prev.runtimeMode,
+        logBytes: prev.logBytes,
+      },
     });
   }, [liveRun]);
 
@@ -3956,10 +3968,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // tail never lingers indefinitely.
   const settlingRunSource =
     settlingRun != null ? runs.find((run) => run.id === settlingRun.id) : undefined;
+  const settlingHistoryRun = settlingRun != null ? linkedRunMetaById.get(settlingRun.id) : undefined;
   const settlingIsPaperclipRunner =
-    settlingRun != null && isNativePaperclipRunnerRun(settlingRunSource);
+    settlingRun != null && (isNativePaperclipRunnerRun(settlingHistoryRun) || isNativePaperclipRunnerRun(settlingRunSource));
   // A stopped turn posts no reply, so its settled turn is already complete.
   const settlingRunStopped = settlingRunSource?.status === "cancelled" || isUserStop(settlingRun?.id ?? "");
+  const settlingHistoryReady = settlingRunStopped || (settlingHistoryRun != null && isTerminalRunStatus(settlingHistoryRun.status) &&
+    (settlingHistoryRun.status !== "succeeded" || settlingHistoryRun.finishedAt != null));
   const settlingHasComment =
     settlingRun != null &&
     comments.some((comment) =>
@@ -3981,7 +3996,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         !shouldHideInteractionCard(interaction),
     );
   const settledRunRendered =
-    settlingRun != null &&
+    settlingRun != null && settlingHistoryReady &&
     (settlingIsPaperclipRunner
       ? settledRunIds.has(settlingRun.id) &&
         // A saved comment is not proof that the yielded turn can draw its reply.
