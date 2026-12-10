@@ -210,12 +210,13 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   </TaskChatAnswerIdentity>;
 }
 
-function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer }: {
+function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer, hideBubble }: {
   item: TaskChatMessageItem;
   commentAnchorId?: string;
   streaming: boolean;
   before: ReactNode;
   footer: ReactNode;
+  hideBubble: boolean;
 }) {
   const reply = useRef<HTMLDivElement>(null);
   const nextWordAt = useRef(0);
@@ -238,6 +239,7 @@ function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer 
     });
     nextWordAt.current = now + delay + words.length * step;
   }, [streaming, item.text]);
+  if (hideBubble) return <>{before}</>;
   return (
     <div className="w-full" data-testid="task-chat-final-response">
       {before}
@@ -266,6 +268,9 @@ function RunnerTurnContent({
   agent,
   items,
   finalResponse,
+  savedFinalIsStopMarker = false,
+  nativeStopMarkerId,
+  savedStopMarkerId,
   finalCommentAnchorId,
   savedResponses,
   readReceipt,
@@ -301,6 +306,11 @@ function RunnerTurnContent({
   items: readonly TaskChatItem[];
   /** Thread-owned final; null leaves saved replies in their own bubbles. */
   finalResponse?: TaskChatMessageItem | null;
+  /** The selected final is the receipt-identified saved marker. */
+  savedFinalIsStopMarker?: boolean;
+  /** The exact native and saved copies may also be present outside the final slot. */
+  nativeStopMarkerId?: string;
+  savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
   /** Every durable answer owned by this segment, in addition to its final. */
@@ -411,7 +421,7 @@ function RunnerTurnContent({
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
   const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
-    item.kind !== "message" || !savedIds.has(answerFor(item.id)?.answerId ?? item.id),
+    item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
@@ -421,9 +431,21 @@ function RunnerTurnContent({
   const streamingProse = latestItem?.kind === "message" && latestItem.author === "agent" &&
     latestItem.streaming && latestItem.text.trim() && !waitingForContinuation ? latestItem : undefined;
   const response = final ?? streamingProse;
+  const savedMarkerResponse = response != null && response === final && savedFinalIsStopMarker && response.id === finalResponse?.id;
+  // A saved final uses the handoff even if the native id also matches.
+  const nativeMarkerResponse = !savedMarkerResponse && response != null && response === final && response.id === nativeStopMarkerId;
+  // The parent supplies answer completion, or the stored terminal run end
+  // only when no final exists. First draw and wall time never end the clock.
+  const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
+    ? null : finishedAtMs - startedAtMs);
+  const showFooter = Boolean((terminal || pendingWait) &&
+    (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice));
+  // Only this segment's timed Stop footer replaces a saved marker. A wait
+  // or another notice can occupy the footer without rendering that label.
+  const replacesSavedStopMarker = showFooter && personStopped && duration != null && pendingWait == null && !footerNotice;
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, response?.text),
+    omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text),
     !terminal && status !== "stopping",
     Boolean(final),
   ));
@@ -532,7 +554,8 @@ function RunnerTurnContent({
   // Their native first-authored times choose insertion points independently of
   // the current final's completion clock or the order of persistence receipts.
   for (const reply of savedResponses ?? []) {
-    if (reply.id === final?.id) continue;
+    const savedStopMarker = reply.id === savedStopMarkerId;
+    if (reply.id === final?.id || (savedStopMarker && replacesSavedStopMarker)) continue;
     const authoredAtMs = reply.authoredAtMs ?? taskChatAuthoredAt(reply);
     const laterIndex = authoredAtMs === undefined ? -1 : parts.findIndex(part =>
       part.authoredAtMs !== undefined && part.authoredAtMs > authoredAtMs);
@@ -542,26 +565,22 @@ function RunnerTurnContent({
       content: <div className="w-full" data-testid="task-chat-saved-response">
         <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
-          animateEntry={false} hideAgentIdentity footer={
+          animateEntry={false} hideAgentIdentity footer={savedStopMarker ? null :
             <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} />
           } />
       </div>,
     });
   }
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length);
-  // The parent supplies answer completion, or the stored terminal run end
-  // only when no final exists. First draw and wall time never end the clock.
-  const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
-    ? null : finishedAtMs - startedAtMs);
   // A response wake can complete the answer while leaving the conversation open.
-  const answerRunClock = final && !failed && !personStopped && !pendingWait &&
+  const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
     !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
   // A person's Stop has one run ending, even if the provider seals its answer
   // and later reports success. Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped} /> : null;
-  const footer = (terminal || pendingWait) && (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
+        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse} /> : null;
+  const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
       ? "" : answerEndState({ duration, failed, personStopped,
@@ -578,6 +597,7 @@ function RunnerTurnContent({
       item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent }}
       commentAnchorId={finalId === finalCommentAnchorId ? finalCommentAnchorId : undefined}
       streaming={!terminal && Boolean(response.streaming)} footer={answerFooter}
+      hideBubble={nativeMarkerResponse || (savedMarkerResponse && replacesSavedStopMarker)}
       before={<><TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} />
         <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /></>}
     /> });
