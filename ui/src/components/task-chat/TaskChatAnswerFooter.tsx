@@ -5,6 +5,7 @@ import { SystemNoticeMetadataSections } from "@/components/SystemNotice";
 import { mapCommentMetadataToSystemNoticeSections } from "@/lib/system-notice-comment";
 import { humanizeSystemNotice } from "@/lib/system-notice-humanizer";
 import { useProviderLimitMessage } from "@/hooks/useProviderLimitMessage";
+import { useSecondTick } from "@/hooks/useSecondTick";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { Link } from "@/lib/router";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
@@ -120,23 +121,27 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting 
     parts={[{ key: "answer-footer", placement, identity: false, content: footer }]} /> : footer;
 }
 
+export type TaskChatRunClock = { startedAtMs: number; finishedAtMs: number | null };
+
 /** The saved/native final's own seal, never the newest answer in its run. */
-export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, endingOwnedByRun = false }: {
+export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false }: {
   answer: TaskChatMessageItem;
   runId?: string | null;
   startedAtMs: number | null;
+  runClock?: TaskChatRunClock;
   endingOwnedByRun?: boolean;
 }) {
-  // A terminal run is not this answer's seal. Only its own completion or
-  // durable saved final releases the line; an unknown start gives no number.
+  // The answer owns the seal and timestamp, but neither ends the run clock.
   const currentRunId = useTaskChatSessionRun();
   const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
-  const duration = end == null ? null : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: end }));
+  const finishing = runClock?.finishedAtMs === null;
+  const duration = end == null ? null : formatAnswerDuration(taskChatAnswerElapsed(runClock ?? { startedAtMs, finishedAtMs: end }));
   const sealed = duration != null && end != null && Number.isFinite(end);
+  useSecondTick(sealed && finishing && !endingOwnedByRun);
   return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot"
     data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
-      placedWithAnswer state={answerEndState({ duration })} duration={duration}
+      placedWithAnswer state={finishing ? `Finishing · ${duration}` : answerEndState({ duration })} duration={duration}
       at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
   </div>;
 }

@@ -24,7 +24,7 @@ import type {
 } from "./task-chat-model";
 import { TaskChatAgentIdentity, TaskChatAnswerIdentity, TaskChatBubble } from "./TaskChatBubble";
 import { pendingRunWaitLabel } from "@/lib/run-wait-label";
-import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice } from "./TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice, type TaskChatRunClock } from "./TaskChatAnswerFooter";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
@@ -210,8 +210,9 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   </TaskChatAnswerIdentity>;
 }
 
-function TaskChatRunnerReply({ item, streaming, before, footer }: {
+function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer }: {
   item: TaskChatMessageItem;
+  commentAnchorId?: string;
   streaming: boolean;
   before: ReactNode;
   footer: ReactNode;
@@ -240,7 +241,7 @@ function TaskChatRunnerReply({ item, streaming, before, footer }: {
   return (
     <div className="w-full" data-testid="task-chat-final-response">
       {before}
-      <div ref={reply}>
+      <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined}>
         <MarkdownWordStreaming.Provider value={streaming}>
           <TaskChatBubble
             item={{ ...item, timestamp: item.timestamp ?? formatTaskChatTimestamp(item.atMs) }}
@@ -261,6 +262,7 @@ export function TaskChatRunnerTurn({
   agent,
   items,
   finalResponse,
+  finalCommentAnchorId,
   savedResponses,
   readReceipt,
   status,
@@ -270,6 +272,7 @@ export function TaskChatRunnerTurn({
   startupSessionResumed = false,
   startedAtMs,
   finishedAtMs,
+  finalRunClock,
   activityUnavailable = false,
   workHistory,
   allowSummaryFallback = true,
@@ -294,6 +297,8 @@ export function TaskChatRunnerTurn({
   items: readonly TaskChatItem[];
   /** Thread-owned final; null leaves saved replies in their own bubbles. */
   finalResponse?: TaskChatMessageItem | null;
+  /** Saved-comment permalink whose standalone wrapper was removed. */
+  finalCommentAnchorId?: string;
   /** Every durable answer owned by this segment, in addition to its final. */
   savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
@@ -306,6 +311,7 @@ export function TaskChatRunnerTurn({
   startupSessionResumed?: boolean;
   startedAtMs: number | null;
   finishedAtMs?: number | null;
+  finalRunClock?: TaskChatRunClock;
   activityUnavailable?: boolean;
   workHistory?: import("./task-chat-model").TaskChatTurnItem["workHistory"];
   allowSummaryFallback?: boolean;
@@ -530,11 +536,14 @@ export function TaskChatRunnerTurn({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
+  // A response wake can complete the answer while leaving the conversation open.
+  const answerRunClock = final && !failed && !personStopped && !pendingWait &&
+    !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
   // A person's Stop has one run ending, even if the provider seals its answer
   // and later reports success. Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} endingOwnedByRun={personStopped} /> : null;
+        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped} /> : null;
   const footer = (terminal || pendingWait) && (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
@@ -550,6 +559,7 @@ export function TaskChatRunnerTurn({
       part.authoredAtMs !== undefined && part.authoredAtMs > finalAuthoredAt);
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: "response-shell", answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <TaskChatRunnerReply
       item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent }}
+      commentAnchorId={finalId === finalCommentAnchorId ? finalCommentAnchorId : undefined}
       streaming={!terminal && Boolean(response.streaming)} footer={answerFooter}
       before={<><TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} />
         <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /></>}

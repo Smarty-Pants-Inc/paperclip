@@ -1707,11 +1707,26 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [...queryKeys.issues.runs(issueQueryRef), "comment-window"], observedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
   );
+  // A compact task keeps only its newest run, but a steer on the page is drawn
+  // inside the run it went into, so that run is fetched by ID as well. Input
+  // facts keep earlier batches: only receipts of comments on the page count.
+  const steeredRunIds = useMemo(() => {
+    if (conversationMode || historyExpanded) return [];
+    const shown = new Set(comments.filter(comment => !comment.deletedAt).map(comment => comment.id));
+    return [...new Set((inputFacts.data ?? []).flatMap(event => event.action === "issue.queued_comment_steered" &&
+      typeof event.details?.commentId === "string" && shown.has(event.details.commentId) ? [event.details.targetRunId] : [],
+    ).filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort();
+  }, [conversationMode, historyExpanded, comments, inputFacts.data]);
+  const steeredRuns = useQuery({
+    queryKey: [...queryKeys.issues.runs(issueQueryRef), "steered", steeredRunIds],
+    queryFn: () => activityApi.runsByIdsForIssue(issueQueryRef, steeredRunIds),
+    enabled: !!issueId && steeredRunIds.length > 0,
+  });
   const linkedRuns = useMemo(() => {
     const history = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
     const byId = new Map(history.map(run => [run.runId, run]));
     // The poll owns receipts, but a stale non-terminal row cannot undo completion.
-    for (const run of conversationMode && !historyExpanded ? commentRuns.data ?? [] : []) {
+    for (const run of historyExpanded ? [] : conversationMode ? commentRuns.data ?? [] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
       const polled = byId.get(run.runId);
       if (!polled) byId.set(run.runId, run);
       else if (isTerminalRunStatus(run.status) && !isTerminalRunStatus(polled.status)) {
@@ -1723,7 +1738,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     return [...byId.values()];
-  }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data]);
+  }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data, steeredRunIds.length, steeredRuns.data]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
   const hasEarlierRuns = !Array.isArray(linkedRunHistory) && linkedRunHistory?.hasEarlierRuns === true && !(
     earlierRun?.status === "succeeded" && hasVisibleRunAnswer(comments, earlierRun.runId, earlierRun.resultJson)
@@ -2779,6 +2794,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityPending ||
               linkedRunsPending ||
               (conversationMode && observedRunIds.length > 0 && commentRuns.isPending) ||
+              (steeredRunIds.length > 0 && steeredRuns.isPending) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
             }
@@ -2788,6 +2804,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               (!historyExpanded && inputFacts.isError) ||
               linkedRunsError ||
               (conversationMode && commentRuns.isError) ||
+              (steeredRunIds.length > 0 && steeredRuns.isError) ||
               liveRunsError ||
               (activeRunQueryEnabled && activeRunError)
             }
@@ -2797,6 +2814,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               if (!historyExpanded && inputCommentIds.length) void inputFacts.refetch();
               void refetchLinkedRuns();
               if (conversationMode && observedRunIds.length) void commentRuns.refetch();
+              if (steeredRunIds.length) void steeredRuns.refetch();
               void refetchLiveRuns();
               if (activeRunQueryEnabled) void refetchActiveRun();
             }}
@@ -5109,6 +5127,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const stopResponse = useMutation({
     mutationFn: async (runId: string) => {
       const stoppedRun = await heartbeatsApi.cancel(runId);
+      // A queued run stops at once, with no live run left to poll the chat's run history: hand its returned messages over now.
+      if (stoppedRun?.resultJson?.personStop) for (const ref of issueCacheRefs) {
+        await queryClient.cancelQueries({ queryKey: queryKeys.issues.runs(ref) }); // An older history read in flight must not land after this.
+        const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null;
+        const merge = (runs: RunForIssue[]) => { const prior = runs.find(run => run.runId === stoppedRun.id);
+          const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: stoppedRun.usageJson }),
+            runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt), resultJson: stoppedRun.resultJson };
+          return prior ? runs.map(run => run.runId === row.runId ? row : run) : [row, ...runs]; };
+        // Both history shapes: the full list (expanded) and the recent window (compact).
+        queryClient.setQueryData<RunForIssue[]>(queryKeys.issues.runs(ref), runs => Array.isArray(runs) ? merge(runs) : runs);
+        queryClient.setQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref), window => window && { ...window, runs: merge(window.runs) });
+      }
       // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
     },

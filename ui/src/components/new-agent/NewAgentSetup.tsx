@@ -1630,6 +1630,7 @@ function Setup({
                       </Button> : <Button
                         type="submit"
                         disabled={
+                          nativePi && (!model.trim() || !effort.trim()) ||
                           !ready ||
                           pendingAntigravity ||
                           busy ||

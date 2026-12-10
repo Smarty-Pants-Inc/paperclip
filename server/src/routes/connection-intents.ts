@@ -47,6 +47,8 @@ export function runtimeConnectionIntentRoutes(db: Db) {
   const service = connectionIntentService(db);
 
   router.post("/runtime-tools/github/credentials", async (req, res) => {
+    // The launcher gives each request 10 s; the App bot author wait counts from here.
+    const receivedAt = Date.now();
     // This capability is never accepted as board/session authentication.
     // Node fetch sends Sec-Fetch-Mode too; browsers additionally send Origin or Sec-Fetch-Site.
     if (req.headers.origin || req.headers.cookie || req.headers["sec-fetch-site"]) throw forbidden("GitHub credentials require runtime authentication");
@@ -59,7 +61,7 @@ export function runtimeConnectionIntentRoutes(db: Db) {
     const repository = typeof requested === "string" ? gitHubRepositoryHint(requested, true) : undefined;
     if (requested !== undefined && !repository) throw forbidden("Invalid GitHub repository hint");
     res.json(await resolveGitHubOperationCredentials(db, {
-      companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id, repository,
+      companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id, repository, receivedAt,
     }));
   });
 
