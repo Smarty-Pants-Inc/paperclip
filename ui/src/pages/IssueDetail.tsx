@@ -8817,6 +8817,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             <TaskStatusBoundary><ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
               queuedMessageWait={queuedMessageWait}
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
+              observedRunPending={!!interruptionRunId && (interruptionRunId === issue.interruption?.observedRunId && issue.interruption.observedRunStatus
+                ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status))}
+              observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
               canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
