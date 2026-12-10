@@ -416,7 +416,8 @@ import {
 } from "./native-restart-recovery.js";
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
-import { rememberNativeRunnerIncarnation } from "./native-runner-retirement.js";
+import { recordNativeRunnerRetirementStopped, rememberNativeRunnerIncarnation, stopRetiredRemoteRunner,
+  type NativeRetiredRunner } from "./native-runner-retirement.js";
 
 type ActiveNativeSession = {
   session: NativeSession;
@@ -11892,7 +11893,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       : await executePaperclipNativeSessionWithinScope(await stageAttachments(), undefined, false, ownDiagnosticLease, clippedChatWakeComment);
   } catch (error) {
     executionFailure = error;
-    if (error instanceof NativeControllerRecoveryWaitingError) {
+    if (error instanceof NativeControllerRecoveryWaitingError && !(error instanceof NativeRetiredRunnerStopPendingError)) {
       await deferNativeControllerRecovery(input.db, { ...input.execution.binding,
         leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner });
     }
@@ -12020,6 +12021,33 @@ async function executePaperclipNativeSessionWithinScope(
   }
 }
 
+/** The retired incarnation's exit is not proven: cleanup only. Restart
+ * recovery claims the run again once this claim's lease has lapsed. */
+class NativeRetiredRunnerStopPendingError extends NativeControllerRecoveryWaitingError {}
+
+/**
+ * Stops the retired incarnation a restart claim names and records its exit on
+ * the coordinator row under that claim. Without evidence the attempt is a
+ * recovery wait before any launch; a refused record means the claim was lost.
+ */
+async function completeRetiredRemoteRunnerStop(input: Parameters<typeof executePaperclipNativeSession>[0],
+  claim: Extract<NativeRestartRecoveryClaim, { kind: "reattach_remote_runner" }>, retired: NativeRetiredRunner): Promise<void> {
+  const target = input.runnerExecutionTarget;
+  const sandbox = target?.kind === "remote" && target.transport === "sandbox" ? target : null;
+  const evidence = await stopRetiredRemoteRunner({ runner: sandbox && !sandbox.runnerTask ? sandbox.runner : undefined, retired,
+    sandboxRestartKey: sandboxProcessRestartKey(target), sandboxLeaseAcquisition: sandbox?.sandboxLeaseAcquisition });
+  if (!evidence) {
+    await input.onLog?.("stderr", "[paperclip-runner] retired runner stop is not proven; recovery waits\n").catch(() => undefined);
+    throw new NativeRetiredRunnerStopPendingError(new Date(Date.now() + REMOTE_CONTROLLER_LEASE_MS));
+  }
+  const recorded = await recordNativeRunnerRetirementStopped(input.db, { companyId: input.execution.binding.companyId,
+    issueId: input.execution.binding.issueId, runId: input.execution.binding.runId,
+    bootId: (await currentNativeControllerIdentity()).bootId, generation: claim.controllerGeneration, leaseOwner: claim.leaseOwner },
+  retired.commandId, evidence);
+  if (!recorded) throw new NativeControllerDetachedForRestartError();
+  await input.onLog?.("stderr", `[paperclip-runner] retired runner stopped before recovery (${evidence.kind})\n`).catch(() => undefined);
+}
+
 async function executePaperclipNativeSessionAttempt(
   input: NativeSessionExecutionInput,
   prepareAfterClaim?: () => Promise<NativeSessionExecutionInput>,
@@ -12046,6 +12074,14 @@ async function executePaperclipNativeSessionAttempt(
   const restoredController = input.restartRecovery?.kind === "reattach_remote_runner"
     ? await restoreNativeRunnerCheckpoint(input.db, input.execution.binding, scopedRunnerdStateRoot(input.execution))
     : null;
+  // A retired incarnation is never adopted, not even by a Stop cleanup. Under
+  // the restart claim's lease the exact process is stopped and its exit
+  // recorded first; the dead-Runner path below then resumes as after a reboot.
+  if (input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.retiredRunner) {
+    await completeRetiredRemoteRunnerStop(input, input.restartRecovery, input.restartRecovery.retiredRunner);
+    if (cleanupOnly) throw new NativeCancellationPendingRecoveryError();
+    input = { ...input, restartRecovery: { ...input.restartRecovery, kind: "resume_dead_runner" } };
+  }
   // Keep the exact checkpoint, but a reboot receipt proves the old process
   // cannot be reattached. The stock dead-runner path preserves session identity.
   if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget) && !cleanupOnly) {
