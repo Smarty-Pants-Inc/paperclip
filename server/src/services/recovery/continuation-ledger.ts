@@ -12,6 +12,13 @@ export function startedOrPendingAutomaticRetry() {
     and coalesce(${heartbeatRuns.errorCode}, '') = 'execution_reconciliation_required')`;
 }
 
+/** A run that delivers a recorded fresh continuation is counted once, by that record, while the record is in the window. */
+export function notFreshContinuationRun(issueId: string, since: Date) {
+  return sql`not exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${heartbeatRuns.companyId}
+    and ${issueRecoveryActions.sourceIssueId} = ${issueId} and ${issueRecoveryActions.evidence}->>'continuationRunId' = ${heartbeatRuns.id}::text
+    and ${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}' > ${since.toISOString()})`;
+}
+
 export async function freshContinuationTimes(db: Db, companyId: string, issueId: string, since: Date) {
   const rows = await db.select({ recordedAt: sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`,
     trigger: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,trigger}'` }).from(issueRecoveryActions).where(and(
@@ -36,6 +43,7 @@ export async function sharedContinuationAttempts(db: Db, companyId: string, issu
         sql`${heartbeatRuns.contextSnapshot}->>'source' = ${STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE}`,
       ),
       gte(heartbeatRuns.createdAt, since),
+      notFreshContinuationRun(issueId, since),
       startedOrPendingAutomaticRetry())).limit(64),
     freshContinuationTimes(db, companyId, issueId, since),
   ]);
