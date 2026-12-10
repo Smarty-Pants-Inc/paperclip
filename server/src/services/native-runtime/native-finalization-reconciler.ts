@@ -335,6 +335,9 @@ export async function claimNativeSessionResumptions(input: {
         leaseExpiresAt,
         controllerBootId: stamp.bootId, controllerPid: stamp.pid, controllerHostHash: stamp.hostHash,
         controllerProcessStartedAt: stamp.processStartedAt ? new Date(stamp.processStartedAt) : null,
+        // A new generation, as a restart claim takes: the failed attempt can still be
+        // finishing in this process, and its owned writes name the old generation.
+        controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1`,
         recoveryHistory: appendBoundedRecoveryHistory(resumeClaim),
         failureCode: null,
         failureDetail: null,
