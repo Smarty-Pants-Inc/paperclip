@@ -1524,11 +1524,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const canReadConversationDetails = chatViewer === "owner";
   const conversationReadOnlyNotice = chatViewer === "checking"
     ? "Checking access to this chat…"
-    : chatViewer === "unknown"
-      ? "Couldn’t verify the owner of this chat. Ask your own Smarty to message them."
-      : chatViewer === "other"
-        ? `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
-        : null;
+    : chatViewer === "other"
+      ? `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
+      : null;
   const welcome = useContext(OnboardingWelcomeContext);
   const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
   const firstUserComment = welcome ? comments.find(comment =>
