@@ -76,6 +76,7 @@ import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
+import type { AuthorizationActor } from "./authorization.js";
 import { issueService } from "./issues.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -164,6 +165,7 @@ async function resolveRoutineResponsibleUserId(db: Db, companyId: string, actorU
 }
 
 type Actor = {
+  workspaceSelectionActor?: AuthorizationActor;
   agentId?: string | null;
   agentCompanyId?: string;
   userId?: string | null;
@@ -2001,6 +2003,7 @@ export function routineService(
           createdIssue = await issueSvc.create(input.routine.companyId, {
             // Lock on create's connection, not the routine's awaiting connection.
             assertCanCreateIssue: (createTx) => checkInteraction(createTx, true),
+            workspaceSelectionActor: input.actor?.workspaceSelectionActor,
             projectId,
             projectWorkspaceId,
             goalId: input.routine.goalId,
