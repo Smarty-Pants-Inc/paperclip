@@ -457,6 +457,11 @@ offer: the stopped reviewer run and which resume of the review it would be. The
 name changes after every Stop and after every accepted Resume. A page records each
 Resume it sends under the name of the offer it used, never draws an offer whose
 Resume was acknowledged, and draws the next one as soon as any read carries it.
+The page sends that name as `offer` in the Resume request. Under the same locks the
+server admits only the offer that is open now: a repeat of the offer already
+admitted for this Stop gets its wake back, and any other name is refused with 409
+and starts nothing. A request with no `offer` (a page from before offers had names)
+is answered as before.
 
 Admission claims the reviewer run, its wake, and the child execution lock in
 one transaction. If another run holds the lock, the reviewer stays queued.

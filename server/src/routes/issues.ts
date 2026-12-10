@@ -19122,8 +19122,14 @@ export function issueRoutes(
     if (!issue) return;
     const authorization = await getIssueThreadInteractionResolutionAuthorization(req, res, issue, req.params.interactionId as string);
     if (!authorization) return;
+    // The offer the page pressed, when it names one; the service admits only that offer.
+    const offer: unknown = req.body?.offer;
+    if (offer !== undefined && typeof offer !== "string") {
+      res.status(400).json({ error: "offer must be a string" });
+      return;
+    }
     const result = await resumeNativeReview(db, {
-      companyId: issue.companyId, issueId: issue.id, interactionId: authorization.current.id,
+      companyId: issue.companyId, issueId: issue.id, interactionId: authorization.current.id, offer,
       // Re-read audience/conversation authority while the issue and card are locked.
       authorize: current => personCanActOnResumeReview(req, current.issue, current.interaction),
     });

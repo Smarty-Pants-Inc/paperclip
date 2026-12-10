@@ -41,22 +41,43 @@ export async function nativeReviewResumeFacts(db: Db, input: {
   return { interaction, context, latest, wakes };
 }
 
+type ResumeFacts = NonNullable<Awaited<ReturnType<typeof nativeReviewResumeFacts>>>;
+
 /**
- * Names the Resume a person may press now, or null when there is none: the stopped reviewer run it
- * would continue and which resume of this review it would be. A read that carries the same name
- * describes the same offer, so a page that has had one acknowledged can tell it from the next.
+ * What a deliberate Resume could do now, from facts already read. `offer` names that one
+ * opportunity: the stopped reviewer run and which resume of this review it would be.
+ */
+function resumeOpportunity(facts: ResumeFacts, interactionId: string) {
+  const originalWakes = facts.wakes.filter(wake => wake.requestedByActorId === "native-status-committer");
+  const key = (n: number | string) => `native-review:${interactionId}:resume:${n}`;
+  // A dispatch skipped before creating a run did not consume its Stop. A later
+  // explicit press may try again; do not report a skipped intent as a resume.
+  const consumed = (wake: ResumeFacts["wakes"][number]) => wake.status !== "skipped" || wake.runId !== null;
+  // Both simultaneous clicks and a lost response reuse the intent for this Stop.
+  const existing = originalWakes.find(wake => wake.payload?.resumeFromRunId === facts.latest.id && consumed(wake));
+  const queued = facts.wakes.some(wake => ["queued", "claimed", "deferred_issue_execution"].includes(wake.status));
+  const n = originalWakes.filter(wake => wake.idempotencyKey?.startsWith(key(""))).length + 1;
+  return { originalWakes, key, consumed, existing, queued, n, offer: `${facts.latest.id}:${n}` };
+}
+
+/**
+ * Names the Resume a person may press now, or null when there is none. A read that carries the
+ * same name describes the same offer, so a page that has had one acknowledged can tell it from
+ * the next. A wake that a press would only replay is not offered as a new opportunity.
  */
 export async function nativeReviewResumeOffer(db: Db, input: Parameters<typeof nativeReviewResumeFacts>[1]): Promise<string | null> {
   const facts = await nativeReviewResumeFacts(db, input);
-  if (!facts || facts.wakes.some(wake => ["queued", "claimed", "deferred_issue_execution"].includes(wake.status))) return null;
-  // The same count the action numbers its next wake by: one per press it has accepted.
-  const accepted = facts.wakes.filter(wake => wake.requestedByActorId === "native-status-committer"
-    && wake.idempotencyKey?.startsWith(`native-review:${input.interactionId}:resume:`)).length;
-  return `${facts.latest.id}:${accepted + 1}`;
+  if (!facts) return null;
+  const now = resumeOpportunity(facts, input.interactionId);
+  return now.queued || now.existing ? null : now.offer;
 }
 
-/** An explicit person action, never an automatic retry or a new review decision. */
+/**
+ * An explicit person action, never an automatic retry or a new review decision. A page that
+ * sends the offer it pressed is held to it: only that offer is admitted, under the locks.
+ */
 export async function resumeNativeReview(db: Db, input: Parameters<typeof nativeReviewResumeFacts>[1] & {
+  offer?: string;
   authorize?: (facts: {
     issue: typeof issues.$inferSelect;
     interaction: typeof issueThreadInteractions.$inferSelect;
@@ -76,23 +97,32 @@ export async function resumeNativeReview(db: Db, input: Parameters<typeof native
     if (input.authorize && !await input.authorize({ issue, interaction: facts.interaction })) {
       throw forbidden("You can no longer act on this review card.");
     }
-    // Both simultaneous clicks and a lost response reuse the intent for this Stop.
-    const originalWakes = facts.wakes.filter(wake => wake.requestedByActorId === "native-status-committer");
-    // A dispatch skipped before creating a run did not consume this Stop. A later
-    // explicit press may try again; do not report a skipped intent as a resume.
-    const existing = originalWakes.find(wake => wake.payload?.resumeFromRunId === facts.latest.id
-      && (wake.status !== "skipped" || wake.runId !== null));
-    if (existing) return { wakeId: existing.id };
-    if (facts.wakes.some(wake => ["queued", "claimed", "deferred_issue_execution"].includes(wake.status))) {
+    const now = resumeOpportunity(facts, input.interactionId);
+    if (input.offer === undefined) {
+      // A page from before offers had names sends none: it is answered as it always was.
+      if (now.existing) return { wakeId: now.existing.id };
+    } else {
+      // A repeat of the offer already admitted for this Stop gets that same wake back.
+      const at = input.offer.lastIndexOf(":");
+      const admitted = input.offer.slice(0, at) === facts.latest.id
+        ? now.originalWakes.find(wake => wake.idempotencyKey === now.key(input.offer!.slice(at + 1))
+          && wake.payload?.resumeFromRunId === facts.latest.id && now.consumed(wake))
+        : undefined;
+      if (admitted) return { wakeId: admitted.id };
+    }
+    if (now.queued) {
       throw conflict("A reviewer attempt is already queued. Refresh the task to see its progress.");
     }
-    const n = originalWakes.filter(wake => wake.idempotencyKey?.startsWith(`native-review:${input.interactionId}:resume:`)).length + 1;
+    // Any other offer than the one open now is stale: it starts nothing, for this Stop or the next.
+    if (input.offer !== undefined && (input.offer !== now.offer || now.existing)) {
+      throw conflict("This review cannot be resumed. Refresh the task to see its current state.");
+    }
     // Lazy import keeps read-time projection independent of the committer's interaction service.
     const { enqueueWake } = await import("./status-decision-committer.js");
     const wakeId = await enqueueWake({ tx: tx as unknown as Db, companyId: input.companyId,
       issueId: input.issueId, agentId: facts.interaction.addresseeAgentId!,
       originRunId: facts.interaction.sourceRunId ?? undefined,
-      reason: "native_completion_review", idempotencyKey: `native-review:${input.interactionId}:resume:${n}`,
+      reason: "native_completion_review", idempotencyKey: now.key(now.n),
       payload: { ...facts.context, resumeFromRunId: facts.latest.id },
       contextSnapshot: { ...facts.context, forceFreshSession: true },
     });

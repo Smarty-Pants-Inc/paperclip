@@ -9110,9 +9110,13 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Resume a pending native completion review after a person's Stop",
   description: "Board-only action with the card's existing resolver permissions. Requires a pending native completion review whose latest reviewer run succeeded with personStop and no live or queued reviewer attempt. Reuses the same review interaction and decision through the durable native wake/claim path. Concurrent presses create at most one wake/run for that Stop. The interaction projection exposes canResumeReview for eligible people.",
-  request: { params: z.object({ id: z.string(), interactionId: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
-    409: { description: "Review is not resumable or an attempt is already queued" } },
+  request: {
+    params: z.object({ id: z.string(), interactionId: z.string() }),
+    // `offer` is the card's `resumeReviewOffer` as the page showed it. When sent, only that offer is admitted.
+    body: jsonBody(z.object({ offer: z.string().optional() })),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    409: { description: "Review is not resumable, the offer sent is no longer the open one, or an attempt is already queued" } },
 });
 
 registry.registerPath({
