@@ -14,10 +14,11 @@ export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
  * consumed it when it received the comment as its own wake input, or when it
  * was a retry of an interrupted turn whose task history included the comment
  * (the retry re-reads the whole thread). Task history alone does not consume
- * a message saved for its own turn, and a run that was already running never
- * counts: its context can be refreshed after the fact, and an edit made after
- * it started is still unread. Every path that replays a saved message reads
- * this before delivering it.
+ * a message saved for its own turn. A run that was already running does not
+ * count through those branches: its context can be refreshed after the fact,
+ * and an edit made after it started is still unread. Its sourced `userMessage`
+ * item for a steered comment is a separate receiver receipt. Every path that
+ * replays a saved message reads this before delivering it.
  *
  * A run that took the message into its first provider turn
  * (`firstTurnQueuedInput`, sealed by that run before `turn.start`) consumed
@@ -58,6 +59,7 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
           or jsonb_path_exists(delivered_run.context_snapshot, '$.paperclipWake.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text)))))
     or ${firstTurnDeliveredSql(companyId, issueId, input.agentId)}
+    or ${steeredInputDeliveredSql(companyId, issueId, input.agentId)}
     or ${historyReadDeliveredSql(companyId, issueId, input.agentId)}
     or ${replacedSwarmRequestSql(companyId)})`,
   ));
@@ -101,6 +103,20 @@ function replacedSwarmRequestSql(companyId: string) {
         and ${newer}.deleted_at is null
         and (${newer}.created_at, ${newer}.id) > (${issueComments.createdAt}, ${issueComments.id})
         and ${recordedSwarmRequestSql(companyId, newer)}))`;
+}
+
+/** The live Pi turn's sourced user input is a receiver receipt even if its sender ACK was lost. */
+function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string) {
+  return sql`exists (select 1 from ${heartbeatRuns} steered_run
+    join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id
+    where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
+      and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
+      and steered_run.status = 'succeeded'
+      and steered_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
+      and entered.event_type = 'item.started' and entered.source_event_id is not null
+      and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'
+      and entered.payload->'prpEvent'->>'itemId' like '%:input:' || ${issueComments.id}::text
+      and entered.created_at >= date_trunc('milliseconds', ${issueComments.updatedAt}))`;
 }
 
 export const TASK_HISTORY_READ_EVENT = "task_history.read";
