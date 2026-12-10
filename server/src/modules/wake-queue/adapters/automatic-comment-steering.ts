@@ -3,8 +3,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } fr
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { isConversationReset } from "../../../services/agent-conversations.js";
 import { logActivity } from "../../../services/activity-log.js";
-import { createSteerQueuedComment } from "../application/queued-comment-use-cases.js";
-import { createQueuedCommentSteeringAdapter, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
+import { createAutomaticQueuedCommentSteering, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 
@@ -31,7 +30,7 @@ export async function steerCommittedQueuedComment(db: Db, scope: { companyId: st
     eq(agentWakeupRequests.id, board.queueId), eq(agentWakeupRequests.companyId, scope.companyId),
     eq(agentWakeupRequests.agentId, scope.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
   if (!wake || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext))) return;
-  const accepted = await createSteerQueuedComment(createQueuedCommentSteeringAdapter(db, { requireQueueHead: true }))({
+  const accepted = await createAutomaticQueuedCommentSteering(db)({
     issue: row.issue, actor, queueId: board.queueId, revision: board.revision, targetRunId: row.run.id, commentId: scope.commentId,
   });
   await logActivity(db, { companyId: scope.companyId, ...actor, action: "issue.queued_comment_steered",
