@@ -52,6 +52,8 @@ export interface IssueChatLinkedRun {
   /** Existing first-turn receipt: these comments were folded into the opening input. */
   firstTurnCommentIds?: string[] | null;
   retryOfRunId?: string | null;
+  /** The task the run was started for (`contextSnapshot.issueId`); another task's run can be linked through activity. */
+  contextIssueId?: string | null;
   workPreview?: import("@/api/activity").RunWorkMark[];
   execution?: ExecutionProjection | null;
   runId: string;

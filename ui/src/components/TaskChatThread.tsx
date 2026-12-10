@@ -1839,10 +1839,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return recovering ? { ...recovering, id: recovering.runId, agentName: recovering.agentName ?? "", adapterType: recovering.adapterType ?? "", currentStatusMessage: null } : null;
   }, [activeRun, issueStatus, liveRuns, linkedRuns, linkedRunMetaById, runChainIdsById, statusRelevance, terminalStatuses]);
 
-  // Match the task Retry's attempt ordering; a superseded non-start isn't an attempt.
+  // Match the task Retry's attempt ordering; a superseded non-start isn't an attempt,
+  // nor is another task's run that is linked here only through this task's activity.
   const failureNoticeRetryRunId = useMemo(() => {
     if (!failureNoticeIds.size) return null;
-    const attempts = (linkedRuns ?? []).filter(run => !(run.status === "cancelled" &&
+    const attempts = (linkedRuns ?? []).filter(run => (run.contextIssueId ?? issueId) === issueId && !(run.status === "cancelled" &&
       (run.errorCode === "legacy_disposition_repair_suppressed" || (run.startedAt == null && [
         "recovery_no_longer_needed", "issue_closed_before_start", "issue_execution_lock_changed", "issue_disposition_repair_superseded",
       ].includes(run.errorCode ?? "")))));
@@ -1852,7 +1853,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const offered = props.interruption?.state === "failed" && props.interruption.canRetry && props.interruption.observedRunId === id;
     return id && (!props.interruption?.observedRunId || props.interruption.observedRunId === id) && (offered || !statusRelevance.isHistoricalRun(id)) &&
       !attempts.some(run => run.retryOfRunId === id || run.execution?.predecessorRunId === id) ? id : null;
-  }, [failureNoticeIds, linkedRuns, props.interruption?.observedRunId, props.interruption?.state, props.interruption?.canRetry, statusRelevance]);
+  }, [failureNoticeIds, linkedRuns, issueId, props.interruption?.observedRunId, props.interruption?.state, props.interruption?.canRetry, statusRelevance]);
   // Defer only for the receipt's own recovery hold, not for other work or gates.
   const soleRunRetryBlocker = runRetryBlockers?.length === 1 ? runRetryBlockers[0] : undefined;
   const deferNoticeRetryToPage = !!props.onFailureNoticeChange && !!onRetryFailedRun && !!noticeOwnedRunId &&
