@@ -71,7 +71,7 @@ export async function steerCommittedQueuedComment(
     eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt),
   ));
   if (!wake || !comment || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
-  if (!comment.authorAgentId && (!row.issue.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING !== "true")) return;
+  if (!comment.authorAgentId && (!row.issue.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false")) return;
   if (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn") return;
   if (comment.body.trim() === "/new" || isConversationReset(comment.body)) return;
   const actor = comment.authorAgentId
