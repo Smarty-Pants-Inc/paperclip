@@ -1,4 +1,6 @@
-import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch, remoteRecoveryAllocationTerminated } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import { recordRetiredRunnerSandboxTerminated } from "../native-runtime/native-runner-retirement.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { assertEphemeralWorkspaceExecution, isRetiredExecutionWorkspaceStatus, readRemoteWorkspaceAuthority, RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, shouldUseRemoteWorkspaces, supportsRemoteWorkspaceExecution } from "../remote-workspaces.js";
@@ -1741,6 +1743,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
           providerLeaseId: sandboxRecovery.providerLeaseId,
           remoteCwd: sandboxRecovery.remoteCwd,
+          ...(remoteRecovery?.retiredRunner && !remoteRecovery.retiredRunner.stopEvidence ? { observeTermination: true as const } : {}),
         } } : {}),
       };
       // An ordinary acquisition whose newest predecessor stop is still pending
@@ -1765,7 +1768,17 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       }
       acquiredEnvironment = workspaceAcquisition ?? await timeWorkspace("workspace_environment_acquire", () => acquireRetainedOrNew({
         ...acquisitionRequest, ...(predecessorStopArbitration ? { predecessorStopArbitration } : {}),
-      }));
+      })).catch(async (error: unknown) => {
+        // The provider observed this claim's exact sandbox stopped or destroyed. A retired
+        // Runner there cannot run: record that under the claim, then fail the reattachment
+        // exactly as before. An absence reply alone records nothing.
+        const terminated = remoteRecoveryAllocationTerminated(error);
+        if (remoteRecovery && sandboxRecovery && terminated?.providerLeaseId === sandboxRecovery.providerLeaseId) {
+          await recordRetiredRunnerSandboxTerminated(db, { claim: remoteRecovery, bootId: currentControllerBootId(),
+            companyId: run.companyId, issueId: run.nativeIssueId ?? issueId ?? "", runId: run.id, terminated }).catch(() => false);
+        }
+        throw error;
+      });
       await controllerLease.assertOwned();
       input.signal?.throwIfAborted();
       nativeRunnerPreparationSpans.push({

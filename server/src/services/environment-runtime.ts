@@ -685,6 +685,8 @@ export interface EnvironmentRuntimeDriver {
   acquireRunLease(input: EnvironmentDriverAcquireInput): Promise<EnvironmentLease>;
   releaseRunLease(input: EnvironmentDriverReleaseInput): Promise<EnvironmentLease | null>;
   resumeRunLease?(input: EnvironmentDriverResumeInput): Promise<PluginEnvironmentLease | EnvironmentLease | null>;
+  /** Observes the exact allocation of a run's lease through the provider that resumes it. */
+  inspectRunLease?(input: { environment: Environment; lease: EnvironmentLease }): Promise<PluginEnvironmentLeaseObservation | undefined>;
   destroyRunLease?(input: EnvironmentDriverLeaseInput): Promise<EnvironmentLease | null>;
   realizeWorkspace?(input: EnvironmentDriverRealizeWorkspaceInput): Promise<PluginEnvironmentRealizeWorkspaceResult>;
   execute?(input: EnvironmentDriverExecuteInput): Promise<PluginEnvironmentExecuteResult>;
@@ -3020,6 +3022,26 @@ function createSandboxEnvironmentDriver(
       };
     },
 
+    async inspectRunLease(input) {
+      const pluginId = readString(input.lease.metadata?.pluginId);
+      const providerKey = readString(input.lease.metadata?.provider);
+      // The same verified provider and configuration as a resume of this exact lease;
+      // an observation only, so a provider without it or a stopped worker gives none.
+      if (!input.lease.metadata?.sandboxProviderPlugin || !pluginWorkerManager || !pluginId || !providerKey
+        || !input.lease.providerLeaseId || input.lease.environmentId !== input.environment.id
+        || !pluginWorkerManager.isRunning(pluginId) || !pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentInspectLease")) {
+        return undefined;
+      }
+      const config = stripSandboxProviderEnvelope(await resolvePluginSandboxRuntimeConfig({
+        environment: input.environment, lease: input.lease, provider: providerKey,
+      }) as SandboxEnvironmentConfig);
+      return await pluginWorkerManager.call(pluginId, "environmentInspectLease", {
+        driverKey: providerKey, companyId: input.lease.companyId, environmentId: input.environment.id,
+        issueId: input.lease.issueId, config, providerLeaseId: input.lease.providerLeaseId,
+        leaseMetadata: input.lease.metadata ?? {},
+      }, 15_000);
+    },
+
     async resumeRunLease(input) {
       const pluginId = readString(input.lease.metadata?.pluginId);
       const providerKey = readString(input.lease.metadata?.provider);
@@ -5219,6 +5241,12 @@ export function environmentRuntimeService(
         else failed += 1;
       }
       return { destroyed, failed, skippedLiveRun };
+    },
+
+    /** Observes the exact allocation of a run's lease without starting, stopping or deleting it.
+     * Undefined when its driver or provider has no such observation. */
+    async inspectRunLeaseAllocation(input: { environment: Environment; lease: EnvironmentLease }): Promise<PluginEnvironmentLeaseObservation | undefined> {
+      return await getDriver(getLeaseDriverKey(input.lease, input.environment))?.inspectRunLease?.(input);
     },
 
     async resumeRunLease(input: EnvironmentDriverResumeInput): Promise<PluginEnvironmentLease | EnvironmentLease | null> {
