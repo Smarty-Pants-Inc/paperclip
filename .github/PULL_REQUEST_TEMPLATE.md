@@ -106,3 +106,9 @@
 - [ ] All Paperclip CI gates are green
 - [ ] Greptile is 5/5 with no open P2s, recommendations, or follow-ups
 - [ ] I will address all Greptile and reviewer comments before requesting merge
+
+## Writers and callers
+
+- Every writer of the state this PR changes: each site `file:line`, guarded yes/no (and by what).
+- Every caller of each function whose behaviour changes: each site `file:line`, guarded yes/no (and by what), and what it sees now.
+- `none` is a valid answer only after a search; say the search (for example `rg -n 'lockHolder' server/`).
