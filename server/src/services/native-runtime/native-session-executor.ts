@@ -30,6 +30,7 @@ import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { bindRunAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
@@ -12630,6 +12631,11 @@ async function executePaperclipNativeSessionAttempt(
           const startup = nativeSessionStartups.get(input.execution.binding.runId);
           if (!startup) throw new Error("native_session_startup_owner_missing");
           startup.leaseOwner = leaseOwner;
+          // Across processes, this attempt's own run writes now require that the coordinator still names it.
+          if (crossProcessWorkEnabled() && input.runnerExecutionTarget?.kind === "remote") {
+            bindRunAttemptOwner({ authorityRunId: input.execution.binding.runId, bootId: controller.bootId,
+              generation: controllerGeneration });
+          }
           if (!input.restartRecovery) freshClaimAttempt = claimedAttempt;
           // Own renewal as soon as the claim commits, including slow tracing,
           // accounting history and retained-session cleanup before dispatch.
@@ -12913,6 +12919,16 @@ async function executePaperclipNativeSessionAttempt(
   const assertControllerActive = () => {
     if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
       throw new NativeControllerDetachedForRestartError();
+    }
+  };
+  // With cross-process work, an attempt that lost the run leaves its instruction copy to the successor.
+  // This only saves the work: each copy write also requires ownership in its own statement.
+  const collectStoppedWhileOwner = (collect: () => Promise<void>) => async () => {
+    if (crossProcessWorkEnabled() && nativeRunsDetachingForRestart.has(input.execution.binding.runId)) return;
+    try {
+      await collect();
+    } catch (error) {
+      if (!(error instanceof RunAttemptOwnerLostError)) throw error;
     }
   };
   const startupForAdmission = nativeSessionStartups.get(input.execution.binding.runId);
@@ -14035,7 +14051,8 @@ async function executePaperclipNativeSessionAttempt(
             resumeSessionGoalHeartbeat: input.resumeSessionGoalHeartbeat,
             sessionCompaction: input.sessionCompaction,
             requireSessionCloseBeforeReturn: runnerdBackend !== null || input.instructionWorkingCopy !== undefined,
-            onSessionClosed: input.instructionWorkingCopy?.collectStopped,
+            onSessionClosed: input.instructionWorkingCopy
+              ? collectStoppedWhileOwner(input.instructionWorkingCopy.collectStopped) : undefined,
             onCheckpoint: async (snapshot) => {
               // The runtime invokes this only after its existing database
               // snapshot transaction commits. Retirement coalesces into the
@@ -15535,7 +15552,9 @@ async function executePaperclipNativeSessionAttempt(
       } else await timeController("warm_release", () => releaseWarmNativeSession(
         warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, !retainSession,
       ));
-      if (collectInstructions && !collectedByOwner) await timeController("instruction_collection", () => instructionCopy!.collectStopped());
+      if (collectInstructions && !collectedByOwner) {
+        await timeController("instruction_collection", collectStoppedWhileOwner(instructionCopy!.collectStopped));
+      }
     }
     assertControllerActive();
     if (
