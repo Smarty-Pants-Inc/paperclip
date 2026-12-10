@@ -31,6 +31,7 @@ import { assertOnboardingFirstTaskCreationAllowed, assertOnboardingFirstTaskDepe
 import { readPersistedConfirmationDecision } from "./confirmation-decision.js";
 import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuationWake } from "./chat-interaction-continuation.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
+import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-final-comment-receipt.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
@@ -13638,7 +13639,7 @@ export function issueService(db: Db) {
       }
 
       const query = db
-        .select()
+        .select(commentReadFields)
         .from(issueComments)
         .where(and(...conditions))
         .orderBy(
@@ -13650,7 +13651,7 @@ export function issueService(db: Db) {
 
       const comments = limit ? await query.limit(limit) : await query;
       const { censorUsernameInLogs } = await instanceSettings.getGeneral();
-      const projectedComments = await projectHistoricalRunComments(comments);
+      const projectedComments = await projectHistoricalRunComments(comments.map(omitAbsentStoppedFinalReceipt));
       const attributedComments =
         await enrichCommentsWithDerivedAgentAttribution(projectedComments);
       const enrichedComments =
@@ -13692,10 +13693,10 @@ export function issueService(db: Db) {
       if (!CANONICAL_UUID_PATTERN.test(commentId)) return null;
       const { censorUsernameInLogs } = await instanceSettings.getGeneral();
       const comment = await db
-        .select()
+        .select(commentReadFields)
         .from(issueComments)
         .where(eq(issueComments.id, commentId))
-        .then((rows) => rows[0] ?? null);
+        .then(([row]) => row ? omitAbsentStoppedFinalReceipt(row) : null);
       if (!comment) return null;
       const [projectedComment] = await projectHistoricalRunComments([comment]);
       const [attributedComment] = await enrichCommentsWithDerivedAgentAttribution(
