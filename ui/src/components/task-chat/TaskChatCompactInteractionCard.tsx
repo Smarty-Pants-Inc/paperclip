@@ -88,7 +88,7 @@ import {
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
-import { hasResumeReviewCell, ResumeReviewFooter, useResumeReviewCell } from "@/components/ResumeReviewAction";
+import { hasResumeReviewCell, ResumeReviewError, ResumeReviewFooter, ResumeReviewRow, useResumeReviewCell, useResumeReviewLeading } from "@/components/ResumeReviewAction";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -293,12 +293,11 @@ function Details({ children }: { children?: ReactNode }) {
 function ActionRow({
   children,
   hint,
-  leading,
 }: {
   children: ReactNode;
   hint?: string | null;
-  leading?: ReactNode;
 }) {
+  const leading = useResumeReviewLeading();
   if (leading) return <ResumeReviewFooter leading={leading}>{children}</ResumeReviewFooter>;
   return (
     <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -1117,9 +1116,11 @@ function ConfirmationCard({
           )}
         </div>
       ) : null}
-      <InteractionActionError message={actionError ?? resumeReview.error} />
+      <InteractionActionError message={actionError} />
+      <ResumeReviewError message={actionError ? null : resumeReview.error} />
       {preparingApproval ? <InteractionPreparationNotice /> : null}
-      <ActionRow leading={hasResumeReviewCell(interaction) ? resumeReview.cell : undefined}>
+      <ResumeReviewRow leading={hasResumeReviewCell(interaction) ? resumeReview.cell : null}>
+      <ActionRow>
         {rejecting ? (
           <>
             <Button
@@ -1181,6 +1182,7 @@ function ConfirmationCard({
           </>
         )}
       </ActionRow>
+      </ResumeReviewRow>
     </div>
   );
 }

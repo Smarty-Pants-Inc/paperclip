@@ -1,4 +1,4 @@
-import { useCallback, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useSyncExternalStore, type ReactNode } from "react";
 import { useMutationState, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { RequestConfirmationInteraction } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
@@ -100,6 +100,26 @@ export function ResumeReviewFooter({ leading, children }: { leading: ReactNode; 
     <div className="grid grid-cols-2 gap-2 @lg:flex @lg:justify-end [&>:last-child]:col-span-2">
       {leading}{children}
     </div>
+  </div>;
+}
+
+const LeadingCell = createContext<ReactNode>(null);
+
+/** Hands the Resume cell to the action row drawn inside it, so the card's own row is written as it always was. */
+export function ResumeReviewRow({ leading, children }: { leading: ReactNode; children: ReactNode }) {
+  return <LeadingCell.Provider value={leading}>{children}</LeadingCell.Provider>;
+}
+
+export function useResumeReviewLeading(): ReactNode {
+  return useContext(LeadingCell);
+}
+
+/** Resume's own refusal, drawn where the card draws a decision's: only one of the two is ever shown. */
+export function ResumeReviewError({ message }: { message: string | null }) {
+  return <div aria-live="assertive" data-testid="resume-review-error">
+    {message
+      ? <div className="mt-2 rounded-sm border border-destructive/60 bg-destructive/10 px-2.5 py-2 text-sm text-destructive">{message}</div>
+      : null}
   </div>;
 }
 
