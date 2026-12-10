@@ -3,10 +3,8 @@
 #
 # Land first, check after (Dec 9): an ordinary change lands as soon as it builds and passes its own
 # case (size, boat-image, boat-real-run on its head). The review and the full run happen after, on the
-# merged line, with a revert on a red. A change to message delivery, Retry, traces, hiring, secrets or
-# credentials keeps the review before landing: label full-check, or a changed file on the path list below
-# (the server and runner files that deliver a message, run Retry, write traces, hire or handle secrets).
-# A PR goes to the first rule whose queue_conditions it matches, so the ordinary rule excludes that kind.
+# merged line, with a revert on a red. A listed path or the full-check label requires a passing review.
+# The ordinary rule excludes that same group; a pending review is allowed, a failed one is not.
 queue_rules:
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
   # lands on its own build and case, ahead of everything else.
@@ -52,9 +50,10 @@ queue_rules:
       - base = fix-line
       - -draft
       - -label = hold
-      - or:
+      - &review_first
+        or:
           - label = full-check
-          - files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$
+          - files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$|^ui/src/(components/(TaskChat[^/]*|IssueChat[^/]*|IssueThreadInteractionCard|ResumeReviewAction|ExecutionBlockerNotice|chat/[^/]*)|pages/IssueDetail[^/]*|lib/(wait-for-stopped-runs|issue-chat-history[^/]*|task-status-presentation|answer-clock)|context/LiveUpdatesProvider)\.tsx?$|^server/src/(services/(heartbeat(\.ts|/)|native-runtime/|environment-(runtime|run-orchestrator|task-runtime)\.ts|environments\.ts|remote-workspace[^/]*|case-handoffs\.ts|person-stop[^/]*|tool-access/|recovery/|budget-enforcement[^/]*|run-cost-accounting\.ts|issue-review-attention\.ts|hiring-manager\.ts)|routes/(agents|issues|activity)\.ts$|realtime/)|^packages/(paperclip-runner|adapter-utils|adapters)/|^packages/db/src/migrations/|^ui/src/components/(new-agent|transcript|task-chat)/|^server/src/services/(ai-auth-failure|connection-intents|task-interruption[^/]*|cross-process-work|fresh-workspace-continuation|activity)\.ts$|^server/src/routes/connection-intents\.ts$|^packages/db/src/work-signals\.ts$
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
@@ -73,8 +72,7 @@ queue_rules:
       - base = fix-line
       - -draft
       - -label = hold
-      - -label = full-check
-      - -files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$
+      - not: *review_first
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
