@@ -9,12 +9,14 @@ import type {
 } from "./contracts/control-plane-port.js";
 import type {
   NativeExecutionInput,
+  NativeModelEnvelopeV3,
   NativeSessionExecutionResult,
 } from "./contracts/native-execution.js";
 import { readProviderFailure } from "./contracts/provider-failure.generated.js";
 import {
   buildNativeModelEnvelope,
   isNativePiConversation,
+  NATIVE_MODEL_ENVELOPE_SCHEMA,
   parseNativeExecutionInput,
 } from "./contracts/native-execution.js";
 import type {
@@ -365,6 +367,8 @@ export interface ExecuteNativeSessionOptions {
    */
   getFirstTurnQueuedInput?: () => Promise<string | null>;
   prepareWakeAttachmentPrompt?: () => Promise<string>;
+  /** Server-selected, redacted current wake for a clipped internal Pi Agent Chat turn. Never launch input. */
+  clippedChatWakeComment?: { id: string; body: string };
   /**
    * Steered messages the provider acknowledged but the model never read, read
    * when a restart continuation starts. The provider lost them with the
@@ -472,6 +476,46 @@ export interface ExecuteNativeSessionOptions {
     event: PrpEvent;
   }) => PrpStructuredRunResult | null;
   providerTurnWait?: ProviderTurnWaitOptions;
+}
+
+const OPTIONAL_PI_TURN_PAYLOAD_MAX_BYTES = 400_000;
+
+function withClippedChatWakeComment(
+  envelope: NativeModelEnvelopeV3,
+  originalText: string,
+  wake: NonNullable<ExecuteNativeSessionOptions["clippedChatWakeComment"]>,
+  issueId: string,
+  provider: Extract<NativeExecutionInput["provider"], { kind: "pi_rpc" }>,
+): string {
+  // The built-in Runnerd Pi v3 backend passes this text unchanged, with no
+  // explicit skills or reasoningMode. Constructed or recovered transports
+  // take model/effort from this provider config; retaining a live transport
+  // requires a matching config digest. Only the timing flag, turn/command IDs
+  // and PRP v1 header remain, well inside the 122,240-byte reserve under
+  // queueCommand's 522,240-byte cap.
+  const fits = (text: string) => Buffer.byteLength(JSON.stringify({
+    text, model: provider.model, effort: provider.piRpcThinkingLevel,
+  }), "utf8") <= OPTIONAL_PI_TURN_PAYLOAD_MAX_BYTES;
+  if (!fits(originalText)) return originalText;
+  if (Buffer.byteLength(wake.body, "utf8") <= OPTIONAL_PI_TURN_PAYLOAD_MAX_BYTES) {
+    const fullText = JSON.stringify({
+      ...envelope,
+      currentChatWakeComment: {
+        id: wake.id,
+        body: wake.body,
+        instruction: "The body is the complete user message that triggered this turn. Use it in place of this comment's clipped preview; there is nothing more to fetch for this comment.",
+      },
+    } satisfies NativeModelEnvelopeV3);
+    if (fits(fullText)) return fullText;
+  }
+  const readNoticeText = JSON.stringify({
+    ...envelope,
+    currentChatWakeComment: {
+      id: wake.id,
+      instruction: `The wake preview is incomplete. Before replying, read this exact comment using call_api with operationId "GET /api/issues/{id}/comments/{commentId}" and pathParams ${JSON.stringify({ id: issueId, commentId: wake.id })}, or get_task_history if it returns this ID and the full body. If you cannot read the full body, tell the user you received only part of their message; do not guess the rest.`,
+    },
+  } satisfies NativeModelEnvelopeV3);
+  return fits(readNoticeText) ? readNoticeText : originalText;
 }
 
 function isTurnTerminal(event: PrpEvent): boolean {
@@ -3545,8 +3589,15 @@ export async function executeNativeSession(
           // the fenced checkpoint right before the submit. A new session's
           // normal path adds nothing before turn.start.
           if (recovered) await checkpoint();
+          const originalText = JSON.stringify(modelEnvelope);
+          const turnText = options.clippedChatWakeComment &&
+            descriptor.kind === "runner" && descriptor.name === "pi_rpc" &&
+            input.provider.kind === "pi_rpc" && input.provider.conversationMode === true &&
+            modelEnvelope.schema === NATIVE_MODEL_ENVELOPE_SCHEMA
+            ? withClippedChatWakeComment(modelEnvelope, originalText, options.clippedChatWakeComment, input.binding.issueId, input.provider)
+            : originalText;
           const startedTaskTurn = await session.startTurn({
-            message: { role: "user", text: JSON.stringify(modelEnvelope) },
+            message: { role: "user", text: turnText },
             ...(recovered && modelEnvelope.schema === "paperclip.native-continuation.v1"
               ? { continuation: true as const } : {}),
             requestedCollaborationMode:
