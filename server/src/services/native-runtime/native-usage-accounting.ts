@@ -119,6 +119,9 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
       const payload = record(event.payload);
       const terminal = terminalTypes.includes(event.eventType);
       const resumed = event.eventType === "session.resumed";
+      // Pi's display items have no receipt; an explicit unmeasured report does.
+      if (provider.kind === "pi_rpc" && event.eventType === "item.completed"
+        && payload.kind === "usage" && !Object.hasOwn(payload, "usage")) return false;
       if (payload.kind !== "usage" && event.eventType !== "turn.started" && !terminal && !resumed) return false;
       // Historical replay can revisit an earlier report after restoration.
       // Re-persist its aggregate, but never rewind or count that report twice.
