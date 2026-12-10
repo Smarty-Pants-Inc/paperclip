@@ -1062,6 +1062,19 @@ export function secretService(db: Db | DbTransaction) {
     return secret ?? null;
   }
 
+  async function unavailableCompanyRefs<T extends { secretId: string }>(
+    companyId: string, checks: Array<{ entry: T; found: typeof companySecretBindings.$inferSelect | null }>,
+  ) {
+    const boundIds = [...new Set(checks.flatMap(({ entry, found }) => found ? [entry.secretId] : []))];
+    const disabled = boundIds.length ? await db.select({ id: companySecrets.id }).from(companySecrets).where(and(
+      eq(companySecrets.companyId, companyId), eq(companySecrets.scope, "company"),
+      eq(companySecrets.status, "disabled"), inArray(companySecrets.id, boundIds),
+    )) : [];
+    const disabledIds = new Set(disabled.map(({ id }) => id));
+    return checks.filter(({ entry, found }) => !found || disabledIds.has(entry.secretId))
+      .map(({ entry, found }) => ({ ...entry, disabled: Boolean(found) }));
+  }
+
   async function getByName(companyId: string, name: string) {
     return db
       .select()
@@ -5608,9 +5621,7 @@ export function secretService(db: Db | DbTransaction) {
           configPath: entry.configPath,
         }),
       })));
-      const missingEntries = bindingChecks
-        .filter((check) => !check.found)
-        .map((check) => check.entry);
+      const missingEntries = await unavailableCompanyRefs(companyId, bindingChecks);
 
       const secretRows = await Promise.all(
         [...new Set(missingEntries.map((entry) => entry.secretId))].map(async (secretId) => [
@@ -5621,6 +5632,7 @@ export function secretService(db: Db | DbTransaction) {
       const secretsById = new Map(secretRows);
 
       const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
+          ...(entry.disabled ? { errorCode: "secret_inactive" } : {}),
           consumerType: context.consumerType,
           consumerId: context.consumerId,
           configPath: entry.configPath,
@@ -5765,9 +5777,7 @@ export function secretService(db: Db | DbTransaction) {
           configPath: entry.configPath,
         }),
       })));
-      const missingEntries = bindingChecks
-        .filter((check) => !check.found)
-        .map((check) => check.entry);
+      const missingEntries = await unavailableCompanyRefs(companyId, bindingChecks);
 
       const secretRows = await Promise.all(
         [...new Set(missingEntries.map((entry) => entry.secretId))].map(async (secretId) => [
@@ -5778,6 +5788,7 @@ export function secretService(db: Db | DbTransaction) {
       const secretsById = new Map(secretRows);
 
       const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
+        ...(entry.disabled ? { errorCode: "secret_inactive" } : {}),
         consumerType: context.consumerType,
         consumerId: context.consumerId,
         configPath: entry.configPath,
