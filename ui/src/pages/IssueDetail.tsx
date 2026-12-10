@@ -67,7 +67,7 @@ import {
   type ChangeEvent,
   type DragEvent,
   type ReactNode,
-  type Ref,
+  type RefObject,
 } from "react";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
 import {
@@ -1286,7 +1286,7 @@ type IssueDetailChatTabProps = {
   onLoadOlderComments: () => void;
   onRefreshLatestComments: () => Promise<unknown> | void;
   onWorkModeChange?: (workMode: IssueWorkMode) => Promise<void> | void;
-  composerRef: Ref<IssueChatComposerHandle>;
+  composerRef: RefObject<IssueChatComposerHandle | null>;
   /** Optional node rendered inline directly above the reply composer (e.g. the monitor strip). */
   composerAccessory?: ReactNode;
   /**
@@ -2634,6 +2634,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     async (commentId: string, revision: string) => {
       const queueId = effectiveQueuedCommentQueue?.entries.some(entry => entry.comment.id === commentId)
         ? effectiveQueuedCommentQueue.queueId : null;
+      // Your own waiting text goes to the end of the message box first, afresh, and is never taken back out.
+      const row = [...(effectiveQueuedCommentQueue?.entries ?? []), ...(effectiveQueuedCommentQueue?.pendingQueue?.entries ?? [])].find(entry => entry.comment.id === commentId);
+      const copy = !classicTaskInterfaceEnabled && row && !row.source && row.comment.body.trim() &&
+        (row.canEdit || (currentUserId && row.comment.authorUserId === currentUserId)) ? row.comment : null;
+      if (copy && !composerRef.current?.restoreStoppedMessages?.([copy], true).includes(commentId)) {
+        pushToast({ title: "Message kept", body: "Couldn’t copy it to the message box: an edit is open, a message is sending, or browser storage is full. It is still waiting.", tone: "error" });
+        throw new Error("Couldn’t copy the message to the message box.");
+      }
       try {
         if (queueId) {
           storeQueuedCommentQueue(
@@ -2643,7 +2651,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }),
           );
         } else {
-          await issuesApi.cancelComment(issueId, commentId);
+          const removed = await issuesApi.cancelComment(issueId, commentId);
+          if (copy && removed.body !== copy.body) pushToast({ title: "A newer version was removed", body: `Your message (copy it): ${removed.body}`, tone: "error" });
         }
         setDiscardedQueuedCommentIds((current) =>
           new Set(current).add(commentId),
@@ -2660,6 +2669,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           queryKey: queryKeys.issues.comments(issueId),
         });
       } catch (error) {
+        if (copy) pushToast({ title: "Not discarded", body: "It may still be waiting. A copy of its text is in the message box.", tone: "error" });
         const responseBody =
           error instanceof ApiError &&
           typeof error.body === "object" &&
@@ -2692,6 +2702,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     },
     [
       effectiveQueuedCommentQueue,
+      classicTaskInterfaceEnabled,
+      composerRef,
+      currentUserId,
       issueId,
       onRemoveCommentFromCache,
       pushToast,

@@ -507,8 +507,9 @@ export function TaskChatComposer({
   }
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
-    restoreStoppedMessages: (comments) => {
+    restoreStoppedMessages: (comments, afresh) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
+      if (afresh) discardStoppedCommentDrafts(draftKey, comments.map(comment => comment.id));
       const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments);
       if (!restored) return [];
       changeBody(restored.body);
