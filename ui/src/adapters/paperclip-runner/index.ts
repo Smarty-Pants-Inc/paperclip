@@ -143,6 +143,7 @@ export function canonicalRunnerContentVersion(event: JsonRecord): TranscriptCont
   if (!at && !sequenced) return undefined;
   return {
     at,
+    ...(event.eventType === "item.completed" && typeof event.sourceEventId === "string" ? { sourceEventId: event.sourceEventId } : {}),
     ...(sequenced ? { sequence, scope: JSON.stringify([event.sourceInstanceId ?? event.normalizedSessionId ?? null, event.sourceSeq === undefined ? event.turnId ?? null : null]) } : {}),
     completed: /\.(completed|failed|cancelled|interrupted|closed)$/.test(text(event.eventType)),
   };

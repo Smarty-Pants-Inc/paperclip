@@ -210,11 +210,12 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   </TaskChatAnswerIdentity>;
 }
 
-function TaskChatRunnerReply({ item, streaming, before, footer }: {
+function TaskChatRunnerReply({ item, streaming, before, footer, hideBubble }: {
   item: TaskChatMessageItem;
   streaming: boolean;
   before: ReactNode;
   footer: ReactNode;
+  hideBubble: boolean;
 }) {
   const reply = useRef<HTMLDivElement>(null);
   const nextWordAt = useRef(0);
@@ -237,6 +238,7 @@ function TaskChatRunnerReply({ item, streaming, before, footer }: {
     });
     nextWordAt.current = now + delay + words.length * step;
   }, [streaming, item.text]);
+  if (hideBubble) return <>{before}</>;
   return (
     <div className="w-full" data-testid="task-chat-final-response">
       {before}
@@ -546,7 +548,7 @@ export function TaskChatRunnerTurn({
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
-  if (response && !(finalIsStopMarker && personStopped && footer)) {
+  if (response) {
     // Saving changes the answer's identity, not where its prose was authored.
     // Insert before later source work even while no saved answer exists yet.
     const laterIndex = finalAuthoredAt === undefined ? -1 : parts.findIndex(part =>
@@ -554,6 +556,7 @@ export function TaskChatRunnerTurn({
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: "response-shell", answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <TaskChatRunnerReply
       item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent }}
       streaming={!terminal && Boolean(response.streaming)} footer={answerFooter}
+      hideBubble={finalIsStopMarker && personStopped && Boolean(footer)}
       before={<><TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} />
         <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /></>}
     /> });
