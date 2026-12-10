@@ -1319,10 +1319,8 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
       expect(container.querySelector('[data-thread-anchor="comment-1"]')?.closest('[inert]')).toBeNull();
       expect(container.textContent).toContain("Thread message 1");
       if (status === "succeeded" && runtimeMode === "native") {
-        const reasoning = container.querySelectorAll('[data-testid="task-chat-thinking-inline"]');
-        expect(reasoning).toHaveLength(1);
-        expect(reasoning[0]?.textContent).toContain("Reasoning before the reply");
-        expect(container.querySelector('[data-work-disclosure]')).toBeNull();
+        expandWorkedRow();
+        expect(container.textContent).toContain("Reasoning before the reply");
         expect(container.textContent).toContain("Final saved reply");
         expect(container.textContent!.indexOf("Reasoning before the reply")).toBeLessThan(
           container.textContent!.indexOf("Final saved reply"),
