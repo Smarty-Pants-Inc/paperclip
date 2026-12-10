@@ -45,7 +45,8 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../vendor/paperclip-runner/index.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -4702,19 +4703,27 @@ export function environmentRuntimeService(
                   reason: "sandbox stopped and kept after its run",
                   forceStopUnsettled: false,
                   retryIdleCloseOnFailure: true,
-                  redactCloseFailures: true,
                 })
                 .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
               // A failed close is retried by the deferred release. Only failed closes on
               // this lease count toward the bound (not busy passes or other deferrals);
               // after it the sandbox is stopped and kept, never destroyed: the session
               // stays on its disk and its close failures stay on the run.
+              // A session the runner package holds (its close failed inside the run, and its
+              // own bounded recovery is still pending for this box) is not in the host's
+              // registry: hold the lease for it like a failed close.
+              const leaseScope = remoteLeaseCleanupScope(leaseRow);
+              const runnerCleanupPending = Boolean(leaseRow.issueId && leaseScope)
+                && nativeSessionCleanupBlock({ companyId: leaseRow.companyId, issueId: leaseRow.issueId! }) === "pending"
+                && nativeSessionCleanupRemoteScopes({ companyId: leaseRow.companyId, issueId: leaseRow.issueId! }).includes(leaseScope!);
+              const closeFailed = warmSessions.failed > 0 || runnerCleanupPending;
               const failedCloses = (typeof leaseRow.metadata?.[WARM_CLOSE_FAILED_ATTEMPTS_KEY] === "number"
-                ? leaseRow.metadata[WARM_CLOSE_FAILED_ATTEMPTS_KEY] as number : 0) + (warmSessions.failed > 0 ? 1 : 0);
+                ? leaseRow.metadata[WARM_CLOSE_FAILED_ATTEMPTS_KEY] as number : 0) + (closeFailed ? 1 : 0);
               // Counts only: a close failure's text can carry paths or provider output.
-              const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed, failedCloses };
-              if (warmSessions.busy > 0 || (warmSessions.failed > 0 && failedCloses < LEASE_RELEASE_FAST_ATTEMPTS)) {
-                if (warmSessions.failed > 0) {
+              const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed,
+                runnerCleanupPending, failedCloses };
+              if (warmSessions.busy > 0 || (closeFailed && failedCloses < LEASE_RELEASE_FAST_ATTEMPTS)) {
+                if (closeFailed) {
                   await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
                     || ${JSON.stringify({ [WARM_CLOSE_FAILED_ATTEMPTS_KEY]: failedCloses })}::jsonb` })
                     .where(and(eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId)));
@@ -4723,7 +4732,7 @@ export function environmentRuntimeService(
                   "kept sandbox running until its warm native session closes");
                 continue;
               }
-              if (warmSessions.failed > 0) {
+              if (closeFailed) {
                 logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
                   "stopping and keeping the sandbox after its warm native session close kept failing");
               }
