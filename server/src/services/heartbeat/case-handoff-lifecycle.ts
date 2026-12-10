@@ -2,7 +2,7 @@ import { lstat } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { caseEvents, caseHandoffs, cases, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { caseEvents, caseHandoffs, cases, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueExecutionDecisions, issues, type Db } from "@paperclipai/db";
 import { persistActivity, type ActivityPublication } from "../activity-log.js";
 import { conflict } from "../../errors.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
@@ -15,6 +15,7 @@ import { assertCaseHandoffSourceAuthority, lockCaseHandoffAuthorityRun } from ".
 import type { AuthorizationActor } from "../authorization.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { cleanupHeartbeatRunScratch, isRunScratchDirName, type HeartbeatRunScratch } from "../run-scratch.js";
+import { parseIssueExecutionState } from "../issue-execution-policy.js";
 
 const LEGACY_HANDOFF_CLEANUP_VERIFIED = "legacy.case_handoff_cleanup_verified";
 const LEGACY_HANDOFF_CLEANUP_SCHEMA = "paperclip.legacy-case-handoff-cleanup.v1";
@@ -140,6 +141,8 @@ export async function cancelCaseHandoffsForIssue(db: Db, input: {
   includeUnboundTerminalIntent?: boolean;
   /** Accepted completion settles its terminal intent instead of superseding it. */
   agentTransfersOnly?: boolean;
+  /** On a forward review transition, also cancel terminal intents from a previous holder. */
+  keepTerminalIntentFromAgentId?: string | null;
 }) {
   const rows = await db.update(caseHandoffs).set({ state: "cancelled", cancelledAt: new Date(), updatedAt: new Date(),
     leaseExpiresAt: null, lastErrorCode: "superseded", lastError: input.reason }).where(and(
@@ -148,7 +151,9 @@ export async function cancelCaseHandoffsForIssue(db: Db, input: {
       input.includeUnboundTerminalIntent ? and(isNull(caseHandoffs.sourceRunId), eq(caseHandoffs.destinationKind, "done"),
         eq(caseHandoffs.state, "awaiting_completion")) : undefined) : undefined,
     inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch", "awaiting_completion"]),
-    input.agentTransfersOnly ? eq(caseHandoffs.destinationKind, "agent") : undefined,
+    input.agentTransfersOnly ? or(eq(caseHandoffs.destinationKind, "agent"),
+      input.keepTerminalIntentFromAgentId !== undefined
+        ? sql`${caseHandoffs.fromAgentId} is distinct from ${input.keepTerminalIntentFromAgentId}` : undefined) : undefined,
     input.exceptId ? sql`${caseHandoffs.id} <> ${input.exceptId}` : undefined,
   )).returning();
   for (const row of rows) {
@@ -169,6 +174,9 @@ export async function cancelCaseHandoffsForIssue(db: Db, input: {
  */
 export async function completeTerminalCaseHandoffsForIssue(db: Db, input: {
   companyId: string; issueId: string; publications?: ActivityPublication[];
+  /** Provided under lock only when completing out of review, null if no prior verdict. */
+  priorReviewDecisionId?: string | null;
+  nativeFinalizingRunId?: string;
 }): Promise<number> {
   const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)));
   if (!issue || issue.status !== "done") return 0;
@@ -186,8 +194,24 @@ export async function completeTerminalCaseHandoffsForIssue(db: Db, input: {
     eq(caseHandoffs.state, "awaiting_completion"), eq(caseHandoffs.destinationKind, "done"))).for("update");
   if (!row) return 0;
   let invalidReason: string | null = null;
+  let heldByRequester = issue.assigneeAgentId === row.fromAgentId && !issue.assigneeUserId;
+  if (!heldByRequester && row.fromAgentId && input.priorReviewDecisionId !== undefined) {
+    const reviewed = parseIssueExecutionState(issue.executionState);
+    if (reviewed?.status === "completed" && reviewed.lastDecisionOutcome === "approved" && reviewed.lastDecisionId &&
+        reviewed.returnAssignee?.type === "agent" && reviewed.returnAssignee.agentId === row.fromAgentId) {
+      // A native reviewer can save its verdict before its finish report. Reuse
+      // only the approval from that exact finishing run, never an old verdict.
+      heldByRequester = reviewed.lastDecisionId !== input.priorReviewDecisionId ||
+        Boolean(input.nativeFinalizingRunId && issue.assigneeAgentId && await db.select({ id: issueExecutionDecisions.id })
+          .from(issueExecutionDecisions).where(and(eq(issueExecutionDecisions.id, reviewed.lastDecisionId),
+            eq(issueExecutionDecisions.issueId, issue.id), eq(issueExecutionDecisions.companyId, issue.companyId),
+            eq(issueExecutionDecisions.outcome, "approved"), eq(issueExecutionDecisions.actorAgentId, issue.assigneeAgentId),
+            eq(issueExecutionDecisions.createdByRunId, input.nativeFinalizingRunId),
+          )).limit(1).then(([decision]) => decision));
+    }
+  }
   if (!caseRow || caseRow.workIssueId !== issue.id || caseRow.handoffVersion !== row.version ||
-      issue.assigneeAgentId !== row.fromAgentId || issue.assigneeUserId || issue.responsibleUserId !== row.responsibleUserId ||
+      !heldByRequester || issue.responsibleUserId !== row.responsibleUserId ||
       caseRow.status === "cancelled") {
     invalidReason = "Terminal handoff was superseded by a newer task or case decision";
   } else {

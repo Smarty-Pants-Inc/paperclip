@@ -11364,6 +11364,7 @@ export function issueRoutes(
             status: sourceIssueStatus,
             ...(repairedWorkspaceSettings ? { executionWorkspaceSettings: repairedWorkspaceSettings } : {}),
           };
+          let forwardExecutionStageVersion: number | undefined;
           if (!safeHandBack) {
             await assertInReviewReviewPath({
               existing: lockedIssue,
@@ -11389,6 +11390,7 @@ export function issueRoutes(
               allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: resolutionNote ?? null,
             });
+            if (transition.forwardExecutionStage) forwardExecutionStageVersion = lockedIssue.statusVersion;
             Object.assign(updateFields, transition.patch);
             if (transition.decision) {
               const decisionId = randomUUID();
@@ -11422,6 +11424,7 @@ export function issueRoutes(
 
           const issueUpdate = {
             ...updateFields,
+            ...(forwardExecutionStageVersion !== undefined ? { forwardExecutionStageVersion } : {}),
             actorAgentId: actor.agentId ?? null,
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
           };
@@ -16751,6 +16754,7 @@ export function issueRoutes(
         validatedDescriptionOnlyFenceBlocks.length > 0;
       const issueUpdateData = {
         ...updateFields,
+        ...(transition.forwardExecutionStage ? { forwardExecutionStageVersion: existing.statusVersion } : {}),
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
         ...(needsLockedIssueHook
           ? {
@@ -21164,6 +21168,7 @@ export function issueRoutes(
         issueBeforeCommentDecision = currentIssue;
         const updatePatch = {
           ...transition.patch,
+          ...(transition.forwardExecutionStage ? { forwardExecutionStageVersion: currentIssue.statusVersion } : {}),
           status:
             typeof transition.patch.status === "string"
               ? transition.patch.status
