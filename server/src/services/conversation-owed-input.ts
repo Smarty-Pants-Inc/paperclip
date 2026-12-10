@@ -43,7 +43,7 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
  * has a generation and must not be mistaken for new input. Select the newest
  * eligible person comment before checking its receipts: settling that input
  * must not revive older unmapped comments. */
-export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date) {
+export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
     input: sql<{ id: string; createdAt: string; awaitingFirstWake: boolean } | null>`(select jsonb_build_object(
@@ -55,7 +55,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
         and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null
         and coalesce(person.author_type, 'user') = 'user' and person.origin = 'comment'
         and person.deleted_at is null and person.conversation_session_generation is null
-        and btrim(person.body) <> '/new'
+        and btrim(person.body) <> '/new' ${only ? sql`and person.id::text = ${only}` : sql``}
         ${through ? sql`and person.created_at <= ${through.toISOString()}::timestamptz` : sql``}
         and (issues.conversation_boundary_comment_id is null or (person.created_at, person.id) >
           (select boundary.created_at, boundary.id from issue_comments boundary
@@ -83,7 +83,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
         and not exists (select 1 from heartbeat_runs stopped
           where stopped.company_id = person.company_id and stopped.agent_id = issues.assignee_agent_id
             and coalesce(stopped.native_issue_id::text, stopped.issue_id::text, stopped.context_snapshot->>'issueId') = person.issue_id::text
-            and stopped.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text
+            and coalesce(stopped.context_snapshot->>'conversationSessionGeneration', issues.conversation_session_generation::text) = issues.conversation_session_generation::text
             and coalesce(stopped.result_json#>'{personStop,returned}', '[]'::jsonb) ? person.id::text)
       )` }).from(issues).where(and(
     eq(issues.companyId, companyId), inArray(issues.id, issueIds),
@@ -91,4 +91,15 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
   ));
   return new Map(rows.flatMap(row => row.input ? [[row.issueId, { commentId: row.input.id,
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
+}
+
+/** The carry's question, not the chat's. Of the messages a stopped run was handed, the ones no run has
+ * answered, oldest first: the test above, asked of each message instead of only the chat's newest. */
+export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
+  const owed: Array<{ commentId: string; createdAt: Date }> = [];
+  for (const id of new Set(commentIds)) {
+    const input = (await conversationOwedInputs(db, companyId, [issueId], undefined, id)).get(issueId);
+    if (input) owed.push(input);
+  }
+  return owed.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.commentId.localeCompare(b.commentId)).map(input => input.commentId);
 }

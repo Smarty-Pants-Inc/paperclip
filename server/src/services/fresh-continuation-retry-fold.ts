@@ -16,10 +16,10 @@ function retrySourceRunId(payload: unknown): string | null {
  * or one from another task, assignee, person or conversation generation.
  * Caller holds the issue lock and already authenticated the person's Retry. */
 export async function personRetryOwedQuestionIds(tx: Db, input: {
-  companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean;
+  companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean;
 }): Promise<string[]> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
-    context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration')`,
+    context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration', 'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds')`,
     generation: issues.conversationSessionGeneration, held: sql<string[]>`array(select w.idempotency_key from agent_wakeup_requests w where w.company_id = heartbeat_runs.company_id and w.run_id = heartbeat_runs.id
       and (select e.payload->'remoteRunnerRecovery' @> '{"stage":"process_verification","reason":"process_not_running","runnerLifecycle":"connecting"}' from heartbeat_run_events e where e.run_id = heartbeat_runs.id and e.event_type = 'native.remote_runner_recovery_failed' order by e.seq desc limit 1)
       and not exists (select 1 from heartbeat_run_events e where e.run_id = heartbeat_runs.id and (e.event_type like 'turn.%' or e.event_type like 'tool.%')))`,
@@ -27,14 +27,18 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     eq(issues.assigneeAgentId, input.agentId), eq(issues.conversationUserId, input.userId))).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
+    input.unstopped ? sql`${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)` : undefined,
   )).limit(1);
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return [];
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
   const sealed = readFirstTurnQueuedInputReceipt({ id: source.id, contextSnapshot: source.context });
   const ids = new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? [])]);
-  const owed = (await (await import("./conversation-owed-input.js")).conversationOwedInputs(tx, input.companyId, [input.issueId])).get(input.issueId);
-  return owed && (input.automatic ? source.held.includes(`conversation-comment:${owed.commentId}`) : ids.has(owed.commentId)) ? [owed.commentId] : [];
+  // Each message the source was handed, not only the chat's newest: a later message must not drop an earlier unanswered one.
+  // The server's own Retry also takes what was carried into the source, under the same proof, so a second failure keeps it.
+  const handed = input.automatic ? [...(source.held.length ? queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }) : []),
+    ...source.held.flatMap(key => key?.startsWith("conversation-comment:") ? [key.slice(21)] : [])] : [...ids];
+  return (await import("./conversation-owed-input.js")).unansweredHandedInputs(tx, input.companyId, input.issueId, handed);
 }
 
 export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
@@ -59,9 +63,11 @@ export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
     const questionIds = await personRetryOwedQuestionIds(tx, { ...input, agentId: continuation.agentId,
       sourceRunId: input.sourceRunId, userId: retry.actorId });
     if (questionIds.length) await tx.update(heartbeatRuns).set({ contextSnapshot:
-      sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(withQueuedCommentIdsInRunContext({},
-        [...new Set([...queuedCommentIdsFromRunContext(continuation.context),
-          ...(typeof continuation.context?.wakeCommentId === "string" ? [continuation.context.wakeCommentId] : []), ...questionIds])]))}::jsonb` })
+      sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ ...withQueuedCommentIdsInRunContext({},
+        [...new Set([...questionIds, ...queuedCommentIdsFromRunContext(continuation.context),
+          ...(typeof continuation.context?.wakeCommentId === "string" ? [continuation.context.wakeCommentId] : [])])]),
+        carriedQuestionCommentIds: [...new Set([...questionIds,
+          ...queuedCommentIdsFromRunContext({ wakeCommentIds: continuation.context?.carriedQuestionCommentIds })])] })}::jsonb` })
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "queued")));
   }
   const now = new Date();

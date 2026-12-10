@@ -3158,7 +3158,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
-    let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean } | undefined;
+    let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
       const [receipt] = await db.select().from(agentWakeupRequests).where(and(
@@ -5566,6 +5566,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
+            // A person's message that continues a failed run takes over that run's own unanswered messages, ahead of its own.
+            if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
+              personRetryQuestionSource = { sourceRunId: explicitContinuation.previousRunId, userId: opts.requestedByActorId, unstopped: true };
           }
 
           if (opts.queuedCommentInterruptId && issue.status === "done") {
@@ -5582,9 +5585,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const retryQuestionCommentIds = personRetryQuestionSource
             ? await (await import("../fresh-continuation-retry-fold.js")).personRetryOwedQuestionIds(tx as unknown as Db,
               { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource }) : [];
-          if (retryQuestionCommentIds.length) Object.assign(enrichedContextSnapshot, withQueuedCommentIdsInRunContext(enrichedContextSnapshot,
-            [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot),
-              ...(typeof enrichedContextSnapshot.wakeCommentId === "string" ? [enrichedContextSnapshot.wakeCommentId] : []), ...retryQuestionCommentIds])]));
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -5635,6 +5635,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          // That run's own automatic retry goes with its messages, in this transaction; never without them.
+          if (personRetryQuestionSource?.unstopped && retryQuestionCommentIds.length) await (await import("../native-runtime/native-status-retry-supersession.js"))
+            .retireNativeStatusRetriesContinuedBy(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunIds: [personRetryQuestionSource.sourceRunId] });
 
           // executionRunId is NOT stamped here (enqueueWakeup queues the run but
           // doesn't start it). It will be stamped in claimQueuedRun() once the run

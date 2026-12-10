@@ -2476,6 +2476,11 @@ export async function buildPaperclipWakePayload(input: {
     continuationSummary && !input.exposeLowTrustRaw
       ? redactQuarantinedBodyForHigherTrust(continuationSummary)
       : continuationSummary;
+  // A failed run's unanswered messages carried into this run are budgeted before the rest, which keep the
+  // newest-first budget. The loop walks from the end, so they go last for it; the wake order is restored after it.
+  const carriedFirst = new Set(extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: input.contextSnapshot.carriedQuestionCommentIds }));
+  const wakeOrder = [...commentIds], wakePlace = (id: unknown) => wakeOrder.indexOf(String(id));
+  if (carriedFirst.size) commentIds.sort((a, b) => Number(carriedFirst.has(a)) - Number(carriedFirst.has(b)));
 
   for (let index = commentIds.length - 1; index >= 0; index -= 1) {
     const commentId = commentIds[index];
@@ -2534,6 +2539,11 @@ export async function buildPaperclipWakePayload(input: {
           ? { type: "user", id: row.authorUserId }
           : { type: "system", id: null },
     });
+  }
+  if (carriedFirst.size) {
+    commentIds.splice(0, commentIds.length, ...wakeOrder);
+    selectedComments.sort((a, b) => wakePlace(b.id) - wakePlace(a.id));
+    cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
   }
   const comments = selectedComments.reverse();
   const cutCount = cutExistingIds.length;

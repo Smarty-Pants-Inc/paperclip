@@ -156,9 +156,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
-    // Delivery to a failed attempt is not an answer. Preserve the Retry's
-    // independently validated owed-question attribution after legacy filtering.
-    commentIds = [...new Set([...commentIds, ...(input.retryQuestionCommentIds ?? [])])];
+    // Delivery to a failed attempt is not an answer: the carried questions survive the legacy filter. One that this wake or an
+    // adopted receipt already lists keeps its place; the rest were handed to the stopped run before those existed, so they go first.
+    const carried = input.retryQuestionCommentIds ?? [], held = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    commentIds = [...new Set([...carried.filter((id) => !held.includes(id) && !commentIds.includes(id)), ...held.filter((id) => carried.includes(id) || commentIds.includes(id)), ...commentIds])];
+    // Marked on the run, so its wake budgets the carried messages before its own (run preparation).
+    if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
 
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();
