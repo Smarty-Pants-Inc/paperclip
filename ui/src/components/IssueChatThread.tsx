@@ -694,6 +694,12 @@ interface IssueChatThreadProps {
    */
   threadHeader?: ReactNode;
   /**
+   * The task's title and description, kept at the top of the chat-style
+   * thread's scroll viewport while the messages scroll under it. This thread
+   * ignores it, as it does `threadHeader`.
+   */
+  pinnedThreadHeader?: ReactNode;
+  /**
    * The task description rendered as the requester's first chat bubble
    * (PAP-375). Only the chat-style TaskChatThread consumes it; this thread
    * ignores it — its description stays in the page header via InlineEditor.
