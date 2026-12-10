@@ -19214,8 +19214,8 @@ async function createRunnerdBackendWithinSessionClaim(
     ? remoteOpenCodeArtifacts?.runnerBinary || remoteClaudeRunnerBinary || input.runnerRemoteBinaryPath?.trim() || remotePiCompanion?.runnerBinary || (useBundledRemoteImageAssets ? await verifiedBundledRemoteRunnerBinary() : await resolvePaperclipRunnerBinaryAsync())
     : await resolvePaperclipRunnerBinaryAsync();
   let providerPackAuthorityFromFallback = false;
-  // Only the already-bound predecessor can explain a changed selection. Same
-  // run recovery and surviving-process reuse keep their exact provider binding.
+  // Only the already-bound predecessor can explain a changed model. Same-run
+  // recovery and surviving-process reuse do not allow this model exception.
   const piPackPredecessor = retainProviderPack && !input.restartRecovery &&
     input.execution.provider.kind === "pi_rpc" && durableBinding &&
     durableIdentityMatchesSession(durableIdentity, input.execution) &&
@@ -19242,8 +19242,8 @@ async function createRunnerdBackendWithinSessionClaim(
       binding: providerPackAuthorityBinding(),
       // Keep the level redo's legal variants at the CURRENT model only. An
       // older model can match solely as the complete recorded predecessor.
-      matchesSavedProviderDigest: piPackPredecessor ? digest => digest === predecessorProviderDigest ||
-        matchesNativeSessionProviderLevelVariant(input.execution.provider, provider => nativeSha256(provider) === digest) : undefined,
+      matchesSavedProviderDigest: digest => digest === predecessorProviderDigest ||
+        matchesNativeSessionProviderLevelVariant(input.execution.provider, provider => nativeSha256(provider) === digest),
       reattach,
       retainProviderPack: !providerArtifacts && (reattach || retainProviderPack),
       runnerArtifact: () => readRunnerdArtifactBinding(controllerRunnerBinary),
