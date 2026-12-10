@@ -966,14 +966,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
   const retryAllowed = !isExecutionRetryRefused(props.interruption) &&
     !retryRefusedRunIds.has(props.interruption?.observedRunId ?? newestLinkedRun?.runId ?? "");
-  const hasPendingInteraction = interactions?.some((interaction) => interaction.status === "pending");
-  const taskBlocksRunRetry = isTerminalIssueStatus(issueStatus) ||
-    (hasPendingInteraction &&
+  const retryFailedRunHandler =
+    isTerminalIssueStatus(issueStatus) ||
+    (interactions?.some((interaction) => interaction.status === "pending") &&
       !(newestLinkedRun?.runtimeMode === "native" && ["failed", "timed_out"].includes(newestLinkedRun.status))) ||
-    requiresExecutionReconciliation(props.recoveryAction?.cause) || props.scheduledRetry;
-  const runRetryBlockers = taskBlocksRunRetry
-    ? undefined
-    : linkedRuns?.filter((run) => {
+    requiresExecutionReconciliation(props.recoveryAction?.cause) ||
+    props.scheduledRetry ||
+    linkedRuns?.some((run) => {
       // A terminal diagnostic is not a live executor. Honor the current
       // interruption's explicit Retry permission, never an unresolved hold.
       if (run.runtimeMode === "native" && ["failed", "timed_out", "interrupted"].includes(run.status) &&
@@ -1004,10 +1003,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         "queued",
         "recovery_needed",
       ].includes(run.execution?.phase ?? "");
-    });
-  const retryFailedRunHandler = taskBlocksRunRetry || runRetryBlockers?.length
-    ? undefined
-    : onRetryFailedRun && ((runId: string) => retryRefusedRunIds.has(runId) ? Promise.resolve() : onRetryFailedRun(runId));
+    })
+      ? undefined
+      : onRetryFailedRun && ((runId: string) => retryRefusedRunIds.has(runId) ? Promise.resolve() : onRetryFailedRun(runId));
   const canRetryFailedRun = Boolean(retryFailedRunHandler);
   const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, conversationMode);
   const pendingQuestions = useCoordinatorChatPendingQuestions(issueId, conversationMode);
@@ -1325,12 +1323,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [comments, hiddenThreadCommentIds, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds],
   );
 
-  // A saved receipt owns its notice even if its run row hasn't loaded yet.
   const failureNoticeIds = useMemo(() => new Map(projectedComments.flatMap(comment => {
     const runId = nativeFailureNoticeRunId(comment);
-    return runId ? [[runId, comment.id] as const] : [];
-  })), [projectedComments]);
+    return runId && linkedRunMetaById.has(runId) ? [[runId, comment.id] as const] : [];
+  })), [projectedComments, linkedRunMetaById]);
   const noticeOwnedRunId = failureNoticeIds.has(props.interruption?.observedRunId ?? "") ? props.interruption!.observedRunId : null;
+  useLayoutEffect(() => {
+    props.onFailureNoticeChange?.(noticeOwnedRunId);
+    return () => props.onFailureNoticeChange?.(null);
+  }, [props.onFailureNoticeChange, noticeOwnedRunId]);
 
   const replyCommentsByRun = useMemo(() => {
     const byRun = new Map<string, typeof projectedComments>();
@@ -1839,32 +1840,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ![...runChainIdsById.values()].some((ids) => ids.at(-1) !== r.runId && ids.includes(r.runId)));
     return recovering ? { ...recovering, id: recovering.runId, agentName: recovering.agentName ?? "", adapterType: recovering.adapterType ?? "", currentStatusMessage: null } : null;
   }, [activeRun, issueStatus, liveRuns, linkedRuns, linkedRunMetaById, runChainIdsById, statusRelevance, terminalStatuses]);
-
-  // Match the task Retry's attempt ordering; a superseded non-start isn't an attempt.
-  const failureNoticeRetryRunId = useMemo(() => {
-    if (!failureNoticeIds.size) return null;
-    const attempts = (linkedRuns ?? []).filter(run => !(run.status === "cancelled" &&
-      (run.errorCode === "legacy_disposition_repair_suppressed" || (run.startedAt == null && [
-        "recovery_no_longer_needed", "issue_closed_before_start", "issue_execution_lock_changed", "issue_disposition_repair_superseded",
-      ].includes(run.errorCode ?? "")))));
-    const latest = attempts.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt) || b.runId.localeCompare(a.runId))[0];
-    const id = latest?.runId;
-    return id && (!props.interruption?.observedRunId || props.interruption.observedRunId === id) && !statusRelevance.isHistoricalRun(id) &&
-      !attempts.some(run => run.retryOfRunId === id || run.execution?.predecessorRunId === id) ? id : null;
-  }, [failureNoticeIds, linkedRuns, props.interruption?.observedRunId, statusRelevance]);
-  // Defer only for the receipt's own recovery hold, not for other work or gates.
-  const soleRunRetryBlocker = runRetryBlockers?.length === 1 ? runRetryBlockers[0] : undefined;
-  const deferNoticeRetryToPage = !!props.onFailureNoticeChange && !!onRetryFailedRun && !!noticeOwnedRunId &&
-    failureNoticeRetryRunId === noticeOwnedRunId && soleRunRetryBlocker?.execution?.phase === "recovery_needed" &&
-    soleRunRetryBlocker.runId === noticeOwnedRunId && isTerminalRunStatus(soleRunRetryBlocker.status) &&
-    !liveRun && !hasPendingInteraction && !retryFailedRunId && retryAllowed && props.interruption?.state === "failed" &&
-    isConversationRecovery(props.interruption, soleRunRetryBlocker.status);
-  const reportedFailureNoticeRunId = deferNoticeRetryToPage ? null : noticeOwnedRunId;
-  useLayoutEffect(() => {
-    props.onFailureNoticeChange?.(reportedFailureNoticeRunId);
-    return () => props.onFailureNoticeChange?.(null);
-  }, [props.onFailureNoticeChange, reportedFailureNoticeRunId]);
-
   // Recovery owns status, never a predecessor's saved activity or reply.
   const coveredAttemptIds = useMemo(() => {
     const covered = new Set([...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1)));
@@ -5010,10 +4985,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // buttons render only when the host wired a vote handler.
   const renderMessageActions = useCallback(
     (item: TaskChatMessageItem) => {
-      const failedRunId = failureNoticeRetryRunId;
-      if (failedRunId && failureNoticeIds.get(failedRunId) === item.id && !retryRefusedRunIds.has(failedRunId) &&
-        !(failedRunId === noticeOwnedRunId && (deferNoticeRetryToPage || props.interruption?.state !== "failed" || !props.interruption.canRetry)) &&
-        onRetryFailedRun) return <Button type="button" variant="outline" size="xs"
+      const failedRunId = [...failureNoticeIds].find(([, id]) => id === item.id)?.[0];
+      const retryAnswered = failedRunId && [...runChainIdsById].some(([id, chain]) => id !== failedRunId && chain.includes(failedRunId) &&
+        linkedRunMetaById.get(id)?.status === "succeeded" && settledReplyRunIds.has(id));
+      if (failedRunId && !retryRefusedRunIds.has(failedRunId) && onRetryFailedRun && !retryAnswered) return <Button type="button" variant="outline" size="xs"
         disabled={!canRetryFailedRun || !!liveRun || !!retryFailedRunId || props.retryPreparing}
         onClick={() => { void Promise.resolve().then(() => retryFailedRunHandler?.(failedRunId)).catch(() => undefined); }}>
         {retryFailedRunId === failedRunId ? "Retrying…" : "Retry"}</Button>;
@@ -5037,7 +5012,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     },
     [
       failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
-      failureNoticeRetryRunId, noticeOwnedRunId, deferNoticeRetryToPage, props.interruption?.state, props.interruption?.canRetry,
+      runChainIdsById, linkedRunMetaById, settledReplyRunIds,
       onVote,
       feedbackVoteByTargetId,
       feedbackDataSharingPreference,
