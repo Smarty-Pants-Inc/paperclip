@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -103,6 +103,35 @@ function replacedSwarmRequestSql(companyId: string) {
         and ${newer}.deleted_at is null
         and (${newer}.created_at, ${newer}.id) > (${issueComments.createdAt}, ${issueComments.id})
         and ${recordedSwarmRequestSql(companyId, newer)}))`;
+}
+
+export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; commentIds: string[]; conversationSessionGeneration?: number | null;
+  commentCondition?: SQL;
+}): Promise<Array<{ id: string; runId: string; turnId: string | null }>> {
+  if (input.commentIds.length === 0) return [];
+  return tx.select({ id: issueComments.id, runId: heartbeatRuns.id,
+    turnId: sql<string | null>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'` })
+    .from(heartbeatRuns).innerJoin(heartbeatRunEvents, and(
+      eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId), eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+    )).innerJoin(issueComments, and(
+      eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+      inArray(issueComments.id, input.commentIds), eq(issueComments.authorType, "user"),
+      isNotNull(issueComments.authorUserId), sql`${issueComments.authorAgentId} is null`,
+      isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+      isNull(issueComments.conversationSessionGeneration), sql`btrim(${issueComments.body}) <> '/new'`, input.commentCondition,
+    )).where(and(
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
+      eq(heartbeatRuns.status, "succeeded"),
+      sql`${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
+      input.conversationSessionGeneration != null
+        ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${input.conversationSessionGeneration}::integer)` : undefined,
+      eq(heartbeatRunEvents.eventType, "item.started"), isNotNull(heartbeatRunEvents.sourceEventId),
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'userMessage'`,
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' like '%:input:' || ${issueComments.id}::text`,
+      sql`${heartbeatRunEvents.createdAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
+    )).orderBy(issueComments.id, heartbeatRunEvents.createdAt, heartbeatRuns.id);
 }
 
 function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string) {

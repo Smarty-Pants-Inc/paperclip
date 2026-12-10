@@ -280,7 +280,9 @@ after its latest edit. When neither receipt exists, the comment follows the
 route's normal wake rules. With `enableQueuedMessageSteerCountdown` enabled,
 the originating browser owns the opt-in window: server automatic steering skips
 person-authored messages, and Cancel leaves the saved row queued for later
-ordinary admission. A manual Steer is locked against the oldest steerable message
+ordinary admission. A successful, revision-matched live receiver record settles
+that message in a parked pre-dispatch receipt before any later opening. A manual
+Steer is locked against the oldest steerable message
 and returns `queued_comment_order_mismatch` if it targets a later one.
 
 The task composer offers Steer when the native session has an active provider
