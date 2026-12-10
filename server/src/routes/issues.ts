@@ -7922,10 +7922,12 @@ export function issueRoutes(
         interruptedIssueId: input.issueId,
         interruptedByActorType: input.actor.actorType,
         interruptedByActorId: input.actor.actorId,
+        // Every Stop reader keeps cancelledByActorType; "agent" here is the
+        // hiring manager this route admitted (see hasAcknowledgedNativeStopIntent).
         ...(input.actor.actorType === "user" ? {
           cancelledByActorType: "user",
           cancelledByUserId: input.actor.actorId,
-        } : {}),
+        } : { cancelledByActorType: "agent" }),
       },
       eventMessage: `run interrupted by ${input.actor.actorType === "agent" ? "manager" : "board"} comment`,
       eventPayload: {
@@ -21052,10 +21054,12 @@ export function issueRoutes(
         const runToInterrupt = await resolveActiveIssueRun(currentIssue);
         // Besides the Board, the agent that hired the run's agent, while that
         // agent still reports to it, may interrupt this issue's active run.
-        if (req.actor.type !== "board" && !(runToInterrupt?.companyId === currentIssue.companyId
-          && await isHiringManagerOf(db, req.actor, await agentsSvc.getById(runToInterrupt.agentId)))) {
+        // A person's chat stays with its owner: it is checked before any Stop.
+        if (req.actor.type !== "board" && (currentIssue.conversationAgentId || !(runToInterrupt?.companyId === currentIssue.companyId
+          && await isHiringManagerOf(db, req.actor, await agentsSvc.getById(runToInterrupt.agentId))))) {
           res.status(403).json({
-            error: `${INTERRUPT_DENIAL} ${runToInterrupt ? NOT_CURRENT_HIRING_MANAGER : "This issue has no active run to interrupt."}`,
+            error: currentIssue.conversationAgentId ? "Only a board user can interrupt a chat from a comment."
+              : `${INTERRUPT_DENIAL} ${runToInterrupt ? NOT_CURRENT_HIRING_MANAGER : "This issue has no active run to interrupt."}`,
           });
           return;
         }
