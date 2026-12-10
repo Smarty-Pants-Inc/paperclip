@@ -85,18 +85,23 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
   await settlePassiveInput(tx, issue, { ...run, contextSnapshot: context });
   const parked = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
     .filter(isUuidLike);
-  if (!parked.length) return null;
-  const own = [...queuedCommentIdsFromRunContext(context), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : [])];
+  const copiedTake = parseObject(context.parkedInputTaken);
+  const settledCopy = copiedTake.runId !== run.id && Array.isArray(copiedTake.commentIds)
+    ? copiedTake.commentIds.filter((id): id is string => typeof id === "string" && !parked.includes(id)) : [];
+  const own = [...queuedCommentIdsFromRunContext(context), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : [])]
+    .filter(id => !settledCopy.includes(id));
+  const carried = Array.isArray(context.carriedQuestionCommentIds)
+    ? context.carriedQuestionCommentIds.filter((id): id is string => typeof id === "string" && !settledCopy.includes(id)) : [];
+  const ownInputOnly = () => ({ ...withQueuedCommentIdsInRunContext(context, [...new Set(own)]), carriedQuestionCommentIds: carried });
+  if (!parked.length) return settledCopy.length ? ownInputOnly() : null;
   const taken = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, parked),
     eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
     isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
     sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
   )).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
-  if (!taken.length) return null;
+  if (!taken.length) return settledCopy.length ? ownInputOnly() : null;
   const ids = [...taken, ...new Set(own.filter(id => !taken.includes(id)))];
-  const carried = Array.isArray(context.carriedQuestionCommentIds)
-    ? context.carriedQuestionCommentIds.filter((id): id is string => typeof id === "string") : [];
   return { ...withQueuedCommentIdsInRunContext(context, ids), carriedQuestionCommentIds: [...new Set([...taken, ...carried])],
     parkedInputTaken: { runId: run.id, commentIds: taken } };
 }

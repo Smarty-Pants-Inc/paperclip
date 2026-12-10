@@ -323,9 +323,11 @@ export async function prepareConversationTurn(
         updatedAt: new Date(),
       })
       .where(eq(issues.id, issue.id));
+    const taken = await takeParked({ ...context, conversationSessionGeneration: generation });
+    if (taken) for (const key of Object.keys(context)) if (!Object.hasOwn(taken, key)) delete context[key];
     const next = {
       ...context,
-      ...(await takeParked({ ...context, conversationSessionGeneration: generation })),
+      ...taken,
       conversationSessionGeneration: generation,
       conversationMode: true,
     };
