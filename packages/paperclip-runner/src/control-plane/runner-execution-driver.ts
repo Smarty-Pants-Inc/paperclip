@@ -59,11 +59,6 @@ export interface RunnerExecutionDriver {
      * treating a dropped connection as transport loss, so a Core-dialed route
      * neither redials nor fails; keep the established receive/ACK path. */
     quiesce?: () => void;
-    /** Commits, as the run's current owner, the decision to stop this Runner.
-     * Close asks it once before it signals the Runner. False means this
-     * controller no longer owns the run: close sends no signal and leaves the
-     * Runner to the next owner, as a detach does. */
-    retireRunner?: () => Promise<boolean>;
     release: (reason?: "detach") => Promise<void> | void;
   }>;
   /** Register source and target checkpoint ownership before staging changes the stored run. */
