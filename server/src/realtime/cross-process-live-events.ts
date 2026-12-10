@@ -217,7 +217,11 @@ export function registerCrossProcessLiveEvents(db: Db) {
   const unsubscribe = subscribeCompanyLivePublications((event, source) => {
     if (stopped || !isUuidLike(event.companyId)) return;
     try {
-      append(encodeLiveEvent(liveEventEntry(event, source)) ?? liveEventGap);
+      // A whole event that fits one notification item travels inline, so receivers read
+      // nothing back. Only a larger one travels as a reference to its stored row.
+      const whole = encodeLiveEvent(["f", event]);
+      const entry = whole?.parts.length === 1 ? undefined : liveEventEntry(event, source);
+      append((entry && entry[0] !== "f" ? encodeLiveEvent(entry) : whole) ?? liveEventGap);
     } catch (error) {
       logger.warn(failure(error), "could not serialize live event publication");
       append(liveEventGap);
