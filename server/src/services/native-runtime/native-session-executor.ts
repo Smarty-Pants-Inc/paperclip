@@ -18414,6 +18414,19 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
   prepareRetryInput?(execution: NativeExecutionInput, liveSession?: ReturnType<NativeSession["identity"]>): Promise<NativeExecutionInput>;
 };
 
+/** The item ids of one provider turn that this run's transcript holds from its Runner. */
+async function recordedRunnerTurnItemIds(db: Db, binding: { companyId: string; runId: string }, providerTurnId: string) {
+  const rows = await db.select({ itemId: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,itemId}'` })
+    .from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, binding.companyId),
+      eq(heartbeatRunEvents.runId, binding.runId),
+      eq(heartbeatRunEvents.eventType, "item.completed"),
+      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,sourceKind}' = 'runner'`,
+      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${providerTurnId}`,
+    ));
+  return rows.flatMap(row => row.itemId ? [row.itemId] : []);
+}
+
 async function createRunnerdBackendWithinSessionClaim(
   input: Parameters<typeof createRunnerdBackend>[0],
   sessionScopeId: string,
@@ -18651,6 +18664,11 @@ async function createRunnerdBackendWithinSessionClaim(
       });
     } : undefined,
   };
+  // A lost controller can leave the Runner's ACK ahead of this run's transcript.
+  // Reattaching, the transport asks which of a turn's items the transcript holds.
+  const reattachTransportOptions = input.restartRecovery?.kind === "reattach_remote_runner" ? {
+    recordedTurnItemIds: (providerTurnId: string) => recordedRunnerTurnItemIds(input.db, input.execution.binding, providerTurnId),
+  } : {};
   const effectiveRunnerInstanceId =
     durableBinding?.runnerInstanceId ?? input.runnerInstanceId;
   const effectiveEnvironmentLeaseId =
@@ -18839,6 +18857,7 @@ async function createRunnerdBackendWithinSessionClaim(
       },
       codexTransportFactory: recovery => createRunnerdCodexTransport({ provider: provider.kind, stateDirectory: root,
         ...accountingTransportOptions,
+        ...reattachTransportOptions,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
@@ -20828,6 +20847,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(input.execution.provider.kind === "codex" ? { disableCodexWebSearch: "webSearch" in input.execution.provider && input.execution.provider.webSearch === "disabled" } : {}),
         homeMode: preconfiguredHome ? "preconfigured" : "isolated",
         ...accountingTransportOptions,
+        ...reattachTransportOptions,
         onCredentialsUpdated: credentialUpdates?.onCredentialsUpdated,
         provider:
           input.execution.provider.kind === "pi_rpc" ? "pi_rpc" : input.execution.provider.kind === "cursor_cloud" ? "cursor_cloud" : input.execution.provider.kind === "codex"
