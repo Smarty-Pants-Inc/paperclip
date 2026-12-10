@@ -11,6 +11,7 @@ import { registerServerAdapter, unregisterServerAdapter } from "../adapters/inde
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { companyService } from "../services/companies.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -67,7 +68,7 @@ describePostgres("a task waiting on its own scheduled check across a pause and r
     if (home) await rm(home, { recursive: true, force: true });
   });
 
-  async function seed(checkInMs: number) {
+  async function seed(checkInMs: number, opts: { monitor?: Record<string, unknown>; attemptCount?: number } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const userId = `monitor-user-${companyId}`;
     const finishedAt = new Date(Date.now() - 2 * 60_000);
@@ -78,8 +79,9 @@ describePostgres("a task waiting on its own scheduled check across a pause and r
     await db.insert(agents).values({ id: agentId, companyId, name: "Morgan", adapterType, adapterConfig: {}, status: "idle" });
     await db.insert(issues).values({
       id: issueId, companyId, title: "Waiting on a check I scheduled", status: "in_progress", assigneeAgentId: agentId,
-      responsibleUserId: userId, issueNumber: 1, monitorNextCheckAt: checkAt, monitorAttemptCount: 0,
-      executionPolicy: { mode: "normal", commentRequired: true, stages: [], monitor: { nextCheckAt: checkAt.toISOString(), notes: "check" } },
+      responsibleUserId: userId, issueNumber: 1, monitorNextCheckAt: checkAt, monitorAttemptCount: opts.attemptCount ?? 0,
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [],
+        monitor: { nextCheckAt: checkAt.toISOString(), notes: "check", ...opts.monitor } },
     });
     await db.insert(heartbeatRuns).values({
       id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native", invocationSource: "automation",
@@ -87,6 +89,19 @@ describePostgres("a task waiting on its own scheduled check across a pause and r
       resultJson: { stopReason: "completed" },
     });
     return { companyId, agentId, issueId, runId, checkAt };
+  }
+
+  async function pause(agentId: string) {
+    // POST /api/agents/:id/pause
+    await lifecycle.pauseAgent(agentId);
+    await heartbeat.cancelActiveForAgent(agentId);
+    await lifecycleWorker.process(agentId);
+  }
+
+  async function resume(agentId: string) {
+    // POST /api/agents/:id/resume
+    await lifecycle.resumeAgent(agentId);
+    await lifecycleWorker.process(agentId);
   }
 
   async function snapshot(label: string, f: Awaited<ReturnType<typeof seed>>) {
@@ -189,5 +204,75 @@ describePostgres("a task waiting on its own scheduled check across a pause and r
     expect(paused.issue.status).toBe("in_progress");
     expect(tick.triggered).toBe(1);
     expect(after.runs.length).toBeGreaterThan(1);
+  }, 180_000);
+  // Only the paused agent's wake waits. A deadline whose action belongs to the
+  // Board stays scheduled and runs while the agent is still paused.
+  it.each(["escalate_to_board", "create_recovery_issue"] as const)(
+    "a person's pause holds only the wake: a %s deadline still comes due and runs", async recoveryPolicy => {
+      const f = await seed(60_000);
+      const timeoutAt = new Date(f.checkAt.getTime() + 120_000);
+      await db.update(issues).set({ executionPolicy: { mode: "normal", commentRequired: true, stages: [],
+        monitor: { nextCheckAt: f.checkAt.toISOString(), notes: "check", timeoutAt: timeoutAt.toISOString(), recoveryPolicy } } })
+        .where(eq(issues.id, f.issueId));
+      await pause(f.agentId);
+
+      const dueTick = await heartbeat.tickIssueMonitors(new Date(f.checkAt.getTime() + 1_000));
+      expect(dueTick).toEqual({ checked: 0, triggered: 0, skipped: 0 });
+      expect(await heartbeat.nextIssueMonitorAt()).toBe(timeoutAt.getTime());
+
+      const deadlineTick = await heartbeat.tickIssueMonitors(timeoutAt);
+      await heartbeat.drainActiveRunExecutions();
+      const after = await snapshot(`deadline ${recoveryPolicy} while paused ${JSON.stringify(deadlineTick)}`, f);
+      // create_recovery_issue then wakes the recovery task's (paused) assignee;
+      // that wake is refused as on the base, after the task exists.
+      expect(deadlineTick).toMatchObject({ checked: 1, triggered: 0 });
+      expect(after.issue.monitorNextCheckAt).toBeNull();
+      const actions = (await db.select().from(activityLog).where(eq(activityLog.entityId, f.issueId))).map(a => a.action);
+      expect(actions).toContain("issue.monitor_exhausted");
+      if (recoveryPolicy === "escalate_to_board") {
+        expect(actions).toContain("issue.monitor_escalated_to_board");
+        expect(after.comments.length).toBeGreaterThan(0);
+      } else {
+        const children = await db.select().from(issues).where(eq(issues.originId, f.issueId));
+        expect(children.filter(child => child.originKind === "stranded_issue_recovery")).toHaveLength(1);
+      }
+      await resume(f.agentId);
+    }, 180_000);
+
+  it("a person's pause does not hold a Board deadline whose attempts are used up", async () => {
+    const f = await seed(60_000, { monitor: { maxAttempts: 1, recoveryPolicy: "escalate_to_board" }, attemptCount: 1 });
+    await pause(f.agentId);
+    const tick = await heartbeat.tickIssueMonitors(new Date(f.checkAt.getTime() + 1_000));
+    const after = await snapshot(`attempts used up while paused ${JSON.stringify(tick)}`, f);
+    expect(tick).toMatchObject({ checked: 1, skipped: 1 });
+    expect(after.issue.monitorNextCheckAt).toBeNull();
+    expect((await db.select().from(activityLog).where(eq(activityLog.entityId, f.issueId))).map(a => a.action))
+      .toContain("issue.monitor_escalated_to_board");
+    await resume(f.agentId);
+  }, 180_000);
+
+  // A provider-quota review monitor wakes the pending review participant, not
+  // the assignee. The hold follows the agent the check would wake.
+  it("a provider-quota review check is held by its paused reviewer, not by a paused assignee", async () => {
+    const f = await seed(60_000, { monitor: { serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME } });
+    const reviewerId = randomUUID();
+    await db.insert(agents).values({ id: reviewerId, companyId: f.companyId, name: "Riley", adapterType, adapterConfig: {}, status: "idle" });
+    await db.update(issues).set({ status: "in_review", executionState: {
+      status: "pending", currentStageId: randomUUID(), currentStageIndex: 0, currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: reviewerId, userId: null },
+      returnAssignee: { type: "agent", agentId: f.agentId, userId: null },
+      reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null, monitor: null,
+    } }).where(eq(issues.id, f.issueId));
+    const dueAt = new Date(f.checkAt.getTime() + 1_000);
+
+    await pause(reviewerId);
+    expect(await heartbeat.tickIssueMonitors(dueAt)).toEqual({ checked: 0, triggered: 0, skipped: 0 });
+    await resume(reviewerId);
+
+    await pause(f.agentId);
+    // The reviewer can run, so the check is selected for dispatch.
+    expect((await heartbeat.tickIssueMonitors(dueAt)).checked).toBe(1);
+    await heartbeat.drainActiveRunExecutions();
+    await resume(f.agentId);
   }, 180_000);
 });
