@@ -2238,6 +2238,7 @@ function createSandboxEnvironmentDriver(
                 workspaceMode: input.executionWorkspaceMode ?? undefined,
                 agentId: input.agentId ?? undefined,
                 executionWorkspaceId: input.executionWorkspaceId ?? undefined,
+                ...(input.executionWorkspaceSettings?.sandboxSize && { executionWorkspaceSettings: { sandboxSize: input.executionWorkspaceSettings.sandboxSize } }),
                 // The agent's harness for THIS run, so the plugin picks the matching
                 // runtime image (per-run adapter, mixed-harness environments).
                 // NOTE: environment-runtime.ts has TWO drivers calling
