@@ -10586,11 +10586,17 @@ const canonical=value=>Array.isArray(value)?"["+value.map(canonical).join(",")+"
 const payload=JSON.parse(fs.readFileSync(0,"utf8")),receipt=payload.receipt;
 const [runtimeRunner,identityPath,sessionRoot,stateDirectory,providerStateName,requiredMode,runtimeRoot,filesystemRoot]=process.argv.slice(1);
 let claimed=false,createdLink=false;
+const absent=file=>{try{fs.lstatSync(file);return false}catch(error){if(error&&error.code==="ENOENT")return true;throw error}};
+const makeWritable=directory=>{fs.chmodSync(directory,0o700);for(const entry of fs.readdirSync(directory,{withFileTypes:true}))if(entry.isDirectory())makeWritable(path.join(directory,entry.name));};
 try {
 
 const runner=receipt.runner,pack=receipt.providerPack,manifest=pack.manifest,artifacts=manifest.payload.artifacts;
 const statFile=file=>{const stat=fs.lstatSync(file);ok(stat.isFile()&&!stat.isSymbolicLink());return fs.readFileSync(file)};
-ok(fs.realpathSync(runner.path)===runner.path);ok(hash(statFile(runner.path))===runner.sha256);
+ok(fs.realpathSync(runner.path)===runner.path);
+const runnerHashStartedAt=Date.now();let runnerHashMatches=false;
+try { runnerHashMatches=hash(statFile(runner.path))===runner.sha256; }
+finally { process.stderr.write("[paperclip-runner] runner-start receipt rehash_ms="+(Date.now()-runnerHashStartedAt)+"\\n"); }
+ok(runnerHashMatches);
 const metadataResult=cp.spawnSync(runner.path,["--build-metadata","--provider-pack-root",pack.root],{encoding:"utf8",timeout:10000});
 ok(metadataResult.status===0&&!metadataResult.error&&!metadataResult.signal);const metadata=JSON.parse(metadataResult.stdout.trim());
 const installations=metadata.providerPacks;ok(Array.isArray(installations));const selectedInstallation=installations.find(installation=>installation&&installation.root===pack.root);
@@ -10598,7 +10604,7 @@ ok(selectedInstallation&&selectedInstallation.immutable===true&&canonical(select
 ok(canonical(metadata)===canonical(runner.buildMetadata));ok(Array.isArray(metadata.prpTransportModes)&&metadata.prpTransportModes.includes(requiredMode));
 const manifestBytes=statFile(pack.manifestPath);ok(hash(manifestBytes)===pack.manifestSha256);const installedManifest=JSON.parse(manifestBytes.toString("utf8"));ok(canonical(installedManifest)===canonical(manifest));
 ok(manifest.digest==="sha256:"+hash(Buffer.from(canonical(manifest.payload),"utf8")));
-const packPath=relative=>{ok(typeof relative==="string"&&!relative.startsWith("/")&&!relative.includes(String.fromCharCode(92))&&!relative.split("/").some(part=>!part||part==="."||part===".."));const root=path.resolve(pack.root),target=path.resolve(root,relative),rel=path.relative(root,target);ok(rel!==".."&&!rel.startsWith(".."+path.sep)&&!path.isAbsolute(rel));return target};
+const packPath=relative=>{ok(typeof relative==="string"&&!relative.startsWith("/")&&!relative.includes(String.fromCharCode(92))&&!relative.split("/").some(part=>!part||part==="."||part===".."));const packBase=path.resolve(pack.root),target=path.resolve(packBase,relative),rel=path.relative(packBase,target);ok(rel!==".."&&!rel.startsWith(".."+path.sep)&&!path.isAbsolute(rel));return target};
 for(const [name,artifact] of Object.entries(artifacts)){ok(artifact&&typeof artifact.path==="string"&&/^sha256:[0-9a-f]{64}$/.test(artifact.sha256));ok(hash(fs.readFileSync(packPath(artifact.path)))===artifact.sha256.slice(7));}
 const nodeRecord=pack.nodeProxyTuple.nodeCommand;ok(artifacts.nodeCommand.path===nodeRecord.path&&artifacts.nodeCommand.sha256===nodeRecord.sha256);
 const nodePath=packPath(nodeRecord.path);ok(fs.realpathSync(process.execPath)===fs.realpathSync(nodePath));ok(hash(fs.readFileSync(nodePath))===nodeRecord.sha256.slice(7));
@@ -10618,7 +10624,6 @@ const version=process.versions.node.split(".").map(Number),minimum=nodeVersionPi
 ok(version[0]>minimum[0]||version[0]===minimum[0]&&(version[1]>minimum[1]||version[1]===minimum[1]&&version[2]>=minimum[2]));
 ok(process.platform===manifest.payload.target.platform&&process.arch===manifest.payload.target.architecture);
 const within=(root,target)=>{const rel=path.relative(root,target);ok(rel!==".."&&!rel.startsWith(".."+path.sep)&&!path.isAbsolute(rel));return rel};
-const absent=file=>{try{fs.lstatSync(file);return false}catch(error){if(error&&error.code==="ENOENT")return true;throw error}};
 const workspaceRoot=payload.workspaceReady.root,workspaceStat=fs.lstatSync(workspaceRoot);ok(workspaceStat.isDirectory()&&!workspaceStat.isSymbolicLink()&&fs.realpathSync(workspaceRoot)===workspaceRoot);
 ok(process.cwd()===workspaceRoot&&/^[0-9a-f]{64}$/.test(payload.workspaceReady.preparationIdentity));
 const workspaceEntries=fs.readdirSync(workspaceRoot).sort();ok(canonical(workspaceEntries)===canonical([".gitignore",".paperclip-runtime"]));
@@ -10642,7 +10647,15 @@ for(const bundle of payload.bundles){const root=path.resolve(bundle.targetPath);
  for(const file of bundle.files){ok(typeof file.path==="string"&&!path.isAbsolute(file.path)&&!file.path.split(/[\\/]/).some(part=>!part||part==="."||part===".."));const target=path.resolve(root,file.path);within(root,target);let dir=path.dirname(target);while(dir!==root){directories.add(dir);dir=path.dirname(dir);}fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700});const bytes=Buffer.from(file.base64,"base64");ok(bytes.toString("base64")===file.base64);fs.writeFileSync(target,bytes,{flag:"wx",mode:file.mode&0o777});fs.chmodSync(target,file.mode&0o777);}
  for(const directory of [...directories].sort((a,b)=>b.length-a.length)){fs.chmodSync(directory,0o555);}}
 if(payload.runtimeContext){const target=path.resolve(payload.runtimeContext.path);within(filesystemRoot,target);fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700});fs.writeFileSync(target,payload.runtimeContext.base64?Buffer.from(payload.runtimeContext.base64,"base64"):"",{flag:"wx",mode:0o600});fs.chmodSync(target,0o600);}
-} catch { if(claimed)fs.rmSync(sessionRoot,{recursive:true,force:true});if(createdLink)fs.unlinkSync(runtimeRunner);process.exit(claimed?41:42); }
+} catch {
+let cleanupComplete=true;
+try {
+ if(claimed&&!absent(sessionRoot)){makeWritable(sessionRoot);fs.rmSync(sessionRoot,{recursive:true,force:true});}
+ if(createdLink&&!absent(runtimeRunner))fs.unlinkSync(runtimeRunner);
+ if(claimed&&!absent(sessionRoot)||createdLink&&!absent(runtimeRunner))cleanupComplete=false;
+} catch { cleanupComplete=false; }
+process.exit(cleanupComplete?42:41);
+}
 `;
 
 type FirstAgentEventKind =
@@ -18061,11 +18074,14 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
       }
       if (pendingSignal) return cancelledBeforeDispatch();
-      const bootstrapTicket = spec.refreshBootstrapTicket ? await spec.refreshBootstrapTicket() : null;
+      const launchEnvironmentForCurrentTicket = async () => {
+        const bootstrapTicket = spec.refreshBootstrapTicket ? await spec.refreshBootstrapTicket() : null;
+        return bootstrapTicket
+          ? { ...spec.environment, PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: bootstrapTicket }
+          : spec.environment;
+      };
+      let launchEnvironment = await launchEnvironmentForCurrentTicket();
       if (pendingSignal) return cancelledBeforeDispatch();
-      const launchEnvironment = bootstrapTicket
-        ? { ...spec.environment, PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: bootstrapTicket }
-        : spec.environment;
       const launchStartedAtMs = Date.now();
       // The provider's onSpawn callback is optional and some sandbox command
       // runners cannot report a remote pid until after the command has begun
@@ -18101,7 +18117,6 @@ export function createRemoteRunnerProcessLauncher(input: {
       // durable PRP state remain the authorities, and the controller monitors
       // the exact persisted process identity below.
       await injectRunnerBindConflictForTest(runner, input.runnerInstanceId, remoteArgs, input.onLog);
-      launchDispatched = true;
       const runLaunchCommand = (preflight: typeof firstLaunchPreflight) => {
         const launchScript = preflight
           ? 'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; node -e "$5" "$6" "$identity_path" "$7" "$8" "$9" "${10}" "${11}" "${12}"; shift 12; diagnostics_directory=$1; runner_binary=$2; shift 2; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$diagnostics_directory" "$runner_binary" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$diagnostics_directory" "$runner_binary" "$@" </dev/null >/dev/null 2>&1 & fi'
@@ -18113,6 +18128,8 @@ export function createRemoteRunnerProcessLauncher(input: {
           : ["-c", launchScript, "paperclip-runner-launch", input.processIdentityPath, identityNonce,
             input.runnerInstanceId, REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT, input.diagnosticsDirectory,
             input.remoteBinary, ...remoteArgs];
+        exitConfirmed = false;
+        launchDispatched = true;
         return runner.execute({ command: "sh", args, ...(preflight ? { stdin: preflight.stdin } : {}),
           cwd: input.target.remoteCwd, env: processEnvironment(launchEnvironment), timeoutMs: 20_000,
           bypassSession: true, onLog: input.onLog }).catch((error: unknown) => {
@@ -18121,9 +18138,17 @@ export function createRemoteRunnerProcessLauncher(input: {
           });
       };
       let launchResult = await runLaunchCommand(firstLaunchPreflight);
-      if (firstLaunchPreflight && launchResult?.exitCode === 42 && !launchResult.timedOut) {
+      if (firstLaunchPreflight && launchResult && launchResult.signal == null && !launchResult.timedOut
+        && (launchResult.exitCode === 41 || launchResult.exitCode === 42)) {
+        launchDispatched = false;
+        exitConfirmed = true;
         await input.onFirstLaunchPreflightRejected?.();
+        if (launchResult.exitCode === 41) throw new Error("runner_start_preflight_failed");
+        if (pendingSignal) return cancelledBeforeDispatch();
         if (input.ensureArtifact) await input.ensureArtifact(spec);
+        if (pendingSignal) return cancelledBeforeDispatch();
+        launchEnvironment = await launchEnvironmentForCurrentTicket();
+        if (pendingSignal) return cancelledBeforeDispatch();
         launchResult = await runLaunchCommand(null);
       }
       if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
@@ -19398,7 +19423,8 @@ async function createRunnerdBackendWithinSessionClaim(
 
   const readFreshRunnerStartReceipt = async (): Promise<RunnerStartAdmission | null> => {
     if (remoteTarget?.transport !== "sandbox" || !remoteTarget.environmentId || !remoteTarget.leaseId
-      || input.execution.provider.kind !== "pi_rpc" || sandboxLeaseAcquisition?.outcome !== "created"
+      || input.execution.provider.kind !== "pi_rpc" || input.runnerRemoteBinaryPath?.trim()
+      || sandboxLeaseAcquisition?.outcome !== "created"
       || input.restartRecovery || input.remoteWarmRecovery || retainedTransition || stagedRecovery
       || input.retainedPluginTaskOwner || input.beginRetainedRunAttachment
       || remoteTarget.runnerTask || !remoteSessionRoot || !remoteStateDirectory
@@ -19413,7 +19439,8 @@ async function createRunnerdBackendWithinSessionClaim(
       if (!receipt || receipt.snapshot.name !== environment.config.from
         || receipt.runner.path !== "/opt/paperclip-runner/bin/paperclip-runnerd"
         || receipt.providerPack.root !== "/opt/paperclip-runner/provider-pack"
-        || canonicalProviderPackJson(receipt.providerPack.manifest) !== canonicalProviderPackJson(expectedProviderPackManifest)) return null;
+        || canonicalProviderPackJson(receipt.providerPack.manifest) !== canonicalProviderPackJson(expectedProviderPackManifest)
+        || !providerPackAuthority || receipt.runner.sha256 !== providerPackAuthority.runnerArtifact.digest.slice("sha256:".length)) return null;
       const [lease, workspace, run] = await Promise.all([
         input.db.select({ companyId: environmentLeases.companyId, environmentId: environmentLeases.environmentId,
           executionWorkspaceId: environmentLeases.executionWorkspaceId, heartbeatRunId: environmentLeases.heartbeatRunId,
@@ -20205,6 +20232,28 @@ async function createRunnerdBackendWithinSessionClaim(
     return backup;
   };
 
+  const prepareFreshRunnerStartAdmission = async () => {
+    if (freshRunnerStartReceipt || freshRunnerStartPreflightRejected || !requiresRemoteProviderPack
+      || remoteTarget?.transport !== "sandbox" || input.execution.provider.kind !== "pi_rpc"
+      || !persistenceProfile.directories.every(directory => directory.location === "runner")
+      || input.runnerCaBundlePath?.trim() || remoteCaBundleMapping) return;
+    selectedRemoteMode ??= resolveRemoteRunnerTransportMode({ target: remoteTarget,
+      runnerIngressAuthorized: input.runnerIngressAuthorized === true });
+    const admission = await readFreshRunnerStartReceipt();
+    if (!admission) return;
+    const stagingContext = runtimeContextSource ? await runtimeContextSource.forStaging() : null;
+    const payload = buildRunnerStartLaunchPayload({ receipt: admission.receipt,
+      workspaceReady: { root: remoteTarget.remoteCwd, preparationIdentity: admission.workspacePreparationIdentity }, root,
+      source: stagingContext ?? null, target: remoteRuntimeContext, filesystemRoot: remoteRunnerFilesystemRoot });
+    if (!payload || Buffer.byteLength(JSON.stringify(payload), "utf8") > RUNNER_START_LAUNCH_ASSET_LIMIT_BYTES * 2) return;
+    freshRunnerStartReceipt = admission.receipt;
+    freshRunnerStartLaunchPayload = payload;
+    activeRemoteProviderPackRoot = admission.receipt.providerPack.root;
+    expectedProviderPackManifest = admission.receipt.providerPack.manifest as RemoteProviderPackManifest;
+    providerPackVerified = true;
+    remotePrepared = true;
+  };
+
   const ensureRemoteRunner = async (launchScope: "launch" | "recovery" | "none" = "launch") => {
     await measureNativeRunnerSpan(
       input.trace,
@@ -20212,25 +20261,6 @@ async function createRunnerdBackendWithinSessionClaim(
       async () => {
         if (!selectedRemoteMode) {
           throw new Error("runner_remote_transport_mode_unresolved");
-        }
-        if (launchScope === "launch" && !freshRunnerStartPreflightRejected && !freshRunnerStartReceipt
-          && persistenceProfile.directories.every(directory => directory.location === "runner")
-          && !remoteCaBundleMapping) {
-          const admission = await readFreshRunnerStartReceipt();
-          if (admission) {
-            const stagingContext = runtimeContextSource ? await runtimeContextSource.forStaging() : null;
-            const payload = buildRunnerStartLaunchPayload({ receipt: admission.receipt,
-              workspaceReady: { root: remoteTarget!.remoteCwd, preparationIdentity: admission.workspacePreparationIdentity }, root,
-              source: stagingContext ?? null, target: remoteRuntimeContext, filesystemRoot: remoteRunnerFilesystemRoot });
-            if (payload && Buffer.byteLength(JSON.stringify(payload), "utf8") <= RUNNER_START_LAUNCH_ASSET_LIMIT_BYTES * 2) {
-              freshRunnerStartReceipt = admission.receipt;
-              freshRunnerStartLaunchPayload = payload;
-              activeRemoteProviderPackRoot = admission.receipt.providerPack.root;
-              expectedProviderPackManifest = admission.receipt.providerPack.manifest as RemoteProviderPackManifest;
-              providerPackVerified = true;
-              remotePrepared = true;
-            }
-          }
         }
         const capturedFreshRunnerStart = freshRunnerStartReceipt !== null && freshRunnerStartLaunchPayload !== null;
         try {
@@ -20249,6 +20279,20 @@ async function createRunnerdBackendWithinSessionClaim(
           await prepareRemoteRunner(selectedRemoteMode);
         }
         if (capturedFreshRunnerStart && !remoteHarnessStatePrepared) {
+          const acquisitionRecordedAtMs = Date.now();
+          await input.trace?.record({
+            name: "sandbox.lease.acquisition",
+            startedAtMs: acquisitionRecordedAtMs,
+            endedAtMs: acquisitionRecordedAtMs,
+            attributes: {
+              provider: remoteTarget?.providerKey ?? "sandbox",
+              harness: input.execution.session.driverKind,
+              lifecycleMode: input.execution.session.lifecyclePolicy.mode,
+              outcome: sandboxLeaseAcquisition?.outcome ?? "unknown",
+              stateSource: "new_sandbox",
+              bytesTransferred: 0,
+            },
+          });
           // The launch preflight atomically claims a new session root and folds
           // the absent-state proof into the same command that installs its assets.
           remoteHarnessStatePrepared = true;
@@ -21081,9 +21125,12 @@ async function createRunnerdBackendWithinSessionClaim(
   const deferRemoteLaunchInputs = input.retainedWarmAttachment === true && remoteTarget?.transport === "sandbox"
     && !input.restartRecovery && !input.remoteWarmRecovery && !adoptedProcess && !relaunchesSettledRemoteRunner;
   let remoteLaunchInputs: Promise<void> | null = null;
-  const prepareRemoteLaunchInputs = () => remoteLaunchInputs ??= prepareNativeRemoteRunner({ target,
-    runnerIngressAuthorized: input.runnerIngressAuthorized === true, runnerPublicUrl: input.runnerPublicUrl,
-    runnerCaBundlePath: input.runnerCaBundlePath, runId: input.execution.binding.runId, prepareRemote: prepareRemoteRunner });
+  const prepareRemoteLaunchInputs = () => remoteLaunchInputs ??= (async () => {
+    if (!deferRemoteLaunchInputs) await prepareFreshRunnerStartAdmission();
+    await prepareNativeRemoteRunner({ target,
+      runnerIngressAuthorized: input.runnerIngressAuthorized === true, runnerPublicUrl: input.runnerPublicUrl,
+      runnerCaBundlePath: input.runnerCaBundlePath, runId: input.execution.binding.runId, prepareRemote: prepareRemoteRunner });
+  })();
   const prepareDeferredRemoteLaunchInputs = async () => {
     if (requiresRemoteProviderPack && deferRemoteLaunchInputs) await prepareRemoteLaunchInputs();
   };
