@@ -57,8 +57,9 @@ export type FreshIssueRunStore<Run> = {
     failedChatRetryReceiptId?: string;
     adopted?: { wakeIds: string[]; payload: Record<string, unknown> };
   }): Promise<void>;
-  /** A claim rebuilds the run's input from its primary receipt when that lists messages, so it lists the carried ones too. */
-  bindCarriedReceipt?(wakeId: string, payload: Record<string, unknown>): Promise<void>;
+  /** A claim rebuilds the run's input from its primary receipt when that lists messages. When the run carries messages
+   * (its own carry, or a Retry folded into it), the receipt lists the run's final list after every other bind. */
+  bindCarriedReceipt?(wakeId: string, runId: string): Promise<void>;
   /** The task's messages in the order they were saved. */
   orderCommentIds?(issueId: string, commentIds: string[]): Promise<string[]>;
 };
@@ -198,8 +199,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
       } : undefined,
     });
-    if (carried.length && !adopted.length && queuedCommentIdsFromWakePayload(payload).length)
-      await store.bindCarriedReceipt?.(primary.id, withQueuedCommentIdsInWakePayload(payload, commentIds));
+    await store.bindCarriedReceipt?.(primary.id, run.id);
     return run;
   };
 }

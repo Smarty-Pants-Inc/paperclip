@@ -1806,8 +1806,15 @@ export function createFreshIssueRunStore(
     orderCommentIds(issueId, commentIds) {
       return inSavedOrder(tx, companyId, issueId, commentIds);
     },
-    async bindCarriedReceipt(wakeId, payload) {
-      await tx.update(agentWakeupRequests).set({ payload, updatedAt: new Date() })
+    async bindCarriedReceipt(wakeId, runId) {
+      const [run] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "queued")));
+      if (!run || !queuedCommentIdsFromRunContext({ wakeCommentIds: run.context?.carriedQuestionCommentIds }).length) return;
+      const [receipt] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wakeId)));
+      const ids = queuedCommentIdsFromRunContext(run.context);
+      if (!receipt || !queuedCommentIdsFromWakePayload(receipt.payload).length || !ids.length) return;
+      await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(receipt.payload, ids), updatedAt: new Date() })
         .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wakeId)));
     },
   };

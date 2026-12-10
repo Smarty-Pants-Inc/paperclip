@@ -6256,6 +6256,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .where(eq(agentWakeupRequests.id, candidate.id));
         });
 
+        // A retry retired because a later turn took over its run delivers nothing: it must not absorb another
+        // retry for this task later in this batch (that one is new work, from the later turn's own failure).
+        if (!wakeRun && delivered?.status === "cancelled" && delivered.error === "native_status_retry_superseded") {
+          recovered += 1;
+          continue;
+        }
         if (scopeKey) {
           deliveredByIssueScope.set(scopeKey, {
             runId: wakeRun?.id ?? delivered?.runId ?? null,
