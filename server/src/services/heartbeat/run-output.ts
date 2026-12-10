@@ -395,12 +395,20 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     };
     const onLog = (stream: "stdout" | "stderr", chunk: string) => {
       const external = handle?.store === "s3_segments";
-      const recorded = appendIdentityRedactedLog(
-        stream,
-        identityRedactor.chunk(stream, chunk),
-        !external,
-      );
-      return external ? recorded.catch(reportRecordingFailure) : recorded;
+      const redacted = identityRedactor.chunk(stream, chunk);
+      const recorded = appendIdentityRedactedLog(stream, redacted, !external);
+      return external ? recorded.catch(async (err: unknown) => {
+        // A retained runner can close after the opening run's object log was sealed.
+        // Keep its close diagnostics on that run without reopening its log or masking other write failures.
+        if (!(err instanceof Error && err.message === "Object run log writer is closed" && stream === "stderr" &&
+          /^\[paperclip-runner\] (?:transport mode=provider_ingress state=closed\b|remote checkpoint\b)/.test(redacted))) {
+          return reportRecordingFailure(err);
+        }
+        const message = compactRunLogChunk(redactCurrentUserText(redacted, currentUserRedactionOptions)).trimEnd();
+        logger.info({ runId, diagnostic: message }, "Retained runner close diagnostic");
+        await appendRunEvent(currentRun, { eventType: "lifecycle", stream: "system", level: "info", message })
+          .catch(reportRecordingFailure);
+      }) : recorded;
     };
     let nativeExporter: Promise<ReturnType<typeof createNativeRunLogExporter>> | undefined;
     const getNativeExporter = () => nativeExporter ??= (async () => {
