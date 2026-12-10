@@ -1914,13 +1914,17 @@ export function environmentService(db: Db) {
     updateLeaseMetadata: async (
       id: string,
       metadata: Record<string, unknown> | null,
-      // A writer that read a cleanup attempt writes only while that attempt still holds the lease.
-      expected?: { pendingCleanupAttemptId: string | null },
+      // A writer that read a cleanup attempt writes only while that attempt still holds the lease. A writer
+      // that also names the status and lease controller it read writes only while those still hold too.
+      expected?: { pendingCleanupAttemptId: string | null; status?: string; leaseController?: unknown },
     ): Promise<EnvironmentLease | null> => {
       const row = await db.transaction(async tx => {
         const [lease] = await tx.select({ companyId: environmentLeases.companyId, heartbeatRunId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
           .from(environmentLeases).where(expected
-            ? and(eq(environmentLeases.id, id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${expected.pendingCleanupAttemptId}`)
+            ? and(eq(environmentLeases.id, id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${expected.pendingCleanupAttemptId}`,
+              expected.status === undefined ? undefined : sql`${environmentLeases.status} = ${expected.status}`,
+              expected.leaseController === undefined ? undefined
+                : sql`coalesce(${environmentLeases.metadata}->'leaseController', 'null'::jsonb) = ${JSON.stringify(expected.leaseController ?? null)}::jsonb`)
             : eq(environmentLeases.id, id)).for("update");
         if (!lease) return null;
         await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });

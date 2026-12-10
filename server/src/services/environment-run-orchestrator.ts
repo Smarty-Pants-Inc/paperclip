@@ -174,6 +174,13 @@ function formatProvisionFailureDetail(result: {
 // Service factory
 // ---------------------------------------------------------------------------
 
+/** The lease state a whole-metadata write from this copy may replace: status, cleanup attempt and lease controller. */
+function readLeaseState(lease: EnvironmentLease) {
+  const attempt = lease.metadata?.pendingCleanupAttemptId;
+  return { status: lease.status, pendingCleanupAttemptId: typeof attempt === "string" && attempt.length > 0 ? attempt : null,
+    leaseController: lease.metadata?.leaseController ?? null };
+}
+
 export function environmentRunOrchestrator(
   db: Db,
   options: {
@@ -608,7 +615,7 @@ export function environmentRunOrchestrator(
       };
       const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, {
         ...lease.metadata, remoteCwd: prepared.remoteRoot, workspaceRealization,
-      });
+      }, readLeaseState(lease));
       if (!updatedLease) throw new Error("Remote workspace lease disappeared during preparation");
       lease = updatedLease;
       persistedExecutionWorkspace = await executionWorkspacesSvc.getStoredById(companyId, prepared.workspace.id);
@@ -629,14 +636,14 @@ export function environmentRunOrchestrator(
       if (environment.driver !== "plugin" || adapterType !== "paperclip_runner" || lease.metadata?.pluginId !== binding.pluginId || !await environmentRuntime.supportsTasks({ lease })) {
         throw new EnvironmentRunError("workspace_realization_failed", "The execution plugin cannot access this managed workspace.", { environmentId: environment.id });
       }
-      const updated = await environmentsSvc.updateLeaseMetadata(lease.id, { ...lease.metadata, workspaceProvider: binding });
+      const updated = await environmentsSvc.updateLeaseMetadata(lease.id, { ...lease.metadata, workspaceProvider: binding }, readLeaseState(lease));
       if (!updated) throw new Error("Workspace execution lease disappeared");
       lease = updated;
     }
     const freshWorkspace = freshWorkspaceSchema.safeParse(persistedExecutionWorkspace?.metadata?.workspaceProviderFresh ??
       persistedExecutionWorkspace?.metadata?.runnerTaskFreshWorkspace);
     if (environment.driver === "plugin" && freshWorkspace.success) {
-      const updated = await environmentsSvc.updateLeaseMetadata(lease.id, { ...lease.metadata, freshWorkspace: freshWorkspace.data });
+      const updated = await environmentsSvc.updateLeaseMetadata(lease.id, { ...lease.metadata, freshWorkspace: freshWorkspace.data }, readLeaseState(lease));
       if (!updated) throw new Error("Workspace execution lease disappeared");
       lease = updated;
     }
@@ -766,7 +773,9 @@ export function environmentRunOrchestrator(
         ...(lease.metadata ?? {}),
         workspaceRealization,
       };
-      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, nextLeaseMetadata);
+      // Writes only while the lease is still in the state this copy was read in. If another controller
+      // moved it on (a destroy claim, a reacquisition), nothing is written over that claim.
+      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, nextLeaseMetadata, readLeaseState(lease));
       if (updatedLease) {
         lease = updatedLease;
       }
