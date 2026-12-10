@@ -45,6 +45,54 @@ export function withoutResultText(value: Record<string, unknown> | null): { valu
   return { value: changed ? next : value, changed };
 }
 
+/**
+ * Top-level `heartbeat_runs.result_json` keys that a connection-data deletion keeps on a settled run.
+ * Every other key is removed, so an answer key (finalResponse and nextAction today, and any key added later) goes
+ * without a change here. Kept values have already had their text cleared by withoutResultText and withoutRunAnswers.
+ * Each key holds a status, a code, an id, accounting, a time, or control state that later work reads.
+ */
+export const RUN_RESULT_KEPT_KEYS: ReadonlySet<string> = new Set([
+  // The answer envelope with its text replaced, and terminal state: continuation and status reads need the shape.
+  "nativeResult", "acceptedResult", "semanticResult", "nativeTerminal", "terminal", "acceptedOutcome",
+  "prpRunTerminalState", "prpTurnTerminalState", "prpReportedWorkDisposition", "finalResponseRecorded", "finalResponseDisposition",
+  "finalizationPhase", "finalizationReasonCode", "finalizationFailureCount",
+  // Publication receipts (ids, hashes, state): without them the reply would be published again.
+  "presentationDecision", "responsePublication", "nativeCommittedChatResponse",
+  // Failure codes and code-only failure records; free failure text is removed, as the error column is.
+  "failureCode", "originalFailureCode", "errorFamily", "failureCause", "stopReason", "admissionBlockReason", "recoveryClassification",
+  "nativeTurnPromptRefusalCause", "providerFailure", "providerFailureAfterAcceptedResult", "recoveredExecutionFailure", "nativePreDispatchFailure",
+  "connectionFailure", "repoUrl", "projectAccessDenied", "configurationIncomplete", "modelSelection", "interactionDeliveryDenied",
+  "processLossDiagnostic", "unmanagedBackgroundTask", "workspaceValidation", "workspaceRestoreFailure", "workspaceRestoreDiagnostic",
+  // Usage and accounting.
+  "usage", "modelUsage", "costUsd", "cost_usd", "total_cost_usd", "billingType", "billing_type", "apiResponseCaptureBytes", "imageToolReceipts",
+  // Timeouts and retry times.
+  "effectiveTimeoutMs", "effectiveTimeoutSec", "timeoutConfigured", "timeoutFired", "timeoutSource", "adapterExecutionTimeout",
+  "retryNotBefore", "transientRetryNotBefore", "providerQuotaRetryNotBefore", "providerLimitWait", "nextAttemptAt", "retryAt",
+  "startupPreparationSettledAt", "preDispatchCancellationSettledAt", "freshContinuationSupersededAt",
+  // Stops, holds and cancellations, with actor and record ids: they keep a person's stop from being undone.
+  "cancellation", "startupCancellation", "nativeCancellation", "executionCancellation", "personStop", "personStopHeld", "personStopReadmitted",
+  "pauseStop", "pauseTurnStop", "operatorInterrupted", "interruptionSource", "interruptedByActorType", "interruptedByActorId", "interruptedIssueId",
+  "cancelledByActorType", "cancelledByActorId", "cancelledByUserId", "cancelledByIssueStatus", "cancelledIssueId", "cancelledInteractionId",
+  "cancelledInteractionIds", "cancelledWakeRequestIds", "withdrawnByActorType", "withdrawnByActorId", "withdrawnInteractionId",
+  "reassignmentStopRequested", "reassignmentStopConfirmed", "terminalizationStopConfirmed", "caseHandoffId", "caseHandoffYieldStop",
+  "caseHandoffExecutionReleased", "budgetAdmissionStop", "issueMutationStopId", "treeHoldSuppression", "treeHoldResume", "heldNativeConfigurationEnd",
+  "goalRolloverRequired", "conversationReset", "firstTurnDispatchCommitted", "externalChatContinuation",
+  // Recovery and continuation state.
+  "executionRecovery", "automaticRecovery", "executionWait", "preDispatchResponseWait", "workspaceRestoreRecovery", "workspaceExportRetry",
+  "sourceResolvedWatchdogFold", "systemRecoveryAdoption", "configurationSupersession", "conversationContinuation", "continuationScheduling",
+  "queuedCommentInterruptQueueId", "queuedSteeringAcknowledgements", "continuousReplies", "replacedProviderLeaseIds", "nativeStartupCleanup",
+  "executionBeforeRestore", "remoteWorkspaceRestore", "workspaceRestorePath", "externalWorkspaceInspection", "environmentProvider",
+  "claudeCodeEngine", "savedPlanRevisionId", "instructionSave",
+]);
+
+/** Keeps only RUN_RESULT_KEPT_KEYS at the top level of a run's result_json. */
+export function withOnlyKeptRunKeys(value: Record<string, unknown> | null): { value: Record<string, unknown> | null; changed: boolean } {
+  if (!isRecord(value)) return { value, changed: false };
+  const kept = Object.fromEntries(Object.entries(value).filter(([key]) => RUN_RESULT_KEPT_KEYS.has(key)));
+  const changed = Object.keys(kept).length !== Object.keys(value).length;
+  return { value: changed ? kept : value, changed };
+}
+
 const STRUCTURAL_KEYS = new Set(["schema", "kind", "status", "type", "outcome", "state", "version", "code", "id", "reportedWorkDisposition"]);
 const TERMINAL_SCHEMA = "paperclip.prp.terminal.v1";
 export const DELETED_TEXT = "Removed because the connection data was deleted.";
