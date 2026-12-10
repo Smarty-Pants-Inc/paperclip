@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
@@ -49,15 +49,8 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
       sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
         ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
-      // Or: a run woken BY this message (a recovery restore, a retry) that succeeded with an accepted result answered it,
-      // and its opening carried the message's CURRENT text (an edit after that opening leaves the receipt queued).
       sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
-        or ${readAndCitedCommentSql(heartbeatRuns)}
-        or (${heartbeatRuns.status} = 'succeeded' and ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${issueComments.id}::text
-          and ${heartbeatRuns.contextSnapshot}#>>'{paperclipWakeComment,id}' = ${issueComments.id}::text
-          and ${heartbeatRuns.contextSnapshot}#>>'{paperclipWakeComment,body}' = ${issueComments.body}
-          and exists (select 1 from ${heartbeatRunEvents} accepted where accepted.run_id = ${heartbeatRuns.id}
-            and accepted.company_id = ${heartbeatRuns.companyId} and accepted.event_type = 'run.result.accepted')))`,
+        or ${readAndCitedCommentSql(heartbeatRuns)})`,
     )).orderBy(issueComments.id, heartbeatRuns.id);
   const owners = new Map(delivered.map(row => [row.id, row.runId]));
   const now = new Date();
