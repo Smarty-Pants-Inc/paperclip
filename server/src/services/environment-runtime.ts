@@ -604,6 +604,8 @@ export interface EnvironmentDriverLeaseInput {
   failureReason?: string;
   /** The pending-cleanup attempt id the caller claimed for this lease (a cleanup retry). */
   ownedCleanupAttemptId?: string;
+  /** An operator consented to discard this sandbox (the environment-delete retry): the unsaved-session guard does not apply. */
+  operatorDiscard?: boolean;
 }
 
 export interface EnvironmentDriverResumeInput extends EnvironmentDriverLeaseInput {
@@ -5418,7 +5420,7 @@ export function environmentRuntimeService(
     async destroyRunLease(input: EnvironmentDriverLeaseInput): Promise<EnvironmentLease | null> {
       if (await nativeWorkspaceExportPendingForLease(db, input.lease)) return null;
       // A pending-cleanup retry names the destroy claim it holds; it is checked against the current row.
-      if (await keepSandboxForUnsavedWarmSession(db, input.lease, input.failureReason ?? "destroy_run_lease",
+      if (!input.operatorDiscard && await keepSandboxForUnsavedWarmSession(db, input.lease, input.failureReason ?? "destroy_run_lease",
         { ownedClaimAttemptId: input.ownedCleanupAttemptId })) return null;
       if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
       if (input.lease.metadata?.legacyShutdownWorkspaceSettlement) {

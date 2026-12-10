@@ -2072,6 +2072,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             lease,
             failureReason: "pending_cleanup_retry",
             ownedCleanupAttemptId: claimed,
+            // Only the consented environment-delete retry discards an unsaved sandbox.
+            operatorDiscard: Boolean(opts?.environmentRetry),
           });
           if (result && result.status !== "pending_cleanup") {
             destroyed += 1;
