@@ -12393,7 +12393,7 @@ async function executePaperclipNativeSessionAttempt(
     startup.executionContext?.abort(new Error("native_session_lease_lost"));
     return detachNativeSessionsForRestart([input.execution.binding.runId], leaseOwner, { ownerLost: true });
   })();
-  // This attempt's close was refused the Runner stop: the run is lost, not failed.
+  // A guarded statement of this attempt changed no row: the run is lost, not failed.
   const loseRunToSuccessor = () => {
     const startup = nativeSessionStartups.get(input.execution.binding.runId);
     if (startup) void loseRemoteRun(startup).catch(() => undefined);
@@ -15141,6 +15141,12 @@ async function executePaperclipNativeSessionAttempt(
             // A failed diagnostic read must retain the existing control error.
             .catch(() => []);
           if (acceptedUnderCurrentAuthority) throw new NativePostResultFailureError(error);
+          // The refused write shows this attempt lost the run. A remote Runner
+          // stays with the next owner, so the attempt ends as a hand-over.
+          if (input.runnerExecutionTarget?.kind === "remote") {
+            loseRunToSuccessor();
+            throw new NativeControllerDetachedForRestartError();
+          }
           throw new Error("native_session_lease_lost");
         }
         const [runBeforeWrite] = await tx
@@ -15674,7 +15680,10 @@ async function executePaperclipNativeSessionAttempt(
           .returning({ runId: nativeRunFinalizations.runId })
           .then((rows) => rows[0] ?? null);
       }));
-      if (!released) throw new Error("native_session_lease_lost");
+      if (!released) {
+        if (input.runnerExecutionTarget?.kind === "remote") loseRunToSuccessor();
+        throw new Error("native_session_lease_lost");
+      }
     } catch (error) {
       if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
         throw new NativeControllerDetachedForRestartError({ stage: "post_result_cleanup",
