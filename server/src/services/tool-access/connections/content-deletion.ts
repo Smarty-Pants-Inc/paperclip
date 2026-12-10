@@ -25,7 +25,7 @@ import { logActivity, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
-import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RESULT_TEXT_KEYS, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
+import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RECEIPT_KEPT_FIELDS, RESULT_TEXT_KEYS, RUN_RESULT_KEPT_KEYS, withOnlyKeptRunKeys, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
 import { abandonedInvocationSql, listSql, openInvocationSql, settledRunSql, UNSETTLED_ACTION_REQUEST_STATUSES } from "./tool-invocation-liveness.js";
 import { forgetRunCopies, forgetRunInTrainingExamples, runCopiesRemainSql } from "./run-copies.js";
 import { forgetRunSessions, RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
@@ -178,10 +178,18 @@ export function runsWithStoredContentSql(scope: Scope): SQL {
       and not coalesce(${heartbeatRuns.resultJson} ? ${RUN_ANSWER_COPIES_DELETED_MARKER}, false))
     or (jsonb_typeof(${heartbeatRuns.runnerProfileJson} -> 'sessionCheckpoint') = 'object'
       and not coalesce((${heartbeatRuns.runnerProfileJson} -> 'sessionCheckpoint') ? ${CHECKPOINT_CONTENT_DELETED_MARKER}, false)))`;
+  const keptKeys = [...RUN_RESULT_KEPT_KEYS, RUN_CONTENT_DELETED_MARKER, RUN_ANSWER_COPIES_DELETED_MARKER];
+  const otherResultKeySql = sql`exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
+      then ${heartbeatRuns.resultJson} else '{}'::jsonb end) as result_key(name) where result_key.name not in (${listSql(keptKeys)}))`;
+  // A kept key can still hold text, also on a run an earlier deletion marked: a receipt field outside RECEIPT_KEPT_FIELDS,
+  // or a recovered failure's error text.
+  const keptKeyTextSql = sql.raw(`(jsonb_path_exists(coalesce("heartbeat_runs"."result_json", '{}'::jsonb), 'lax $.semanticToolReceipts.*.** ? (@.type() == "object").keyvalue() ? (!(@.key like_regex "^(${[...RECEIPT_KEPT_FIELDS].join("|")})$"))')
+    or jsonb_path_exists(coalesce("heartbeat_runs"."result_json", '{}'::jsonb), 'lax $.recoveredExecutionFailure.error ? (@.type() == "string")'))`);
   return sql`${heartbeatRuns.companyId} = ${scope.companyId}
     and ${inScope}
     and (${savedResultSql(sql`${heartbeatRuns.id}`)} or ${heartbeatRuns.logRef} is not null or ${heartbeatRuns.logStore} is not null
       or ${heartbeatRuns.stdoutExcerpt} is not null or ${heartbeatRuns.stderrExcerpt} is not null
+      or ${heartbeatRuns.nextAction} is not null or ${otherResultKeySql} or ${keptKeyTextSql}
       or ${resultText}
       or ${answerCopiesRemainSql}
       or ${runCopiesRemainSql({ id: sql`${heartbeatRuns.id}`, companyId: sql`${heartbeatRuns.companyId}`, issueId: sql`${heartbeatRuns.issueId}`, error: sql`${heartbeatRuns.error}` })}
@@ -629,6 +637,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         sessionIdAfter: heartbeatRuns.sessionIdAfter,
         stdoutExcerpt: heartbeatRuns.stdoutExcerpt,
         stderrExcerpt: heartbeatRuns.stderrExcerpt,
+        nextAction: heartbeatRuns.nextAction,
         resultJson: heartbeatRuns.resultJson,
         runnerProfileJson: heartbeatRuns.runnerProfileJson,
       })
@@ -638,15 +647,18 @@ export function createConnectionContentDeletion(db: Db, deps: {
     if (!row) return;
     const text = withoutResultText(row.resultJson);
     const result = withoutRunAnswers(text.value);
+    const kept = withOnlyKeptRunKeys(result.value);
     const checkpoint = withoutCheckpointAnswers(row.runnerProfileJson);
-    if (row.stdoutExcerpt !== null || row.stderrExcerpt !== null || row.error !== null || text.changed || result.changed || checkpoint.changed) run.changed = true;
+    if (row.stdoutExcerpt !== null || row.stderrExcerpt !== null || row.error !== null || row.nextAction !== null
+      || text.changed || result.changed || kept.changed || checkpoint.changed) run.changed = true;
     await tx
       .update(heartbeatRuns)
       .set({
         stdoutExcerpt: null,
         stderrExcerpt: null,
         error: null,
-        resultJson: { ...(result.value && typeof result.value === "object" ? result.value as Record<string, unknown> : {}),
+        nextAction: null,
+        resultJson: { ...(kept.value && typeof kept.value === "object" ? kept.value : {}),
           [RUN_CONTENT_DELETED_MARKER]: new Date().toISOString(), [RUN_ANSWER_COPIES_DELETED_MARKER]: new Date().toISOString() },
         ...(checkpoint.changed ? { runnerProfileJson: checkpoint.value } : {}),
       })

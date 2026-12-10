@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import {
-  DATABASE_CONNECTION_FENCED, assertDeclaredDatabaseEndpoints, controllerBootApplicationName, controllerInstanceLeaseDb,
+  DATABASE_CONNECTION_FENCED, afterTransactionCommit, assertDeclaredDatabaseEndpoints, controllerBootApplicationName, controllerInstanceLeaseDb,
   controllerInstanceLeaseDbWithoutStatementTimeout, controllerInstances, parseDirectDatabaseEndpoints,
   setDatabaseConnectionFence, type Db,
 } from "@paperclipai/db";
@@ -311,23 +311,26 @@ export async function holdControllerInstanceForLeaseWrite(tx: Pick<Db, "execute"
 }
 
 /**
- * Cross-process work: a process claim calls this first, in the claim's own transaction. It creates
- * this boot's instance row when it is missing, or extends its lease, under the row lock a fence
- * takes, so the boot row commits with the claim and a peer in another PID space can prove the
- * claim's owner gone. False when the boot is fenced or stopped, or a fence of it has begun: the
- * caller writes nothing.
+ * Cross-process work: a process claim or shared scan admission calls this first in its own
+ * transaction. It creates this boot's instance row or extends its lease under the lock a fence
+ * takes. False when the boot is fenced or stopped, or a fence of it has begun: the caller writes
+ * nothing.
  */
 export async function holdOwnControllerInstanceForClaim(tx: Pick<Db, "execute">): Promise<boolean> {
   const ttl = sql`${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval`;
-  const rows = await tx.execute<{ boot_id: string }>(sql`
+  const [row] = await tx.execute<{ epoch: string | number }>(sql`
     insert into controller_instances (boot_id, process_space, pid, lease_expires_at)
     values (${currentControllerBootId()}, ${currentProcessSpaceHash()}, ${process.pid}, clock_timestamp() + ${ttl})
     on conflict (boot_id) do update set renewed_at = clock_timestamp(),
       lease_expires_at = greatest(controller_instances.lease_expires_at, clock_timestamp() + ${ttl})
     where controller_instances.fenced_at is null and controller_instances.stopped_at is null
       and controller_instances.fenced_by_epoch is null
-    returning boot_id`);
-  return (rows as unknown as Array<{ boot_id: string }>).length > 0;
+    returning epoch`);
+  if (!row) return false;
+  const current = state;
+  // A scan can establish this row without waking the renewal worker. Let graceful shutdown mark it stopped.
+  if (current?.epoch === null) afterTransactionCommit(() => { current.epoch ??= Number(row.epoch); });
+  return true;
 }
 
 
@@ -447,12 +450,16 @@ export async function fenceBootWithoutInstanceRow(db: Db, bootId: string,
 /** A process claim whose owner a fence decision may rely on being an `api` process. */
 export type ApiProcessClaim = { id: string } & ({ transferRunId: string } | { pluginJobRunId: string });
 
+/** In split-process mode a live dispatch lease also covers controllers that hold no stamped work. */
+export function controllerInstanceEffectiveExpirySql(): SQL {
+  return sql`greatest(${controllerInstances.leaseExpiresAt},
+    case when ${controllerInstances.dispatchingAt} is not null then ${controllerInstances.dispatchLeaseExpiresAt} end)`;
+}
+
 export async function proveControllerInstance(db: Db, bootId: string, touchedAt: Date | null,
   options: { readOnly?: boolean; apiClaim?: ApiProcessClaim } = {}): Promise<ControllerInstanceState | null> {
   const crossProcess = crossProcessWorkEnabled();
-  const expires = crossProcess ? sql`greatest(${controllerInstances.leaseExpiresAt},
-    case when ${controllerInstances.dispatchingAt} is not null then ${controllerInstances.dispatchLeaseExpiresAt} end)`
-    : controllerInstances.leaseExpiresAt;
+  const expires = crossProcess ? controllerInstanceEffectiveExpirySql() : controllerInstances.leaseExpiresAt;
   const pastGrace = sql<boolean>`greatest(${expires}, ${touchedAt?.toISOString() ?? null}::timestamptz
     + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval) < now() - ${`${CONTROLLER_LEASE_FENCE_GRACE_MS} milliseconds`}::interval`;
   const [row] = await db.select({

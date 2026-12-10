@@ -841,6 +841,8 @@ export interface IssueReviewRequest {
 export interface IssueExecutionState {
   status: IssueExecutionStateStatus;
   currentStageId: string | null;
+  /** Unique token minted each time a stage enters pending (or changes active participant). */
+  currentStageAttemptId?: string | null;
   currentStageIndex: number | null;
   currentStageType: IssueExecutionStageType | null;
   currentParticipant: IssueExecutionStagePrincipal | null;
@@ -912,6 +914,8 @@ export type IssueSummary = Pick<
   externalConversationState: "active" | "waiting" | null;
   /** Present for blocked tasks so summary views resolve the same status glyph as detail views. */
   blockerAttention?: IssueBlockerAttention;
+  /** Navigation only: the task is in review and assigned to a person. */
+  personReview?: boolean;
   /** Navigation-only projection. Counts include only readable direct children. */
   parentId?: string | null;
   /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
@@ -1706,6 +1710,7 @@ export interface ConnectionIntentResult {
 }
 
 export interface RequestConfirmationPayload {
+  projectGitAuthorization?: { version: 1; projectId: string };
   qualityReview?: QualityReviewBinding;
   version: 1;
   prompt: string;

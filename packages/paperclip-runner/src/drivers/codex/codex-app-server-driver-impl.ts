@@ -21,7 +21,16 @@ import type {
   PersistedHarnessTurnTerminal,
 } from "../../contracts/harness-driver.js";
 import { NativeSessionProtocolIntegrityError, isNativeProviderRecoveryDeadlineError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
-import { HarnessReconciliationError, isRunnerResumeStateUnavailable, PROVIDER_PROCESS_CRASHED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, providerStartFailure, runnerRecoveryFailureClass } from "../../contracts/harness-driver.js";
+import {
+  HarnessReconciliationError,
+  isRunnerResumeStateUnavailable,
+  PROVIDER_PROCESS_CRASHED,
+  PROVIDER_SIDE_EFFECT_PENDING,
+  PROVIDER_STATE_INCOMPATIBLE,
+  providerStartFailure,
+  runnerRecoveryFailureClass,
+  withRecoveryCause,
+} from "../../contracts/harness-driver.js";
 import {
   CODEX_CODEX_PROTOCOL_VERSION,
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -824,7 +833,7 @@ export class CodexAppServerDriver implements HarnessDriver {
       const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE
         : startFailure ? PROVIDER_PROCESS_CRASHED : undefined);
       const providerFailedStage = (providerFailure ? providerStartupFailedStage(error) : null) ?? startFailure?.failedStage ?? null;
-      return {
+      return withRecoveryCause({
         recovered: false,
         reason: redactCodexDiagnostic(String(error)),
         ...(providerFailure ? { providerFailure } : {}),
@@ -834,7 +843,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         ...(startFailure?.signal && !providerFailure ? { providerStartFailureSignal: startFailure.signal } : {}),
         ...(resumeStateUnavailable ? { resumeStateUnavailable: true as const } : {}),
         ...(transport.runnerExitConfirmed?.() === true ? { runnerExitConfirmed: true as const } : {}),
-      };
+      }, error);
     } finally {
       cancellation.detach();
     }

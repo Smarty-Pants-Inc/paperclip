@@ -88,6 +88,7 @@ import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
 import { createCloudWarmStandby } from "./services/cloud-warm-standby.js";
+import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
 /// <reference path="./types/express.d.ts" />
 // Kicks off the OTel bootstrap as early as possible (no-op unless
@@ -97,6 +98,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
 import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
   registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
+import { createInstanceScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
 import { setSentryRunLinkResolver } from "./sentry-links.js";
 import { createSentryRunLinkResolver } from "./services/sentry-run-links.js";
@@ -353,6 +355,7 @@ async function startServerWithDatabaseTeardown(
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) closeProcessRunAdmission();
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
+  initializeCloudBootstrapDiagnostics();
   // Before the first database connection: with cross-process work, every connection is fenced.
   installControllerConnectionFence([startupConfig.databaseUrl, startupConfig.databaseMigrationUrl,
     process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim()]);
@@ -792,8 +795,11 @@ async function startServerWithDatabaseTeardown(
   startupDatabase.close = closeDatabaseClients;
   installRunIntakeStallWatch(db);
   startupTimeline.mark("database");
-  // Split-process claims use a table that the migration sequence leaves out.
-  if (crossProcessWorkEnabled()) await provisionProcessWorkClaims(pluginMigrationDb);
+  // Split-process coordination tables are outside the migration sequence.
+  if (crossProcessWorkEnabled()) {
+    await provisionProcessWorkClaims(pluginMigrationDb);
+    await provisionInstanceScanLease(pluginMigrationDb);
+  }
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
   await migrateCloudConfiguration(db as any);
   await initializeAdapterSettings(db as any);
@@ -1599,7 +1605,8 @@ async function startServerWithDatabaseTeardown(
   });
   // Its stop also removes the run-status listener that wakes resume delivery.
   server.on("close", () => { void budgetEnforcementWorker.stop(); });
-  const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting);
+  const instanceScanLease = crossProcessWork ? createInstanceScanLease(db) : undefined;
+  const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting, instanceScanLease);
   server.on("close", accountingWorker.stop);
   const personCommentWaitWorker = registerPersonCommentWaitWork(db, deliveryWork);
   server.on("close", personCommentWaitWorker.stop);
@@ -1660,6 +1667,8 @@ async function startServerWithDatabaseTeardown(
   const startEnvironmentCleanup = async () => {
     const worker = registerEnvironmentCleanupWork(db, deliveryWork, {
       sweepPending: runEnvironmentLeaseCleanupSweep,
+      instanceScanLease,
+      flushLocalOrphanCleanups: cleanupInspectionRuntime.flushLocalOrphanCleanups,
       historical: isCloudManagedInstance() ? historicalCleanup : undefined,
       canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
       minimumSpacingMs: config.heartbeatSchedulerIntervalMs,

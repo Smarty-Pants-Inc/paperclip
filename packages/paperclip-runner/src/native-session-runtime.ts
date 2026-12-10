@@ -28,6 +28,7 @@ import {
   NativeRunnerClosedBeforeAttachmentError,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
+  isEnvironmentTaskRunnerRevisionMismatch,
   providerStartupCrashSignal,
   type HarnessThreadGoal,
 } from "./contracts/harness-driver.js";
@@ -2796,23 +2797,35 @@ export async function executeNativeSession(
           };
     if (!recovery.recovered || !recovery.session) {
       // The reason hides a typed provider refusal behind "Provider request
-      // failed". Every failure below carries the typed refusal as evidence for
-      // the host's log and failure record. It is named recoveryProviderFailure,
-      // not providerFailure, so no failure classification reads it.
+      // failed". Keep it as evidence for the host's log and failure record,
+      // not as a fresh startup failure discoverable through the cause chain.
       const withProviderFailure = <E extends Error>(failure: E): E => {
         if (recovery.providerFailure) Object.defineProperty(failure, "recoveryProviderFailure", { value: recovery.providerFailure, enumerable: false });
         if (recovery.providerFailedStage) Object.defineProperty(failure, "providerFailedStage", { value: recovery.providerFailedStage, enumerable: false });
         return failure;
       };
+      if (isEnvironmentTaskRunnerRevisionMismatch(recovery.cause)) {
+        const failure = new Error(
+          `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          { cause: recovery.cause },
+        );
+        if (recovery.runnerExitConfirmed === true) {
+          Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });
+        }
+        throw withProviderFailure(failure);
+      }
+      const recoveryErrorOptions = !recovery.providerFailure && recovery.cause !== undefined
+        ? { cause: recovery.cause }
+        : undefined;
       // A deterministic refusal left the saved state unchanged and repeats on
       // every retry. A replacement would archive that state and, with a pending
       // side-effecting call, could repeat or lose the external action. Stop here
       // for an operator regardless of the checkpoint's replacement policy.
       if (recovery.failureClass === PROVIDER_SIDE_EFFECT_PENDING) {
-        throw withProviderFailure(new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown"));
+        throw withProviderFailure(new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown", recoveryErrorOptions));
       }
       if (recovery.failureClass === PROVIDER_ATTACH_REFUSED) {
-        throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown"));
+        throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions));
       }
       // The provider failed to start on the saved session: killed by a signal,
       // no answer inside the startup bound, or ended before it answered (the
@@ -2848,10 +2861,11 @@ export async function executeNativeSession(
         runnerProvedSavedStateGone(providerRecoveryCheckpoint, recovery, Boolean(checkpointedInterruption));
       if (!replacementAllowed && !governedWaitFollowUpLostState && !confirmedStateLoss) {
         if (recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE) {
-          throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown"));
+          throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions));
         }
         const failure = new Error(
           `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          recoveryErrorOptions,
         );
         if (recovery.runnerExitConfirmed === true) {
           Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });

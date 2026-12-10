@@ -26,6 +26,16 @@ const MAX_QUEUE_BYTES = 1024 * 1024;
 const MAX_QUEUED_EVENTS = 4000;
 const MAX_PUBLISHERS = 1024;
 const eventTypes = new Set<string>(LIVE_EVENT_TYPES);
+// Event ids are unique only per publisher. A delivered event carries its publisher under a symbol: object spread
+// (a per-socket projection) keeps it, and JSON never sends it.
+const LIVE_EVENT_PUBLISHER = Symbol("live event publisher");
+type PublishedLiveEvent = LiveEvent & { [LIVE_EVENT_PUBLISHER]?: string };
+
+/** The identity of a delivered cross-process event, or null for an event that did not come through delivery. */
+export function crossProcessLiveEventKey(event: LiveEvent): string | null {
+  const publisher = (event as PublishedLiveEvent)[LIVE_EVENT_PUBLISHER];
+  return publisher === undefined ? null : `${publisher}:${event.id}`;
+}
 
 type Client = { event: (value: LiveEvent) => void; resync: () => void };
 type Assembly = {
@@ -226,7 +236,8 @@ export function registerCrossProcessLiveEvents(db: Db) {
     }
   }
 
-  function deliver(companyId: string, entries: LiveEventEntry[], rows: Promise<LiveEventSourceRows> | undefined, epoch: number) {
+  function deliver(companyId: string, entries: LiveEventEntry[], rows: Promise<LiveEventSourceRows> | undefined, epoch: number,
+    source: string) {
     const previous = lanes.get(companyId) ?? Promise.resolve();
     const delivered = previous.then(async () => {
       if (epoch !== generation || stopped) return;
@@ -244,6 +255,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
         const event = entry[0] === "f" ? entry[1] : materializeLiveEvent(entry, sourceRows);
         if (!event) { resync(companyId); continue; }
         if (supersededRunStatus(event, sourceRows)) continue;
+        (event as PublishedLiveEvent)[LIVE_EVENT_PUBLISHER] = source;
         for (const listener of clients.get(companyId) ?? []) listener.event(event);
       }
     }).catch(error => {
@@ -297,7 +309,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     const rows = sourceEntries.length ? readSourceRows(sourceEntries, epoch) : undefined;
     void rows?.catch(error => logger.warn(failure(error), "could not read cross-process live event sources"));
     pendingBytes += bytes;
-    void Promise.all(Array.from(companies, ([companyId, list]) => deliver(companyId, list, rows, epoch)))
+    void Promise.all(Array.from(companies, ([companyId, list]) => deliver(companyId, list, rows, epoch, publisher)))
       .finally(() => { pendingBytes -= bytes; });
   }
 

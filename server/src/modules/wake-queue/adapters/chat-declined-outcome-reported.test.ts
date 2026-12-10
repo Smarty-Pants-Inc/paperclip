@@ -215,8 +215,15 @@ describe.skipIf(!support.supported)("release of a decline continuation an earlie
     const app = express(); app.use(express.json());
     app.use((req, _res, next) => { (req as any).actor = { type: "agent", source: "agent_key", companyId, agentId, runId: run.id }; next(); });
     app.use("/api", issueRoutes(db, {} as never, {})); app.use(errorHandler);
-    const response = await request(app).get(`/api/issues/${issue.id}/interactions`).expect(200);
-    expect(response.body.find((row: { id: string }) => row.id === card.id).result.answers[0].otherText).toBe("$90");
+    // The route records the read receipt after the response finishes. The run's
+    // reply comes after that read, so wait for the receipt before replying.
+    const receipt = vi.spyOn(responseReads, "recordInteractionResponseRead");
+    try {
+      const response = await request(app).get(`/api/issues/${issue.id}/interactions`).expect(200);
+      expect(response.body.find((row: { id: string }) => row.id === card.id).result.answers[0].otherText).toBe("$90");
+      expect(receipt).toHaveBeenCalledTimes(1);
+      await Promise.allSettled(receipt.mock.results.map(result => result.value));
+    } finally { receipt.mockRestore(); }
     await db.insert(issueComments).values({ companyId, issueId: issue.id, authorAgentId: agentId, createdByRunId: run.id, body: "The answer is $90." });
     const [finished] = await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id)).returning();
     await db.update(issues).set({ executionRunId: run.id, executionLockedAt: new Date() }).where(eq(issues.id, issue.id));

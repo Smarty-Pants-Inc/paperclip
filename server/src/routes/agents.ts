@@ -7693,7 +7693,11 @@ export function agentRoutes(
     // owns its undelivered input, not its already-recorded terminal status.
     if (!["running", "queued"].includes(existing.status)) {
       const settled = await settleStartupStop();
-      if (settled) { res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId)); return; }
+      if (settled) {
+        // The same accepted Stop of an already-failed run that the ordinary door below records in Activity.
+        if (!requestId && existing.status === "failed" && settled.status === "failed") await logStopActivity(settled);
+        res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId)); return;
+      }
     }
     if ((existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc")) {
       // Record before interrupt/dispatch can race Stop; retain it while pre-turn settlement is pending.
@@ -7775,6 +7779,17 @@ export function agentRoutes(
     async function returnWakeComments(target: Db, run: typeof heartbeatRuns.$inferSelect) {
       return returnPersonWakeComments(target, run, { pressedAt, userId: req.actor.userId ?? null });
     }
+    async function logStopActivity(run: { companyId: string; id: string; agentId: string }) {
+      await logActivity(db, {
+        companyId: run.companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "heartbeat.cancelled",
+        entityType: "heartbeat_run",
+        entityId: run.id,
+        details: { agentId: run.agentId },
+      });
+    }
     async function cancelStoppedRun() { if (!existing) return;
     // Re-read under the same ownership locks if setup/runtime selection changed
     // while Stop was interrupting or waiting. Never cancel first, then try a
@@ -7793,15 +7808,7 @@ export function agentRoutes(
 
     if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation ||
         (!requestId && existing.status === "failed" && run.status === "failed"))) {
-      await logActivity(db, {
-        companyId: run.companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
-        action: "heartbeat.cancelled",
-        entityType: "heartbeat_run",
-        entityId: run.id,
-        details: { agentId: run.agentId },
-      });
+      await logStopActivity(run);
       // Stop on a task still waiting in line: the run never started, so the
       // task should not keep looking in progress.
       if (existing.status === "queued") {

@@ -25,8 +25,8 @@ function AllowedResumeReviewAction({ interaction, disabled }: {
 }) {
   const client = useQueryClient();
   const mutationKey = ["resume-review", interaction.companyId, interaction.issueId, interaction.id];
-  // The timeline and open card are separate trees. Observe the same cache rather
-  // than treating each button's mutation as an independent in-flight operation.
+  // The card can be closed and reopened mid-request. Observe the shared cache
+  // rather than treating each mount's mutation as an independent operation.
   const pending = useMutationState({ filters: { mutationKey, exact: true, status: "pending" },
     select: () => true }).length > 0;
   const resume = useAccountBoundMutation({

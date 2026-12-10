@@ -1125,6 +1125,18 @@ type CloseCheckpointRetry = {
   finish: (deadline: number) => Promise<void>;
 };
 
+/** Whether the Runner process ended (or its owner failed) within the wait. Sends no signal. */
+function runnerProcessSettledWithin(handle: RunnerProcessHandle, timeoutMs: number): Promise<boolean> {
+  return new Promise(resolveSettled => {
+    const timer = setTimeout(() => resolveSettled(false), timeoutMs);
+    const settled = () => {
+      clearTimeout(timer);
+      resolveSettled(true);
+    };
+    handle.completion.then(settled, settled);
+  });
+}
+
 async function releaseRunnerProcessOwnership(input: {
   runnerSettled: boolean;
   checkpoint:
@@ -1910,6 +1922,13 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   };
   /** Provider turn recorded by the owner checkpoint when restoring an active run. */
   resumeActiveTurnId?: string | null;
+  /**
+   * Exact reattach only: which of the given agent message item ids of one
+   * provider turn the run's own transcript already holds any completion record
+   * for. The Runner's ACK can be ahead of that transcript when the previous
+   * controller was lost before its append committed.
+   */
+  recordedTurnItemIds?: (providerTurnId: string, itemIds: readonly string[]) => Promise<readonly string[]>;
   /**
    * Exact provider identity from the database checkpoint. A verified adopted
    * runner may use this when its original identity event has left the bounded
@@ -4263,6 +4282,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #warmRecoveryCompletionInFlight: Promise<void> | null = null;
   #deferredTurnStartEvents: DurableRecoveryCommittedEvent[] = [];
   #recoveryTurnBindingPending = false;
+  /** The Runner ACK an exact reattach resumed after, until thread/read binds its turn. */
+  #reattachedThroughSourceSeq: number | null = null;
   #threadId = "";
   #observedProviderModel: string | undefined;
   #sessionId: string | null = null;
@@ -4421,6 +4442,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     ((settlement: "settled" | "unsettled") => Promise<void> | void) | null =
     null;
   #controlPlaneRelease: ((reason?: "detach") => Promise<void> | void) | null = null;
+  #controlPlaneRetireRunner: (() => Promise<boolean>) | null = null;
+  #runnerStopAuthorization: Promise<boolean> | null = null;
+  /** Close found that this controller no longer owns the run; it left the Runner alive. */
+  #runnerStopRefused = false;
   #restartConnection: RunnerProcessConnection | undefined;
   /** Quiesce hooks of the registered routes that have not been released yet. */
   readonly #controlPlaneQuiesces = new Set<() => void>();
@@ -4823,6 +4848,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         activeProviderTurnId === null
           ? []
           : [{ id: activeProviderTurnId, status: "inProgress" }];
+      let endedProviderTurnId: string | null = null;
       if (activeProviderTurnId === null && this.#turnId.length > 0) {
         const recoveryDeadline = Date.now() + 5_000;
         let terminal: RunnerdRecoveredTurnTerminal | null = null;
@@ -4838,6 +4864,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }
         if (terminal !== null) {
           recoveredTurns.push({ id: this.#turnId, ...terminal });
+          endedProviderTurnId = this.#turnId;
         }
       }
       if (restoreRuntimeRequests && activeProviderTurnId !== null) {
@@ -4856,6 +4883,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const priorTerminals = runnerdPriorTurnTerminals(
         this.#core?.store.state.committedEvents ?? [], this.#core?.store.state.identity.runId, this.#turnId);
       recoveredTurns.unshift(...priorTerminals.values());
+      // Only the turn this controller's checkpoint names, live or just ended.
+      // A different live turn has not been accepted by the driver yet.
+      const reattachedTurnId = activeProviderTurnId ?? endedProviderTurnId;
+      await this.#redeliverUnrecordedTurnItems(
+        reattachedTurnId !== null && reattachedTurnId === this.options.resumeActiveTurnId ? reattachedTurnId : null);
       this.#recoveryTurnBindingPending = false;
       this.#pumpEvents();
       const prepared = this.#preparedThreadWorkingDirectory();
@@ -5034,6 +5066,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     identity?: DurableRecoveryIdentity,
   ): Promise<ControlPlaneRegistration> {
     const registration = await this.options.controlPlaneRegistration!(core, identity);
+    if (registration.retireRunner) this.#controlPlaneRetireRunner = registration.retireRunner.bind(registration);
     const quiesce = registration.quiesce;
     if (!quiesce) return registration;
     this.#controlPlaneQuiesces.add(quiesce);
@@ -5909,6 +5942,28 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return ticket;
   }
 
+  async #refreshWarmTransitionBootstrapTicket(
+    core: DurablePrpControlPlane,
+    warmRecovery: {
+      transitionId: string;
+      runnerState: Record<string, unknown>;
+    },
+  ): Promise<string> {
+    this.#assertStartupOpen();
+    await this.options.authorizeWarmTransitionRecovery?.("before_spawn");
+    this.#assertStartupOpen();
+    const ticket = core.issueWarmTransitionBootstrapTicket(
+      {
+        transitionId: warmRecovery.transitionId,
+        runnerState: warmRecovery.runnerState,
+      },
+      RUNNER_BOOTSTRAP_TICKET_TTL_MS,
+    );
+    await core.flushCheckpoint();
+    this.#assertStartupOpen();
+    return ticket;
+  }
+
   #assertStartupOpen(): void {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
@@ -5920,7 +5975,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#closeFinished = true;
       // A close that failed, or a detach that leaves the runner alive, keeps
       // the claim: its provider may still read the snapshot.
-      this.#skillsOwner?.release();
+      if (!this.#runnerStopRefused) this.#skillsOwner?.release();
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
@@ -5932,6 +5987,40 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#pendingCloseCheckpointRetry = null;
       throw error;
     }
+  }
+
+  /**
+   * Close may end the Runner only as the run's owner. Before its first signal
+   * the owner commits that decision on the run's coordinator row; a refusal
+   * means this controller lost the run, so it signals nothing. Without an owner
+   * record (a local Runner) close signals as before. Asked once per close.
+   */
+  #authorizeRunnerStop(): Promise<boolean> {
+    const retire = this.#controlPlaneRetireRunner;
+    if (!retire) return Promise.resolve(true);
+    this.#runnerStopAuthorization ??= Promise.resolve()
+      .then(retire)
+      .then(authorized => authorized === true, (error: unknown) => {
+        this.#diagnostic(`runner stop was not authorized: ${String(error)}`);
+        return false;
+      })
+      .then(authorized => {
+        if (!authorized) this.#runnerStopRefused = true;
+        return authorized;
+      });
+    return this.#runnerStopAuthorization;
+  }
+
+  /** A refused stop leaves the Runner to the next owner, exactly as a detach does. */
+  async #leaveRunnerAfterRefusedStop(): Promise<void> {
+    this.#controllerDetachedForRestart = true;
+    try {
+      await this.#retireControllerForRecovery(Date.now() + runnerCloseGraceMs(this.options));
+    } finally {
+      this.#controlPlaneCheckpoint = null;
+      this.#handle = null;
+    }
+    this.#diagnostic("controller no longer owns the run; durable runner left alive for the next owner");
   }
 
   async #runnerExitObservedWithin(deadline: number, step: CloseTimingStep): Promise<boolean> {
@@ -6155,15 +6244,18 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           // Suspension could not complete after a pre-startup transport failure;
           // let releaseRunnerProcessOwnership retire the route and force-stop it.
         } else if (this.#handle) {
-          const result = await waitForProcess(
-            this.#handle,
-            Math.max(0, closeDeadline - Date.now()),
-          );
-          this.#evidence.runnerExited = true;
-          this.#evidence.runnerExitCode = result.code;
-          this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
-          if (result.stderr.trim())
-            this.#diagnostic(result.stderr.trim().slice(-4_096));
+          const handle = this.#handle;
+          // Wait for the exit without a signal. Past the deadline the Runner is
+          // signalled only once the owner has committed its stop.
+          if (await runnerProcessSettledWithin(handle, Math.max(0, closeDeadline - Date.now()))
+            || await this.#authorizeRunnerStop()) {
+            const result = await waitForProcess(handle, 0);
+            this.#evidence.runnerExited = true;
+            this.#evidence.runnerExitCode = result.code;
+            this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
+            if (result.stderr.trim())
+              this.#diagnostic(result.stderr.trim().slice(-4_096));
+          }
         } else if (adoptedRunner) {
           const adoptedAlive = async () => {
             const probe = await closeStepWithin(timings, "adoptedExitProbe", async () => adoptedRunner.isAlive(),
@@ -6176,7 +6268,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ) {
             await new Promise((resolveWait) => setTimeout(resolveWait, 25));
           }
-          if (await adoptedAlive()) {
+          if (await adoptedAlive() && await this.#authorizeRunnerStop()) {
             await closeStepWithin(timings, "adoptedExitProbe", async () => adoptedRunner.signal?.("SIGKILL"),
               Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS);
           }
@@ -6185,6 +6277,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       } catch (error) {
         this.#diagnostic(`runner shutdown failed: ${String(error)}`);
       }
+    }
+    if (this.#runnerStopRefused) {
+      await this.#leaveRunnerAfterRefusedStop();
+      return;
     }
     this.#flushPendingTraceRehydrations(false, true);
     const tracePath = this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH;
@@ -6319,6 +6415,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         forceKill: async () => {
           const handle = this.#handle;
           if (!handle || this.#evidence.runnerExited || runnerRetained) return;
+          if (!(await this.#authorizeRunnerStop())) return;
           handle.child.kill("SIGKILL");
           // A remote kill dispatches an asynchronous, ownership-fenced RPC.
           // Do not release the session for reuse until its process monitor has
@@ -6359,7 +6456,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         },
       });
     } catch (error) {
-      if (checkpoint && checkpointFailed && !releaseFailed && !processStopFailed) {
+      // A refused stop leaves the Runner below; a lost owner retries nothing.
+      if (this.#runnerStopRefused) {
+        this.#diagnostic(`close after a refused runner stop: ${String(error)}`);
+      } else if (checkpoint && checkpointFailed && !releaseFailed && !processStopFailed) {
         this.#pendingCloseCheckpointRetry = {
           checkpoint: async () => {
             await proveSuspensionLate();
@@ -6377,11 +6477,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           finish: finishClose,
         };
       }
-      throw error;
+      if (!this.#runnerStopRefused) throw error;
     } finally {
       await this.#core?.stop();
       this.#controlPlaneCheckpoint = null;
       this.#controlPlaneRelease = null;
+    }
+    if (this.#runnerStopRefused) {
+      await this.#leaveRunnerAfterRefusedStop();
+      return;
     }
     try {
       await finishClose(closeDeadline);
@@ -6849,7 +6953,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await release?.();
     }
     this.#assertStartupOpen();
-    const admissionDeadline = this.#coldAdmissionDeadline();
     const bootstrapTicket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
     await core.flushCheckpoint();
     this.#assertStartupOpen();
@@ -6904,6 +7007,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#startPump();
     await this.#waitCommand("run.prepare", undefined, undefined, true);
     this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
+    // Compute the cold admission deadline after registration and run.prepare so
+    // remote runtime staging does not spend the session.open budget.
+    const admissionDeadline = this.#coldAdmissionDeadline();
     await this.#waitCommand("session.open", undefined, admissionDeadline, true);
     await this.#waitForProviderIdentity(undefined, admissionDeadline);
     this.#startupSteps?.end();
@@ -7534,6 +7640,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
           1
         : core.store.state.ackedSourceSeq;
+    this.#reattachedThroughSourceSeq =
+      warmRecovery === null && exactAuthority && runAttachment === null &&
+      !sourceAttachmentTarget && this.options.recordedTurnItemIds
+        ? this.#eventSourceSeq
+        : null;
     const adoptedProviderIdentityIndex =
       latestProviderIdentityEventIndex(committedEvents);
     if (
@@ -7722,9 +7833,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     // A replacement executor restores its cold provider before acknowledging recovery.
     this.#assertStartupOpen();
-    const admissionDeadline = this.#sourceAttachmentDeadline === null
-      ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
-      : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     // An adopted runner is already live: no launch step (a launch span means a fresh process).
     if (adoptedRunner) this.#startupSteps?.end();
     else this.#startupSteps?.begin("runner.process.launch");
@@ -7768,7 +7876,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           diagnosticsDirectory: resolve(this.#root, "diagnostics"),
           processLauncher: this.options.runnerProcessLauncher,
           isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
-          ...(warmRecovery ? {} : { refreshBootstrapTicket: () => this.#refreshBootstrapTicket(core) }),
+          refreshBootstrapTicket: () => warmRecovery
+            ? this.#refreshWarmTransitionBootstrapTicket(core, warmRecovery)
+            : this.#refreshBootstrapTicket(core),
         });
     if (handle) {
       this.#handle = handle;
@@ -7881,6 +7991,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     // Only a replacement executor can be restoring a cold Pi process. Share
     // one deadline across every recovery barrier; live adoption stays at 30 s.
+    // Compute after registration readiness so remote runtime staging does not
+    // spend the cold recovery admission budget.
+    const admissionDeadline = this.#sourceAttachmentDeadline === null
+      ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
+      : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     if (runAttachment) {
       try {
         await this.#waitCommand("run.attach", runAttachment.commandId, admissionDeadline, true);
@@ -8646,6 +8761,42 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#pendingDriverTraceInterpretations.length > 0,
       remaining === "held" ? PUMP_HELD_RETRY_MS : TRACE_CORRELATION_RETRY_MS,
     );
+  }
+
+  /**
+   * An exact reattach resumes delivery after the Runner's ACK. The previous
+   * controller can have journaled and acknowledged an agent message whose
+   * completion never reached the run's transcript. Queue the reattached turn's
+   * agent message completions up to that ACK for which the transcript holds no
+   * completion record at all, whether the turn is live or has just ended, ahead
+   * of later events and in source order, so they take the normal delivery path
+   * to this run once. Other items are not delivered again: their completion
+   * can leave several records, and a partly saved one must not repeat any.
+   */
+  async #redeliverUnrecordedTurnItems(providerTurnId: string | null): Promise<void> {
+    const through = this.#reattachedThroughSourceSeq;
+    this.#reattachedThroughSourceSeq = null;
+    const core = this.#core;
+    const recorded = this.options.recordedTurnItemIds;
+    if (through === null || providerTurnId === null || !core || !recorded) return;
+    const runId = core.store.state.identity.runId;
+    const completions = new Map<string, DurableRecoveryCommittedEvent>();
+    let observedTurn = "";
+    for (const event of core.store.state.committedEvents) {
+      if (event.sourceSeq > through) break;
+      if (event.envelope.runId !== runId) continue;
+      const payload = record(record(event.envelope.payload).payload);
+      if (event.eventType === "turn.started") observedTurn = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
+      if (event.eventType !== "item.completed" || observedTurn !== providerTurnId) continue;
+      const item = record(rehydrateRunnerdItemNotification(payload, this.#threadId, observedTurn).item);
+      if (item.type === "agentMessage" && typeof item.id === "string" && item.id.length > 0) completions.set(item.id, event);
+    }
+    if (completions.size === 0) return;
+    for (const itemId of await recorded(providerTurnId, [...completions.keys()])) completions.delete(itemId);
+    if (completions.size === 0) return;
+    const missing = [...completions.values()].sort((a, b) => a.sourceSeq - b.sourceSeq);
+    this.#deferredTurnStartEvents.unshift(...missing.map(event => structuredClone(event)));
+    this.#diagnostic(`redelivering ${missing.length} acknowledged item completion(s) missing from the run transcript after reattach`);
   }
 
   /**

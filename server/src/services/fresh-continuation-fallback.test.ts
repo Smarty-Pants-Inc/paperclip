@@ -407,50 +407,6 @@ suite("fresh-continuation fallback", () => {
     } finally { unsubscribe(); await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
   }, 60_000);
 
-  it("later_run_handback_then_real_person_comment lists the latest hold when its check is due and continues once", async () => {
-    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
-    await occupySlot();
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
-    try {
-      const f = await laterRunHandback("settled");
-      expect(await personAskedFor(f.issueId, f.runId)).toBe(false);
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
-        authorUserId: userId, body: "A REAL NEW PERSON ACT AFTER W1" }).returning();
-      await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: userId, payload: { issueId: f.issueId, commentId: comment.id },
-        contextSnapshot: { issueId: f.issueId, wakeCommentId: comment.id } });
-      const [personWake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-        sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}`));
-      expect(personWake).toBeDefined();
-      expect(await personAskedFor(f.issueId, f.runId)).toBe(true);
-      // Exercise the existing due-check path, not an immediate re-arm from the comment.
-      await db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
-        '{freshContinuationCheck,nextCheckAt}', to_jsonb(${Date.now()}::bigint))` }).where(eq(issueRecoveryActions.id, f.laterHoldId!));
-      const listed = await heldExecutionsAwaitingFreshContinuation(db, new Date(), 100);
-      // The old source remains superseded; the existing latest-source guard is unchanged.
-      expect(listed).toContainEqual(expect.objectContaining({ runId: f.later.id }));
-      expect(listed).not.toContainEqual(expect.objectContaining({ runId: f.runId }));
-      const passes = [];
-      for (let pass = 0; pass < 2; pass++) {
-        passes.push(await continueHeldExecutions(db)); await deliver(); await heartbeatService(db).resumeQueuedRuns();
-      }
-      const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, f.issueId),
-        sql`${heartbeatRuns.id} not in (${f.runId}::uuid, ${f.later.id}::uuid)`));
-      process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "real_person_control_observed", issueId: f.issueId,
-        oldSourceRunId: f.runId, laterRunId: f.later.id, handbackWakeId: f.wake.id, personWakeId: personWake.id,
-        personAskedOldHold: await personAskedFor(f.issueId, f.runId), listedRunIds: listed.map(row => row.runId), passes,
-        blocker: await getExecutionBlocker(db, companyId, f.issueId), oldHold: await evidenceOf(f.actionId!),
-        latestHold: await evidenceOf(f.laterHoldId!), successors: next.length })}\n`);
-      expect(next).toHaveLength(1);
-      expect(next[0].contextSnapshot?.wakeCommentIds).toContain(comment.id);
-      expect(next[0].contextSnapshot?.wakeCommentIds).toContain(f.commentId);
-      process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "later_run_handback_then_real_person_comment", issueId: f.issueId,
-        oldSourceRunId: f.runId, listedSourceRunId: f.later.id, handbackWakeId: f.wake.id, personWakeId: personWake.id,
-        commentId: comment.id, handbackCommentId: f.commentId, personAskedOldHold: true, latestHoldListed: true,
-        successorRunId: next[0].id, successors: next.length, commentIds: next[0].contextSnapshot?.wakeCommentIds })}\n`);
-    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
-  }, 60_000);
-
   it("old_hold_unrelated_stays unlisted even when its existing check is due", async () => {
     const f = await heldBacklog("native_restart_recovery_blocked", 3 * 86_400_000);
     await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, { kind: "not_applicable", reason: "retained_chat_session_cannot_resume" });

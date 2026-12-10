@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
 import { aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
@@ -21,6 +21,7 @@ import {
   type ComposerRunSettings,
 } from "./composer-run-settings";
 import "./composer-run-settings.css";
+import { ToolDisplayContext } from "./expansion-state";
 import { useReasoningDisplay, type ReasoningDisplay } from "./reasoning-display";
 
 interface Props {
@@ -120,7 +121,8 @@ export function ComposerRunSettingsPicker({
   const mobileViewportStyle = useMobileEntityPickerViewportStyle(open);
   const agentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice(6) : "";
   const agent = agents.get(agentId);
-  const reasoning = useReasoningDisplay(agent?.adapterType);
+  const reasoning = useReasoningDisplay(agent?.adapterType, agentId || null);
+  const toolDisplay = useContext(ToolDisplayContext);
   const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
   const modelSupported = supportsComposerModel(agent) && (!cloud || Boolean(agent && harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig)));
@@ -374,6 +376,14 @@ export function ComposerRunSettingsPicker({
         onChange={event => reasoning.setDisplay(event.target.value as ReasoningDisplay)}
         className="rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <option value="inline">Inline</option><option value="folded">Folded</option>
+      </select>
+    </label> : null}
+    {toolDisplay ? <label className="mt-3 flex items-center gap-2 px-1 text-sm">
+      <span className="flex-1 text-muted-foreground">Tool display</span>
+      <select aria-label="Tool display" value={toolDisplay.full ? "full" : "condensed"}
+        onChange={event => toolDisplay.setFull(event.target.value === "full")}
+        className="rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <option value="condensed">Condensed</option><option value="full">Full</option>
       </select>
     </label> : null}
   </div> : view === "agents" ? <div className="composer-run-settings-list-view p-2">

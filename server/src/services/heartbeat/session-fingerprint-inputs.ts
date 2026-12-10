@@ -1,4 +1,6 @@
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
+import { PI_SESSION_THINKING_LEVELS } from "../native-runtime/native-session-resume.js";
+import { isUnchosenPiTaskLevel, PaperclipRunnerProviderProfileError, piRpcThinking, PI_TASK_LEVEL_KEYS } from "../native-runtime/provider-profile.js";
 import {
   isPaperclipRunnerProvider,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
@@ -149,6 +151,115 @@ export function paperclipRunnerSessionAdapterConfig(config: Record<string, unkno
     .flatMap(capability => capability.configurable ? [capability.configKey] : [])
     .filter(key => key !== activeKey);
   return omitKeys(result, [...inactivePermissionKeys, ...(provider === "codex" ? [] : CODEX_ONLY_KEYS)]);
+}
+
+function hasLegalPiLevels(config: Record<string, unknown>) {
+  try {
+    piRpcThinking(config);
+    return true;
+  } catch (error) {
+    if (error instanceof PaperclipRunnerProviderProfileError && error.code === "pi_thinking_level_invalid") return false;
+    throw error;
+  }
+}
+
+function readPiOverrideConfig(overrides: unknown): Record<string, unknown> | null {
+  if (overrides == null) return {};
+  if (!isRecord(overrides)) return null;
+  return overrides.adapterConfig == null ? {} : isRecord(overrides.adapterConfig) ? overrides.adapterConfig : null;
+}
+
+function withPiTaskConfig(overrides: unknown, config: Record<string, unknown>) {
+  const original = isRecord(overrides) ? overrides : { useProjectWorkspace: null };
+  const hasConfig = Object.keys(config).length > 0;
+  // Mirror the parsed override shape. False and any other non-level key remain binding.
+  if (!hasConfig && Object.entries(original).every(([key, value]) =>
+    key === "adapterConfig" || (key === "useProjectWorkspace" && value === null))) return null;
+  return { ...original, adapterConfig: hasConfig ? config : null };
+}
+
+/** The Pi driver applies the level when a new process opens the saved session.
+ * The level does not identify the conversation; process reuse still compares it. */
+export function sessionPiTurnSettings(adapterConfig: Record<string, unknown>, issueOverrides: unknown) {
+  const overrideConfig = readPiOverrideConfig(issueOverrides);
+  if (!overrideConfig || !hasLegalPiLevels(adapterConfig) || !hasLegalPiLevels(overrideConfig)) {
+    return { adapterConfig, issueOverrides };
+  }
+  return {
+    adapterConfig: omitKeys(adapterConfig, PI_TASK_LEVEL_KEYS),
+    issueOverrides: PI_TASK_LEVEL_KEYS.some(key => Object.hasOwn(overrideConfig, key))
+      ? withPiTaskConfig(issueOverrides, omitKeys(overrideConfig, PI_TASK_LEVEL_KEYS)) : issueOverrides,
+  };
+}
+
+/** Replay only legal historical level shapes; the caller verifies the full hash. */
+export function* previousPiSessionLevelInputs(adapterConfig: Record<string, unknown>, issueOverrides: unknown, agentConfig: Record<string, unknown>) {
+  const overrides = readPiOverrideConfig(issueOverrides);
+  if (!overrides || !hasLegalPiLevels(adapterConfig) || !hasLegalPiLevels(overrides) || !hasLegalPiLevels(agentConfig)) return;
+  const taskLevel = overrides.piRpcThinkingLevel;
+  if (taskLevel !== undefined && taskLevel !== adapterConfig.piRpcThinkingLevel) return;
+  // Keep the existing canonical replay strict. In particular, do not combine a
+  // newly recognized raw task alias with a guessed second task key.
+  if ([adapterConfig, overrides, agentConfig].every(config => PI_TASK_LEVEL_KEYS.every(key =>
+    config[key] === undefined || PI_SESSION_THINKING_LEVELS.some(level => level === config[key])))) {
+    const defaultLevel = taskLevel === undefined ? adapterConfig.piRpcThinkingLevel : agentConfig.piRpcThinkingLevel;
+    const config = omitKeys(adapterConfig, ["piRpcThinkingLevel"]);
+    const taskConfig = omitKeys(overrides, ["piRpcThinkingLevel"]);
+    const withLevel = (base: Record<string, unknown>, level: unknown) => level === undefined ? base : { ...base, piRpcThinkingLevel: level };
+    yield { adapterConfig: withLevel(config, defaultLevel), issueOverrides: withPiTaskConfig(issueOverrides, taskConfig) };
+    if (taskLevel === undefined) yield { adapterConfig: config, issueOverrides };
+    for (const level of PI_SESSION_THINKING_LEVELS) {
+      yield { adapterConfig: withLevel(config, level), issueOverrides: withPiTaskConfig(issueOverrides, withLevel(taskConfig, level)) };
+      if (taskLevel === undefined) yield { adapterConfig: withLevel(config, level), issueOverrides };
+    }
+  }
+
+  // The old fingerprint saw the workspace merge, not the native provider projection.
+  // Agent creation can retain one submitted alias alongside its resolved canonical copy.
+  const inheritedKeys = PI_TASK_LEVEL_KEYS.filter(key => agentConfig[key] !== undefined);
+  const inherited = Object.fromEntries(inheritedKeys.map(key => [key, agentConfig[key]]));
+  const inheritedAlias = inheritedKeys.find(key => key !== "piRpcThinkingLevel");
+  const taskKeys = PI_TASK_LEVEL_KEYS.filter(key => overrides[key] !== undefined);
+  if (taskKeys.length > 1) return;
+  const merged = { ...inherited, ...overrides };
+  if (PI_TASK_LEVEL_KEYS.some(key => merged[key] !== adapterConfig[key])) return;
+
+  const base = omitKeys(adapterConfig, PI_TASK_LEVEL_KEYS);
+  const task = omitKeys(overrides, PI_TASK_LEVEL_KEYS);
+  const replayTask = (levels: Record<string, unknown>) => ({
+    adapterConfig: { ...base, ...inherited, ...levels },
+    issueOverrides: withPiTaskConfig(issueOverrides, { ...task, ...levels }),
+  });
+  // The composer writes a canonical choice or no level (Default). In either
+  // case, overlay these four historical task shapes on the same saved hire.
+  if (!taskKeys.length || PI_SESSION_THINKING_LEVELS.some(level => level === taskLevel)) {
+    yield replayTask({ effort: "auto", piRpcThinkingLevel: "low" });
+    yield replayTask({ effort: "none", piRpcThinkingLevel: "off" });
+    yield replayTask({ effort: " " });
+    yield replayTask({ piRpcThinkingLevel: "none" });
+  }
+
+  if (inheritedKeys.length > 1 && !(inheritedKeys.length === 2 && inheritedAlias &&
+      !isUnchosenPiTaskLevel(inherited[inheritedAlias]) &&
+      inherited.piRpcThinkingLevel === piRpcThinking({ [inheritedAlias]: inherited[inheritedAlias] }))) return;
+
+  const noTaskLevel = withPiTaskConfig(issueOverrides, task);
+  yield { adapterConfig: { ...base, ...inherited }, issueOverrides: noTaskLevel };
+  if (!taskKeys.length) yield { adapterConfig: base, issueOverrides: noTaskLevel };
+  // Replay finite persisted spellings, not arbitrary whitespace that the provider can also read.
+  const historicalLevels = [...PI_SESSION_THINKING_LEVELS, "none", "auto", null, ""];
+  for (const key of PI_TASK_LEVEL_KEYS) {
+    for (const level of historicalLevels) {
+      const choice = { [key]: level };
+      yield replayTask(choice);
+      if (!taskKeys.length) {
+        yield { adapterConfig: { ...base, ...choice }, issueOverrides: noTaskLevel };
+        if (key !== "piRpcThinkingLevel" && !isUnchosenPiTaskLevel(level)) {
+          yield { adapterConfig: { ...base, ...choice, piRpcThinkingLevel: piRpcThinking(choice) }, issueOverrides: noTaskLevel };
+        }
+      }
+    }
+  }
 }
 
 /** Classify saved live inputs without changing next-run session compatibility. */

@@ -703,6 +703,16 @@ fn admit_terminal_tool_authority(
     }
 }
 
+fn pi_context_usage(params: &Value) -> Option<Value> {
+    let context = params.pointer("/tokenUsage/context")?;
+    let used = context.get("usedTokens")?.as_u64()?;
+    let window = context
+        .get("windowTokens")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)?;
+    Some(json!({"usedTokens": used, "windowTokens": window}))
+}
+
 fn normalize_provider_notification(
     state: &mut CodexProviderState,
     method: &str,
@@ -838,10 +848,18 @@ fn normalize_provider_notification(
         return Ok(events);
     }
     if method != "paperclip/runResult" {
+        let provider = state.config.provider.as_str();
         return Ok(
             normalize_codex_notification_in(method, params, Some(&state.config.cwd))
                 .into_iter()
-                .map(|event| relabel_provider_event(event, &state.config.provider))
+                .map(|mut event| {
+                    if provider == "pi_rpc" && event.event_type == "usage.reported" {
+                        if let Some(context) = pi_context_usage(params) {
+                            event.payload["context"] = context;
+                        }
+                    }
+                    relabel_provider_event(event, provider)
+                })
                 .collect(),
         );
     }

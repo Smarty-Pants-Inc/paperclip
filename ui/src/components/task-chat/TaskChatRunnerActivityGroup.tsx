@@ -1,5 +1,5 @@
 import { TaskChatAnswerSlot, TaskChatPlacedAnswer, taskChatAuthoredAt } from "./TaskChatAnswerPlacement";
-import { useId, useState, type ReactNode } from "react";
+import { useContext, useId, useState, type ReactNode } from "react";
 import { completedActivitySummary } from "./completed-activity-summary";
 import {
   Brain,
@@ -13,7 +13,7 @@ import {
 import { useReducedMotion } from "motion/react";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { cn } from "@/lib/utils";
-import { useTaskChatExpansion } from "./expansion-state";
+import { ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
 import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
 import { AutoApprovedBadge, AutoReviewDetail } from "./TaskChatAutoReview";
 import {
@@ -715,7 +715,8 @@ function FoldedActivityGroup({
     item.id,
     defaultExpanded,
   );
-  const expanded = controlledExpanded ?? localExpanded;
+  const full = useContext(ToolDisplayContext)?.full;
+  const expanded = full || (controlledExpanded ?? localExpanded);
   const setExpanded = (value: boolean) => {
     if (controlledExpanded !== undefined) onExpandedChange?.(value);
     else setLocalExpanded(value);
@@ -755,7 +756,7 @@ function FoldedActivityGroup({
       <TaskChatAnswerSlot atMs={item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? -Infinity} />
       {latest ? (
         <div className="min-w-0">
-          <ActivityDisclosureButton
+          {!full && <ActivityDisclosureButton
             expanded={expanded}
             controls={historyId}
             testId="task-chat-activity-phase-toggle"
@@ -784,7 +785,7 @@ function FoldedActivityGroup({
               ) : null}
               {expanded ? countLabel : item.active ? activities.length : null}
             </span>
-          </ActivityDisclosureButton>
+          </ActivityDisclosureButton>}
           {expanded ? (
             <ol
               id={historyId}
@@ -792,7 +793,7 @@ function FoldedActivityGroup({
               aria-label="Activity history"
               data-testid="task-chat-runner-activity-list"
             >
-              {foldReadRuns(activities).map((row) =>
+              {(full ? activities.map((item, index) => ({ kind: "single" as const, item, index })) : foldReadRuns(activities)).map((row) =>
                 row.kind === "reads" ? (
                   <ReadRunActivity key={row.items[0]!.id} items={row.items} />
                 ) : (

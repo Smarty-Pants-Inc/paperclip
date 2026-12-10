@@ -53,6 +53,11 @@ export const nativeRunFinalizations = pgTable(
     failureCode: text("failure_code"),
     failureDetail: jsonb("failure_detail").$type<Record<string, unknown>>(),
     controlDeadlineAt: timestamp("control_deadline_at", { withTimezone: true }),
+    // The owner's committed decision to stop one Runner incarnation (process
+    // marker nonce, Runner instance id, pid). Written only by a statement that
+    // names the owner's boot, generation and lease. A successor that finds it
+    // does not reattach to that incarnation; it stops it and records the exit.
+    runnerRetirement: jsonb("runner_retirement").$type<Record<string, unknown>>(),
     nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

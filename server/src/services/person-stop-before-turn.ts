@@ -14,6 +14,46 @@ type Run = typeof heartbeatRuns.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type PersonStop = { pressedAt: string; userId: string | null };
 
+/** Keep each source's order, including explicit queue reorders. Across sources,
+ * use send order, not receipt arrival order: Steer can take a later queued item.
+ * The running max makes a message wait behind its own source's earlier slots.
+ * Each returned id keeps its send time in `returnedSentAt`: the composer deletes a
+ * returned comment once its text is in the box, so a later merge cannot read it. */
+export function mergePersonStopReturned(ids: readonly string[], source: "queued" | "provider" = "queued") {
+  const added = sql`${JSON.stringify(ids)}::jsonb`;
+  const known = sql`coalesce(${heartbeatRuns.resultJson}#>'{personStop,returnedSentAt}', '{}'::jsonb)`;
+  return sql`(with provider as (
+      select id, min(position) as position, 1 as source
+      from jsonb_array_elements_text(coalesce(${heartbeatRuns.resultJson}#>'{personStop,returnedProvider}', '[]'::jsonb)
+        || ${source === "provider" ? added : sql`'[]'::jsonb`}) with ordinality as entries(id, position)
+      group by id
+    ), queued as (
+      select id, min(position) as position, 0 as source
+      from jsonb_array_elements_text(coalesce(${heartbeatRuns.resultJson}#>'{personStop,returned}', '[]'::jsonb)
+        || ${source === "queued" ? added : sql`'[]'::jsonb`}) with ordinality as entries(id, position)
+      where not exists (select 1 from provider where provider.id = entries.id)
+      group by id
+    ), timed as (
+      select input.id, input.position, input.source,
+        coalesce(${issueComments.createdAt}, (${known}->>input.id)::timestamptz) as sent_at
+      from (select * from queued union all select * from provider) input
+      -- A stored id that is not a UUID has no comment; it must not fail the whole Stop update.
+      left join ${issueComments} on ${issueComments.id} = case when input.id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          then input.id::uuid end
+        and ${issueComments.companyId} = ${heartbeatRuns.companyId}
+    ), ordered as (
+      select id, position, source, sent_at,
+        max(sent_at) over (partition by source order by position) as head_sent_at
+      from timed
+    ) select jsonb_build_object('returned', coalesce(jsonb_agg(id order by head_sent_at, source, position), '[]'::jsonb))
+      || case when count(*) filter (where source = 1) > 0
+        then jsonb_build_object('returnedProvider', jsonb_agg(id order by position) filter (where source = 1))
+        else '{}'::jsonb end
+      || jsonb_build_object('returnedSentAt', ${known}
+        || coalesce(jsonb_object_agg(id, sent_at) filter (where sent_at is not null), '{}'::jsonb))
+    from ordered)`;
+}
+
 /** Seam 0247: the person's messages still QUEUED behind a stopped turn (never delivered) go back with the Stop, beside 0237's.
  * Issue -> run -> wake input, inside the caller's transaction. */
 export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; companyId: string; agentId: string; issueId: string },
@@ -28,16 +68,21 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   // A message this run already received (an acknowledged steer) stays in the thread (product rule). One sent after the press is a new message, not returned.
   const received = Object.keys(asRecord(asRecord(run?.result)?.queuedSteeringAcknowledgements) ?? {}) // stock's first-turn receipt: sealed into its first prompt
     .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? []);
-  const ids = wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id)), mine = ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
+  // Keep UUID lock order; the stable sort retains it for equal request times.
+  const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
+  const ids = orderedWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id));
+  const eligible = new Set(ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
     .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt),
       // A routed press with its own record keeps its own cutoff; otherwise the run's first press's.
-      sql`${issueComments.createdAt} <= coalesce(${options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : [];
+      sql`${issueComments.createdAt} <= coalesce(${options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : []);
+  const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
   if (!mine.length) return;
   for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
     const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
     await tx.update(agentWakeupRequests).set(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
       : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }
-  await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop,returned}', coalesce(${heartbeatRuns.resultJson}->'personStop'->'returned', '[]'::jsonb) || ${JSON.stringify(mine)}::jsonb)` }).where(eq(heartbeatRuns.id, runId));
+  await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(jsonb_set(${heartbeatRuns.resultJson}, '{personStop}',
+    (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine)}), ${heartbeatRuns.resultJson})` }).where(eq(heartbeatRuns.id, runId));
 }
 
 /** Shared with first-turn admission: issue -> run -> wake input, never run -> issue.
@@ -96,7 +141,8 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       beforePress: sql<boolean>`${issueComments.createdAt} <= ${stop.requestedAt}::timestamptz` }).from(issueComments).where(and(inArray(issueComments.id, ids),
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
       isNull(issueComments.deletedAt))) : [];
-    const mine = comments.filter(comment => comment.beforePress && comment.authorUserId === stop.userId).map(comment => comment.id);
+    const eligible = new Set(comments.filter(comment => comment.beforePress && comment.authorUserId === stop.userId).map(comment => comment.id));
+    const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
     // The issue lock serializes admission and replay. Lock only this issue's
     // wakes, once, in id order; never sweep an agent's other issues under it.
     const wakes = comments.some(comment => !comment.beforePress) ? await tx.select().from(agentWakeupRequests).where(and(
@@ -125,9 +171,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     }
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       jsonb_build_object('personStopReadmitted', ${JSON.stringify(readmitted)}::jsonb, 'personStop',
-        (${heartbeatRuns.resultJson}->'personStop') || jsonb_build_object('returned',
-          (select coalesce(jsonb_agg(distinct id), '[]'::jsonb) from jsonb_array_elements(
-            coalesce(${heartbeatRuns.resultJson}#>'{personStop,returned}', '[]'::jsonb) || ${JSON.stringify(mine)}::jsonb) as ids(id))))` })
+        (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine, "provider")})` })
       .where(eq(heartbeatRuns.id, run.id));
     if (Object.keys(readmitted).length) await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId });
   });
@@ -149,12 +193,15 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
   )).orderBy(asc(agentWakeupRequests.id)).for("update") : [];
   const received = Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {})
     .concat(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []);
-  const ids = [...new Set([...contextIds(context), ...wakes.flatMap(wake => wakeIds(wake.payload))])].filter(id => !received.includes(id));
-  const mine = ids.length ? (await target.select({ id: issueComments.id }).from(issueComments).where(and(
+  // Keep UUID lock order; the stable sort retains it for equal request times.
+  const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
+  const ids = [...new Set([...contextIds(context), ...orderedWakes.flatMap(wake => wakeIds(wake.payload))])].filter(id => !received.includes(id));
+  const eligible = new Set(ids.length ? (await target.select({ id: issueComments.id }).from(issueComments).where(and(
     inArray(issueComments.id, ids), eq(issueComments.companyId, run.companyId),
     ...(typeof issueId === "string" ? [eq(issueComments.issueId, issueId)] : []), eq(issueComments.authorUserId, userId),
     isNull(issueComments.deletedAt), sql`${issueComments.createdAt} <= coalesce(
-      (select result_json#>>'{personStop,requestedAt}' from ${heartbeatRuns} where id = ${runId}), ${pressedAt})::timestamptz`))).map(row => row.id) : [];
+      (select result_json#>>'{personStop,requestedAt}' from ${heartbeatRuns} where id = ${runId}), ${pressedAt})::timestamptz`))).map(row => row.id) : []);
+  const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
   for (const wake of wakes) {
     const original = wakeIds(wake.payload);
     if (!original.some(id => mine.includes(id))) continue;
@@ -165,8 +212,7 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
   if (mine.length || run.status === "running" || (settleWakeInput && run.resultJson?.personStop)) await target.update(heartbeatRuns).set({ resultJson:
     sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
       ${JSON.stringify({ requestedAt: pressedAt, userId })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb) ||
-      jsonb_build_object('returned', (select coalesce(jsonb_agg(distinct id), '[]'::jsonb) from jsonb_array_elements(
-        coalesce(${heartbeatRuns.resultJson}->'personStop'->'returned', '[]'::jsonb) || ${JSON.stringify(mine)}::jsonb) as ids(id))))` })
+      ${mergePersonStopReturned(mine)})` })
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, run.status))).returning({ id: heartbeatRuns.id }).then(rows => {
       if (!rows.length) logger.info({ runId }, "Run changed while returning stopped input; returning current Stop state");
     });

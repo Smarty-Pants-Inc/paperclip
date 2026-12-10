@@ -108,8 +108,8 @@ export interface EnvironmentSecretRefDescriptor {
 
 export const environmentsApi = {
   list: (companyId: string) => api.get<Environment[]>(`/companies/${companyId}/environments`),
-  capabilities: (companyId: string) =>
-    api.get<EnvironmentCapabilities>(`/companies/${companyId}/environments/capabilities`),
+  capabilities: (companyId: string, assigneeId?: string) =>
+    api.get<EnvironmentCapabilities>(`/companies/${companyId}/environments/capabilities${assigneeId ? `?assigneeId=${encodeURIComponent(assigneeId)}` : ""}`),
   lease: (leaseId: string) => api.get<EnvironmentLease>(`/environment-leases/${leaseId}`),
   secretRefs: (environmentId: string) =>
     api.get<{ refs: EnvironmentSecretRefDescriptor[] }>(`/environments/${environmentId}/secret-refs`),

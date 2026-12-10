@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useState, type Dispatch, type SetStateAction } from "react";
 
+export const ToolDisplayContext = createContext<{ full: boolean; setFull: (full: boolean) => void } | null>(null);
+
 // A phase can move from the live tail into persisted history. Its expansion
 // belongs to the logical phase, not whichever component currently hosts it.
 export const TaskChatExpansionState = createContext<Map<string, boolean> | null>(null);

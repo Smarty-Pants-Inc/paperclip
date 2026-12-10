@@ -29,6 +29,7 @@ import {
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { inUuidArray } from "../database-id-filter.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
@@ -691,7 +692,9 @@ export function activityService(db: Db) {
           ),
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
-      const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));
+      // A read-only SELECT on the pooled Db, outside any transaction. Each await
+      // of the built query sends it again, so a dropped connection is replayed.
+      const runs = await retryIdempotentDatabaseOperation(() => limit === undefined ? runsQuery : runsQuery.limit(limit));
 
       if (runs.length === 0) return [];
       const runIds = runs.map((run) => run.runId);

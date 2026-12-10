@@ -685,8 +685,16 @@ export type RemoteWorkspaceSavePhaseTiming = {
 
 const elapsedSince = (started: number) => Math.max(0, Math.round(performance.now() - started));
 
+export type CapturedWorkspaceReceipt = { manifestDigest: string; sha256: string; byteSize: number; entries: number };
+
 export async function captureRemoteWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  /**
+   * Called with the sandbox's immutable capture receipt before the archive is downloaded. When it
+   * returns true the caller has proven these exact bytes are already saved, so only the archive's
+   * manifest is fetched (`archiveBodySkipped`); the returned archive then holds no file bodies.
+   */
+  reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -778,6 +786,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
@@ -831,12 +840,21 @@ async function captureSandboxWorkspaceArchive(input: {
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0) throw new Error("remote_workspace_capture_receipt_invalid");
   timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
+  const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
+  // These exact bytes are already saved: publication needs only the manifest, which the
+  // receipt's digest proves. If the manifest cannot be fetched, download the archive as usual.
+  if (input.reusesSavedArchive && await input.reusesSavedArchive(receipt)) {
+    const manifest = await transferCapturedManifest(input.target, input.operationId, staged.directory, sandboxArchive,
+      receipt.manifestDigest).catch(() => null);
+    if (manifest) return { ...receipt, ...manifest, archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
+      ...(sandboxAvailableBytes !== undefined ? { sandboxAvailableBytes } : {}) };
+  }
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-upload-"));
   const archivePath = path.join(root, "workspace.pcws");
   try {
     const transferStarted = performance.now();
     await transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
-      files: [{ kind: "file", sourcePath: layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive, targetPath: archivePath }],
+      files: [{ kind: "file", sourcePath: sandboxArchive, targetPath: archivePath }],
     }], receipt.byteSize);
     timing.transferMs = elapsedSince(transferStarted);
     const transferred = await lstat(archivePath);
@@ -851,6 +869,48 @@ async function captureSandboxWorkspaceArchive(input: {
   } catch (error) {
     await rm(root, { recursive: true, force: true });
     if (!(error instanceof Error && error.message === REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH)) noteProviderRefusal("download", error);
+    throw error;
+  }
+}
+
+/**
+ * Copies only the archive's header and manifest out of the sandbox, and checks the manifest's digest.
+ * Each immutable capture publishes one manifest copy at a fixed path, so a retried save reuses it.
+ */
+async function transferCapturedManifest(target: RemoteWorkspaceTarget, operationId: string, directory: string,
+  sandboxArchive: string, manifestDigest: string) {
+  const manifestPath = path.posix.join(directory, `manifest-${manifestDigest}`, "workspace.pcws");
+  const extract = String.raw`const fs=require('node:fs/promises'),path=require('node:path');(async()=>{
+   const [archive,file]=process.argv.slice(1),handle=await fs.open(archive,'r');let temp;
+   try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||head.subarray(0,6).toString()!=='PCWS1\n')throw Error('invalid');
+    const size=head.readUInt32BE(6);if(size>67108864)throw Error('too_large');
+    await fs.mkdir(path.dirname(file),{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});
+    const dir=await fs.lstat(path.dirname(file)),existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});
+    if(!dir.isDirectory()||dir.isSymbolicLink())throw Error('unsafe');
+    if(!existing?.isFile()||existing.size!==10+size){
+     const manifest=Buffer.alloc(size);if((await handle.read(manifest,0,size,10)).bytesRead!==size)throw Error('truncated');
+     temp=file+'.'+require('node:crypto').randomUUID()+'.tmp';
+     await fs.writeFile(temp,Buffer.concat([head,manifest]),{mode:0o600,flag:'wx'});await fs.rename(temp,file);temp=undefined;}
+    process.stdout.write(JSON.stringify({byteSize:10+size}));
+   }finally{await handle.close();if(temp)await fs.rm(temp,{force:true}).catch(()=>{});}
+  })().catch(()=>{process.stderr.write('remote_workspace_manifest_capture_failed');process.exitCode=1});`;
+  const copied = JSON.parse(await command(target, "capture", ["-e", extract, sandboxArchive, manifestPath])) as { byteSize: number };
+  if (!Number.isSafeInteger(copied.byteSize) || copied.byteSize < 10 || copied.byteSize > 10 + 64 * 1024 * 1024) {
+    throw new Error("remote_workspace_manifest_capture_invalid");
+  }
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-manifest-"));
+  const archivePath = path.join(root, "workspace.pcws");
+  try {
+    await transferArchive(target, "syncOut", [{ operationId, files: [{ kind: "file", sourcePath: manifestPath, targetPath: archivePath }] }],
+      copied.byteSize);
+    const bytes = await readFile(archivePath);
+    if (bytes.length !== copied.byteSize || bytes.subarray(0, 6).toString() !== "PCWS1\n" || bytes.readUInt32BE(6) !== bytes.length - 10
+      || createHash("sha256").update(bytes.subarray(10)).digest("hex") !== manifestDigest) {
+      throw new Error("remote_workspace_manifest_capture_invalid");
+    }
+    return { archivePath, cleanup: () => rm(root, { recursive: true, force: true }) };
+  } catch (error) {
+    await rm(root, { recursive: true, force: true });
     throw error;
   }
 }

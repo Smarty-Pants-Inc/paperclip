@@ -1,3 +1,4 @@
+import { ProjectGitAuthorizationRequestCard } from "./ProjectGitAuthorizationRequestCard";
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
 import { ResumeReviewAction } from "./ResumeReviewAction";
@@ -4687,6 +4688,10 @@ export function IssueThreadInteractionCard({
               onRejectInteraction={onRejectInteraction}
               externalReferences={externalReferences}
             />
+          ) : interaction.kind === "request_confirmation" && interaction.payload.projectGitAuthorization ? (
+            <ProjectGitAuthorizationRequestCard interaction={interaction} footerSlot={footerSlot} externalReferences={externalReferences}
+              onAccept={onAcceptInteraction ? grantId => onAcceptInteraction(interaction, undefined, [grantId]) : undefined}
+              onReject={onRejectInteraction ? () => onRejectInteraction(interaction) : undefined} />
           ) : connectionAuthorization
             && interaction.kind === "request_confirmation"
             && connectionAuthorizationState ? (

@@ -34,14 +34,21 @@ output produced before the revocation.
 
 The open pages of one signed-in person can also share one event's reads, so an
 isolated event can cost one set of permission reads for all of that person's
-pages in the company instead of one set per page, and one run binding read for
-every page that delivers it. A page joins a permission read only while it
-is in flight, only for the same event, person and company, and only for an event
-this server process published itself. A finished read is not handed
-to another page, and a joined read is not kept for that page's later events. If
-the shared read fails, each page that joined it makes its own read. Agent-key,
-delegated and cloud-header connections, privacy shadow mode, and servers that
-take their events from the cross-process relay keep one set of reads per page.
+pages in the company instead of one set per page. For a task or run event that
+set is one shared read: the company check, the run binding and the task read
+decision, and the page makes no company check or run binding read of its own
+first. A page joins a permission read only for the same event, person and
+company, and only before the read is sent: it is sent on the next turn of the
+event loop, and it reads every permission input it uses itself, including the
+instance administrator status that selects the task privacy check. So it reads
+permissions no older than the request of any page that shares it. A page that
+asks later makes its own read, so a removal, revocation or erasure committed
+before a page asks applies to that page. With cross-process live events an event
+is identified by its publisher and its id. A finished read is not handed to
+another page, and a joined read is not kept for that page's later events. If the
+shared read fails, each page that joined it makes its own read. Agent-key,
+delegated and cloud-header connections and privacy shadow mode keep one set of
+reads per page.
 
 ## Additive negotiation
 

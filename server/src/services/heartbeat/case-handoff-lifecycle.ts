@@ -246,14 +246,16 @@ export async function recordCaseHandoffExecutionReleased(db: Db, runId: string, 
   });
 }
 
-export async function isCaseHandoffSourceReleased(db: Db, input: { runId: string; issueId: string }): Promise<boolean> {
+export async function isCaseHandoffSourceReleased(db: Db, input: { runId: string; issueId: string; toAgentId?: string }): Promise<boolean> {
   const run = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).then(rows => rows[0]);
   if (!run || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(run.status) ||
       isNativeRunnerOwnershipHeld(run)) return false;
   const marker = run.resultJson?.caseHandoffExecutionReleased as Record<string, unknown> | undefined;
   if (await hasPendingRunCleanup(db, run.companyId, run.id)) return false;
-  if (await getExecutionBlocker(db, run.companyId, input.issueId)) return false;
-  if (marker?.schema === "paperclip.case-handoff-release.v1" && marker.runId === run.id && marker.issueId === input.issueId) return true;
+  const released = marker?.schema === "paperclip.case-handoff-release.v1" && marker.runId === run.id && marker.issueId === input.issueId;
+  const pendingHandoffOwner = released && input.toAgentId ? { sourceRunId: run.id, toAgentId: input.toAgentId } : undefined;
+  if (await getExecutionBlocker(db, run.companyId, input.issueId, { pendingHandoffOwner })) return false;
+  if (released) return true;
   // A controller may die after cleanup but before writing its marker. Recover
   // only from host/provider-owned stop evidence, never a terminal status or an
   // expired controller lease. Workspace recovery remains an independent gate.

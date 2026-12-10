@@ -135,15 +135,20 @@ export function resolveTaskStatusPresentation(input: TaskStatusPresentationInput
   return { glyphStatus: visibleStatus, label: taskStatusLabel(visibleStatus), ariaLabel: taskStatusLabel(visibleStatus) };
 }
 
+function hasAssigneeId(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0;
+}
+
 /** Spread this on every task status surface so no view drops human-wait evidence. */
 export function taskStatusIconProps(task: TaskStatusPresentationInput & { metadata?: Record<string, unknown> }): TaskStatusPresentationInput {
-  const metadataAssignee = task.metadata?.assigneeUserId;
+  // An explicit assignment (null included) decides; a second projection without one keeps the bit.
+  const personReview = task.assigneeUserId !== undefined
+    ? hasAssigneeId(task.assigneeUserId)
+    : hasAssigneeId(task.metadata?.assigneeUserId) || task.personReview;
   return {
     id: task.id,
     status: task.status,
-    // An explicit assignment (null included) decides; a second projection without one keeps the bit.
-    ...(task.status === "in_review" && (task.assigneeUserId !== undefined ? task.assigneeUserId
-      : typeof metadataAssignee === "string" || task.personReview) ? { personReview: true } : {}),
+    ...(task.status === "in_review" && personReview ? { personReview: true } : {}),
     displayStatus: task.displayStatus ?? null,
     externalConversationState: task.externalConversationState ?? null,
     blockerAttention: task.blockerAttention ?? null,

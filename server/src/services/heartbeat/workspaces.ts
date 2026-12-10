@@ -16,7 +16,7 @@ import { sql } from "drizzle-orm";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
-import { paperclipRunnerSessionAdapterConfig, sessionAgentRuntimeConfig, sessionEnvironment } from "./session-fingerprint-inputs.js";
+import { paperclipRunnerSessionAdapterConfig, previousPiSessionLevelInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
 import {
   PROJECT_REPOSITORIES_DIR,
   readGitWorkspaceSnapshot,
@@ -2797,6 +2797,7 @@ export function buildSessionConfigCategoryValues(input: {
   agentConfigRevision: unknown;
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
+  retainPiTurnLevel?: boolean;
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
     input.secretManifest,
@@ -2820,18 +2821,20 @@ export function buildSessionConfigCategoryValues(input: {
   if (issueSettings.mode === workspaceConfig.requestedMode) delete issueSettings.mode;
   workspaceConfig.issueSettings = Object.keys(issueSettings).length ? issueSettings : null;
   const legacy = input.legacyComposition === true;
+  const runnerConfig = legacy || input.adapterType !== "paperclip_runner"
+    ? null : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig);
+  const piTurn = runnerConfig && input.effectiveAdapterConfig.provider === "pi_rpc" && !input.retainPiTurnLevel
+    ? sessionPiTurnSettings(runnerConfig, input.issueOverrides) : null;
   return {
     adapter: {
       adapterType: input.adapterType,
       ...(input.agentIdentityKeyId ? { agentIdentityKeyId: input.agentIdentityKeyId } : {}),
       ...(legacy ? { agentConfigRevision: input.agentConfigRevision } : {}),
     },
-    adapterConfig: legacy || input.adapterType !== "paperclip_runner"
-      ? input.effectiveAdapterConfig
-      : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig),
+    adapterConfig: piTurn?.adapterConfig ?? runnerConfig ?? input.effectiveAdapterConfig,
     agentRuntimeConfig: legacy ? input.agentRuntimeConfig : sessionAgentRuntimeConfig(input.agentRuntimeConfig),
     instructions: input.instructions,
-    issueOverrides: input.issueOverrides,
+    issueOverrides: piTurn ? piTurn.issueOverrides : input.issueOverrides,
     workspaceConfig,
     environment: legacy ? input.environment : sessionEnvironment(input.environment),
     envBindings: {
@@ -2862,6 +2865,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   agentConfigRevision?: unknown;
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
+  previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown> };
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -2892,7 +2896,9 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   if (effectiveAdapterConfig.paperclipRuntimeSkills !== undefined) {
     effectiveAdapterConfig.paperclipRuntimeSkills = versionedSkills(effectiveAdapterConfig.paperclipRuntimeSkills);
   }
-  const categoryValues = buildSessionConfigCategoryValues({
+  const previousPi = input.adapterType === "paperclip_runner" && effectiveAdapterConfig.provider === "pi_rpc"
+    ? input.previousPiFingerprint : undefined;
+  let categoryValues = buildSessionConfigCategoryValues({
     adapterType: input.adapterType,
     effectiveAdapterConfig,
     agentRuntimeConfig: input.agentRuntimeConfig,
@@ -2908,11 +2914,21 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     agentConfigRevision: input.agentConfigRevision ?? null,
     agentIdentityKeyId: input.agentIdentityKeyId,
     legacyComposition: input.legacyComposition,
+    retainPiTurnLevel: previousPi !== undefined,
   });
-  const fingerprints = createEffectiveRunConfigFingerprints({
-    session: categoryValues,
-    secretManifest,
-  });
+  let fingerprints = createEffectiveRunConfigFingerprints({ session: categoryValues, secretManifest });
+  if (previousPi && fingerprints.sessionFingerprint.fingerprint !== previousPi.fingerprint) {
+    // Only the two level-bearing inputs vary. Reuse the same instructions and
+    // every other category, and compare the entire previous-writer fingerprint.
+    for (const levels of previousPiSessionLevelInputs(categoryValues.adapterConfig, categoryValues.issueOverrides, previousPi.agentConfig)) {
+      const session = { ...categoryValues, ...levels };
+      const candidate = createEffectiveRunConfigFingerprints({ session, secretManifest });
+      if (candidate.sessionFingerprint.fingerprint !== previousPi.fingerprint) continue;
+      categoryValues = session;
+      fingerprints = candidate;
+      break;
+    }
+  }
   const categoryFingerprints = createEffectiveRunConfigSubcategoryFingerprints({
     category: "session",
     value: categoryValues,

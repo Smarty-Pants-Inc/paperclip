@@ -464,7 +464,8 @@ With the setting on, startup also creates the `process_work_claims` table if it
 is missing, through the migration connection when one is set, and adds the
 `claimed_at` and `claimant_role` columns to a table an earlier build created. The table is not
 part of the migration sequence, and its definition lives outside `schema/` so
-`db:generate` does not emit it.
+`db:generate` does not emit it. The one-row `instance_scan_lease` table is
+created the same way; it names the controller boot that runs the shared scans.
 
 Durable delivery queues cross the connection. Any process can publish a queue
 write even if it has no worker for that queue. By default only controllers

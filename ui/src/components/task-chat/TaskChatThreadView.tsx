@@ -94,6 +94,8 @@ interface TaskChatThreadViewProps {
   renderQueuedAction?: (item: TaskChatMessageItem) => ReactNode;
   /** A streaming turn keeps its chronological keyed slot when it settles. */
   renderTurn?: (item: TaskChatTurnItem) => ReactNode;
+  /** Renders the authorized Pause action for an eligible stopped turn. */
+  renderStoppedRunPause?: (item: TaskChatTurnItem) => ReactNode;
   /** One execution notice, replacing its current slot or following the last turn. */
   executionNotice?: { itemId?: string; content: ReactNode };
   /** Requeues a blocked task from its no-live-execution-path failure surfaces. */
@@ -177,8 +179,9 @@ function renderItem(
   onOpenSkill?: (skillId: string, name: string) => void,
   onOpenBrowser?: (browserId: string) => void,
   unheard = false,
+  renderStoppedRunPause?: (item: TaskChatTurnItem) => ReactNode,
 ) {
-  const footerRetryFor = (turn: TaskChatTurnItem) => {
+  const footerActionFor = (turn: TaskChatTurnItem) => {
     const actions = turn.footerNotice?.kind === "message" ? renderMessageActions?.(turn.footerNotice) : null;
     if (actions) return actions;
     const marker = turn.footerRetryMarker;
@@ -186,7 +189,7 @@ function renderItem(
     return retry ? <Button type="button" variant="outline" size="xs" disabled={retryFailedRunId === marker?.runId}
       data-testid="task-chat-run-failed-try-again"
       onClick={() => { void Promise.resolve().then(retry).catch(() => undefined); }}>
-      {retryFailedRunId === marker?.runId ? "Trying again..." : "Try again"}</Button> : null;
+      {retryFailedRunId === marker?.runId ? "Trying again..." : "Try again"}</Button> : renderStoppedRunPause?.(turn) ?? null;
   };
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
@@ -270,7 +273,7 @@ function renderItem(
             at={attachedTurnItem.finishedAtMs ?? item.createdAtIso ?? item.atMs}
             timestamp={item.timestamp} copyText={item.text} actions={actions}
             notice={attachedTurnItem.footerNotice}
-            retry={footerRetryFor(attachedTurnItem)}
+            retry={footerActionFor(attachedTurnItem)}
           /> : undefined}
           onTryAgainNoLiveExecutionPath={onTryAgainNoLiveExecutionPath}
           tryAgainNoLiveExecutionPathPending={
@@ -341,7 +344,7 @@ function renderItem(
       return (
         <TaskChatTurn
           item={item}
-          footerRetry={footerRetryFor(item)}
+          footerRetry={footerActionFor(item)}
           renderChild={(child) =>
             renderItem(
               child,
@@ -424,6 +427,7 @@ export function TaskChatThreadView({
   renderMessageActions,
   renderQueuedAction,
   renderTurn,
+  renderStoppedRunPause,
   executionNotice,
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending = false,
@@ -513,6 +517,7 @@ export function TaskChatThreadView({
         runRetry ?? onTryAgainNoLiveExecutionPath,
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+        false, renderStoppedRunPause,
       );
     };
     const replayClass = (item: TaskChatItem) => replayMask
@@ -600,7 +605,7 @@ export function TaskChatThreadView({
     );
   }, [
     visibleItems, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
-    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, executionNotice, onboardingWelcomeAnimation, historyVisible,
+    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, renderStoppedRunPause, executionNotice, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
     replayMask,
@@ -627,7 +632,7 @@ export function TaskChatThreadView({
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{executionNotice.content}</div> : null}
       {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-thread-item-kind="human" className={cn(streamlined && taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null), replayMask && ANALYTICS_MASK_CLASS)}>
         <TaskChatQuestionGroup questionId={item.id}>
-          {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true)}
+          {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true, renderStoppedRunPause)}
         </TaskChatQuestionGroup>
       </div>)}
       </TaskChatQuestionOrder>
