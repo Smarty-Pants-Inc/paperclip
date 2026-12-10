@@ -1292,6 +1292,8 @@ export async function closeWarmNativeSessionsForEnvironment(input: {
   runId?: string;
   reason: string;
   forceStopUnsettled?: boolean;
+  /** Arm the bounded idle-close retry after a first failed close, so a temporary failure can still save. */
+  retryIdleCloseOnFailure?: boolean;
   db?: Db;
 }): Promise<WarmNativeSessionCloseResult> {
   return closeIdleWarmNativeSessions(input);
@@ -1476,6 +1478,7 @@ async function closeIdleWarmNativeSessions(input: {
   abort?: AbortSignal;
   canRetire?: () => boolean;
   forceStopUnsettled?: boolean;
+  retryIdleCloseOnFailure?: boolean;
   db?: Db;
 }): Promise<WarmNativeSessionCloseResult> {
   let closed = 0;
@@ -1525,7 +1528,7 @@ async function closeIdleWarmNativeSessions(input: {
           return;
         }
         failed += 1;
-        if (!detach && entry.idleCloseRetries !== undefined) retryIdleCloseAfterSweep.push([sessionId, entry]);
+        if (!detach && (entry.idleCloseRetries !== undefined || input.retryIdleCloseOnFailure)) retryIdleCloseAfterSweep.push([sessionId, entry]);
         const forced = forcedStopFailure === undefined ? "" : `; forced Runner stop failed: ${describeWarmCloseFailure(forcedStopFailure)}`;
         failures.push({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
           providerLeaseId: entry.providerLeaseId ?? null,
