@@ -268,7 +268,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     || !repairStatus && (isWaitingCopy(repairText)
       || presentation?.responsibility === "system" && (presentation.state === "working" && Boolean(presentation.recoveryStep)
         || presentation.state === "retry_scheduled" && Boolean(presentation.nextRetryAt))));
-  const personStopped = isPersonStoppedRun({ resultJson: observedResultJson, errorCode: observedErrorCode });
+  // The server's verdict says when it observed a person's own Stop; the run row read separately may not be here yet.
+  const personStopped = presentation?.observedRunPersonStopped === true || isPersonStoppedRun({ resultJson: observedResultJson, errorCode: observedErrorCode });
   const heldMessageCount = blocker?.savedMessageCount ?? 0;
   // Stop is not a failure, but it does not resolve any hold on saved messages.
   if (!workspaceRepairRequired && heldMessageCount <= 0 && personStopped) return null;
