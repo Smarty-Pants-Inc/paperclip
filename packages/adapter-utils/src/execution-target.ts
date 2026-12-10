@@ -302,7 +302,10 @@ export interface PreparedAdapterExecutionTargetRuntime {
 
 export interface AdapterExecutionTargetProcessOptions {
   cwd: string;
+  /** Environment from explicit adapter bindings and generated runtime values. */
   env: Record<string, string>;
+  /** A host-merged environment for local execution only. Never serialized. */
+  localEnv?: Record<string, string>;
   stdin?: string;
   timeoutSec: number;
   graceSec: number;
@@ -757,21 +760,24 @@ export async function ensureAdapterExecutionTargetCommandResolvable(
   target: AdapterExecutionTarget | null | undefined,
   cwd: string,
   env: NodeJS.ProcessEnv,
-  options: { installCommand?: string | null; timeoutSec?: number | null } = {},
+  options: {
+    installCommand?: string | null;
+    timeoutSec?: number | null;
+    /** Host-merged values for local command resolution (including the SSH client). */
+    localEnv?: NodeJS.ProcessEnv;
+  } = {},
 ) {
   if (target?.kind === "remote" && target.transport === "sandbox") {
     await ensureSandboxCommandResolvable(
       command,
       target,
-      sanitizeRemoteExecutionEnv(Object.fromEntries(
-        Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-      )),
+      sanitizeRemoteExecutionEnv(env, options.localEnv === undefined ? process.env : {}),
       options.installCommand?.trim() || null,
       options.timeoutSec,
     );
     return;
   }
-  await ensureCommandResolvable(command, cwd, env, {
+  await ensureCommandResolvable(command, cwd, options.localEnv ?? env, {
     remoteExecution: adapterExecutionTargetToRemoteSpec(target),
   });
 }
@@ -943,7 +949,7 @@ export async function runAdapterExecutionTargetProcess(
 ): Promise<RunProcessResult> {
   if (target?.kind === "remote" && target.transport === "sandbox") {
     const runner = requireSandboxRunner(target);
-    const env = sanitizeRemoteExecutionEnv(options.env);
+    const env = sanitizeRemoteExecutionEnv(options.env, options.localEnv === undefined ? process.env : {});
     await options.onRuntimeProgress?.({
       phase: "adapter_startup",
       message: "Starting adapter in environment",
@@ -994,8 +1000,8 @@ export async function runAdapterExecutionTargetProcess(
 
   const env =
     target?.kind === "remote" && target.transport === "ssh"
-      ? sanitizeRemoteExecutionEnv(options.env)
-      : options.env;
+      ? sanitizeRemoteExecutionEnv(options.env, options.localEnv === undefined ? process.env : {})
+      : options.localEnv ?? options.env;
 
   const result = await runChildProcess(runId, command, args, {
     cwd: options.cwd,
@@ -1242,6 +1248,7 @@ export async function ensureAdapterExecutionTargetRuntimeCommandInstalled(input:
   installCommand?: string | null;
   detectCommand?: string | null;
   cwd: string;
+  /** Explicit guest bindings only; the installer runs in the sandbox. */
   env: Record<string, string>;
   timeoutSec?: number;
   graceSec?: number;
