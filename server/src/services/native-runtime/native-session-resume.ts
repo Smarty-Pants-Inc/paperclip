@@ -631,15 +631,24 @@ function withoutPiThinkingLevel({ piRpcThinkingLevel: _level, ...provider }: PiS
   return provider;
 }
 
-/** Pi applies the level on process launch. Only saved session state, not live process identity, may cross levels. */
-export function nativeSessionProvidersMatchAcrossPiLevels(previous: SessionProvider, current: SessionProvider): boolean {
-  return hasCompatiblePiLevel(previous) && hasCompatiblePiLevel(current) &&
-    previous.piRpcThinkingLevel !== current.piRpcThinkingLevel &&
-    JSON.stringify(withoutPiThinkingLevel(previous)) === JSON.stringify(withoutPiThinkingLevel(current));
+function hasCompatiblePiSelection(provider: SessionProvider): provider is PiSessionProvider {
+  // Match Pi's admitted provider/model form, not a catalog of possible models.
+  return hasCompatiblePiLevel(provider) && typeof provider.model === "string" &&
+    /^[^/\s]+\/\S+$/.test(provider.model) && !/[\x00-\x1f\x7f]/.test(provider.model);
 }
 
-export function nativeSessionProvidersMatch(previous: SessionProvider, current: SessionProvider): boolean {
-  return JSON.stringify(previous) === JSON.stringify(current) || nativeSessionProvidersMatchAcrossPiLevels(previous, current);
+/** Pi applies these selections on process launch. Use only for saved state across distinct runs. */
+export function nativeSessionProvidersMatchAcrossPiSelections(previous: SessionProvider, current: SessionProvider): boolean {
+  if (!hasCompatiblePiSelection(previous) || !hasCompatiblePiSelection(current)) return false;
+  const { model: previousModel, ...previousProvider } = withoutPiThinkingLevel(previous);
+  const { model: currentModel, ...currentProvider } = withoutPiThinkingLevel(current);
+  return (previousModel !== currentModel || previous.piRpcThinkingLevel !== current.piRpcThinkingLevel) &&
+    isDeepStrictEqual(previousProvider, currentProvider);
+}
+
+export function nativeSessionProvidersMatch(previous: SessionProvider, current: SessionProvider, acrossRuns = false): boolean {
+  return JSON.stringify(previous) === JSON.stringify(current) ||
+    (acrossRuns && nativeSessionProvidersMatchAcrossPiSelections(previous, current));
 }
 
 /** After an exact digest miss, try the other legal Pi levels using the saved artifact's own digest. */
@@ -891,6 +900,8 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("execution_parse", "parseable", "invalid"); } catch { /* measuring only */ }
     return null;
   }
+  const providerMatches = nativeSessionProvidersMatch(previousExecution.provider, current.provider,
+    input.previousRun.id !== current.binding.runId);
   if (
     previousExecution.binding.runId !== input.previousRun.id ||
     previousExecution.binding.companyId !== current.binding.companyId ||
@@ -904,7 +915,7 @@ export function rebindNativeSessionCheckpoint(input: {
       ? previousExecution.executionMode
       : "default") !==
       ("executionMode" in current ? current.executionMode : "default") ||
-    !nativeSessionProvidersMatch(previousExecution.provider, current.provider) ||
+    !providerMatches ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
     ("runtimeContext" in previousExecution && "runtimeContext" in current &&
@@ -925,7 +936,7 @@ export function rebindNativeSessionCheckpoint(input: {
       else if (("executionMode" in previousExecution ? previousExecution.executionMode : "default") !== ("executionMode" in current ? current.executionMode : "default")) {
         warnRefusal("execution_mode", "executionMode" in current ? current.executionMode : "default", "executionMode" in previousExecution ? previousExecution.executionMode : "default");
       }
-      else if (!nativeSessionProvidersMatch(previousExecution.provider, current.provider)) warnRefusal("provider_configuration", current.provider, previousExecution.provider);
+      else if (!providerMatches) warnRefusal("provider_configuration", current.provider, previousExecution.provider);
       else if (previousExecution.schema !== current.schema) warnRefusal("execution_schema", current.schema, previousExecution.schema);
       else if (("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated")) {
         warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
