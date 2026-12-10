@@ -402,25 +402,46 @@ describe("unconfirmed Boat results of read-only provider pack commands", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each(["ran", "unknown"])("never re-sends a verification whose result is unconfirmed with evidence=%s", async (evidence) => {
-    const execute = vi.fn(async () => { throw unconfirmed(evidence); });
-    const error = await runRemoteProviderVerification(execute, "provider pack verification").then(() => null, failure => failure);
-    expect(isRemoteProviderCommandUnconfirmed(error)).toBe(true);
-    expect(error.evidence).toBe(evidence);
-    expect(execute).toHaveBeenCalledTimes(1);
+  // Today's Boat add-on answers ran or unknown, never not_recorded. One lost reply on a
+  // valid staged pack must not fail the run: the probe is read-only, so it is read again.
+  it.each(["ran", "unknown"])("re-runs a verification unconfirmed with evidence=%s and verifies on a healthy second read", async (evidence) => {
+    vi.useFakeTimers();
+    try {
+      const execute = vi.fn().mockRejectedValueOnce(unconfirmed(evidence)).mockResolvedValueOnce(ok);
+      const result = runRemoteProviderVerification(execute, "provider pack verification");
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(result).resolves.toEqual(ok);
+      expect(execute).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
   });
 
-  it("runs a read once more only on not_recorded and passes other failures unchanged", async () => {
+  it.each(["ran", "unknown"])("fails as verification-unavailable when a re-run with evidence=%s is still unconfirmed", async (evidence) => {
+    vi.useFakeTimers();
+    try {
+      const execute = vi.fn(async () => { throw unconfirmed(evidence); });
+      const result = runRemoteProviderVerification(execute, "provider pack verification").then(() => null, failure => failure);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const error = await result;
+      expect(isRemoteProviderCommandUnconfirmed(error)).toBe(true);
+      expect(error.evidence).toBe(evidence);
+      expect(execute).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("runs a read once more on any unconfirmed evidence and passes other failures unchanged", async () => {
     const read = vi.fn().mockRejectedValueOnce(unconfirmed("not_recorded")).mockResolvedValueOnce("found");
     await expect(runRemoteProviderRead(read, "discovery")).resolves.toBe("found");
     expect(read).toHaveBeenCalledTimes(2);
     const twice = vi.fn(async () => { throw unconfirmed("not_recorded"); });
     await expect(runRemoteProviderRead(twice, "discovery")).rejects.toBeInstanceOf(RemoteProviderCommandUnconfirmedError);
     expect(twice).toHaveBeenCalledTimes(2);
+    const unknownOnce = vi.fn().mockRejectedValueOnce(unconfirmed("unknown")).mockResolvedValueOnce("found");
+    await expect(runRemoteProviderRead(unknownOnce, "discovery")).resolves.toBe("found");
+    expect(unknownOnce).toHaveBeenCalledTimes(2);
     const ran = vi.fn(async () => { throw unconfirmed("ran"); });
     await expect(runRemoteProviderRead(ran, "discovery")).rejects.toThrow(
       "runner_remote_provider_verification_unavailable: discovery unconfirmed (Boat command result_unconfirmed, evidence=ran (possibly ran).)");
-    expect(ran).toHaveBeenCalledTimes(1);
+    expect(ran).toHaveBeenCalledTimes(2);
     const other = new Error("socket hang up");
     await expect(runRemoteProviderRead(vi.fn(async () => { throw other; }), "discovery")).rejects.toBe(other);
   });

@@ -212,9 +212,9 @@ export function isRemoteProviderCommandUnconfirmed(error: unknown): error is Rem
   return error instanceof RemoteProviderCommandUnconfirmedError;
 }
 
-/** Runs one read-only provider pack command. A Boat result unconfirmed with
- * evidence not_recorded (Boat's own history does not hold it) runs it once
- * more; ran or unknown, or a second unconfirmed result, is thrown as
+/** Runs one read-only provider pack command. The command changes nothing, so
+ * a Boat result the add-on could not confirm (any evidence: ran, not_recorded
+ * or unknown) runs it once more; a second unconfirmed result is thrown as
  * {@link RemoteProviderCommandUnconfirmedError}. Other failures pass unchanged. */
 export async function runRemoteProviderRead<T>(execute: () => Promise<T>, label: string): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
@@ -223,7 +223,7 @@ export async function runRemoteProviderRead<T>(execute: () => Promise<T>, label:
     } catch (error) {
       const evidence = boatCommandUnconfirmedEvidence(error);
       if (evidence === null) throw error;
-      if (evidence !== "not_recorded" || attempt >= 2) throw new RemoteProviderCommandUnconfirmedError(label, evidence, error);
+      if (attempt >= 2) throw new RemoteProviderCommandUnconfirmedError(label, evidence, error);
     }
   }
 }
@@ -233,8 +233,8 @@ export async function runRemoteProviderRead<T>(execute: () => Promise<T>, label:
  * A completed, failing verifier is incompatible. An interrupted probe proves no
  * incompatibility. Exhaustion holds the original run: reattachment does not
  * spend a new provider attempt, so scheduling another attach could loop.
- * A Boat result unconfirmed with evidence not_recorded uses the same second
- * attempt; ran or unknown is not re-sent. Either way, still unconfirmed, it is
+ * A Boat result the add-on could not confirm uses the same second attempt,
+ * whatever its evidence: the probe is read-only. Still unconfirmed, it is
  * {@link RemoteProviderCommandUnconfirmedError}.
  */
 export async function runRemoteProviderVerification(
@@ -250,7 +250,7 @@ export async function runRemoteProviderVerification(
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") throw error;
       const evidence = boatCommandUnconfirmedEvidence(error);
-      if (evidence !== null && (evidence !== "not_recorded" || attempt >= 2)) {
+      if (evidence !== null && attempt >= 2) {
         throw new RemoteProviderCommandUnconfirmedError(label, evidence, error);
       }
       diagnostic = redactSensitiveText(error instanceof Error ? error.message : String(error)).slice(-1_024);

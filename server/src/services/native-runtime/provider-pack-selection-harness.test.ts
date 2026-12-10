@@ -254,4 +254,37 @@ describe("provider pack selection harness", () => {
     expect(code).toBe("runner_remote_provider_verification_unavailable");
     expect(nativeSessionFailureDisposition(1, new Date(0), code, { freshBootstrap: true }).phase).toBe("retryable_failure");
   }, 120_000);
+
+  // Today's Boat add-on answers evidence=unknown when one reply is lost. The verification is
+  // read-only, so it is read again: a valid staged pack is used and nothing is written.
+  it("uses a valid staged pack when one verification reply is unconfirmed", async () => {
+    const sandbox = await mkdtemp(join(root, "unconfirmed-once-"));
+    const home = join(sandbox, "home"), workspace = join(sandbox, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const staged = join(workspace, ".paperclip-runtime/paperclip-runner/provider-pack");
+    await writePack(staged, "b", large);
+    const { runner } = simulatedSandbox(home, workspace);
+    const sent: string[] = [];
+    let lost = 0;
+    const execute = runner.execute.bind(runner);
+    runner.execute = async request => {
+      sent.push([request.command, ...(request.args ?? [])].join(" "));
+      if (lost === 0 && request.args?.[0] === "-e" && request.args[2] === staged) {
+        lost += 1;
+        throw new Error("Boat command result_unconfirmed, evidence=unknown (possibly ran).");
+      }
+      return execute(request);
+    };
+    const syncIn = runner.syncIn!;
+    let uploads = 0;
+    runner.syncIn = async (...args) => { uploads += 1; return syncIn(...args); };
+    const prepared = await prepareRemoteProviderPackOnTarget({
+      target: { kind: "remote", transport: "sandbox", remoteCwd: workspace, runner } as never,
+      runner, configuredProviderPackRoot: server.configuredRoot, manifest: server.manifest, acceptProvenanceDifferences: true,
+    });
+    expect(prepared.source).toBe("staged");
+    expect(lost).toBe(1);
+    expect(uploads).toBe(0);
+    expect(sent.filter(command => /\bln -s\b|\brm -rf\b/.test(command))).toEqual([]);
+  }, 120_000);
 });
