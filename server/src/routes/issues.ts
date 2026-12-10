@@ -488,7 +488,7 @@ import {
 } from "../services/issue-queued-comment-queue.js";
 
 import { readLimitFromEnv } from "../services/env-limits.js";
-import { isHiringManagerOf } from "../services/hiring-manager.js";
+import { INTERRUPT_DENIAL, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 
 const MAX_ISSUE_COMMENT_LIMIT = 500;
 const commentAttachmentIdsSchema = z.lazy(() => z.array(z.string().uuid())
@@ -21055,8 +21055,7 @@ export function issueRoutes(
         if (req.actor.type !== "board" && !(runToInterrupt?.companyId === currentIssue.companyId
           && await isHiringManagerOf(db, req.actor, await agentsSvc.getById(runToInterrupt.agentId)))) {
           res.status(403).json({
-            error:
-              "Only board users can interrupt active runs from issue comments",
+            error: `${INTERRUPT_DENIAL} ${runToInterrupt ? NOT_CURRENT_HIRING_MANAGER : "This issue has no active run to interrupt."}`,
           });
           return;
         }
