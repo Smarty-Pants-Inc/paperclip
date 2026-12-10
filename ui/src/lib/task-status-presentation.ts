@@ -5,6 +5,8 @@ export interface TaskStatusPresentationInput {
   status: string;
   id?: string;
   assigneeUserId?: string | null;
+  /** True only for an in-review task assigned to a person; never carries the person's id. */
+  personReview?: boolean;
   displayStatus?: string | null;
   externalConversationState?: "active" | "waiting" | null;
   blockerAttention?: IssueBlockerAttention | null;
@@ -51,7 +53,7 @@ function waitingLabel(attention: IssueBlockerAttention | null | undefined): stri
 }
 
 function personAction(input: TaskStatusPresentationInput): string | null {
-  if (input.status === "in_review") return input.assigneeUserId ? "Decide approval" : null;
+  if (input.status === "in_review") return input.personReview || input.assigneeUserId ? "Decide approval" : null;
   if (Object.hasOwn(input, "actionRequired")) {
     const required = input.actionRequired;
     // Presence is authoritative, including null/false. Never resurrect the
@@ -139,7 +141,9 @@ export function taskStatusIconProps(task: TaskStatusPresentationInput & { metada
   return {
     id: task.id,
     status: task.status,
-    assigneeUserId: task.assigneeUserId === undefined && typeof metadataAssignee === "string" ? metadataAssignee : task.assigneeUserId,
+    // An explicit assignment (null included) decides; a second projection without one keeps the bit.
+    ...(task.status === "in_review" && (task.assigneeUserId !== undefined ? task.assigneeUserId
+      : typeof metadataAssignee === "string" || task.personReview) ? { personReview: true } : {}),
     displayStatus: task.displayStatus ?? null,
     externalConversationState: task.externalConversationState ?? null,
     blockerAttention: task.blockerAttention ?? null,
