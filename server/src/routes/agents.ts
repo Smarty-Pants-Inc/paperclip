@@ -7784,17 +7784,26 @@ export function agentRoutes(
       // Settled under the task then run locks. A correlated ACK or a held first-turn Stop confirms (the mark drops every
       // claim); a press that stopped nothing releases only its own claim, whatever the run's status by then, and the mark
       // goes with the last claim unless input was returned (then it stays, unconfirmed, with an empty `pending`).
-      const settle = async (confirmed: boolean) => { const publications: ActivityPublication[] = [], left = sql`(${pendingOf} - ${claimId}::text)`;
+      // A press that found no turn (foundNoTurn) decides again the run-end recovery that deferred to it (seam 0260); an
+      // uncertain press (interrupt lost, refused or timed out) decides nothing again: it may have stopped the turn.
+      const settle = async (confirmed: boolean, foundNoTurn = false) => { const publications: ActivityPublication[] = [], left = sql`(${pendingOf} - ${claimId}::text)`;
+        let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
           if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("update");
-          await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', (${heartbeatRuns.resultJson}->'personStop') - 'pending')`
+          // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
+          const [owed] = foundNoTurn ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
+            .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
+          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', (${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')`
             : sql`case when jsonb_array_length(${left}) = 0 and ${heartbeatRuns.resultJson}#>'{personStop,returned}' is null and ${heartbeatRuns.resultJson}->'startupCancellation' is null
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
-            .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`));
+            .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
+          if (owed?.deferred && released) replay = released;
           // The run outlives this Stop, so apply cancelRun's own pending-intent fence here: a hand-over bound to it is cancelled, not released.
           if (confirmed && typeof stopIssueId === "string") await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: existing.companyId, issueId: stopIssueId, sourceRunId: runId, reason: "Cancelled by a board operator", publications });
         });
-        publications.forEach(publishActivity); };
+        publications.forEach(publishActivity);
+        if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
+          .catch(error => logger.warn({ error, runId }, "person Stop could not decide review-path recovery again")); };
       // Seam 0247: his messages still QUEUED behind this run (never delivered) go back to him with the Stop, beside 0237's.
       const returnQueued = async () => { const issueId = existing.nativeIssueId ?? asRecord(existing.contextSnapshot)?.issueId;
         const userId = req.actor.userId;
@@ -7836,7 +7845,7 @@ export function agentRoutes(
         const [held] = await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))).returning({ id: heartbeatRuns.id });
         // A hold whose own write matched no row (the run ended first) stopped nothing: no fence, no exemption.
-        if (!held) { await settle(false); const ended = (await heartbeat.getRun(runId)) ?? existing;
+        if (!held) { await settle(false, true); const ended = (await heartbeat.getRun(runId)) ?? existing;
           res.json(await runRedactions.redactForRun(ended.companyId, runId, withoutRunLogBookkeeping(ended), getActorInfo(req).actorId)); return; }
         await settle(true);
         res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId));
@@ -7855,7 +7864,7 @@ export function agentRoutes(
         return;
       }
       if (landed || finishing?.resultId || outcome === "no_turn") {
-        if (!landed) await settle(false); // No pending settlement: an already-finished turn is a no-op.
+        if (!landed) await settle(false, true); // No pending settlement: an already-finished turn is a no-op.
         const stopped = (await heartbeat.getRun(runId)) ?? existing;
         res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, withoutRunLogBookkeeping(stopped), getActorInfo(req).actorId));
         return;
