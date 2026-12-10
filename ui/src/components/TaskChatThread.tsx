@@ -3084,6 +3084,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         (source.status === "cancelled" && isUserStop(source.id)) || terminalHydratedRunIds.has(source.id) ||
         entries.some((entry) => entry.kind === "run_terminal");
       const decidedCommentId = presentationDecisionCommentId(meta?.resultJson);
+      const stoppedFinalReceipt = meta?.resultJson?.stoppedFinalReceipt as
+        { commentId?: unknown; sourceEventId?: unknown } | undefined;
       const progressCommentIds = semanticProgressCommentIds(meta?.resultJson);
       const answerIds = visibleAgentCommentIdsByRun.get(source.id);
       const sourcePresentationCommentId = decidedCommentId === undefined
@@ -3523,6 +3525,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         : -1;
       const authoredFinals = projectedSegments.map(({ parsed }) =>
         paperclipRunnerFinalResponse(parsed, { ...yieldedOptions, yielded: sourceYielded }));
+      const authoredFinalEntries = authoredFinals.map((final, index) =>
+        final?.transcriptIndex == null ? undefined : segments[index]!.entries[final.transcriptIndex]);
       const authoredFinalTexts = new Set(authoredFinals.map(final => normalizedMessageText(final?.text ?? "")).filter(Boolean));
       const occurrences = new Map<string, number>();
       const finalOccurrences = authoredFinals.map(final => {
@@ -3546,6 +3550,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           replyByItem.set(comment.clientRequestId.slice(`native-final:${source.id}:`.length), comment);
       }
       for (const replies of repliesByText.values()) replies.sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
+      const continuousReplies = meta?.resultJson?.continuousReplies as Record<string, { commentId?: string }> | undefined;
+      // Saving can rewrite links or redact text. The native item receipt owns
+      // that saved reply even while the final event or run metadata is lagging.
+      const savedReplyForNativeItem = (itemId: string) => {
+        const receiptId = continuousReplies?.[itemId]?.commentId;
+        const keyedReply = replyByItem.get(itemId);
+        return (receiptId && replyRunId(commentsById.get(receiptId)) === source.id
+          ? messageItemsById.get(receiptId) : undefined) ??
+          (keyedReply ? messageItemsById.get(keyedReply.id) : undefined);
+      };
       let combinedBoardFinalId: string | undefined;
       let combinedBoardCommentAnchor: string | undefined;
       const settledSegmentFinalResponse = (
@@ -3556,15 +3570,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const mappedReplyId = continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.at(-1);
         const mappedReply = mappedReplyId ? messageItemsById.get(mappedReplyId) : undefined;
         const final = authoredFinals[segmentIndex];
-        const finalEntry = final?.transcriptIndex == null ? undefined : segments[segmentIndex]!.entries[final.transcriptIndex];
+        const finalEntry = authoredFinalEntries[segmentIndex];
         const finalItemId = finalEntry?.kind === "assistant" ? finalEntry.itemId : undefined;
-        const receipt = finalItemId ? (meta?.resultJson?.continuousReplies as Record<string, { commentId?: string }> | undefined)?.[finalItemId] : undefined;
-        // Saving can rewrite links or redact text. The native item receipt owns
-        // that saved reply even while the final event or run metadata is lagging.
-        const ownedReply = finalItemId ? replyByItem.get(finalItemId) : undefined;
-        const ownedItem = (receipt?.commentId && replyRunId(commentsById.get(receipt.commentId)) === source.id
-          ? messageItemsById.get(receipt.commentId) : undefined) ??
-          (ownedReply ? messageItemsById.get(ownedReply.id) : undefined);
+        const ownedItem = finalItemId ? savedReplyForNativeItem(finalItemId) : undefined;
         // Placement uses the question slot; the response clock still ends at
         // completion, never at that slot's opening timestamp.
         if (ownedItem) return { ...ownedItem, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
@@ -3650,6 +3658,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const stableRunnerSegment = sourceIsPaperclipRunner;
         if (segment.entries.length === 0 && !stableRunnerSegment) continue;
         const finalResponse = segmentFinalResponses[segmentIndex];
+        const authoredFinalEntry = authoredFinalEntries[segmentIndex];
         const finalEntry = segment.entries.findLast(entry => entry.kind === "assistant" && entry.channel === "final");
         // A committed reply is complete even if event history still has its partial stream.
         const savedFinal = finalResponse && messageItemsById.has(finalResponse.id);
@@ -3715,12 +3724,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnId,
           workHistory: segmentWorkHistory,
           finalResponse: finalResponse ?? null,
-          // A saved comment gets a new ID. Match the corresponding provider final to its
-          // actual turn end; neither a Stop press nor the word “Stopped.” proves authorship.
+          // Suppress only the selected native final or its matching saved reply.
+          // A same-text or same-segment fallback can belong to a different answer.
           finalIsStopMarker: Boolean(personStopped && meta?.resultJson?.personStop &&
-            finalResponse?.text === "Stopped." && finalEntry?.kind === "assistant" && !finalEntry.delta &&
-            finalEntry.text === "Stopped." && entries.some(entry => entry.steeringEvent?.kind === "end" &&
-              entry.steeringEvent.turnId && finalEntry.itemId === `${entry.steeringEvent.turnId}:stopped`)),
+            finalResponse?.text === "Stopped." && authoredFinalEntry?.kind === "assistant" &&
+            authoredFinalEntry.channel === "final" && !authoredFinalEntry.delta &&
+            authoredFinalEntry.text === "Stopped." && authoredFinalEntry.itemId &&
+            (finalResponse === authoredFinals[segmentIndex] ||
+              finalResponse.id === savedReplyForNativeItem(authoredFinalEntry.itemId)?.id ||
+              (savedFinal && stoppedFinalReceipt?.commentId === finalResponse.id &&
+                authoredFinalEntry.contentVersion?.sourceEventId &&
+                stoppedFinalReceipt.sourceEventId === authoredFinalEntry.contentVersion.sourceEventId)) &&
+            entries.some(entry => entry.steeringEvent?.kind === "end" && entry.steeringEvent.turnId &&
+              authoredFinalEntry.itemId === `${entry.steeringEvent.turnId}:stopped`)),
           finalCommentAnchorId: combinedBoardCommentAnchor,
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);

@@ -4,6 +4,8 @@ import type { CreateConfigValues, TranscriptEntry as SharedTranscriptEntry } fro
 // Content freshness is separate from placement and completion's clock.
 export interface TranscriptContentVersion {
   at: string;
+  /** Exact PRP completion event referenced by a saved presentation decision. */
+  sourceEventId?: string;
   sequence?: number;
   scope?: string;
   completed: boolean;
