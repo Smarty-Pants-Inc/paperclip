@@ -1,4 +1,5 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
+import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringWake } from "../../modules/wake-queue/index.js";
@@ -1624,6 +1625,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           { ignoreHeldReusableLease: continuesFinishedTurn })) {
           return declined("predecessor_cleanup_pending", previousRunId);
         }
+      }
+      // A finished run of this task still holds its sandbox to close the warm session it
+      // owes (the previous turn saves only on that close). Leave this run queued, shown as
+      // waiting for the previous run, until that release stops and keeps the sandbox; its
+      // acquisition then resumes the sandbox with the saved session, not a new one.
+      if (issueId) {
+        const owing = await runOwingWarmClose(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id });
+        if (owing) return declined("predecessor_cleanup_pending", owing);
       }
       // The source turn can finish, and its reply land, between the answer before
       // this claim and this lock. Leave the run queued: the next pass asks again.
