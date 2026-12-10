@@ -2364,18 +2364,22 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (restoredStoppedCommentIds.has(`${issueId}:${comment.id}`)) returnedIds.add(comment.id);
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
+    const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
+      comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
+      (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
     const hiddenQueuedCommentIds = new Set<string>();
     const byId = new Map(canonicalComments.map(comment => [comment.id, comment]));
     const sentCommentIds = new Set<string>();
     const hiddenThreadCommentIds = new Set<string>();
     const commentsForThread = [...byId.values()].flatMap((comment): IssueDetailComment[] => {
       const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
-      if (sent) { sentCommentIds.add(comment.id); hiddenQueuedCommentIds.add(comment.id); }
+      const inThread = sent || incomingIds.has(comment.id);
+      if (inThread) { sentCommentIds.add(comment.id); hiddenQueuedCommentIds.add(comment.id); }
       if (discardedQueuedCommentIds.has(comment.id)) return [];
-      if (returnedIds.has(comment.id) || (!sent && queuedIds.has(comment.id)) ||
+      if (returnedIds.has(comment.id) || (!inThread && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
-      if (!sent) return [comment];
-      const placement = localInterruptPlacements.get(comment.id);
+      if (!inThread) return [comment];
+      const placement = sent ? localInterruptPlacements.get(comment.id) : undefined;
       return [{ ...comment,
         ...(!comment.consumedByRunId && placement ? {
           conversationAnchorAt: placement.anchorAt, conversationAnchorSequence: placement.sequence,
