@@ -5566,13 +5566,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
           if (explicitContinuation) {
-            enrichedContextSnapshot.forceFreshSession = true;
+            // A follow-up stopped before any provider work left the session as its
+            // predecessor did: no reset is added for it. A reset the wake asked for stays.
+            if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
           }
-          // A follow-up stopped before any provider work left the session as its predecessor did: keep it.
-          if (explicitContinuation && await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
-            { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) delete enrichedContextSnapshot.forceFreshSession;
 
           if (opts.queuedCommentInterruptId && issue.status === "done") {
             const reopened = await issuesSvc.updateForCompany(issue.id, issue.companyId,
