@@ -669,6 +669,8 @@ export interface TaskChatTurnItem {
   /** The answer, not its identity header, owns the run's terminal notice. */
   footerNotice?: TaskChatMarkerItem | TaskChatMessageItem;
   footerRetryMarker?: TaskChatMarkerItem;
+  /** A saved final owns its footer, but has not received the run's finish. */
+  awaitingRunFinish?: boolean;
   waitingLabel?: string | null;
   finishedAtMs?: number | null;
   /** New-runner turns keep identity above their ordered timeline. */
