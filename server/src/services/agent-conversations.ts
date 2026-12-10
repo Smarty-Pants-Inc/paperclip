@@ -170,6 +170,13 @@ export async function prepareConversationTurn(
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
       .for("update");
+    const takeParked = async (from: Record<string, unknown>) => (await import("./native-runtime/native-predispatch-input.js"))
+      .takeParkedInputIntoOpening(tx as unknown as Db, issue, run, from);
+    const takenByTask = issue && !isConversation(issue) ? await takeParked(context) : null;
+    if (takenByTask) {
+      await tx.update(heartbeatRuns).set({ contextSnapshot: takenByTask }).where(eq(heartbeatRuns.id, run.id));
+      return { context: takenByTask, reset: false, conversation: false };
+    }
     if (!isConversation(issue))
       return { context, reset: false, conversation: false };
     let generation = issue.conversationSessionGeneration;
@@ -316,8 +323,11 @@ export async function prepareConversationTurn(
         updatedAt: new Date(),
       })
       .where(eq(issues.id, issue.id));
+    const taken = await takeParked({ ...context, conversationSessionGeneration: generation });
+    if (taken) for (const key of Object.keys(context)) if (!Object.hasOwn(taken, key)) delete context[key];
     const next = {
       ...context,
+      ...taken,
       conversationSessionGeneration: generation,
       conversationMode: true,
     };

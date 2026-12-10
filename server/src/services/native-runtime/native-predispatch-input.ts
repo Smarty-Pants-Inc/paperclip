@@ -19,20 +19,7 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
       issue.executionRunId && issue.executionRunId !== run.id ||
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
         run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration)) return;
-  const wakes = await tx.select().from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-    sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
-    // Never settle an ordinary wake, or even a marker without our source receipt key.
-    sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
-    issue.conversationAgentId ? sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,conversationSessionGeneration}' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
-    sql`exists (select 1 from ${heartbeatRuns} source_run
-      where source_run.id::text = ${agentWakeupRequests.payload}->>'preDispatchSourceRunId'
-        and source_run.company_id = ${run.companyId} and source_run.agent_id = ${run.agentId}
-        and source_run.status = 'failed'
-        and coalesce(source_run.native_issue_id::text, source_run.issue_id::text, source_run.context_snapshot->>'issueId') = ${issue.id})`,
-  )).orderBy(asc(agentWakeupRequests.id)).for("update");
+  const wakes = await pendingParkedReceipts(tx, issue, run).for("update");
   const ids = [...new Set(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(isUuidLike);
   if (!ids.length) return;
   // Requested opening IDs, an unaccepted seal, and an uncited history read
@@ -70,6 +57,59 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
       }),
     }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, wake.id)));
   }
+}
+
+function pendingParkedReceipts(tx: Pick<Db, "select">, issue: typeof issues.$inferSelect, run: { companyId: string; agentId: string }) {
+  return tx.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
+    sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
+    issue.conversationAgentId ? sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,conversationSessionGeneration}' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
+    sql`exists (select 1 from ${heartbeatRuns} source_run
+      where source_run.id::text = ${agentWakeupRequests.payload}->>'preDispatchSourceRunId'
+        and source_run.company_id = ${run.companyId} and source_run.agent_id = ${run.agentId}
+        and source_run.status = 'failed'
+        and coalesce(source_run.native_issue_id::text, source_run.issue_id::text, source_run.context_snapshot->>'issueId') = ${issue.id})`,
+  )).orderBy(asc(agentWakeupRequests.id));
+}
+
+export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "selectDistinctOn" | "update">, issue: typeof issues.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect, context: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+  const person = issue.conversationUserId ?? run.responsibleUserId;
+  if (!person || run.responsibleUserId !== person || issue.assigneeAgentId !== run.agentId || issue.executionRunId !== run.id ||
+      ["done", "cancelled"].includes(issue.status) ||
+      issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
+        context.conversationSessionGeneration != null && context.conversationSessionGeneration !== issue.conversationSessionGeneration)) return null;
+  await settlePassiveInput(tx, issue, { ...run, contextSnapshot: context });
+  const parked = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
+    .filter(isUuidLike);
+  const copiedTake = parseObject(context.parkedInputTaken);
+  const recorded = (key: string) => Array.isArray(copiedTake[key])
+    ? (copiedTake[key] as unknown[]).filter((id): id is string => typeof id === "string") : [];
+  const copiedAdded = (key: string) => copiedTake.runId !== run.id ? recorded(key) : [];
+  const ownAdded = (key: string) => copiedTake.runId === run.id ? recorded(key) : [];
+  const addedInput = copiedAdded("inputAdded"), addedMarks = copiedAdded("marksAdded");
+  const own = [...queuedCommentIdsFromRunContext(context), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : [])]
+    .filter(id => !addedInput.includes(id));
+  const carried = Array.isArray(context.carriedQuestionCommentIds)
+    ? context.carriedQuestionCommentIds.filter((id): id is string => typeof id === "string" && !addedMarks.includes(id)) : [];
+  const copiedAdditions = addedInput.length > 0 || addedMarks.length > 0;
+  const ownInputOnly = () => ({ ...withQueuedCommentIdsInRunContext(context, [...new Set(own)]), carriedQuestionCommentIds: carried });
+  if (!parked.length) return copiedAdditions ? ownInputOnly() : null;
+  const taken = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, parked),
+    eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+    isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
+    sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
+  )).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
+  if (!taken.length) return copiedAdditions ? ownInputOnly() : null;
+  const ids = [...taken, ...new Set(own.filter(id => !taken.includes(id)))];
+  return { ...withQueuedCommentIdsInRunContext(context, ids), carriedQuestionCommentIds: [...new Set([...taken, ...carried])],
+    parkedInputTaken: { runId: run.id, commentIds: taken,
+      inputAdded: [...new Set([...ownAdded("inputAdded"), ...taken.filter(id => !own.includes(id))])],
+      marksAdded: [...new Set([...ownAdded("marksAdded"), ...taken.filter(id => !carried.includes(id))])] } };
 }
 
 /** Issue-release hook: settle proved Pi input, or park input from a failed start. */

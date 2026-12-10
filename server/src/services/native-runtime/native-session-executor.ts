@@ -325,6 +325,7 @@ import {
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
@@ -14120,11 +14121,12 @@ async function executePaperclipNativeSessionAttempt(
                   sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
                     and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
                 )).returning({ id: heartbeatRuns.id });
-                return reserved;
+                return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
               });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
+                if (admitted.parkedOpening) throw new ParkedOpeningNotSealedError(input.execution.binding.runId, error);
                 logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
                 return null;
               });

@@ -6835,7 +6835,19 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
   const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
     eq(issues.id, comment.issueId), eq(issues.companyId, comment.companyId),
   )).for("no key update");
+  if (issue) await refuseParkedMessageWithAgent(tx, comment.issueId, comment.companyId, commentId);
   return Boolean(issue);
+}
+
+async function refuseParkedMessageWithAgent(tx: DbTransaction, issueId: string, companyId: string, commentId: string) {
+  const [locked] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
+    .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update");
+  const [live] = locked?.executionRunId ? await tx.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, locked.executionRunId), eq(heartbeatRuns.status, "running"))) : [];
+  const context = (live?.contextSnapshot ?? {}) as Record<string, { runId?: unknown; commentIds?: unknown } | undefined>;
+  const scoped = (list: { runId?: unknown; commentIds?: unknown } | undefined) => list?.runId === live?.id && Array.isArray(list?.commentIds) ? list.commentIds : null;
+  const held = scoped(context.parkedInputOpening) ?? scoped(context.parkedInputTaken) ?? [];
+  if (held.includes(commentId)) throw conflict("The message is already with the agent");
 }
 
 export function issueService(db: Db) {
@@ -14684,6 +14696,7 @@ export function issueService(db: Db) {
         if (input.issueCommentId && !parentComment) {
           throw notFound("Issue comment not found");
         }
+        if (input.issueCommentId) await refuseParkedMessageWithAgent(tx, issue.id, issue.companyId, input.issueCommentId);
         if (
           parentComment &&
           (parentComment.companyId !== issue.companyId ||
