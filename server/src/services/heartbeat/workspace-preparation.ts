@@ -47,7 +47,8 @@ import path from "node:path";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "../workspace-host-provision.js";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { type ExecutionWorkspace } from "@paperclipai/shared";
-import { environmentLeases, executionWorkspaces as executionWorkspacesTable, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
+import { environmentLeases, environments as environmentsTable, executionWorkspaces as executionWorkspacesTable, heartbeatRuns, issues,
+  projectWorkspaces } from "@paperclipai/db";
 import { getStartupTracer } from "../../instrumentation.js";
 import { createHostDuplexObservabilityRecorder } from "../duplex-observability-recorder.js";
 import { incrementToolRuntimeMetricCounter } from "../tool-runtime-metrics.js";
@@ -57,7 +58,7 @@ import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd } fro
 import { parseObject } from "../../adapters/utils.js";
 import { materializeNativeChatTaskRoot } from "../native-runtime/native-chat-workspace.js";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
-import { withIndependentWorkspaceSourceLocks } from "../workspace-source-lock.js";
+import { currentWorkspaceSourceScope, withIndependentWorkspaceSourceLocks } from "../workspace-source-lock.js";
 import {
   cleanupExecutionWorkspaceArtifacts,
   ensurePersistedExecutionWorkspaceAvailable,
@@ -88,7 +89,8 @@ import type { NativeRunHistoricalSpan } from "../native-runtime/native-run-trace
 import type { NativeRestartRecoveryClaim } from "../native-runtime/index.js";
 import type { NativeChatWorkspaceScope } from "../native-runtime/native-chat-workspace.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
-import type { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
+import type { environmentRunOrchestrator, PredecessorStopPlan } from "../environment-run-orchestrator.js";
+import type { PredecessorStopArbitration } from "../environment-runtime.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { executionWorkspaceService, TaskWorkspaceBindingPatch } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
@@ -170,7 +172,8 @@ export interface HeartbeatWorkspacePreparationInput {
   };
   services: {
     workspaceWorkers?: WorkspaceWorkers;
-    envOrchestrator: Pick<ReturnType<typeof environmentRunOrchestrator>, "resolveEnvironment" | "acquireForRun" | "confirmWorkspaceTaskPlacement" | "realizeForRun" | "releaseForRun">;
+    envOrchestrator: Pick<ReturnType<typeof environmentRunOrchestrator>, "resolveEnvironment" | "acquireForRun" | "confirmWorkspaceTaskPlacement" | "realizeForRun" | "releaseForRun"
+      | "planPredecessorStop" | "arbitratePredecessorStop">;
     executionWorkspacesSvc: Pick<ReturnType<typeof executionWorkspaceService>, "create" | "update" | "getStoredById" | "bindTaskWorkspace" | "prepareTaskRepositoriesForAdmission" | "assertTaskRepositoryPublicationAllowed" | "prepareConfiguredRepositoryCopy" | "assertTaskRepositoryRecoveryBinding">;
     workspaceOperationsSvc: Pick<ReturnType<typeof workspaceOperationService>, "createRecorder">;
     resolveWorkspaceForRun: WorkspaceResolver["resolveWorkspaceForRun"];
@@ -185,15 +188,40 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+const PREDECESSOR_STOP_DEFERRAL = Symbol("predecessorStopDeferral");
+/** Preparation stopped at its acquisition boundary: the plan, the source scope it held, and how it resumes. */
+type PredecessorStopDeferral = {
+  [PREDECESSOR_STOP_DEFERRAL]: true; plan: PredecessorStopPlan; signal?: AbortSignal;
+  sourceScope: { companyId: string; issueIds: string[]; projectIds: string[] };
+  arbitrate: ReturnType<typeof environmentRunOrchestrator>["arbitratePredecessorStop"];
+  revalidate: () => Promise<void>;
+  resume: (arbitration: PredecessorStopArbitration) => Promise<unknown>;
+};
+
+/** The source fence committed. Arbitrate the predecessor's stop outside it, under one deadline; the claim
+ * and the resumed acquisition each take a fresh fence over the same sources and recheck its authority. */
+async function finishPredecessorStopDeferral<T>(db: Db, prepared: T): Promise<Exclude<T, PredecessorStopDeferral>> {
+  if (!prepared || typeof prepared !== "object" || !(PREDECESSOR_STOP_DEFERRAL in prepared))
+    return prepared as Exclude<T, PredecessorStopDeferral>;
+  const deferral = prepared as unknown as PredecessorStopDeferral;
+  const fence = <R>(action: () => Promise<R>) => withIndependentWorkspaceSourceLocks(db, deferral.sourceScope, async () => {
+    await deferral.revalidate();
+    return action();
+  });
+  const arbitration = await deferral.arbitrate(deferral.plan, { signal: deferral.signal, claimFence: fence });
+  return fence(() => deferral.resume(arbitration)) as Promise<Exclude<T, PredecessorStopDeferral>>;
+}
+
 export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspacePreparationInput) {
   const sourceIssueId = input.reuse.reusableExistingExecutionWorkspace?.sourceIssueId
     ?? input.reuse.existingExecutionWorkspace?.sourceIssueId ?? input.task.issueId;
-  if (input.reuse.isDotRun || resolveProviderApiPlacement(input)) return prepareHeartbeatWorkspaceLocked(db, input);
+  // Outside a source scope preparation never defers (no plan without a held scope).
+  if (input.reuse.isDotRun || resolveProviderApiPlacement(input)) return finishPredecessorStopDeferral(db, await prepareHeartbeatWorkspaceLocked(db, input));
   // A run can be dispatched from inside another operation's source scope, for
   // example by a recovery timer. Its preparation owns its own locks.
-  if (!sourceIssueId) return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId },
-    () => prepareHeartbeatWorkspaceLocked(db, input));
-  return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId,
+  if (!sourceIssueId) return finishPredecessorStopDeferral(db, await withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId },
+    () => prepareHeartbeatWorkspaceLocked(db, input)));
+  return finishPredecessorStopDeferral(db, await withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId,
     issueIds: [...new Set([sourceIssueId, input.task.issueId].filter((id): id is string => Boolean(id)))] }, async () => {
     const reuse = { ...input.reuse };
     for (const key of ["existingExecutionWorkspace", "reusableExistingExecutionWorkspace"] as const) {
@@ -206,7 +234,7 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
       if (current && readRemoteWorkspaceAuthority(current.metadata)) reuse[key] = current;
     }
     return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse });
-  });
+  }));
 }
 
 async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspacePreparationInput) {
@@ -1629,264 +1657,306 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     };
   }
   const environmentAcquireStartedAtMs = workspaceAcquireStartedAtMs ?? Date.now();
-  let acquiredEnvironment: Awaited<
-    ReturnType<typeof envOrchestrator.acquireForRun>
-  >;
-  try {
-    await controllerLease.assertOwned();
-    const remoteRecovery = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
-      ? runOptions.nativeRestartRecovery : null;
-    const sandboxRecovery = remoteRecovery && remoteRecovery.remote.kind !== "plugin_task" ? remoteRecovery.remote : null;
-    const recoveryWorkspace = sandboxRecovery
-      ? readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync) : null;
-    const remoteRecoveryLocation = remoteAuthority
-      ? readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata)?.location ?? null : null;
-    if (remoteRecovery) {
-      const saved = remoteAuthority ? remoteRecoveryLocation : recoveryWorkspace;
-      const mismatch = remoteRecovery.runId !== run.id ? "run_id" as const
-        : !sandboxRecovery ? null
-        : !saved ? "workspace_reference" as const
-        : saved.providerLeaseId !== sandboxRecovery.providerLeaseId ? "provider_lease_id" as const
-        : saved.remoteCwd !== sandboxRecovery.remoteCwd ? "remote_cwd" as const : null;
-      if (mismatch) throw remoteRecoveryLeaseMismatch("workspace_preparation", mismatch);
-    }
-    // A same-run resume whose inherited runner identity was retired keeps the
-    // run's own retained sandbox, so its workspace and allocation carry over.
-    // A same-run bootstrap restart likewise returns to the sandbox that holds
-    // this run's own unsaved remote workspace copy. A new sandbox could not
-    // take over that copy until a separate recovery saved it.
-    const ownUnsavedAllocation = runOptions.nativeRestartRecovery?.kind === "bootstrap_incomplete"
-      && runOptions.nativeRestartRecovery.runId === run.id && remoteAuthority && !pluginRecovery
-      && selectedEnvironmentForConfig?.driver === "sandbox"
-      ? readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) : null;
-    const retainedSandbox = runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery
-      ? readInheritedRunnerRetainedSandbox(parseObject(run.runnerProfileJson))
-      : ownUnsavedAllocation?.dirty && ownUnsavedAllocation.writerRunId === run.id && ownUnsavedAllocation.location
-        && ownUnsavedAllocation.location.environmentId === selectedEnvironmentForConfig?.id
-        ? { leaseId: ownUnsavedAllocation.location.leaseId, providerLeaseId: ownUnsavedAllocation.location.providerLeaseId,
-          remoteCwd: ownUnsavedAllocation.location.remoteCwd }
-        : null;
-    const acquireRetainedOrNew = async (input: Parameters<typeof envOrchestrator.acquireForRun>[0]) => {
-      if (!retainedSandbox) return envOrchestrator.acquireForRun(input);
-      try {
-        return await envOrchestrator.acquireForRun({ ...input, reattachRemoteLease: retainedSandbox });
-      } catch (error) {
-        // Only proof that the retained sandbox is gone permits ordinary
-        // acquisition. A live lease with another scope keeps the failure.
-        if (!(error instanceof Error) || !RETAINED_SANDBOX_GONE.test(error.message)) throw error;
-        logger.warn({ runId: run.id, detail: error.message }, "retained sandbox unavailable for same-run resume; acquiring");
-        return envOrchestrator.acquireForRun(input);
+  // What a resumed acquisition must still find: the live run, the task's
+  // assignee and workspace binding, the workspace's remote authority and the
+  // selected environment.
+  const preparationAuthority = async () => {
+    const [current] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+    const [task] = issueId ? await db.select({ assignee: issues.assigneeAgentId, workspace: issues.executionWorkspaceId,
+      revision: issues.workspaceBindingRevision }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))) : [];
+    const [workspace] = persistedExecutionWorkspace ? await db.select({ metadata: executionWorkspacesTable.metadata })
+      .from(executionWorkspacesTable).where(and(eq(executionWorkspacesTable.id, persistedExecutionWorkspace.id),
+        eq(executionWorkspacesTable.companyId, agent.companyId))) : [];
+    const environmentId = selectedEnvironmentId ?? localEnvironment.id;
+    const [environment] = await db.select({ status: environmentsTable.status, driver: environmentsTable.driver,
+      config: environmentsTable.config }).from(environmentsTable)
+      .where(eq(environmentsTable.id, environmentId));
+    if (current?.status !== "running") throw new Error("workspace_preparation_superseded");
+    return JSON.stringify({ task, remote: workspace ? readRemoteWorkspaceAuthority(workspace.metadata) : null, environment });
+  };
+  const finishFromAcquisition = async (predecessorStopArbitration?: PredecessorStopArbitration) => {
+    let acquiredEnvironment: Awaited<
+      ReturnType<typeof envOrchestrator.acquireForRun>
+    >;
+    try {
+      await controllerLease.assertOwned();
+      const remoteRecovery = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
+        ? runOptions.nativeRestartRecovery : null;
+      const sandboxRecovery = remoteRecovery && remoteRecovery.remote.kind !== "plugin_task" ? remoteRecovery.remote : null;
+      const recoveryWorkspace = sandboxRecovery
+        ? readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync) : null;
+      const remoteRecoveryLocation = remoteAuthority
+        ? readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata)?.location ?? null : null;
+      if (remoteRecovery) {
+        const saved = remoteAuthority ? remoteRecoveryLocation : recoveryWorkspace;
+        const mismatch = remoteRecovery.runId !== run.id ? "run_id" as const
+          : !sandboxRecovery ? null
+          : !saved ? "workspace_reference" as const
+          : saved.providerLeaseId !== sandboxRecovery.providerLeaseId ? "provider_lease_id" as const
+          : saved.remoteCwd !== sandboxRecovery.remoteCwd ? "remote_cwd" as const : null;
+        if (mismatch) throw remoteRecoveryLeaseMismatch("workspace_preparation", mismatch);
       }
+      // A same-run resume whose inherited runner identity was retired keeps the
+      // run's own retained sandbox, so its workspace and allocation carry over.
+      // A same-run bootstrap restart likewise returns to the sandbox that holds
+      // this run's own unsaved remote workspace copy. A new sandbox could not
+      // take over that copy until a separate recovery saved it.
+      const ownUnsavedAllocation = runOptions.nativeRestartRecovery?.kind === "bootstrap_incomplete"
+        && runOptions.nativeRestartRecovery.runId === run.id && remoteAuthority && !pluginRecovery
+        && selectedEnvironmentForConfig?.driver === "sandbox"
+        ? readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) : null;
+      const retainedSandbox = runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery
+        ? readInheritedRunnerRetainedSandbox(parseObject(run.runnerProfileJson))
+        : ownUnsavedAllocation?.dirty && ownUnsavedAllocation.writerRunId === run.id && ownUnsavedAllocation.location
+          && ownUnsavedAllocation.location.environmentId === selectedEnvironmentForConfig?.id
+          ? { leaseId: ownUnsavedAllocation.location.leaseId, providerLeaseId: ownUnsavedAllocation.location.providerLeaseId,
+            remoteCwd: ownUnsavedAllocation.location.remoteCwd }
+          : null;
+      const acquireRetainedOrNew = async (input: Parameters<typeof envOrchestrator.acquireForRun>[0]) => {
+        if (!retainedSandbox) return envOrchestrator.acquireForRun(input);
+        try {
+          return await envOrchestrator.acquireForRun({ ...input, reattachRemoteLease: retainedSandbox });
+        } catch (error) {
+          // Only proof that the retained sandbox is gone permits ordinary
+          // acquisition. A live lease with another scope keeps the failure.
+          if (!(error instanceof Error) || !RETAINED_SANDBOX_GONE.test(error.message)) throw error;
+          logger.warn({ runId: run.id, detail: error.message }, "retained sandbox unavailable for same-run resume; acquiring");
+          return envOrchestrator.acquireForRun(input);
+        }
+      };
+      if (workspaceAcquisition && workspaceAcquisition.lease.executionWorkspaceId !== persistedExecutionWorkspace?.id)
+        throw new Error("Workspace Launcher lease changed before task admission");
+      input.signal?.throwIfAborted();
+      const acquisitionRequest = {
+        ...environmentAcquisitionInput(persistedExecutionWorkspace, executionWorkspace.projectId, executionWorkspace.additionalWorkspaces),
+        ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
+          leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
+          providerLeaseId: sandboxRecovery.providerLeaseId,
+          remoteCwd: sandboxRecovery.remoteCwd,
+        } } : {}),
+      };
+      // An ordinary acquisition whose newest predecessor stop is still pending
+      // chooses its box only after the wrapper arbitrates that stop outside this
+      // fence, then resumes here in a fresh one (#22515).
+      const sourceScope = !predecessorStopArbitration && !workspaceAcquisition && !retainedSandbox
+        && !("reattachRemoteLease" in acquisitionRequest) ? currentWorkspaceSourceScope() : null;
+      const predecessorStop = sourceScope ? await envOrchestrator.planPredecessorStop?.(acquisitionRequest) ?? null : null;
+      if (predecessorStop && sourceScope) {
+        const authority = await preparationAuthority();
+        return { [PREDECESSOR_STOP_DEFERRAL]: true as const, plan: predecessorStop, sourceScope, signal: input.signal,
+          arbitrate: envOrchestrator.arbitratePredecessorStop,
+          revalidate: async () => {
+            input.signal?.throwIfAborted();
+            await controllerLease.assertOwned();
+            await assertRemotePreparationOwned();
+            if (await preparationAuthority() !== authority) throw new Error("workspace_preparation_superseded");
+          },
+          resume: finishFromAcquisition } satisfies PredecessorStopDeferral;
+      }
+      acquiredEnvironment = workspaceAcquisition ?? await timeWorkspace("workspace_environment_acquire", () => acquireRetainedOrNew({
+        ...acquisitionRequest, ...(predecessorStopArbitration ? { predecessorStopArbitration } : {}),
+      }));
+      await controllerLease.assertOwned();
+      input.signal?.throwIfAborted();
+      nativeRunnerPreparationSpans.push({
+        name: "environment.acquire",
+        parentName: "task.provider_session",
+        startedAtMs: environmentAcquireStartedAtMs,
+        endedAtMs: Date.now(),
+        attributes: { adapter: agent.adapterType },
+      });
+    } catch (error) {
+      nativeRunnerPreparationSpans.push({
+        name: "environment.acquire",
+        parentName: "task.provider_session",
+        startedAtMs: environmentAcquireStartedAtMs,
+        endedAtMs: Date.now(),
+        outcome: "failed",
+        attributes: { adapter: agent.adapterType },
+      });
+      throw error;
+    }
+    const selectedEnvironment = acquiredEnvironment.environment;
+    assertAllowedEnvironment(selectedEnvironment);
+    let activeEnvironmentLease = {
+      environment: acquiredEnvironment.environment,
+      lease: acquiredEnvironment.lease,
+      leaseContext: acquiredEnvironment.leaseContext,
+      pluginTaskDescription: acquiredEnvironment.pluginTaskDescription,
     };
-    if (workspaceAcquisition && workspaceAcquisition.lease.executionWorkspaceId !== persistedExecutionWorkspace?.id)
-      throw new Error("Workspace Launcher lease changed before task admission");
-    input.signal?.throwIfAborted();
-    acquiredEnvironment = workspaceAcquisition ?? await timeWorkspace("workspace_environment_acquire", () => acquireRetainedOrNew({
-      ...environmentAcquisitionInput(persistedExecutionWorkspace, executionWorkspace.projectId, executionWorkspace.additionalWorkspaces),
-      ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
-        leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
-        providerLeaseId: sandboxRecovery.providerLeaseId,
-        remoteCwd: sandboxRecovery.remoteCwd,
-      } } : {}),
-    }));
-    await controllerLease.assertOwned();
-    input.signal?.throwIfAborted();
-    nativeRunnerPreparationSpans.push({
-      name: "environment.acquire",
-      parentName: "task.provider_session",
-      startedAtMs: environmentAcquireStartedAtMs,
-      endedAtMs: Date.now(),
-      attributes: { adapter: agent.adapterType },
-    });
-  } catch (error) {
-    nativeRunnerPreparationSpans.push({
-      name: "environment.acquire",
-      parentName: "task.provider_session",
-      startedAtMs: environmentAcquireStartedAtMs,
-      endedAtMs: Date.now(),
-      outcome: "failed",
-      attributes: { adapter: agent.adapterType },
-    });
-    throw error;
-  }
-  const selectedEnvironment = acquiredEnvironment.environment;
-  assertAllowedEnvironment(selectedEnvironment);
-  let activeEnvironmentLease = {
-    environment: acquiredEnvironment.environment,
-    lease: acquiredEnvironment.lease,
-    leaseContext: acquiredEnvironment.leaseContext,
-    pluginTaskDescription: acquiredEnvironment.pluginTaskDescription,
-  };
-  const duplexObservabilityRecorder = createHostDuplexObservabilityRecorder(
-    {
-      tracer: getStartupTracer(),
-      incrementCounter: (metric) => {
-        void incrementToolRuntimeMetricCounter(db, {
-          companyId: run.companyId,
-          metric,
-        }).catch(() => {});
+    const duplexObservabilityRecorder = createHostDuplexObservabilityRecorder(
+      {
+        tracer: getStartupTracer(),
+        incrementCounter: (metric) => {
+          void incrementToolRuntimeMetricCounter(db, {
+            companyId: run.companyId,
+            metric,
+          }).catch(() => {});
+        },
+        emitTransportEvent: (event) => {
+          void (async () => {
+            await appendRunEvent(run, {
+              eventType: event.name,
+              stream: "system",
+              level: event.dimensions.outcome === "error" ? "warn" : "info",
+              payload: { ...event.dimensions },
+            });
+          })().catch(() => {});
+        },
       },
-      emitTransportEvent: (event) => {
-        void (async () => {
-          await appendRunEvent(run, {
-            eventType: event.name,
-            stream: "system",
-            level: event.dimensions.outcome === "error" ? "warn" : "info",
-            payload: { ...event.dimensions },
-          });
-        })().catch(() => {});
-      },
-    },
-  );
-  const environmentRealizeStartedAtMs = Date.now();
-  let realizationResult: Awaited<
-    ReturnType<typeof envOrchestrator.realizeForRun>
-  >;
-  try {
-    realizationResult = await timeWorkspace("workspace_environment_realize", () => envOrchestrator.realizeForRun({
-      environment: selectedEnvironment,
-      lease: activeEnvironmentLease.lease,
-      sandboxLeaseAcquisition: acquiredEnvironment.sandboxLeaseAcquisition,
-      adapterType: agent.adapterType,
-      companyId: agent.companyId,
-      issueId: issueId ?? null,
-      heartbeatRunId: run.id,
-      executionWorkspace,
-      effectiveExecutionWorkspaceMode,
-      persistedExecutionWorkspace,
-      runnerTaskProjectIds: resolvedWorkspace.runnerTaskProjectIds,
-      ...(input.signal ? { signal: input.signal } : {}),
-      assertOwned: remoteAuthority ? assertRemotePreparationOwned : controllerLease.assertOwned,
-      duplexObservabilityRecorder,
-    }));
-    nativeRunnerPreparationSpans.push({
-      name: "environment.workspace.realize",
-      parentName: "task.provider_session",
-      startedAtMs: environmentRealizeStartedAtMs,
-      endedAtMs: Date.now(),
-      attributes: { driver: selectedEnvironment.driver },
-    });
-  } catch (error) {
-    nativeRunnerPreparationSpans.push({
-      name: "environment.workspace.realize",
-      parentName: "task.provider_session",
-      startedAtMs: environmentRealizeStartedAtMs,
-      endedAtMs: Date.now(),
-      outcome: "failed",
-      attributes: { driver: selectedEnvironment.driver },
-    });
-    throw error;
-  }
-  const environmentRealizeEndedAtMs = Date.now();
-  activeEnvironmentLease = {
-    ...activeEnvironmentLease,
-    lease: realizationResult.lease,
-  };
-  persistedExecutionWorkspace =
-    realizationResult.persistedExecutionWorkspace;
-  // A sandbox realization may materialize or replace the durable workspace
-  // after the host-side provisioning boundary above. Bind that final ID to
-  // the issue before dispatch so warm turns reuse the exact same workspace
-  // and lease scope instead of silently creating a per-run replacement.
-  await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
-  const workspaceRealization = realizationResult.workspaceRealization;
-  const executionTarget = realizationResult.executionTarget;
-  if (ensureTaskWorkspace && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" && executionTarget.runnerTask) {
-    if (executionTarget.leaseId !== acquiredEnvironment.lease.id) throw new Error("Workspace Launcher lease changed before task admission");
-    const ensure = ensureTaskWorkspace;
-    const runnerTask = executionTarget.runnerTask;
-    executionTarget.runnerTask = (operation, options) => {
-      const kind = parseObject(operation).kind;
-      if (kind === "prepare" || kind === "resume") {
-        if (!options?.expectedTaskId) throw new Error("Workspace Launcher task identity unavailable");
-        input.signal?.throwIfAborted();
-        const assertOwned = () => {
+    );
+    const environmentRealizeStartedAtMs = Date.now();
+    let realizationResult: Awaited<
+      ReturnType<typeof envOrchestrator.realizeForRun>
+    >;
+    try {
+      realizationResult = await timeWorkspace("workspace_environment_realize", () => envOrchestrator.realizeForRun({
+        environment: selectedEnvironment,
+        lease: activeEnvironmentLease.lease,
+        sandboxLeaseAcquisition: acquiredEnvironment.sandboxLeaseAcquisition,
+        adapterType: agent.adapterType,
+        companyId: agent.companyId,
+        issueId: issueId ?? null,
+        heartbeatRunId: run.id,
+        executionWorkspace,
+        effectiveExecutionWorkspaceMode,
+        persistedExecutionWorkspace,
+        runnerTaskProjectIds: resolvedWorkspace.runnerTaskProjectIds,
+        ...(input.signal ? { signal: input.signal } : {}),
+        assertOwned: remoteAuthority ? assertRemotePreparationOwned : controllerLease.assertOwned,
+        duplexObservabilityRecorder,
+      }));
+      nativeRunnerPreparationSpans.push({
+        name: "environment.workspace.realize",
+        parentName: "task.provider_session",
+        startedAtMs: environmentRealizeStartedAtMs,
+        endedAtMs: Date.now(),
+        attributes: { driver: selectedEnvironment.driver },
+      });
+    } catch (error) {
+      nativeRunnerPreparationSpans.push({
+        name: "environment.workspace.realize",
+        parentName: "task.provider_session",
+        startedAtMs: environmentRealizeStartedAtMs,
+        endedAtMs: Date.now(),
+        outcome: "failed",
+        attributes: { driver: selectedEnvironment.driver },
+      });
+      throw error;
+    }
+    const environmentRealizeEndedAtMs = Date.now();
+    activeEnvironmentLease = {
+      ...activeEnvironmentLease,
+      lease: realizationResult.lease,
+    };
+    persistedExecutionWorkspace =
+      realizationResult.persistedExecutionWorkspace;
+    // A sandbox realization may materialize or replace the durable workspace
+    // after the host-side provisioning boundary above. Bind that final ID to
+    // the issue before dispatch so warm turns reuse the exact same workspace
+    // and lease scope instead of silently creating a per-run replacement.
+    await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
+    const workspaceRealization = realizationResult.workspaceRealization;
+    const executionTarget = realizationResult.executionTarget;
+    if (ensureTaskWorkspace && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" && executionTarget.runnerTask) {
+      if (executionTarget.leaseId !== acquiredEnvironment.lease.id) throw new Error("Workspace Launcher lease changed before task admission");
+      const ensure = ensureTaskWorkspace;
+      const runnerTask = executionTarget.runnerTask;
+      executionTarget.runnerTask = (operation, options) => {
+        const kind = parseObject(operation).kind;
+        if (kind === "prepare" || kind === "resume") {
+          if (!options?.expectedTaskId) throw new Error("Workspace Launcher task identity unavailable");
           input.signal?.throwIfAborted();
-          const context = options.executionContext;
-          if (context !== undefined) {
-            if (!(context instanceof NativeExecutionContext)) throw new Error("native_execution_context_unavailable");
-            context.assertScope({ companyId: agent.companyId, agentId: agent.id, runId: run.id });
-          }
-        };
-        const preparation = ensure(options.expectedTaskId, assertOwned);
-        if (preparation) return preparation.then(() => {
-          assertOwned();
-          return runnerTask(operation, options);
-        });
-      }
-      return runnerTask(operation, options);
-    };
-  }
-  if (remoteAuthority && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
-    const repositories = await timeWorkspace("workspace_repository_admission", () =>
-      executionWorkspacesSvc.prepareTaskRepositoriesForAdmission({ companyId: agent.companyId, issueId,
-        workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd, agentId: agent.id, runId: run.id,
-        responsibleUserId, remoteTarget: executionTarget, remoteLease: activeEnvironmentLease.lease,
-        assertOwned: assertRemotePreparationOwned }));
-    projectRepositoryPaths.push(...repositories.map(repository => repository.relativePath));
-    persistedExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, persistedExecutionWorkspace.id);
-  }
-  if (remoteAuthority && persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles) {
-    const recorded = persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles;
-    // Retired copies were removed from the workspace; they are kept only as records.
-    const recoveredFiles = (Array.isArray(recorded) ? recorded : []).filter(value => parseObject(value).retired !== true).map(value => {
-      const file = parseObject(value);
-      if (typeof file.operationId !== "string" || typeof file.sourceRunId !== "string"
-        || file.path !== `.paperclip-recovered/${file.operationId}` || !/^[a-f0-9-]{36}$/.test(file.operationId)) {
-        throw new Error("remote_workspace_recovered_files_invalid");
-      }
-      return { operationId: file.operationId, sourceRunId: file.sourceRunId, path: file.path as string };
-    });
-    context.recoveredWorkspaceFiles = recoveredFiles;
-    const continuation = context.executionContinuation as import("@paperclipai/shared").ExecutionContinuationEnvelope | null;
-    if (continuation) {
-      continuation.recoveredFiles = recoveredFiles;
-      const wake = context.paperclipWake as Record<string, unknown> | undefined;
-      if (wake) wake.executionContinuation = continuation;
+          const assertOwned = () => {
+            input.signal?.throwIfAborted();
+            const context = options.executionContext;
+            if (context !== undefined) {
+              if (!(context instanceof NativeExecutionContext)) throw new Error("native_execution_context_unavailable");
+              context.assertScope({ companyId: agent.companyId, agentId: agent.id, runId: run.id });
+            }
+          };
+          const preparation = ensure(options.expectedTaskId, assertOwned);
+          if (preparation) return preparation.then(() => {
+            assertOwned();
+            return runnerTask(operation, options);
+          });
+        }
+        return runnerTask(operation, options);
+      };
     }
-  }
-  if (!pluginPrepared && !pluginTaskWorkspace && !remoteAuthority && !controllerOnly && issueId && (persistedNativeExecutionInput || nativeRecoveryExecutionWorkspaceId)
-      && !(executionTarget?.kind === "remote" && (executionTarget.transport === "ssh"
-        || (executionTarget.transport === "sandbox" && executionTarget.runnerTask)))) {
-    const workspaceId = persistedNativeExecutionInput?.binding.executionWorkspaceId ?? nativeRecoveryExecutionWorkspaceId!;
-    // Runtime selection persists the native input before it prepares the
-    // sandbox sync, and commits this reference before any provider dispatch.
-    // An absent reference therefore means preparation was interrupted (for
-    // example by a server restart) before the sandbox received this run's work.
-    // There is no remote copy-back to protect, so recovery re-admits the host
-    // workspace that the fresh sync preparation will seed from.
-    const reference = readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync);
-    const cwd = reference
-      ? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id, workspaceId, reference })
-      : nativeExecutionUsesTaskWorkspace(persistedNativeExecutionInput)
-        && executionTarget?.kind !== "remote"
-        ? persistedNativeExecutionInput.workspace.cwd
-        : executionWorkspace.cwd;
-    await timeWorkspace("workspace_recovery_root", () => executionWorkspacesSvc.assertTaskRepositoryRecoveryBinding({ companyId: agent.companyId,
-      issueId, workspaceId, cwd, agentId: agent.id, runId: run.id }));
-  }
-  // Preserve the host-owned source before adapter context can share lease
-  // metadata. A later copy-back failure must not adopt a rebound source.
-  const workspaceRestoreSource = structuredClone(realizationResult.lease);
-  return {
-    resolvedWorkspace,
-    hostExecutionWorkspaceConfig,
-    skipHostProvision,
-    latestWorkspaceConfigMetadata,
-    workspaceConfigFreshness,
-    workspaceOperationRecorder,
-    executionWorkspace,
-    reusedExecutionWorkspace,
-    resolvedWorkspaceReusePolicy,
-    persistedExecutionWorkspace,
-    projectRepositoryPaths,
-    environmentAcquireStartedAtMs,
-    selectedEnvironment,
-    activeEnvironmentLease,
-    realizationResult,
-    environmentRealizeEndedAtMs,
-    workspaceRealization,
-    executionTarget,
-    workspaceRestoreSource,
+    if (remoteAuthority && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
+      const repositories = await timeWorkspace("workspace_repository_admission", () =>
+        executionWorkspacesSvc.prepareTaskRepositoriesForAdmission({ companyId: agent.companyId, issueId,
+          workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd, agentId: agent.id, runId: run.id,
+          responsibleUserId, remoteTarget: executionTarget, remoteLease: activeEnvironmentLease.lease,
+          assertOwned: assertRemotePreparationOwned }));
+      projectRepositoryPaths.push(...repositories.map(repository => repository.relativePath));
+      persistedExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, persistedExecutionWorkspace.id);
+    }
+    if (remoteAuthority && persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles) {
+      const recorded = persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles;
+      // Retired copies were removed from the workspace; they are kept only as records.
+      const recoveredFiles = (Array.isArray(recorded) ? recorded : []).filter(value => parseObject(value).retired !== true).map(value => {
+        const file = parseObject(value);
+        if (typeof file.operationId !== "string" || typeof file.sourceRunId !== "string"
+          || file.path !== `.paperclip-recovered/${file.operationId}` || !/^[a-f0-9-]{36}$/.test(file.operationId)) {
+          throw new Error("remote_workspace_recovered_files_invalid");
+        }
+        return { operationId: file.operationId, sourceRunId: file.sourceRunId, path: file.path as string };
+      });
+      context.recoveredWorkspaceFiles = recoveredFiles;
+      const continuation = context.executionContinuation as import("@paperclipai/shared").ExecutionContinuationEnvelope | null;
+      if (continuation) {
+        continuation.recoveredFiles = recoveredFiles;
+        const wake = context.paperclipWake as Record<string, unknown> | undefined;
+        if (wake) wake.executionContinuation = continuation;
+      }
+    }
+    if (!pluginPrepared && !pluginTaskWorkspace && !remoteAuthority && !controllerOnly && issueId && (persistedNativeExecutionInput || nativeRecoveryExecutionWorkspaceId)
+        && !(executionTarget?.kind === "remote" && (executionTarget.transport === "ssh"
+          || (executionTarget.transport === "sandbox" && executionTarget.runnerTask)))) {
+      const workspaceId = persistedNativeExecutionInput?.binding.executionWorkspaceId ?? nativeRecoveryExecutionWorkspaceId!;
+      // Runtime selection persists the native input before it prepares the
+      // sandbox sync, and commits this reference before any provider dispatch.
+      // An absent reference therefore means preparation was interrupted (for
+      // example by a server restart) before the sandbox received this run's work.
+      // There is no remote copy-back to protect, so recovery re-admits the host
+      // workspace that the fresh sync preparation will seed from.
+      const reference = readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync);
+      const cwd = reference
+        ? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id, workspaceId, reference })
+        : nativeExecutionUsesTaskWorkspace(persistedNativeExecutionInput)
+          && executionTarget?.kind !== "remote"
+          ? persistedNativeExecutionInput.workspace.cwd
+          : executionWorkspace.cwd;
+      await timeWorkspace("workspace_recovery_root", () => executionWorkspacesSvc.assertTaskRepositoryRecoveryBinding({ companyId: agent.companyId,
+        issueId, workspaceId, cwd, agentId: agent.id, runId: run.id }));
+    }
+    // Preserve the host-owned source before adapter context can share lease
+    // metadata. A later copy-back failure must not adopt a rebound source.
+    const workspaceRestoreSource = structuredClone(realizationResult.lease);
+    return {
+      resolvedWorkspace,
+      hostExecutionWorkspaceConfig,
+      skipHostProvision,
+      latestWorkspaceConfigMetadata,
+      workspaceConfigFreshness,
+      workspaceOperationRecorder,
+      executionWorkspace,
+      reusedExecutionWorkspace,
+      resolvedWorkspaceReusePolicy,
+      persistedExecutionWorkspace,
+      projectRepositoryPaths,
+      environmentAcquireStartedAtMs,
+      selectedEnvironment,
+      activeEnvironmentLease,
+      realizationResult,
+      environmentRealizeEndedAtMs,
+      workspaceRealization,
+      executionTarget,
+      workspaceRestoreSource,
+    };
   };
+  return finishFromAcquisition();
 }

@@ -62,6 +62,15 @@ function heldScope(): SourceLockScope | undefined {
   return scope?.active ? scope : undefined;
 }
 
+/** The source keys the live scope holds, so independent work can re-enter the same fence later. */
+export function currentWorkspaceSourceScope(): { companyId: string; issueIds: string[]; projectIds: string[] } | null {
+  const scope = heldScope();
+  if (!scope) return null;
+  const ids = (prefix: string) => [...scope.keys].filter(key => key.startsWith(`${prefix}:${scope.companyId}:`))
+    .map(key => key.slice(prefix.length + scope.companyId.length + 2));
+  return { companyId: scope.companyId, issueIds: ids("isolated_repository_source"), projectIds: ids("managed_project_source") };
+}
+
 /** Acquires source locks in a new owner scope and ignores an inherited one.
  * Use it at the root of independent work, such as a run's workspace
  * preparation, that can start inside another operation's source scope.
