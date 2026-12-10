@@ -37,6 +37,7 @@ import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import { agentChatDraft } from "@/lib/agent-chat-draft";
+import { AgentChatContextUsage } from "@/components/chat/AgentChatContextUsage";
 import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
 import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
@@ -9171,6 +9172,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
                           onCheckNow={(source) => checkIssueMonitorNow.mutate(source)}
                           checkingNow={checkIssueMonitorNow.isPending}
+                        />
+                      ) : null}
+                      {isAgentChatRoute ? (
+                        <AgentChatContextUsage
+                          issueId={conversation?.issue?.id === issue.id ? issue.id : null}
+                          assigneeAgentId={issue.assigneeAgentId ?? null}
+                          issueStatus={issue.status}
+                          hasActiveRun={hasLiveRuns}
+                          sessionGeneration={issue.conversationSessionGeneration ?? 0}
                         />
                       ) : null}
                     </>
