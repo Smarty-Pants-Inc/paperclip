@@ -9,6 +9,7 @@ import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidenc
 import { runOwnerFenceHeldSql } from "./remote-workspace-writer-hold.js";
 import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherited-runner-retry.js";
 import { readFailedBeforeProviderTurnRecord } from "./native-runtime/failed-before-provider-turn.js";
+import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
 
@@ -75,7 +76,9 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     && (hasRequiredWorkspaceRecovery(run.resultJson) || hasWorkspaceRestoreFailure(run.resultJson))) {
     return { proven: false, reason: "workspace_recovery_required" };
   }
-  const beforeProviderTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null;
+  const beforeProviderTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null
+    // A follow-up stopped before its first turn has the same proof in its own journal.
+    || await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
   if (run.sessionIdAfter !== null) return { proven: false, reason: "process_recorded" };
   if (!beforeProviderTurn && (run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null)
     && !await carriesInheritedRunnerIdentity(tx, run)) return { proven: false, reason: "process_recorded" };

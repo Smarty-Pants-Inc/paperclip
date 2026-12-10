@@ -303,6 +303,7 @@ import {
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
+import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
@@ -8580,7 +8581,14 @@ async function restoreWarmRunnerdController(input: {
 }
 
 async function restoreNativeControllerProjections(db: Db, execution: NativeExecutionInput, root: string): Promise<boolean> {
-  const recovered = await resolveNativeControllerRecovery(db, {
+  let recovered = await resolveNativeControllerRecovery(db, {
+    ...execution.binding, currentRunId: execution.binding.runId, normalizedSessionId: nativeSessionKey(execution),
+  });
+  // A follow-up stopped before its first turn never wrote its record; write it under proof, then resolve once more.
+  if (recovered.kind === "unsupported" && recovered.reason === "metadata_format" && await importStoppedFollowerRecovery(db, {
+    ...execution.binding, currentRunId: execution.binding.runId, normalizedSessionId: nativeSessionKey(execution),
+    configDigestOf: admitted => { try { return nativeSessionConfigDigest(parseNativeExecutionInput(admitted), "remote"); } catch { return null; } },
+  })) recovered = await resolveNativeControllerRecovery(db, {
     ...execution.binding, currentRunId: execution.binding.runId, normalizedSessionId: nativeSessionKey(execution),
   });
   if (recovered.kind === "no_prior_execution") return false;
