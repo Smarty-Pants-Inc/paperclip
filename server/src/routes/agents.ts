@@ -343,7 +343,8 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
-import { isHiringManagerOf, listHeldWork, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
+import { assertHoldsNoWork, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
+import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
@@ -6295,10 +6296,16 @@ export function agentRoutes(
     if (!existing) {
       return;
     }
-    // Besides the Board, the agent that hired a direct report may pause it.
-    const manager = await isHiringManagerOf(db, req.actor, existing) ? getActorInfo(req) : null;
+    // Besides the Board, the agent that hired a direct report may pause it. As
+    // for terminate, commit only if the stored row decided on is unchanged.
+    const [stored] = req.actor.type === "agent" ? await db.select().from(agentsTable).where(eq(agentsTable.id, id)) : [];
+    const manager = await isHiringManagerOf(db, req.actor, stored) ? getActorInfo(req) : null;
     if (!manager) assertBoard(req);
-    const agent = await svcLifecycle.pauseAgent(id);
+    // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
+    else await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: id });
+    const agent = manager && stored
+      ? await svcLifecycle.updateAndTransition(id, "pause", {}, { expectedConfigurationRevision: agentConfigurationRevision(stored) })
+      : await svcLifecycle.pauseAgent(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -6435,20 +6442,16 @@ export function agentRoutes(
       ? await db.select().from(agentsTable).where(eq(agentsTable.id, id)) : [];
     const byHiringManager = await isHiringManagerOf(db, req.actor, stored);
     if (!byHiringManager) await assertBoardCanTerminateAgent(req, existing, existing.status !== "pending_approval");
-    if (byHiringManager) {
-      // A manager hands the hire's open tasks and reports back before retiring it.
-      const held = await listHeldWork(db, existing);
-      if (held.issueIds.length > 0 || held.reportIds.length > 0) {
-        throw conflict("This agent still holds open tasks or reports. Reassign each task (PATCH /api/issues/:id "
-          + "{assigneeAgentId}) and re-point each report (PATCH /api/agents/:id {reportsTo}), then retire it.", {
-          code: "agent_holds_open_work", ...held });
-      }
-    }
+    // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
+    else await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: req.actor.agentId, operation: "configure", targetAgentId: id });
 
+    // A manager hands the hire's open tasks and reports back first. The check
+    // runs in the retiring transaction, serialized with new assignments.
     const agent = existing.status === "pending_approval"
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
       : byHiringManager && stored
-        ? await svcLifecycle.updateAndTransition(id, "terminate", {}, { expectedConfigurationRevision: agentConfigurationRevision(stored) })
+        ? await svcLifecycle.updateAndTransition(id, "terminate", {}, { expectedConfigurationRevision: agentConfigurationRevision(stored) },
+          tx => assertHoldsNoWork(tx, id))
         : await svcLifecycle.terminateAgent(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });

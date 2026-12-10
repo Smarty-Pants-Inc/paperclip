@@ -246,6 +246,7 @@ import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { getDefaultCompanyGoal } from "./goals.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
+import { lockAgentWork } from "./hiring-manager.js";
 import {
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
   isExternalChatPresentationContext,
@@ -10567,6 +10568,7 @@ export function issueService(db: Db) {
       }
       const persist = async (tx: DbTransaction) => {
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        if (issueData.assigneeAgentId) await lockAgentWork(tx as unknown as Db, issueData.assigneeAgentId);
         if (generateConversationTitle) {
           if (!issueData.conversationAgentId || !issueData.conversationUserId) throw unprocessable("Generated chat titles require a conversation");
           const [conversationAgent] = await tx.select({ name: agents.name }).from(agents).where(and(
@@ -11989,6 +11991,7 @@ export function issueService(db: Db) {
       }
 
       const runUpdate = async (tx: any) => {
+        if (issueData.assigneeAgentId && issueData.assigneeAgentId !== existing.assigneeAgentId) await lockAgentWork(tx, issueData.assigneeAgentId);
         const changesPrivacy = issueData.visibility !== undefined || issueData.parentId !== undefined || issueData.projectId !== undefined || issueData.channelId !== undefined;
         if (changesPrivacy) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existing.companyId}`}, 0))`);
         if (issueData.parentId) await assertParentInCompany(tx, existing.companyId, issueData.parentId);

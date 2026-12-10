@@ -1,5 +1,6 @@
-import { and, eq, inArray, isNull, ne, notInArray } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import { activityLog, agents, issues, type Db } from "@paperclipai/db";
+import { conflict } from "../errors.js";
 
 /** Why an agent was refused an action that the target's current hiring manager may take. */
 export const NOT_CURRENT_HIRING_MANAGER = "You did not hire the agent, or it no longer reports directly to you.";
@@ -19,9 +20,10 @@ async function hirersOf(db: Db, companyId: string, agentIds: string[]) {
 
 /**
  * The server-written hire record (actor = the hiring agent, which agents cannot
- * edit) names the manager as the target's hirer. When the target's hirer is
- * terminated, the hirer's own hire record is followed, so a manager keeps
- * authority over the reports it took back from a retired hire.
+ * edit) names the manager as the target's hirer. When the target's hirer was
+ * terminated by this manager, the hirer's own hire record is followed, so a
+ * manager keeps authority over the reports it took back from a hire it retired.
+ * A hirer retired by anyone else ends the walk.
  */
 async function hiredBy(db: Db, companyId: string, managerId: string, targetId: string) {
   let frontier = [targetId];
@@ -31,8 +33,12 @@ async function hiredBy(db: Db, companyId: string, managerId: string, targetId: s
     if (hirerIds.includes(managerId)) return true;
     if (hirerIds.length === 0) return false;
     hirerIds.forEach((id) => seen.add(id));
-    const retired = await db.select({ id: agents.id }).from(agents).where(and(
-      eq(agents.companyId, companyId), inArray(agents.id, hirerIds), eq(agents.status, "terminated"),
+    const retiredByManager = await db.selectDistinct({ id: activityLog.entityId }).from(activityLog).where(and(
+      eq(activityLog.companyId, companyId), eq(activityLog.entityType, "agent"), inArray(activityLog.entityId, hirerIds),
+      eq(activityLog.action, "agent.terminated"), eq(activityLog.actorType, "agent"), eq(activityLog.actorId, managerId),
+    ));
+    const retired = retiredByManager.length === 0 ? [] : await db.select({ id: agents.id }).from(agents).where(and(
+      eq(agents.companyId, companyId), inArray(agents.id, retiredByManager.map((row) => row.id)), eq(agents.status, "terminated"),
     ));
     frontier = retired.map((row) => row.id);
   }
@@ -72,14 +78,44 @@ export async function holdsHiringManagerAuthority(tx: Db, companyId: string, man
  * count) and agents that still report to it.
  */
 export async function listHeldWork(db: Db, target: { id: string; companyId: string }) {
-  const [openIssues, liveReports] = await Promise.all([
-    db.select({ id: issues.id }).from(issues).where(and(
-      eq(issues.companyId, target.companyId), eq(issues.assigneeAgentId, target.id),
-      notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt), isNull(issues.conversationAgentId),
-    )),
-    db.select({ id: agents.id }).from(agents).where(and(
-      eq(agents.companyId, target.companyId), eq(agents.reportsTo, target.id), ne(agents.status, "terminated"),
-    )),
-  ]);
+  const openIssues = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, target.companyId), eq(issues.assigneeAgentId, target.id),
+    notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt), isNull(issues.conversationAgentId),
+  ));
+  const liveReports = await db.select({ id: agents.id }).from(agents).where(and(
+    eq(agents.companyId, target.companyId), eq(agents.reportsTo, target.id), ne(agents.status, "terminated"),
+  ));
   return { issueIds: openIssues.map((row) => row.id), reportIds: liveReports.map((row) => row.id) };
+}
+
+async function takeAgentWorkLock(tx: Db, agentId: string) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`agent-work:${agentId}`}, 0))`);
+  const [agent] = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+    .from(agents).where(eq(agents.id, agentId));
+  return agent ?? null;
+}
+
+/**
+ * Serializes work given to an agent (a task assignment or a new report) with a
+ * hiring manager's retirement of that agent (assertHoldsNoWork). Call it inside
+ * the writing transaction, before any row lock on the agent. Refuses work for
+ * an agent that is already retired.
+ */
+export async function lockAgentWork(tx: Db, agentId: string) {
+  const agent = await takeAgentWorkLock(tx, agentId);
+  if (agent?.status === "terminated") throw conflict("This agent is retired. Choose another agent.", { code: "agent_terminated" });
+}
+
+/**
+ * In the retiring transaction, under the same lock and before the agent row
+ * lock: the target holds no open tasks or reports.
+ */
+export async function assertHoldsNoWork(tx: Db, agentId: string) {
+  const target = await takeAgentWorkLock(tx, agentId);
+  const held = target ? await listHeldWork(tx, target) : { issueIds: [], reportIds: [] };
+  if (held.issueIds.length > 0 || held.reportIds.length > 0) {
+    throw conflict("This agent still holds open tasks or reports. Reassign each task (PATCH /api/issues/:id "
+      + "{assigneeAgentId}) and re-point each report (PATCH /api/agents/:id {reportsTo}), then retire it.", {
+      code: "agent_holds_open_work", ...held });
+  }
 }

@@ -28,8 +28,10 @@ import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
+import { lockAgentWork } from "./hiring-manager.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
+  if (data.reportsTo) await lockAgentWork(tx, data.reportsTo);
   const pluginOrigin = currentPluginInteractionOrigin();
   if (pluginOrigin) options = { ...options, recordRevision: { ...options?.recordRevision,
     createdByAgentId: pluginOrigin.agentId, createdByUserId: null, source: options?.recordRevision?.source ?? "plugin_agent" } };

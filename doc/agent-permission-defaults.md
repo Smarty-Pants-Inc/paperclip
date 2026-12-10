@@ -25,13 +25,14 @@ These permission keys have no blanket grant for new standard agents: `agents:cre
 
 ### The agent that hired another agent
 
-The agent that hired a target (the server-written `agent.hire_created` or `agent.created` record names it), while the target still reports directly to it, may pause and terminate the target, set its monthly agent budget and change its permission grants. It needs no grant for this. A report it took back from a hire it terminated counts too. Limits:
+The agent that hired a target (the server-written `agent.hire_created` or `agent.created` record names it), while the target still reports directly to it, may pause and terminate the target, set its monthly agent budget and change its permission grants. It needs no grant for this. A report it took back from a hire that it terminated itself counts too. Limits:
 
-- A terminate is refused with `409 agent_holds_open_work {issueIds, reportIds}` while the target holds open tasks or reports. Move each task (`PATCH /api/issues/{id}`) and re-point each report (`PATCH /api/agents/{id}`) first.
+- A terminate is refused with `409 agent_holds_open_work {issueIds, reportIds}` while the target holds open tasks or reports. Move each task (`PATCH /api/issues/{id}`) and re-point each report (`PATCH /api/agents/{id}`) first. The check runs in the terminate's transaction, serialized with new assignments and reports.
 - The budget may not exceed the agent's own active monthly budget, and may not be 0 (no limit) while it has one.
-- It may enable only a permission it holds itself with no scope. It may revoke any grant.
+- The budget answer holds the budget only, not the agent record.
+- It may enable only a permission it holds itself with no scope, and never `tasks:retry` (a Retry grant acts for the person who saved it). It may revoke any grant. A re-enable keeps the person who saved the grant on record.
 
-The audit rows name the agent and its run. Scoped test and task-bridge keys get none of this.
+A person's interaction settings still apply: `canConfigureOtherAgents: false` on the manager, or `canReceiveConfigurationChangesFromAgents: false` on the target, refuses all of these with `403 agent_interaction_denied`. The audit rows name the agent and its run. Scoped test and task-bridge keys get none of this.
 
 The new direct grants do not grant company administration, user permission management, blanket tool administration, or cross-company access. The responsible user's permissions, route checks, and the normal approval gates still apply.
 

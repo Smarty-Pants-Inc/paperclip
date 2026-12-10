@@ -37,6 +37,7 @@ import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
 import { badRequest, forbidden } from "../errors.js";
 import { isHiringManagerOf } from "../services/hiring-manager.js";
+import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 const reportDateSchema = z.union([z.iso.datetime({ offset: true }), z.iso.date()]);
@@ -427,6 +428,8 @@ export function costRoutes(
     const manager = await isHiringManagerOf(db, req.actor, agent) ? getActorInfo(req) : null;
     if (!manager) assertBoard(req);
     if (manager) {
+      // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
+      await assertAgentInteraction(db, { companyId: agent.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: agent.id });
       const [own] = await db.select({ amount: budgetPolicies.amount }).from(budgetPolicies).where(and(
         eq(budgetPolicies.companyId, agent.companyId), eq(budgetPolicies.scopeType, "agent"),
         eq(budgetPolicies.scopeId, manager.actorId), eq(budgetPolicies.metric, "billed_cents"),
@@ -450,7 +453,9 @@ export function costRoutes(
         { actorId: manager.actorId, agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId })
       : budgets.upsertPolicy(agent.companyId, policy, actorUserId));
 
-    res.json(await agents.getById(agentId));
+    // A manager gets the budget only: the agent record carries settings it may not read.
+    const updated = await agents.getById(agentId);
+    res.json(manager && updated ? { id: updated.id, companyId: updated.companyId, budgetMonthlyCents: updated.budgetMonthlyCents } : updated);
   });
 
   const integrity = accountingIntegrityService(db, budgetHooks, heartbeat.recoverLegacyAccountingReceipt);
