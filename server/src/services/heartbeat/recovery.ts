@@ -1058,7 +1058,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           preparationRenewals.set(claim.runId, startNativeSessionExecutionLeaseRenewal({
             db, ...scope, runId: claim.runId, leaseOwner: claim.leaseOwner,
             attempt: claim.providerAttempt,
-            onLost: () => detachNativeSessionsForRestart([claim.runId], claim.leaseOwner),
+            // A lost lease is a lost owner: detach at once, as the executor's own loss handler does.
+            onLost: () => detachNativeSessionsForRestart([claim.runId], claim.leaseOwner, { ownerLost: true }),
           }));
         },
         db,
