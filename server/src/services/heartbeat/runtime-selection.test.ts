@@ -66,7 +66,6 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   afterEach(() => vi.unstubAllEnvs());
   beforeEach(async () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
-    await instanceSettingsService(db).updateExperimental({ autoFreshSessionOnRecovery: true });
     vi.clearAllMocks();
     vi.mocked(prepareNativeWorkspaceSync).mockResolvedValue(null);
     vi.mocked(buildNativeRuntimeContext).mockImplementation(async () => {
