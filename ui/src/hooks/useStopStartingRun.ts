@@ -7,6 +7,7 @@ import {
   type ActiveRunForIssue,
   type LiveRunForIssue,
 } from "@/api/heartbeats";
+import { issuesApi } from "@/api/issues";
 import { isAgentChatDraftId } from "@/lib/agent-chat-draft";
 import { CommentSubmissionUnknownError } from "@/lib/comment-submit-result";
 import { queryKeys } from "@/lib/queryKeys";
@@ -45,6 +46,14 @@ function namedComments(run: ActiveRunForIssue | LiveRunForIssue) {
   return [run.contextCommentId, run.contextWakeCommentId].filter(Boolean);
 }
 
+/** The scheduled retry a task's state names while a failed start waits to be tried again. */
+function waitingRetryId(issue: Pick<Issue, "interruption"> | null | undefined) {
+  const state = issue?.interruption;
+  return state?.state === "retry_scheduled" && state.observedRunStatus === "scheduled_retry"
+    ? state.observedRunId ?? null
+    : null;
+}
+
 export function readIssueRunStateFromCache(
   queryClient: QueryClient,
   issueId: string,
@@ -76,7 +85,7 @@ export function readIssueRunStateFromCache(
 
 interface UseStopStartingRunOptions {
   queryClient: QueryClient;
-  issue: Pick<Issue, "id" | "executionRunId"> | null | undefined;
+  issue: Pick<Issue, "id" | "executionRunId" | "interruption"> | null | undefined;
   issueId: string | undefined;
   issueCacheRefs: readonly string[];
   agentMap: ReadonlyMap<string, Agent>;
@@ -186,14 +195,52 @@ export function useStopStartingRun({
     };
 
     let targetRun = await findLiveRun();
+    // A failed start that waits for its scheduled retry has no live run, and the
+    // page's copy of the task can be a render old either way: it may not say
+    // "retry scheduled" yet, or a message saved since may have taken that retry
+    // away. So the task is read once, fresh, beside the wait below and within
+    // its deadline. The retry that read names is this Stop's only if the page
+    // already held it, or the run it retries, when Stop was pressed: a retry of
+    // a message saved after the press is never taken. One Stop, to a live run
+    // or to that retry.
+    const deadline = Date.now() + timeoutMs;
+    const taskRead = { waitingRetry: null as string | null };
+    if (!targetRun && !pendingSubmission) {
+      const heldAtPress = [issue?.executionRunId, issue?.interruption?.observedRunId];
+      void issuesApi.get(targetIssueId, { fresh: true, cache: "no-store", timeoutMs }).then(
+        (task) => {
+          // The read's own scheduledRetry must name that run as still scheduled: the
+          // state object can go on naming a retry that a later message has cancelled.
+          const scheduled = task.scheduledRetry;
+          const retry = waitingRetryId(task);
+          if (
+            retry &&
+            scheduled?.runId === retry &&
+            scheduled.status === "scheduled_retry" &&
+            [retry, scheduled.retryOfRunId].some((id) => id && heldAtPress.includes(id))
+          ) {
+            taskRead.waitingRetry = retry;
+          }
+        },
+        () => undefined,
+      );
+    }
     // The run may still be on its way. Wait for it as before. A Stop with no
     // message of its own gives up when a later send starts: it cannot tell
     // that send's run from the one it was pressed for.
-    const deadline = Date.now() + timeoutMs;
-    while (!targetRun && Date.now() < deadline && !(ownCommentId === null && laterSendStarted())) {
+    while (
+      !targetRun &&
+      !taskRead.waitingRetry &&
+      Date.now() < deadline &&
+      !(ownCommentId === null && laterSendStarted())
+    ) {
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-      if (ownCommentId === null && laterSendStarted()) break;
+      if (taskRead.waitingRetry || (ownCommentId === null && laterSendStarted())) break;
       targetRun = await findLiveRun();
+    }
+    if (!targetRun && taskRead.waitingRetry) {
+      await stopRun(taskRead.waitingRetry);
+      return;
     }
 
     if (!targetRun) {
