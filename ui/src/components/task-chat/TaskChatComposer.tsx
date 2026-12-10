@@ -136,6 +136,7 @@ interface TaskChatComposerProps {
     runSettings?: ComposerRunSettings,
     /** A native command the user started with a leading `/name`; only "swarm" exists. */
     nativeCommand?: "swarm",
+    chatDelivery?: ChatSendDelivery,
   ) => Promise<void> | void;
   /** New tasks share the editor and controls, but retain their draft until creation succeeds. */
   creation?: {
@@ -158,7 +159,6 @@ interface TaskChatComposerProps {
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
   deliveryRun?: { id: string; canSteer: boolean; hasBacklog: boolean };
-  onSendChoice?: (requestId: string, delivery: ChatSendDelivery) => void;
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -364,7 +364,6 @@ export function TaskChatComposer({
   onRestoreReady,
   onStop,
   deliveryRun,
-  onSendChoice,
   confirmedStoppedRunIds,
   stopPending = false,
   workMode,
@@ -930,13 +929,12 @@ export function TaskChatComposer({
 
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
-  const offerDelivery = deliveryRun && !showStop && !queuedEdit && !pause && body.trim() !== "/new" && (body.trim() || attachedRefs.length) ? deliveryRun : undefined;
+  const offerDelivery = deliveryRun && !showStop && !queuedEdit && !pause && body.trim() !== "/new" && !parseSwarmCommand(body) && (body.trim() || attachedRefs.length) ? deliveryRun : undefined;
   const isMac = /^Mac/.test(navigator.platform);
   const defaultKey = submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter";
   const queueKey = isMac ? "Ctrl+⌘+Enter" : "Ctrl+Alt+Enter";
   const interruptKey = isMac ? "Shift+⌘+Enter" : "Ctrl+Shift+Enter";
-  const defaultSendLabel = offerDelivery?.hasBacklog ? "Send, after waiting messages"
-    : offerDelivery && !offerDelivery.canSteer ? "Send, after this reply" : "Send";
+  const defaultSendLabel = offerDelivery && !offerDelivery.canSteer ? "Send, after this reply" : "Send";
   const SendControlGroup = offerDelivery ? "div" : Fragment;
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
@@ -1186,7 +1184,6 @@ export function TaskChatComposer({
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
         ...(offerDelivery && !swarmCommand ? { chatDelivery: { mode: mode ?? (offerDelivery.canSteer ? "steer" : "queue"), runId: offerDelivery.id } } : {}),
       };
-      if (request.chatDelivery) onSendChoice?.(attemptId, request.chatDelivery);
       if (draftKey) {
         saveDraft(draftKey, submittedBody);
         saveDraftSubmission(draftKey, { attemptId, reviewed: false, request, requestOwner });
@@ -1197,6 +1194,8 @@ export function TaskChatComposer({
       try {
         if (swarmCommand) {
           await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, undefined, "swarm");
+        } else if (request.chatDelivery) {
+          await onAdd(fullBody, reopen, reassignment, request.attachmentIds, attemptId, runSettings ?? undefined, undefined, request.chatDelivery);
         } else if (runSettings) {
           await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings);
         } else {
@@ -1314,8 +1313,8 @@ export function TaskChatComposer({
       submission.attemptId,
     ] as const;
     try {
-      if (request.chatDelivery) onSendChoice?.(submission.attemptId, request.chatDelivery);
-      if (request.nativeCommand === "swarm") await onAdd(...args, undefined, "swarm");
+      if (request.chatDelivery) await onAdd(...args, request.runSettings as ComposerRunSettings | undefined, undefined, request.chatDelivery);
+      else if (request.nativeCommand === "swarm") await onAdd(...args, undefined, "swarm");
       else if (request.runSettings) await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
       else await onAdd(...args);
     } catch (error) {
@@ -1551,8 +1550,7 @@ export function TaskChatComposer({
         // editor is focused and win over Lexical/browser bindings. Match the
         // period by key and code because hardware keyboards on iOS can omit
         // `code` for Cmd+Period.
-        if (disabled || queuedEdit) return;
-        if (offerDelivery && e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 &&
+        if (conversationMode && e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 &&
           !e.getModifierState("AltGraph") && e.target instanceof HTMLElement &&
           e.target.closest('[contenteditable="true"], textarea')) {
           const queue = !e.shiftKey && e.ctrlKey && (isMac ? e.metaKey && !e.altKey : e.altKey && !e.metaKey);
@@ -1560,11 +1558,12 @@ export function TaskChatComposer({
           if (queue || interrupt) {
             e.preventDefault();
             e.stopPropagation();
-            if (!sendDisabled && !e.repeat && !(interrupt && offerDelivery.hasBacklog) &&
+            if (offerDelivery && !sendDisabled && !e.repeat &&
               !document.querySelector('[data-testid="mention-autocomplete-menu"]')) void submit(interrupt ? "interrupt" : "queue");
             return;
           }
         }
+        if (disabled || queuedEdit) return;
         // Lexical otherwise inserts a tab into the draft. In the phone row,
         // forward Tab leaves the field for the selector (or the send/stop
         // control when there is no selector). Keep autocomplete's Tab binding.
@@ -1940,8 +1939,8 @@ export function TaskChatComposer({
                 {(offerDelivery.canSteer ? [
                   ["steer", "Steer", "After the current tool calls", defaultKey],
                   ["queue", "Queue", "After this reply finishes", queueKey],
-                ] : [["queue", defaultSendLabel, offerDelivery.hasBacklog ? "Keeps the waiting messages in order" : "Wait for the current reply to finish", `${defaultKey} / ${queueKey}`]])
-                  .concat(offerDelivery.hasBacklog ? [] : [["interrupt", "Interrupt", "Stop this reply and send now", interruptKey]])
+                ] : [["queue", defaultSendLabel, "Wait for the current reply to finish", `${defaultKey} / ${queueKey}`]])
+                  .concat([["interrupt", offerDelivery.hasBacklog ? "Interrupt and send waiting messages in order" : "Interrupt", "Stop this reply and send now", interruptKey]])
                   .map(([choice, label, description, shortcut]) => (
                     <DropdownMenuItem key={choice} onSelect={() => void submit(choice as ChatSendMode)} data-testid={`task-chat-send-mode-${choice}`}>
                       <span><span className="block">{label}</span><span className="block text-xs text-muted-foreground">{description}</span></span>

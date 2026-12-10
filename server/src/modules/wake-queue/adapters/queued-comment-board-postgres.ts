@@ -55,6 +55,7 @@ async function findQueuedCommentWake(
   executor: IssueQueueDb,
   issue: { id: string; companyId: string; assigneeAgentId: string | null },
   claimedIds: Set<string> = new Set(),
+  passQueuedForRun?: string,
 ): Promise<IssueQueueState | null> {
   if (!issue.assigneeAgentId) return null;
   const rows = await executor
@@ -145,7 +146,14 @@ async function findQueuedCommentWake(
       if (isReceipt) {
         const response = await readReceipt();
         if (response && !response.toolActionOutcome) receipt = { wake, state: "deferred", queueRun: null, response };
+        if (passQueuedForRun && receipt) return receipt;
         continue;
+      }
+      if (passQueuedForRun && wake.requestedByActorType === "user" && !wake.payload.queuedCommentInterrupt &&
+          !parseObject(wake.payload.executionWait).reason && isAutomaticSteeringWake(wake.reason, parseObject(wake.payload._paperclipWakeContext))) {
+        const held = await queueCommentsForWake(executor, issue.id, wake, null);
+        if (held.length && held.every(c => c.authorUserId === wake.requestedByActorId && c.kvLabels?.send === "queue" &&
+          c.kvLabels["send.run"] === passQueuedForRun && !isConversationReset(c.body))) continue;
       }
       const messages = await pendingMessages({ wake, state: "deferred", queueRun: null });
       if (messages) return messages;
@@ -518,7 +526,9 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
             // after locking, not just the optimistic snapshot: a concurrent
             // older person wake must not be overtaken by automatic delivery.
             if (options.requireQueueHead) {
-              const first = await findQueuedCommentWake(tx, issue, firstTurnClaimedCommentIds(run));
+              const intent = queue.entries[0]?.comment.kvLabels;
+              const bypass = issue.conversationAgentId && actor.actorType === "user" && intent?.send === "steer" && intent["send.run"] === targetRunId;
+              const first = await findQueuedCommentWake(tx, issue, firstTurnClaimedCommentIds(run), bypass ? targetRunId : undefined);
               if (first?.wake.id !== input.queueId || queue.entries[0]?.comment.id !== commentId) {
                 throw new QueuedCommentMutationError("queued_comment_order_mismatch", "Older queued input must be delivered first");
               }

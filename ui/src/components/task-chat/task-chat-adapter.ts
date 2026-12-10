@@ -186,7 +186,8 @@ export function commentsToTaskChatItems(
         isCurrentUser: humanAuthor.isCurrentUser,
       } : {}),
       ...(actorProfileAttribution ? { actorProfileAttribution } : {}),
-      ...(comment.kvLabels && Object.keys(comment.kvLabels).length > 0 ? { kvLabels: comment.kvLabels } : {}),
+      ...(comment.kvLabels && Object.keys(comment.kvLabels).length > 0 ? { kvLabels: comment.kvLabels["send.run"]
+        ? Object.fromEntries(Object.entries(comment.kvLabels).filter(([key]) => key !== "send" && key !== "send.run")) : comment.kvLabels } : {}),
       ...(comment.schemaBlocks && comment.schemaBlocks.length > 0 ? { schemaBlocks: comment.schemaBlocks } : {}),
       agent: effectiveAgentId(comment) ? ctx.agentMap?.get(effectiveAgentId(comment)!) ?? { id: effectiveAgentId(comment)! } : undefined,
       text: comment.body,

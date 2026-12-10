@@ -591,12 +591,9 @@ export const issuesApi = {
     id: string,
     data: { queueId: string; targetRunId: string | null; revision: string },
   ) => api.post<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments/interrupt`, data),
-  interruptLatestQueuedComments: async (id: string, expectedTargetRunId: string | null, clientRequestId?: string): Promise<IssueQueuedCommentQueue> => {
+  interruptLatestQueuedComments: async (id: string, expectedTargetRunId: string | null): Promise<IssueQueuedCommentQueue> => {
     const queue = await issuesApi.getQueuedComments(id);
-    const wrongTarget = clientRequestId !== undefined
-      ? queue.targetRunId !== expectedTargetRunId || queue.entries.length !== 1 || queue.entries[0]?.comment.clientRequestId !== clientRequestId
-      : queue.targetRunId && queue.targetRunId !== expectedTargetRunId;
-    if (!queue.queueId || wrongTarget) {
+    if (!queue.queueId || (queue.targetRunId && queue.targetRunId !== expectedTargetRunId)) {
       throw new Error("The queued messages changed. Refresh and try again.");
     }
     return issuesApi.interruptQueuedComments(id, {
@@ -743,11 +740,13 @@ export const issuesApi = {
     attachmentIds?: string[],
     clientRequestId?: string,
     nativeCommand?: "swarm",
+    kvLabels?: IssueComment["kvLabels"],
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment>(`/issues/${id}/comments`, {
         body,
         ...(nativeCommand ? { nativeCommand } : {}),
+        ...(kvLabels ? { kvLabels } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),

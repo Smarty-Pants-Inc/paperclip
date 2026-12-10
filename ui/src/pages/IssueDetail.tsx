@@ -33,6 +33,7 @@ import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../component
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
+import type { ChatSendDelivery } from "@/lib/composer-draft";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -1336,10 +1337,12 @@ type IssueDetailChatTabProps = {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    nativeCommand?: "swarm",
+    chatDelivery?: ChatSendDelivery,
   ) => Promise<void>;
   onImageUpload: (file: File) => Promise<string>;
   onAttachImage: (file: File) => Promise<IssueAttachment | void>;
-  onInterruptQueued: (runId: string | null, clientRequestId?: string) => Promise<IssueQueuedCommentQueue | void>;
+  onInterruptQueued: (runId: string | null, expected?: { queueId: string; revision: string }) => Promise<IssueQueuedCommentQueue | void>;
   onRemoveCommentFromCache: (commentId: string) => Promise<void>;
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
@@ -2547,23 +2550,21 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   );
 
   const interruptQueuedComments = useCallback(
-    async (runId: string | null, clientRequestId?: string) => {
-      const queuedComments = (effectiveQueuedCommentQueue?.targetRunId === runId
+    async (runId: string | null, expected?: { queueId: string; revision: string }) => {
+      const queuedComments = effectiveQueuedCommentQueue?.targetRunId === runId
         ? effectiveQueuedCommentQueue.entries.map((entry) => entry.comment)
         : commentsWithRunMeta.filter(
             (comment) => comment.queueState === "queued" && comment.queueTargetRunId === runId,
-          )).filter(comment => !clientRequestId || comment.clientRequestId === clientRequestId);
+          );
       const ids = queuedComments.map((comment) => comment.id);
       const anchorAt = new Date().toISOString();
       setClassicQueuedDeliveryError(null);
-      setConsumedQueuedCommentIds(current => new Set([...current, ...ids]));
-      setLocalInterruptPlacements((current) => {
-        const next = new Map(current);
-        queuedComments.forEach((comment, sequence) => next.set(comment.id, { anchorAt, sequence, comment }));
-        return next;
-      });
       try {
-        const updatedQueue = await onInterruptQueued(runId, clientRequestId);
+        const updatedQueue = expected ? await onInterruptQueued(runId, expected) : await onInterruptQueued(runId);
+        setConsumedQueuedCommentIds(current => new Set([...current, ...ids]));
+        setLocalInterruptPlacements(current => new Map<string, { anchorAt: string; sequence: number; comment?: IssueDetailComment }>([
+          ...current, ...queuedComments.map((comment, sequence) => [comment.id, { anchorAt, sequence, comment }] as const),
+        ]));
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           const remaining = new Set(updatedQueue.entries.map(entry => entry.comment.id));
           setConsumedQueuedCommentIds(current => new Set([...current].filter(id => !remaining.has(id))));
@@ -2573,16 +2574,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         }
         return updatedQueue;
       } catch (error) {
-        setConsumedQueuedCommentIds((current) => {
-          const next = new Set(current);
-          for (const id of ids) next.delete(id);
-          return next;
-        });
-        setLocalInterruptPlacements((current) => {
-          const next = new Map(current);
-          for (const id of ids) next.delete(id);
-          return next;
-        });
         if (classicTaskInterfaceEnabled) {
           setClassicQueuedDeliveryError("Couldn’t interrupt. Message is still queued.");
           return;
@@ -2600,6 +2591,23 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       classicTaskInterfaceEnabled,
     ],
   );
+
+  const attemptedSavedInterrupts = useRef(new Set<string>());
+  useEffect(() => {
+    const queue = authoritativeQueuedCommentQueue;
+    if (!conversationMode || !queue?.queueId || !queue.entries.length || queue.state !== "deferred" || queue.executionWait ||
+        !queue.targetRunId || queue.targetRunId !== interruptibleIssueRun?.id || interruptingQueuedRunId) return;
+    const runId = queue.targetRunId;
+    const choice = [...queue.entries.map(({ comment }) => comment), ...commentsWithRunMeta.filter(c => c.queueState === "queued" && c.queueTargetRunId === runId)]
+      .find(c => !c.id.startsWith("optimistic-") && !c.deletedAt && c.authorUserId === currentUserId && c.kvLabels?.send === "interrupt" &&
+        c.kvLabels["send.run"] === runId && !sentCommentIds.has(c.id) && !attemptedSavedInterrupts.current.has(c.id));
+    if (!choice) return;
+    attemptedSavedInterrupts.current.add(choice.id);
+    void interruptQueuedComments(runId, { queueId: queue.queueId, revision: queue.revision }).catch(() => {
+      pushToast({ title: "Couldn’t interrupt. Your message is saved.", tone: "error" });
+    });
+  }, [authoritativeQueuedCommentQueue, commentsWithRunMeta, conversationMode, currentUserId, interruptibleIssueRun, interruptingQueuedRunId,
+    interruptQueuedComments, pushToast, sentCommentIds]);
 
   const discardQueuedComment = useCallback(
     async (commentId: string, revision: string) => {
@@ -5307,8 +5315,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
 
   const addComment = useAccountBoundMutation({
-    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand }: {
-      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm";
+    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, kvLabels }: {
+      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; kvLabels?: IssueComment["kvLabels"];
     }, { assertCurrentAccount }) => {
       if (issue?.conversationAgentId) clearLegacyChatMessageRequests(`${issue.companyId}:${currentUserId}:${issue.conversationAgentId}`);
       const writableIssueId = await resolveWritableIssueId();
@@ -5333,9 +5341,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand);
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, kvLabels);
     },
-    onMutate: async ({ body, reopen, interrupt, clientRequestId }) => {
+    onMutate: async ({ body, reopen, interrupt, clientRequestId, kvLabels }) => {
       // Start cache cancellation immediately but do not put it in front of the
       // optimistic echo. The new-runner startup placeholder must paint in the
       // same frame as send, even when an in-flight comments query is slow to
@@ -5367,7 +5375,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId }]);
+        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, kvLabels }]);
       }
       if (previousIssue) {
         queryClient.setQueryData(
@@ -5981,8 +5989,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
 
   const interruptQueuedComment = useMutation({
-    mutationFn: ({ runId, clientRequestId }: { runId: string | null; clientRequestId?: string }) =>
-      issuesApi.interruptLatestQueuedComments(issueId!, runId, clientRequestId),
+    mutationFn: ({ runId, expected }: { runId: string | null; expected?: { queueId: string; revision: string } }) => expected
+      ? issuesApi.interruptQueuedComments(issueId!, { ...expected, targetRunId: runId }) : issuesApi.interruptLatestQueuedComments(issueId!, runId),
     onSuccess: () => {
       invalidateIssueDetail();
       invalidateIssueRunState();
@@ -7306,6 +7314,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       clientRequestId?: string,
       runSettings?: ComposerRunSettings,
       nativeCommand?: "swarm",
+      delivery?: ChatSendDelivery,
     ) => {
       if (!nativeCommand && !body.trim() && !attachmentIds?.length) {
         throw new Error("Write a message or attach a file before sending.");
@@ -7322,7 +7331,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               clientRequestId,
               runSettings,
             })
-          : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings });
+          : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings,
+              kvLabels: delivery && issue?.conversationAgentId ? { send: delivery.mode, "send.run": delivery.runId } : undefined });
       pendingCommentSubmissionRef.current = submission;
       try {
         await submission;
@@ -7348,8 +7358,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [uploadAttachment],
   );
   const handleInterruptQueuedRun = useCallback(
-    async (runId: string | null, clientRequestId?: string) => {
-      return interruptQueuedComment.mutateAsync({ runId, clientRequestId });
+    async (runId: string | null, expected?: { queueId: string; revision: string }) => {
+      return interruptQueuedComment.mutateAsync({ runId, expected });
     },
     [interruptQueuedComment],
   );

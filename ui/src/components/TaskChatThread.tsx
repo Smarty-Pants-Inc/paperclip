@@ -195,9 +195,7 @@ import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { retryTransientOnly } from "@/lib/query-client";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
-import { loadDraftSubmission, saveDraftSubmission, type ChatSendDelivery } from "@/lib/composer-draft";
-import { getChatSendChoices } from "@/lib/local-comment-send";
-import { useOptionalToastActions } from "@/context/ToastContext";
+import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
@@ -641,7 +639,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onFailureNoticeChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
   onRestoreStoppedMessages?: (commentIds: readonly string[]) => Promise<boolean>;
-  onInterruptQueued?: (runId: string | null, clientRequestId?: string) => Promise<IssueQueuedCommentQueue | void>;
+  onInterruptQueued?: (runId: string | null) => Promise<IssueQueuedCommentQueue | void>;
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
   chatSteeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
@@ -1055,32 +1053,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   const attemptedAutoSteer = useRef(new Set<string>());
   const queuedMessageQueue = queuedCommentQueue;
-  const toasts = useOptionalToastActions();
-  const sendScope = JSON.stringify([companyId, issueId, currentUserId]);
-  const sendChoices = getChatSendChoices(queryClient);
-  const getSendChoice = useCallback((id?: string | null) => id ? sendChoices.get(`${sendScope}:${id}`) : undefined, [sendChoices, sendScope]);
-  const setSendChoice = useCallback((id: string, choice: ChatSendDelivery | null) => {
-    sendChoices.set(`${sendScope}:${id}`, choice);
-    if (sendChoices.size > 256) sendChoices.delete(sendChoices.keys().next().value!);
-  }, [sendChoices, sendScope]);
+  const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, conversationMode ? null : queuedMessageQueue);
+  const countdownSteerIds = new Set((queuedMessageQueue?.entries ?? []).flatMap(({ comment }) =>
+    (queuedMessageAutoSteerDelayMs ?? 0) > 0 && comment.kvLabels?.send === "steer" && comment.kvLabels["send.run"] === queuedMessageQueue?.targetRunId ? [comment.id] : []));
   const hasBacklog = Boolean(queuedMessageQueue?.entries.length || queuedMessageQueue?.pendingQueue?.entries.length);
-  const locallySubmittedCommentIds = new Set((queuedMessageQueue?.entries ?? []).flatMap(({ comment }) => {
-    const choice = getSendChoice(comment.clientRequestId);
-    return comment.authorUserId === currentUserId && (choice === null ||
-      (choice?.mode === "steer" && choice.runId === queuedMessageQueue?.targetRunId)) ? [comment.id] : [];
-  }));
   const returnedCommentIds = useMemo(() => new Set((linkedRuns ?? []).flatMap(run => {
     const stop = run.resultJson?.personStop as { returned?: unknown } | undefined;
     return Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
   })), [linkedRuns]);
   const pendingSteerIds = useMemo(() => new Set(comments.flatMap(comment => {
-    const choice = getSendChoice(comment.clientRequestId);
-    const targetLive = activeRun?.id === choice?.runId || liveRuns?.some(run => run.id === choice?.runId);
-    const head = queuedMessageQueue?.entries.some(entry => entry.comment.id === comment.id) &&
-      (!queuedMessageQueue.queueId || queuedMessageQueue.steeringDisposition === "available");
-    return queuedMessageAutoSteerDelayMs === 0 && comment.authorUserId === currentUserId && choice?.mode === "steer" && targetLive && head &&
-      !queuedMessageQueue?.executionWait && !returnedCommentIds.has(comment.id) && !sentCommentIds?.has(comment.id) ? [comment.id] : [];
-  })), [comments, getSendChoice, currentUserId, activeRun, liveRuns, queuedMessageQueue, returnedCommentIds, sentCommentIds, queuedMessageAutoSteerDelayMs]);
+    const mode = comment.kvLabels?.send;
+    return conversationMode && comment.id.startsWith("optimistic-") && comment.authorUserId === currentUserId &&
+      (mode === "interrupt" || (mode === "steer" && queuedMessageAutoSteerDelayMs === 0)) ? [comment.id] : [];
+  })), [comments, conversationMode, currentUserId, queuedMessageAutoSteerDelayMs]);
   const hiddenQueueRows = useMemo(() => new Set([...(hiddenQueuedCommentIds ?? []), ...pendingSteerIds]), [hiddenQueuedCommentIds, pendingSteerIds]);
   const emptyQueuedCommentQueue = useMemo<IssueQueuedCommentQueue>(
     () => ({
@@ -4664,8 +4649,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const handleThreadAdd = useCallback(
     async (...args: Parameters<typeof onAdd>) => {
       args[4] ??= crypto.randomUUID();
-      const requestId = args[4];
-      if (getSendChoice(requestId) === undefined) setSendChoice(requestId, null);
       setStatusSend({ scope: historyKey, clientRequestId: args[4], atMs: Date.now(),
         agentId: args[2] ? args[2].assigneeAgentId : issueAssigneeAgentId, runIds: new Set(runs.map(run => run.id)) });
       const attempt = beginSubmission(args[4], args[2] ? {
@@ -4678,19 +4661,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       try {
         await onAdd(...args);
         dismissInput(pendingComposerInputs.map(input => input.kind === "durable" ? input.interaction.id : input.key));
-        const delivery = getSendChoice(requestId);
-        if (delivery?.mode === "interrupt" && onInterruptQueued) {
-          // Only a successful save can reach this attempt. Downgrade its replay before starting the stop.
-          const replay = { ...delivery, mode: "queue" as const };
-          setSendChoice(requestId, replay);
-          const pending = draftKey ? loadDraftSubmission(draftKey) : null;
-          if (draftKey && pending?.attemptId === requestId && pending.request?.chatDelivery) {
-            saveDraftSubmission(draftKey, { ...pending, request: { ...pending.request, chatDelivery: replay } });
-          }
-          void onInterruptQueued(delivery.runId, requestId).catch(() => {
-            toasts?.pushToast({ title: "Couldn’t interrupt. Your message is saved.", tone: "error" });
-          });
-        }
       } catch (error) {
         if (inputSelectionVersionRef.current === selectionVersion) {
           explicitlyOpenedInputRef.current = selectedPendingInput?.key ?? null;
@@ -4701,7 +4671,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         throw error;
       }
     },
-    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, historyKey, issueAssigneeAgentId, runs, getSendChoice, setSendChoice, onInterruptQueued, toasts, draftKey],
+    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, historyKey, issueAssigneeAgentId, runs],
   );
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
@@ -5693,7 +5663,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           editingCommentId={queuedEdit?.commentId ?? null}
                           autoSteerDelayMs={stopPending || stoppingReply ? null : queuedMessageAutoSteerDelayMs}
                           attemptedAutoSteerKeys={attemptedAutoSteer.current}
-                          autoSteerCommentIds={locallySubmittedCommentIds}
+                          autoSteerCommentIds={conversationMode ? countdownSteerIds : locallySubmittedCommentIds}
                           onReorder={async (orderedCommentIds, revision) => {
                             if (!onReorderQueuedComments)
                               throw new Error("Queue reordering is unavailable.");
@@ -5737,8 +5707,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}
                           deliveryRun={conversationMode && props.chatSteeringDisposition && onInterruptQueued && liveRun?.status === "running" && !tailBeforeTurn && !tailEnded && !stopPending && !stoppingReply
-                            ? { id: liveRun.id, canSteer: !hasBacklog && props.chatSteeringDisposition !== "unsupported", hasBacklog } : undefined}
-                          onSendChoice={setSendChoice}
+                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition !== "unsupported", hasBacklog } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
