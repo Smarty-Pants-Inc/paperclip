@@ -12329,6 +12329,14 @@ async function executePaperclipNativeSessionAttempt(
   }
   const leaseOwner =
     input.leaseOwner ?? `${effectiveRunnerInstanceId}:${randomUUID()}`;
+  // A remote run is lost once, whichever finds out first: lease renewal or a refused event
+  // append. This controller detaches; the durable Runner stays with its successor.
+  let remoteRunLoss: ReturnType<typeof detachNativeSessionsForRestart> | undefined;
+  const loseRemoteRun = (startup: NativeSessionStartup) => remoteRunLoss ??= (() => {
+    startup.providerPackSourceAbort.abort(new Error("native_session_lease_lost"));
+    startup.executionContext?.abort(new Error("native_session_lease_lost"));
+    return detachNativeSessionsForRestart([input.execution.binding.runId], leaseOwner);
+  })();
   const controller = await currentNativeControllerIdentity();
   const controllerHostHash = (await currentControllerProcess()).hostHash;
   const executionLeaseTtlMs = input.runnerExecutionTarget?.kind === "remote"
@@ -12609,11 +12617,10 @@ async function executePaperclipNativeSessionAttempt(
             controllerGeneration,
             confirmedDeadline: confirmedLeaseDeadline,
             onLost: () => {
+              if (input.runnerExecutionTarget?.kind === "remote") return loseRemoteRun(startup);
               startup.providerPackSourceAbort.abort(new Error("native_session_lease_lost"));
               startup.executionContext?.abort(new Error("native_session_lease_lost"));
-              return input.runnerExecutionTarget?.kind === "remote"
-                ? detachNativeSessionsForRestart([input.execution.binding.runId], leaseOwner)
-                : cancelNativeSession(input.execution.binding.runId, "native session execution lease lost");
+              return cancelNativeSession(input.execution.binding.runId, "native session execution lease lost");
             },
           });
           claimedStartupContext?.assertOpen();
@@ -12924,6 +12931,11 @@ async function executePaperclipNativeSessionAttempt(
       } : undefined,
       resultOwner: crossProcessWorkEnabled() ? { ...input.execution.binding, authorityRunId: input.execution.binding.runId,
         bootId: controller.bootId, leaseOwner, generation: controllerGeneration } : undefined,
+      // Only a remote run's owned append (cross-process work) is refused this way.
+      onEventOwnerLost: () => {
+        const startup = nativeSessionStartups.get(input.execution.binding.runId);
+        if (startup) void loseRemoteRun(startup).catch(() => undefined);
+      },
       onResultCommitted: async () => {
         const at=Date.now();
         await trace.record({name:"completion.result_committed",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});

@@ -35,7 +35,7 @@ import {
   validatePrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeartbeatRunEventInput,
-  type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
+  type AppendHeartbeatRunEventResult, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createFreshSessionStartNotice } from "./fresh-session-start.js";
@@ -139,6 +139,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #taskSessionPublication?: NativeTaskSessionPublicationContext;
   readonly #taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
   readonly #resultOwner?: NativeRunnerCheckpointOwner;
+  readonly #onEventOwnerLost?: () => void;
   readonly #deferredEventObservers = new Map<string, Promise<void>>();
   #deferredObserverFailure: { error: unknown } | null = null;
   /**
@@ -181,6 +182,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
       /** With cross-process work, the local claim whose lease a result must still hold. */
       resultOwner?: NativeRunnerCheckpointOwner;
+      /** Called, before the append fails, when the run's coordinator refuses an owned event: another controller holds the run. */
+      onEventOwnerLost?: () => void;
       /** How long a text delta that is not the first after another event may wait for its batch. */
       streamingBatchMs?: number;
     } = {},
@@ -199,6 +202,11 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#taskSessionPublication = options.taskSessionPublication ? structuredClone(options.taskSessionPublication) : undefined;
     this.#taskSessionPublicationOwner = options.taskSessionPublicationOwner;
     this.#resultOwner = options.resultOwner;
+    this.#onEventOwnerLost = options.onEventOwnerLost;
+  }
+
+  #noticeOwnerLost(error: unknown): void {
+    if (error instanceof RunEventOwnerLostError) this.#onEventOwnerLost?.();
   }
 
   #assertActive(options?: { signal: AbortSignal }): void {
@@ -511,7 +519,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#streamedSinceBoundary = false;
     this.#assertActive(options);
     const pendingObservation = this.#deferredEventObservers.get(observerKey);
-    const persisted = await appendHeartbeatRunEvent(this.#db, input);
+    const persisted = await appendHeartbeatRunEvent(this.#db, input)
+      .catch((error: unknown) => { this.#noticeOwnerLost(error); throw error; });
     if (event.eventType === "usage.reported" && event.sourceKind === "runner"
       && event.payload.provider === "pi_rpc" && typeof event.payload.model === "string" && event.payload.model.trim()) {
       // Pi's upgraded proxy puts only message_end.responseModel in params.model.
@@ -759,6 +768,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       receipts = await appendHeartbeatRunEventBatch(this.#db, batch.map(pending => pending.input), assertWritable);
       assertWritable();
     } catch (error) {
+      this.#noticeOwnerLost(error);
       for (const pending of batch) pending.reject(error);
       return;
     }
