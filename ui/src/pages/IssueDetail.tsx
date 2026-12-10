@@ -3832,11 +3832,20 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const interruptionRunId = issue?.executionBlocker?.workspaceRepairRequired
     ? issue.executionBlocker.runId ?? issue.interruption?.observedRunId
     : issue?.interruption?.observedRunId;
-  const { data: interruptionRun } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
+  const selectInterruptionRun = (history: RunForIssue[] | RecentIssueRunWindow) =>
+    (Array.isArray(history) ? history : history.runs).find(run => run.runId === interruptionRunId);
+  const { data: shownInterruptionRun } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
     queryKey: historyExpanded ? queryKeys.issues.runs(issueId ?? "") : recentIssueRunWindowQueryKey(issueId ?? ""),
     enabled: false, // Observe the thread's existing run window; do not add another poll.
-    select: history => (Array.isArray(history) ? history : history.runs).find(run => run.runId === interruptionRunId),
+    select: selectInterruptionRun,
   });
+  // Just after More messages the full history has no rows yet; the recent window still has the run (and a person's Stop).
+  const { data: recentInterruptionRun } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
+    queryKey: recentIssueRunWindowQueryKey(issueId ?? ""),
+    enabled: false,
+    select: selectInterruptionRun,
+  });
+  const interruptionRun = shownInterruptionRun ?? recentInterruptionRun;
   const resolvedAfterSuccess =
     issue?.interruption?.state === "resolved" && issue.interruption.observedRunStatus === "succeeded";
   // The board's own pending decision stays theirs to take once the run it follows
