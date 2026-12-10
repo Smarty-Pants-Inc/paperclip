@@ -26,8 +26,10 @@ export type QueuedCommentMutationErrorCode =
   | "queued_comment_issue_not_found"
   | "queued_response_requires_fresh_session"
   | "steering_unsupported"
+  | "steering_temporarily_unavailable"
   | "queued_comment_revision_conflict"
-  | "queued_comment_order_mismatch";
+  | "queued_comment_order_mismatch"
+  | "chat_interrupt_intent_missing";
 
 export class QueuedCommentMutationError extends Error {
   constructor(

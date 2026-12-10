@@ -69,15 +69,18 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
   let heldByFirstTurn: string[] = [];
   return {
     async updateCommentBody({ issueId, commentId, body, updatedAt }) {
-      const [existing] = await tx.select({ body: issueComments.body }).from(issueComments).where(and(
+      const [existing] = await tx.select({ body: issueComments.body, chatDeliveryIntent: issueComments.chatDeliveryIntent }).from(issueComments).where(and(
         eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)));
       if (!existing) return false;
       await assertAgentInteraction(tx, { companyId, actorAgentId: actor.actorType === "agent" ? actor.actorId : null,
         operation: "comment", issueId, texts: body === existing.body ? [] : [body], lock: true });
       await notifyStatusCardIssueChange(tx, companyId);
+      const chatDeliveryIntent = existing.chatDeliveryIntent?.mode === "interrupt" && existing.chatDeliveryIntent.state === "pending"
+        ? { ...existing.chatDeliveryIntent, state: "withdrawn" as const }
+        : existing.chatDeliveryIntent;
       const updated = await tx
         .update(issueComments)
-        .set({ body, updatedAt })
+        .set({ body, chatDeliveryIntent, updatedAt })
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning({ id: issueComments.id })
         .then((rows) => rows[0] ?? null);
@@ -377,7 +380,7 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
               .then((rows) => rows[0] ?? null)
           : null;
 
-        if (input.commentId && nativeSteeringReserved(activeRunRow?.resultJson, wakeRow.id, input.commentId)) {
+        if (input.commentId && nativeSteeringReserved(activeRunRow?.resultJson, wakeRow.id, input.commentId, wakeRow.payload)) {
           throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
         }
         const transaction = buildTransaction(tx, companyId, input.issue.id, deps, wakeRow.agentId, input.actor);

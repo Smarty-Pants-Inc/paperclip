@@ -530,7 +530,7 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
 
   it("writes the identity acceptance, the wake payload, the run acknowledgement, and the activity row on a successful steering transaction", async () => {
     const seeded = await seedQueue();
-    await seedDispatchIdentity(seeded);
+    await seedDispatchIdentity(seeded, "turn-1");
     steerNativeSessionMock.mockResolvedValueOnce({ turnId: "turn-1" });
 
     const initial = await request(app(seeded.companyId))
@@ -586,7 +586,7 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
 
   it("allows the runner to persist its acknowledgement while steering, preserving concurrent run updates", async () => {
     const seeded = await seedQueue();
-    await seedDispatchIdentity(seeded);
+    await seedDispatchIdentity(seeded, "turn-before-model-change");
     const originalProfile = { adapterDispatch: { adapterType: "paperclip_runner" },
       nativeExecutionInput: { provider: { kind: "codex", model: "gpt-5.6-sol", reasoningEffort: "medium" } } };
     await db.update(heartbeatRuns).set({ runnerProfileJson: originalProfile }).where(eq(heartbeatRuns.id, seeded.runId));
@@ -622,7 +622,7 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
 
   it.each(["cancelled", "failed", "succeeded", "different task"] as const)("preserves queued input when the run stops or changes scope during acknowledgement (%s)", async outcome => {
     const seeded = await seedQueue();
-    await seedDispatchIdentity(seeded);
+    await seedDispatchIdentity(seeded, "turn-that-stopped");
     steerNativeSessionMock.mockImplementationOnce(async () => {
       await db.update(heartbeatRuns).set({
         ...(outcome === "different task" ? { contextSnapshot: { issueId: randomUUID() } } : { status: outcome, finishedAt: new Date() }),

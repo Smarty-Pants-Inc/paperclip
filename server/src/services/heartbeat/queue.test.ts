@@ -15,6 +15,7 @@ import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
 import { prepareConversationTurn, settleConversationTurn } from "../agent-conversations.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -30,7 +31,7 @@ const automaticSteering = vi.hoisted(() => ({ available: false, closing: false, 
 vi.mock("../native-runtime/native-session-executor.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../native-runtime/native-session-executor.js")>();
   return { ...actual,
-    getNativeSessionSteeringState: async () => ({ disposition: automaticSteering.available ? "available" : "temporarily_unavailable" }),
+    getNativeSessionSteeringState: async () => ({ disposition: automaticSteering.available && !automaticSteering.closing ? "available" : "temporarily_unavailable" }),
     steerNativeSession: async (input: { correlationId: string }) => {
       if (automaticSteering.closing) throw new actual.NativeSessionSteeringError("steering_stale_turn", "Held turn is closing");
       automaticSteering.sent.push(input.correlationId);
@@ -271,6 +272,10 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
         resultJson: scenario === "stopped" ? { personStop: { requestedAt: new Date().toISOString() } } : {},
       }).returning();
       await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issue.id));
+      if (scenario === "agent" || scenario === "closing" || scenario === "chat-enabled") {
+        await appendHeartbeatRunEvent(db, { companyId: f.company.id, runId: run.id, agentId: recipient.id,
+          eventType: "turn.started", payload: { prpEvent: { turnId: "automatic-comment-turn" } } });
+      }
       const person = scenario === "person";
       const actorId = person ? f.user.id : scenario === "self" ? recipient.id : sender.id;
       const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
