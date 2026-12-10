@@ -1336,6 +1336,14 @@ export async function reserveWarmNativeInstructionDirectory(input: {
  * stream. Busy sessions are reported instead of interrupted; the environment
  * delete guard can then fail closed while their heartbeat run is still live.
  */
+/** Whether a host-held warm session lives on this sandbox, so a stop of it owes that session's close first. */
+export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; providerLeaseId: string }): boolean {
+  for (const entry of warmNativeSessions.values()) {
+    if (warmSessionMatchesCloseScope(entry, input)) return true;
+  }
+  return false;
+}
+
 export async function closeWarmNativeSessionsForEnvironment(input: {
   environmentId: string;
   providerLeaseId?: string;
