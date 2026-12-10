@@ -178,6 +178,7 @@ export async function getNativeReviewAssignment(
     eq(statusDecisions.issueId, input.issueId),
   )).limit(1).then((rows) => rows[0] ?? null);
   if (!interaction || !decision) return null;
+  if (interaction.dismissedAt) return null; // a reviewer a person dismissed has left the round: its card takes no verdict
   const sourceRun = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, decision.runId),
     eq(heartbeatRuns.companyId, input.companyId),
