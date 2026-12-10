@@ -266,6 +266,7 @@ function RunnerTurnContent({
   agent,
   items,
   finalResponse,
+  finalIsStopMarker = false,
   finalCommentAnchorId,
   savedResponses,
   readReceipt,
@@ -301,6 +302,8 @@ function RunnerTurnContent({
   items: readonly TaskChatItem[];
   /** Thread-owned final; null leaves saved replies in their own bubbles. */
   finalResponse?: TaskChatMessageItem | null;
+  /** The Pi driver's generated marker-only final, not an authored answer. */
+  finalIsStopMarker?: boolean;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
   /** Every durable answer owned by this segment, in addition to its final. */
@@ -569,7 +572,7 @@ function RunnerTurnContent({
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
-  if (response) {
+  if (response && !(finalIsStopMarker && personStopped && footer)) {
     // Saving changes the answer's identity, not where its prose was authored.
     // Insert before later source work even while no saved answer exists yet.
     const laterIndex = finalAuthoredAt === undefined ? -1 : parts.findIndex(part =>

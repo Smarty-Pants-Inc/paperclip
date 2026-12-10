@@ -3715,6 +3715,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnId,
           workHistory: segmentWorkHistory,
           finalResponse: finalResponse ?? null,
+          // A saved comment gets a new ID. Match the corresponding provider final to its
+          // actual turn end; neither a Stop press nor the word “Stopped.” proves authorship.
+          finalIsStopMarker: Boolean(personStopped && meta?.resultJson?.personStop &&
+            finalResponse?.text === "Stopped." && finalEntry?.kind === "assistant" && !finalEntry.delta &&
+            finalEntry.text === "Stopped." && entries.some(entry => entry.steeringEvent?.kind === "end" &&
+              entry.steeringEvent.turnId && finalEntry.itemId === `${entry.steeringEvent.turnId}:stopped`)),
           finalCommentAnchorId: combinedBoardCommentAnchor,
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
