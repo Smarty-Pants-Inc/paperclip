@@ -119,14 +119,19 @@ function record(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
-/** Each receipt reduced to its operation's projection, under a hashed key (keys are caller-chosen replay keys). */
+/** The key a projected receipt is stored under: the sha256 of its caller-chosen replay key. */
+export function projectedReceiptKey(key: string): string {
+  return hashedText(key);
+}
+
+/** Each receipt reduced to its operation's projection, under projectedReceiptKey (keys are caller-chosen replay keys). */
 export function projectedReceipts(receipts: unknown): Record<string, unknown> {
   const projected: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(record(receipts))) {
     const receipt = record(value), project = typeof receipt.operationId === "string" ? RECEIPT_PROJECTIONS[receipt.operationId] : undefined;
     if (!project) continue;
     const fields = project(record(receipt.input), record(receipt.result));
-    projected[hashedText(key)] = { operationId: receipt.operationId, ...typed(fields) };
+    projected[projectedReceiptKey(key)] = { operationId: receipt.operationId, ...typed(fields) };
   }
   return projected;
 }
