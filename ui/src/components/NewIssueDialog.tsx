@@ -207,6 +207,7 @@ interface IssueDraft {
   executionWorkspaceMode?: string;
   selectedExecutionWorkspaceId?: string;
   useIsolatedExecutionWorkspace?: boolean;
+  sandboxSize?: string;
   workMode?: IssueWorkMode;
   composerSettings?: ComposerRunSettings | null;
 }
@@ -891,6 +892,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         selectedExecutionWorkspaceId,
         workMode,
         isPrivate,
+        sandboxSize,
         composerSettings,
       });
     },
@@ -913,6 +915,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       selectedExecutionWorkspaceId,
       workMode,
       isPrivate,
+      sandboxSize,
       composerSettings,
     ],
   );
@@ -967,11 +970,11 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     setComposerSettings(draft.composerSettings ?? null);
     setStatus(draft.status || "todo");
     setPriority(draft.priority);
-    setAssigneeValue(
-      defaults.assigneeAgentId || defaults.assigneeUserId
-        ? assigneeValueFromSelection(defaults)
-        : (draft.assigneeValue ?? draft.assigneeId ?? ""),
-    );
+    const draftAssignee = draft.assigneeValue ?? draft.assigneeId ?? "";
+    const restoredAssignee = defaults.assigneeAgentId || defaults.assigneeUserId
+      ? assigneeValueFromSelection(defaults) : draftAssignee;
+    setAssigneeValue(restoredAssignee);
+    setSandboxSize(restoredAssignee === draftAssignee && typeof draft.sandboxSize === "string" ? draft.sandboxSize : undefined);
     setReviewerValue(draft.reviewerValue ?? "");
     setApproverValue(draft.approverValue ?? "");
 
@@ -1269,7 +1272,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       draft: { title: currentTitle, description: currentDescription, status, priority, assigneeValue,
         reviewerValue, approverValue, watchdogAgentId, watchdogInstructions, projectId, projectWorkspaceId,
         assigneeModelLane, assigneeModelOverride, assigneeThinkingEffort, assigneeChrome,
-        executionWorkspaceMode, selectedExecutionWorkspaceId, workMode: mode, isPrivate: effectivePrivate, composerSettings: settings },
+        executionWorkspaceMode, selectedExecutionWorkspaceId, sandboxSize, workMode: mode, isPrivate: effectivePrivate, composerSettings: settings },
       ...(stagedFiles.length ? { stagedFileNames: stagedFiles.map(file => file.file.name) } : {}),
     };
     if (request.recovering) {

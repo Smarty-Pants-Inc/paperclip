@@ -11789,6 +11789,11 @@ export function issueService(db: Db) {
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
+      const savedSandboxSize = existing.executionWorkspaceSettings?.sandboxSize;
+      const requestedSandboxSize = issueData.executionWorkspaceSettings?.sandboxSize;
+      if (requestedSandboxSize !== undefined && requestedSandboxSize !== savedSandboxSize) {
+        throw unprocessable("Sandbox size can only be set when creating a task.");
+      }
       if (options.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
         if (!workspaceId) {
@@ -11954,9 +11959,9 @@ export function issueService(db: Db) {
               existing.executionWorkspaceSettings,
             );
       if (issueData.executionWorkspaceSettings !== undefined) {
-        patch.executionWorkspaceSettings = nextExecutionWorkspaceSettings
-          ? { ...nextExecutionWorkspaceSettings }
-          : null;
+        patch.executionWorkspaceSettings = savedSandboxSize !== undefined
+          ? { ...nextExecutionWorkspaceSettings, sandboxSize: savedSandboxSize }
+          : nextExecutionWorkspaceSettings ? { ...nextExecutionWorkspaceSettings } : null;
       }
       if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId, dbOrTx);
       if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId, dbOrTx);

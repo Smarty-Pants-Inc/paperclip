@@ -1541,6 +1541,12 @@ async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
   });
 }
 
+// Workspace bindings may replace workspace policy, but not the task's saved size.
+function keepTaskSandboxSize(settings: Record<string, unknown> | null, saved: typeof issues.$inferSelect.executionWorkspaceSettings) {
+  const sandboxSize = saved?.sandboxSize;
+  return sandboxSize === undefined ? settings : { ...settings, sandboxSize };
+}
+
 /**
  * Clears a task's binding to a relative's execution workspace that an older
  * release created, so its next run realizes its own workspace from the project
@@ -1566,9 +1572,9 @@ export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: 
     executionWorkspacePreference: null,
     // Without a project workspace the old settings described the relative's
     // task files; the project's defaults apply instead, as for a top-level task.
-    executionWorkspaceSettings: task.projectWorkspaceId
+    executionWorkspaceSettings: keepTaskSandboxSize(task.projectWorkspaceId
       ? buildIndependentTaskWorkspaceSettings(task.executionWorkspaceSettings)
-      : null,
+      : null, task.executionWorkspaceSettings),
     ...(selection?.selection.kind === "existing" ? { workspaceSelection: null } : {}),
     workspaceBindingRevision: task.workspaceBindingRevision + 1,
     updatedAt: new Date(),
@@ -1800,6 +1806,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }
       await notifyStatusCardIssueChange(tx, task.companyId);
       await tx.update(issues).set({ ...patch, assigneeAdapterOverrides, workspaceSelection: pending.intent, workspacePendingSelection: null,
+        executionWorkspaceSettings: keepTaskSandboxSize(patch.executionWorkspaceSettings, task.executionWorkspaceSettings),
         workspaceBindingRevision: task.workspaceBindingRevision + 1, updatedAt: new Date() }).where(eq(issues.id, task.id));
       return true;
     });
@@ -1856,6 +1863,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     });
     return {
       ...derived,
+      executionWorkspaceSettings: keepTaskSandboxSize(derived.executionWorkspaceSettings, input.task.executionWorkspaceSettings),
       workspaceBindingRevision: input.task.workspaceBindingRevision + 1,
     };
   }
@@ -1896,6 +1904,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       await notifyStatusCardIssueChange(tx, input.companyId);
       await tx.update(issues).set({
         ...derived,
+        executionWorkspaceSettings: keepTaskSandboxSize(derived.executionWorkspaceSettings, task.executionWorkspaceSettings),
         workspaceBindingRevision: task.workspaceBindingRevision + 1,
         updatedAt: new Date(),
       }).where(eq(issues.id, task.id));

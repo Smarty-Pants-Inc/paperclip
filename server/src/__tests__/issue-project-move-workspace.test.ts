@@ -142,10 +142,13 @@ describe("project move workspace reconciliation", () => {
       },
     });
 
+    await db.update(issues).set({ executionWorkspaceSettings: { ...created.executionWorkspaceSettings, sandboxSize: "large" } })
+      .where(eq(issues.id, created.id));
     const moved = await svc.update(created.id, { projectId: f.pluginProject.id });
     expect(moved).toMatchObject({
       projectId: f.pluginProject.id,
       projectWorkspaceId: f.pluginWorkspace.id,
+      executionWorkspaceSettings: { sandboxSize: "large" },
       workspaceBindingRevision: created.workspaceBindingRevision + 1,
       workspaceSelection: {
         version: 1,
