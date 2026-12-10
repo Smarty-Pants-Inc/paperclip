@@ -1177,6 +1177,8 @@ export interface IssueComment {
   /** Responsible user attribution. Legacy and plugin-provided comment values may omit it. */
   onBehalfOfUserId?: string | null;
   createdByRunId?: string | null;
+  /** Server-derived on reads, only for the saved comment owned by a native person Stop marker. */
+  stoppedFinalReceipt?: { runId: string; commentId: string; sourceEventId: string };
   derivedAuthorAgentId?: string | null;
   derivedCreatedByRunId?: string | null;
   derivedAuthorSource?: IssueCommentDerivedAuthorSource | null;

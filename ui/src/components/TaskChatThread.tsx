@@ -451,6 +451,18 @@ function replyRunId(comment: TaskChatThreadProps["comments"][number] | undefined
   return comment?.runId ?? comment?.createdByRunId ?? comment?.derivedCreatedByRunId;
 }
 
+function nativeStopMarker(entry: TranscriptEntry | undefined, runEntries: readonly TranscriptEntry[]) {
+  if (entry?.kind !== "assistant" || entry.channel !== "final" || entry.delta ||
+      entry.text !== "Stopped." || !entry.contentVersion?.completed || !entry.contentVersion.sourceEventId) return;
+  if (runEntries.some(candidate => candidate.steeringEvent?.kind === "end" && candidate.steeringEvent.turnId &&
+      entry.itemId === `${candidate.steeringEvent.turnId}:stopped`)) return entry;
+}
+
+function isSavedStopMarkerCandidate(comment: TaskChatThreadProps["comments"][number], runId: string) {
+  return !comment.deletedAt && comment.authorType === "agent" && comment.presentation?.kind !== "system_notice" &&
+    replyRunId(comment) === runId && comment.body === "Stopped.";
+}
+
 // Without a completed-final receipt, only a terminal run's own saved reply
 // can supply the answer's seal. It never supplies the run's finish.
 function savedReplyEndMs(runId: string, status: string, comment: TaskChatThreadProps["comments"][number] | undefined): number | undefined {
@@ -472,6 +484,21 @@ function nativeReplyKey(comment: TaskChatThreadProps["comments"][number], knownI
   const questionIds = suffix === "opening" ? [] : suffix.split(",");
   if (!questionIds.every(id => knownIds.has(id) || /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))) return;
   return { runId, itemId: key.slice(prefix.length, separator), questionIds };
+}
+
+function hasConflictingStopMarkerOwner(
+  comment: TaskChatThreadProps["comments"][number],
+  runId: string,
+  resultJson: Record<string, unknown> | null | undefined,
+  parsedKey: string | undefined,
+  markerItemId: string | undefined,
+) {
+  const keyPrefix = `native-final:${runId}:`;
+  const keyedItem = parsedKey ?? (comment.clientRequestId?.startsWith(keyPrefix) ? comment.clientRequestId.slice(keyPrefix.length) : undefined);
+  const different = (itemId: string) => markerItemId ? itemId !== markerItemId : !itemId.endsWith(":stopped");
+  if (keyedItem && different(keyedItem)) return true;
+  const replies = resultJson?.continuousReplies as Record<string, { commentId?: unknown } | null> | undefined;
+  return replies != null && Object.entries(replies).some(([itemId, reply]) => reply?.commentId === comment.id && different(itemId));
 }
 
 function isRunnerResponseComment(params: {
@@ -1964,6 +1991,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return result;
   }, [comments, commentsById, requestCommentByRun]);
 
+  const stopMarkerIdsFromComments = useMemo(() => {
+    const ids = new Set<string>();
+    for (const comment of projectedComments) {
+      const receipt = comment.stoppedFinalReceipt;
+      if (typeof receipt?.sourceEventId !== "string" || !receipt.sourceEventId.trim() || receipt.commentId !== comment.id ||
+          receipt.runId !== comment.createdByRunId || !isSavedStopMarkerCandidate(comment, receipt.runId)) continue;
+      const resultJson = linkedRunMetaById.get(receipt.runId)?.resultJson;
+      const compact = resultJson?.stoppedFinalReceipt as { commentId?: unknown; sourceEventId?: unknown } | undefined;
+      const completion = transcriptByRun.get(receipt.runId)?.find(entry => entry.contentVersion?.sourceEventId === receipt.sourceEventId);
+      // Contradictory ownership preserves the comment; missing transcript does not weaken its receipt.
+      if ((compact?.commentId === comment.id && compact.sourceEventId !== receipt.sourceEventId) ||
+          (completion && (completion.kind !== "assistant" || completion.channel !== "final" || completion.delta ||
+            completion.text !== "Stopped." || !completion.itemId?.endsWith(":stopped"))) ||
+          hasConflictingStopMarkerOwner(comment, receipt.runId, resultJson, nativeReplyKeysByCommentId.get(comment.id)?.itemId,
+            completion?.kind === "assistant" ? completion.itemId : undefined)) continue;
+      ids.add(comment.id);
+    }
+    return ids;
+  }, [projectedComments, linkedRunMetaById, transcriptByRun, nativeReplyKeysByCommentId]);
+
   // A finished UNKNOWN run has no read boundary to recover. Its saved answer
   // credit chooses drawing order only; it must not invent a heard point.
   const finishedUnknownRunIds = useMemo(() => new Set(runs.filter(run =>
@@ -2866,7 +2913,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         animateEntry: liveHandoffIds.has(handoff.id) }));
   }, [creationScope, conversationMode, recordedHandoffs, deletedTaskIds, props.createdTasks,
     taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
-  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds } = useMemo(() => {
+  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds, stopMarkerCommentIds } = useMemo(() => {
+    const stopMarkerCommentIds = new Set(stopMarkerIdsFromComments);
     const embeddedHandoffIds = new Set<string>();
     // A native segment owns the same renderer in the chronological body while
     // streaming, after a steering bubble, and after persistence. No tail handoff.
@@ -3069,6 +3117,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const sourceHasPresentationComment = sourcePresentationCommentId !== null;
       const sourcePresentationItem = sourcePresentationCommentId ? messageItemsById.get(sourcePresentationCommentId) : undefined;
       const sourcePresentationText = sourcePresentationCommentId ? commentsById.get(sourcePresentationCommentId)?.body : null;
+      const sourcePresentationIsStopMarker = sourcePresentationItem != null && stopMarkerCommentIds.has(sourcePresentationItem.id);
       // A yielded wait is not an answer, but prose the agent wrote before it
       // yielded (explaining the question card it posted, say) is. It streamed
       // into view live, so the settled turn keeps it in place.
@@ -3301,33 +3350,44 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           settledRunIds.add(source.id);
           continue;
         }
-        if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback) continue;
+        if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback && !sourcePresentationIsStopMarker) continue;
         // A run the person stopped keeps its one 'Stopped' row, native or not (an early Stop is legacy).
-        if ((sourceIsPaperclipRunner || (source.status === "cancelled" && isUserStop(source.id))) && sourceAllowSummaryFallback) {
-          const savedSealMs = sourceIsPaperclipRunner && source.status === "succeeded" && sourcePresentationCommentId
+        if (
+          (sourceIsPaperclipRunner || (source.status === "cancelled" && isUserStop(source.id))) &&
+          (sourceAllowSummaryFallback || sourcePresentationIsStopMarker)
+        ) {
+          const personStopped = isUserStop(source.id) || sourcePresentationIsStopMarker;
+          const savedReplyCanSeal = sourceIsPaperclipRunner && source.status === "succeeded" && !sourcePresentationIsStopMarker;
+          const savedSealMs = savedReplyCanSeal && sourcePresentationCommentId
             ? savedReplyEndMs(source.id, source.status, commentsById.get(sourcePresentationCommentId)) : undefined;
-          const useFinalRunClock = sourceIsPaperclipRunner && source.status === "succeeded" && !isUserStop(source.id) && !sourceWaitLabel;
+          const useFinalRunClock = sourceIsPaperclipRunner && source.status === "succeeded" && !personStopped && !sourceWaitLabel;
           const finalRunClock = useFinalRunClock ? runClocksById.get(source.id) : undefined;
           const startedAtMs = toMs(sourceIsPaperclipRunner ? meta?.startedAt : meta?.startedAt ?? meta?.createdAt);
-          const finishedAtMs = toMs(source.status === "succeeded" && sourcePresentationItem?.createdAtIso
+          const finishedAtMs = toMs(!sourcePresentationIsStopMarker && source.status === "succeeded" && sourcePresentationItem?.createdAtIso
             ? sourcePresentationItem.createdAtIso : meta?.finishedAt);
-          const replyEndMs = sourceIsPaperclipRunner && source.status === "succeeded" && sourceHasPresentationComment
-            ? savedSealMs : finishedAtMs;
-          const failed = !sourcePendingWait && (source.status !== "succeeded" || isUserStop(source.id));
+          const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment ? savedSealMs : finishedAtMs;
+          const failed = !sourcePendingWait && (source.status !== "succeeded" || personStopped);
           const awaitingRunFinish = useFinalRunClock && savedSealMs !== undefined && finalRunClock?.finishedAtMs == null;
           const durationMs = replyEndMs !== undefined && replyEndMs > 0
             ? finalRunClock?.finishedAtMs != null
               ? finalRunClock.finishedAtMs - finalRunClock.startedAtMs
               : !awaitingRunFinish && startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
             : undefined;
-          const turnId = isNativePaperclipRunnerRun(source) ? `${source.id}:turn:0` : `${source.id}:turn`;
+          const turnId = sourceIsPaperclipRunner ? runnerSegmentId(source.id, 0) : `${source.id}:turn`;
+          // Keep the response shell and its MCP views even when activity is
+          // unavailable. The run's own clocks, not the marker, end the footer.
+          if (sourceIsPaperclipRunner && sourcePresentationIsStopMarker) runnerSegmentsById.set(turnId, {
+            runId: source.id, turnId, items: [], finalResponse: sourcePresentationItem, finalIsStopMarker: true,
+            status: source.status, startedAtMs: startedAtMs > 0 ? startedAtMs : null,
+            finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
+          });
           turnMergeMetaById.set(turnId, {
             chainId: runChainIdsById.get(source.id)?.[0] ?? source.id,
             chainOrder: runChainIdsById.get(source.id)?.length,
             agentKey: meta?.agentId ?? "",
             agentName: meta?.agentName,
             anchorCommentId: null,
-            parts: [{ entries, durationMs, failed, personStopped: isUserStop(source.id) }],
+            parts: [{ entries, durationMs, failed, personStopped }],
           });
           settledTurns.push({
             sourceRunId: source.id,
@@ -3354,7 +3414,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 agentName: meta?.agentName,
                 fallbackSummary: acceptedSummary,
               }),
-              summary: buildTurnSummary(entries, { durationMs, failed, personStopped: isUserStop(source.id) }),
+              summary: buildTurnSummary(entries, { durationMs, failed, personStopped }),
             },
             anchorCommentId: null,
             startMs: Math.max(
@@ -3502,6 +3562,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         paperclipRunnerFinalResponse(parsed, { ...yieldedOptions, yielded: sourceYielded }));
       const authoredFinalEntries = authoredFinals.map((final, index) =>
         final?.transcriptIndex == null ? undefined : segments[index]!.entries[final.transcriptIndex]);
+      const nativeStopMarkers = sourceIsPaperclipRunner ? authoredFinalEntries.map(entry => nativeStopMarker(entry, entries)) : [];
+      // The compact run receipt needs the selected native completion. It is
+      // not interchangeable with a layout match or a native reply key.
+      const compactStopComment = typeof stoppedFinalReceipt?.commentId === "string"
+        ? commentsById.get(stoppedFinalReceipt.commentId) : undefined;
+      const compactStopMarker = nativeStopMarkers.find(marker => marker &&
+        marker.contentVersion?.sourceEventId === stoppedFinalReceipt?.sourceEventId);
+      if (sourceIsPaperclipRunner && meta?.resultJson?.personStop && compactStopComment && compactStopMarker &&
+          isSavedStopMarkerCandidate(compactStopComment, source.id) &&
+          (!compactStopComment.stoppedFinalReceipt || stopMarkerCommentIds.has(compactStopComment.id)) &&
+          !hasConflictingStopMarkerOwner(compactStopComment, source.id, meta.resultJson,
+            nativeReplyKeysByCommentId.get(compactStopComment.id)?.itemId, compactStopMarker.itemId)) {
+        stopMarkerCommentIds.add(compactStopComment.id);
+      }
       const authoredFinalTexts = new Set(authoredFinals.map(final => normalizedMessageText(final?.text ?? "")).filter(Boolean));
       const occurrences = new Map<string, number>();
       const finalOccurrences = authoredFinals.map(final => {
@@ -3628,12 +3702,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
         const questionSlot = steeringSlotsByRun.get(source.id)?.[segmentIndex - 1];
-        const personStopped = isUserStop(source.id) && segmentIndex === activeSegmentIndex;
+        const finalResponse = segmentFinalResponses[segmentIndex];
+        const savedFinalIsStopMarker = Boolean(finalResponse && stopMarkerCommentIds.has(finalResponse.id));
+        const personStopped = (isUserStop(source.id) || savedFinalIsStopMarker) && segmentIndex === activeSegmentIndex;
+        const nativeStopMarkerId = personStopped && nativeStopMarkers[segmentIndex] ? authoredFinals[segmentIndex]?.id : undefined;
+        const finalIsStopMarker = savedFinalIsStopMarker || (nativeStopMarkerId != null && finalResponse?.id === nativeStopMarkerId);
+        // Keep the same ending when the live tail hands off before the run row
+        // catches up. This is display-only and needs that run's terminal entry.
+        const markerEnd = personStopped && (nativeStopMarkerId || savedFinalIsStopMarker)
+          ? entries.findLast(entry => entry.kind === "run_terminal") : undefined;
         const failed = !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
         const stableRunnerSegment = sourceIsPaperclipRunner;
         if (segment.entries.length === 0 && !stableRunnerSegment) continue;
-        const finalResponse = segmentFinalResponses[segmentIndex];
-        const authoredFinalEntry = authoredFinalEntries[segmentIndex];
         const finalEntry = segment.entries.findLast(entry => entry.kind === "assistant" && entry.channel === "final");
         // A committed reply is complete even if event history still has its partial stream.
         const savedFinal = finalResponse && messageItemsById.has(finalResponse.id);
@@ -3648,7 +3728,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // The combined reply owns one authored item, not other matching prose.
           rest: partitionRunHealthItems(combinedBoardFinalId
             ? timelineItems.filter(item => item.id !== combinedBoardFinalId)
-            : omitProgressRepeatedByResponseAcrossSegments([timelineItems], finalResponse?.text)[0] ?? []).rest,
+            : omitProgressRepeatedByResponseAcrossSegments(
+                [nativeStopMarkerId ? timelineItems.filter(item => item.id !== nativeStopMarkerId) : timelineItems],
+                finalIsStopMarker ? undefined : finalResponse?.text,
+              )[0] ?? []).rest,
         };
         const children = settledRunChildren(runHealth.rest);
         // Reserved/read input is not work. Empty slots draw no group.
@@ -3676,7 +3759,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? (finalEntry?.kind === "assistant" && !finalEntry.delta ? toMs(finalEntry.completedAt ?? finalEntry.ts) : undefined)
               ?? (savedFinal && finalResponse.createdAtIso ? toMs(finalResponse.createdAtIso) : undefined)
               ?? finalResponse.atMs
-            : undefined) ?? (Number.isFinite(segment.endMs) ? segment.endMs : finished);
+            : undefined) ?? (Number.isFinite(segment.endMs) ? segment.endMs : Number.isFinite(finished) ? finished :
+              markerEnd ? toMs(markerEnd.ts) : NaN);
         const answerStartMs = answerClocksByRun.get(source.id)?.[segmentIndex]?.startedAtMs ?? NaN;
         const segmentDurationMs =
           Number.isFinite(answerStartMs) && Number.isFinite(segmentFinishedMs)
@@ -3699,19 +3783,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnId,
           workHistory: segmentWorkHistory,
           finalResponse: finalResponse ?? null,
-          // Suppress only the selected native final or its matching saved reply.
-          // A same-text or same-segment fallback can belong to a different answer.
-          finalIsStopMarker: Boolean(personStopped && meta?.resultJson?.personStop &&
-            finalResponse?.text === "Stopped." && authoredFinalEntry?.kind === "assistant" &&
-            authoredFinalEntry.channel === "final" && !authoredFinalEntry.delta &&
-            authoredFinalEntry.text === "Stopped." && authoredFinalEntry.itemId &&
-            (finalResponse === authoredFinals[segmentIndex] ||
-              finalResponse.id === savedReplyForNativeItem(authoredFinalEntry.itemId)?.id ||
-              (savedFinal && stoppedFinalReceipt?.commentId === finalResponse.id &&
-                authoredFinalEntry.contentVersion?.sourceEventId &&
-                stoppedFinalReceipt.sourceEventId === authoredFinalEntry.contentVersion.sourceEventId)) &&
-            entries.some(entry => entry.steeringEvent?.kind === "end" && entry.steeringEvent.turnId &&
-              authoredFinalEntry.itemId === `${entry.steeringEvent.turnId}:stopped`)),
+          finalIsStopMarker,
+          nativeStopMarkerId,
+          savedStopMarkerId: continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
           finalCommentAnchorId: combinedBoardCommentAnchor,
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
@@ -3725,7 +3799,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           items: finalResponse && !paperclipRunnerFinalResponse(parsed, yieldedOptions)
             ? [...parsed, { ...finalResponse, channel: "final", interstitial: false }]
             : parsed,
-          status: segmentStreaming ? source.status : failed ? source.status : "succeeded",
+          status: markerEnd && !isTerminalRunStatus(source.status) ? markerEnd.runState :
+            segmentStreaming ? source.status : failed ? source.status : "succeeded",
           execution: meta?.execution,
           pendingWaitLabel: sourcePendingWait,
           startedAtMs: Number.isFinite(answerStartMs) ? answerStartMs : null,
@@ -3940,9 +4015,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       emptyStoppedRunIds,
       runnerSegmentsById,
       cutLogNoteRunIds,
+      stopMarkerCommentIds,
     };
   }, [
     orderedEntries,
+    stopMarkerIdsFromComments,
     taskHandoffItems,
     coveredAttemptIds,
     failureNoticeIds,
@@ -4095,6 +4172,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return [body, tail];
   }, [items, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById]);
+  // A saved comment can reach the backbone before either the transcript or
+  // its run row. Leave the shell (including MCP views and any attached turn)
+  // in place, and keep the real comment for placement and reconciliation.
+  const displayedThreadItems = useMemo(() => stopMarkerCommentIds.size ? threadItems.map(item =>
+    item.kind === "message" && stopMarkerCommentIds.has(item.id) ? { ...item, text: "" } : item,
+  ) : threadItems, [stopMarkerCommentIds, threadItems]);
   const tailStreaming = Boolean(liveRun) && !stoppingReply;
   const tailRunSource = tailRunId
     ? runs.find((run) => run.id === tailRunId)
@@ -4333,7 +4416,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const stoppingResponse = stoppingReply ? threadItems.findLast((item): item is TaskChatMessageItem =>
     item.kind === "message" && item.author === "agent" && item.sourceRunId === tailRunId &&
     toMs(item.createdAtIso) >= tailSegment.startMs && toMs(item.createdAtIso) < tailSegment.endMs) : undefined;
-  const tailItems = omitProgressRepeatedByResponseAcrossSegments([streamedTailItems], stoppingResponse?.text)[0] ?? streamedTailItems;
+  const tailItems = omitProgressRepeatedByResponseAcrossSegments([streamedTailItems],
+    stoppingResponse && !stopMarkerCommentIds.has(stoppingResponse.id) ? stoppingResponse.text : undefined)[0] ?? streamedTailItems;
   // Final-response presentation and its header/tail settle in the same render.
   const tailFinalResponse = paperclipRunnerTail ? paperclipRunnerFinalResponse(tailItems, {
     runId: tailRunId ?? undefined,
@@ -4360,13 +4444,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return commentItems.find((item): item is TaskChatMessageItem => item.kind === "message" && item.id === reply?.id);
   }, [tailReplyKey, tailRunId, tailFinalResponse?.text, projectedComments, commentItems]);
   // Match the runner turn's replay latch, including its yielded-wait reset.
-  const tailFinalRef = useRef<{ runId: string | null; item?: TaskChatMessageItem }>({ runId: null });
+  const tailFinalRef = useRef<{ runId: string | null; item?: TaskChatMessageItem; isStopMarker?: boolean }>({ runId: null });
   if (tailFinalRef.current.runId !== tailSegmentKey || (
     !paperclipRunnerAcceptedResponseWake(tailItems, tailRunId ?? undefined) &&
     (paperclipRunnerTailAwaitingContinuation || tailItems.some((item) =>
       item.kind === "protocol" && item.surface === "run_result" && item.disposition === "yielded"))
   )) tailFinalRef.current = { runId: tailSegmentKey };
-  if (tailFinalResponse && !tailFinalStreaming) tailFinalRef.current.item = tailFinalResponse;
+  if (tailFinalResponse && !tailFinalStreaming) tailFinalRef.current = {
+    runId: tailSegmentKey, item: tailFinalResponse,
+    isStopMarker: Boolean(nativeStopMarker(tailFinalEntry, transcriptByRun.get(tailRunId ?? "") ?? [])),
+  };
+  const tailIsStopMarker = !tailFinalStreaming && tailFinalRef.current.isStopMarker === true && isUserStop(tailRunId ?? "");
   const tailHasFinalResponse = Boolean(tailFinalRef.current.item) && !tailFinalStreaming;
   const tailTerminal = tailEntries.findLast((entry) => entry.kind === "run_terminal");
   const tailEndStatus = isTerminalRunStatus(tailRunStatus) ? tailRunStatus :
@@ -5017,6 +5105,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // buttons render only when the host wired a vote handler.
   const renderMessageActions = useCallback(
     (item: TaskChatMessageItem) => {
+      if (stopMarkerCommentIds.has(item.id)) return null;
       const failedRunId = [...failureNoticeIds].find(([, id]) => id === item.id)?.[0];
       const retryAnswered = failedRunId && [...runChainIdsById].some(([id, chain]) => id !== failedRunId && chain.includes(failedRunId) &&
         linkedRunMetaById.get(id)?.status === "succeeded" && settledReplyRunIds.has(id));
@@ -5044,7 +5133,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     },
     [
       failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
-      runChainIdsById, linkedRunMetaById, settledReplyRunIds,
+      runChainIdsById, linkedRunMetaById, settledReplyRunIds, stopMarkerCommentIds,
       onVote,
       feedbackVoteByTargetId,
       feedbackDataSharingPreference,
@@ -5582,7 +5671,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ) : (
                       <RunFileCardsContext.Provider value={runFileCards}>
                       <TaskChatThreadView
-                        items={requestPending ? threadItems.filter(item => runnerSegmentsById.has(item.id) || !requestChain.some(id => item.id.startsWith(`${id}:turn`) || item.id === `${id}:execution-wait`)) : threadItems}
+                        items={requestPending ? displayedThreadItems.filter(item => runnerSegmentsById.has(item.id) || !requestChain.some(id => item.id.startsWith(`${id}:turn`) || item.id === `${id}:execution-wait`)) : displayedThreadItems}
                         historyVisible={historyRevealed}
                         onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={scrollingHistory}
@@ -5657,6 +5746,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                         },
                                       } : undefined}
                                       items={tailItems}
+                                      finalIsStopMarker={tailIsStopMarker}
+                                      nativeStopMarkerId={tailIsStopMarker ? tailFinalRef.current.item?.id : undefined}
                                       readReceipt={tailReadReceipt}
                                       startupStage={liveRun?.id === tailRunId && "startupStage" in liveRun ? liveRun.startupStage ?? null : null}
                                       startupSessionResumed={liveRun?.id === tailRunId && "startupSessionResumed" in liveRun && liveRun.startupSessionResumed === true}
