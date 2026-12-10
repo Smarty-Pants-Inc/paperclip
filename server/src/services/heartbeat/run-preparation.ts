@@ -1,3 +1,4 @@
+import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -36,7 +37,6 @@ import {
   envBindingSchema,
   isToolConnectionAttentionHealth,
   type ChatProvider,
-  type RoutineRevisionSnapshotV1,
   type SourceTrustMetadata,
 } from "@paperclipai/shared";
 import {
@@ -124,10 +124,9 @@ import {
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import { mergeExecutionEnv, readRoutineExecutionEnvironment, readRoutineExecutionEnvironmentForLaunch } from "../execution-environment-bindings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
+import { readLimitFromEnv } from "../env-limits.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
-
-import { readLimitFromEnv } from "../env-limits.js";
 
 export const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
 
@@ -140,21 +139,7 @@ export const PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY =
 
 const MAX_WAKE_CUT_COMMENT_IDS = 20;
 
-export const CONFIGURATION_INCOMPLETE_FAILURE_CODE = "configuration_incomplete";
-
-// Pre-dispatch gate outcome: required secret/env bindings are missing, so the
-// run must not be dispatched. Surfaced as a configuration-incomplete blocker
-// routed to a human owner instead of N opaque dispatched-then-failed runs.
-export class ConfigurationIncompleteFailure extends Error {
-  code = CONFIGURATION_INCOMPLETE_FAILURE_CODE;
-  resultJson: Record<string, unknown>;
-
-  constructor(message: string, resultJson: Record<string, unknown>) {
-    super(message);
-    this.name = "ConfigurationIncompleteFailure";
-    this.resultJson = resultJson;
-  }
-}
+export { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 
 export function classifyManagedProjectAuthFailure(error: unknown, agentId: string): unknown {
   if (!isAiConnectionIncompatible(error)) return error;
