@@ -5061,7 +5061,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const stoppedRun = await heartbeatsApi.cancel(runId);
       // A queued run stops at once, with no live run left to poll the chat's run history: hand its returned messages over now.
       if (stoppedRun?.resultJson?.personStop) for (const ref of issueCacheRefs) {
-        await queryClient.cancelQueries({ queryKey: queryKeys.issues.runs(ref) }); // An older history read in flight must not land after this.
         const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null;
         const merge = (runs: RunForIssue[]) => { const prior = runs.find(run => run.runId === stoppedRun.id);
           const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: null }),
@@ -5069,9 +5068,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             // History holds server summaries. Only the Stop receipt belongs here before the next history read.
             resultJson: { ...prior?.resultJson, personStop: stoppedRun.resultJson?.personStop } };
           return prior ? runs.map(run => run.runId === row.runId ? row : run) : [row, ...runs]; };
-        // Both history shapes: the full list (expanded) and the recent window (compact).
-        queryClient.setQueryData<RunForIssue[]>(queryKeys.issues.runs(ref), runs => Array.isArray(runs) ? merge(runs) : runs);
-        queryClient.setQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref), window => window && { ...window, runs: merge(window.runs) });
+        // A first full read owns the older turns. Do not cancel it or promote its compact placeholder to full history.
+        const cache = queryClient.getQueryCache();
+        for (const queryKey of [queryKeys.issues.runs(ref), recentIssueRunWindowQueryKey(ref)]) {
+          const query = cache.find({ queryKey, exact: true });
+          if (!query) continue;
+          const pending = query.state.fetchStatus !== "idle" ? query.promise : undefined;
+          const applyReceipt = () => queryClient.setQueryData<RunForIssue[] | RecentIssueRunWindow>(queryKey, history =>
+            Array.isArray(history) ? merge(history) : history && { ...history, runs: merge(history.runs) });
+          applyReceipt(); // No data yet: leave it pending. Populated windows return the message immediately.
+          if (pending) void pending.then(() => {
+            if (cache.find({ queryKey, exact: true }) === query) applyReceipt();
+          }, () => { /* A failed or discarded read has no history to merge. */ });
+        }
       }
       // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
