@@ -282,6 +282,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   // Build environment
   const envConfig = parseObject(config.env);
+  // Track the caller binding before workspace defaults are merged.
+  const hasConfiguredAgentHome = Object.prototype.propertyIsEnumerable.call(envConfig, "AGENT_HOME") &&
+    typeof envConfig.AGENT_HOME === "string";
   const env: Record<string, string> = {
     ...buildPaperclipEnv(agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
@@ -341,6 +344,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // and the spawned Pi process resolve models against the managed models.json.
   const preparedRuntimeConfig = await preparePiRuntimeConfig({ env });
   const localAgentConfigDir = preparedRuntimeConfig.agentConfigDir ?? "";
+  // Snapshot guest command prep before adding the controller's Pi config asset path.
+  const commandPrepEnv = executionTargetIsRemote ? { ...env } : env;
+  if (executionTargetIsRemote && !hasConfiguredAgentHome) {
+    delete commandPrepEnv.AGENT_HOME;
+  }
   if (localAgentConfigDir) {
     env.PI_CODING_AGENT_DIR = localAgentConfigDir;
   }
@@ -387,13 +395,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       installCommand: ctx.runtimeCommandSpec?.installCommand,
       detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env: runtimeEnv,
+      env: commandPrepEnv,
       timeoutSec,
       graceSec,
       onLog,
     });
     try {
-      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandPrepEnv, {
+        localEnv: runtimeEnv,
         installCommand: SANDBOX_INSTALL_COMMAND,
         timeoutSec,
       });

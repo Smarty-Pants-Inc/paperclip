@@ -214,6 +214,10 @@ export async function testEnvironment(
       });
     }
     const runtimeEnv = normalizeEnv(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env }));
+    // A controller temp directory is not a guest config home if staging did not replace it.
+    if (targetIsRemote && localRuntimeConfigHome && preparedRuntimeConfig.env.XDG_CONFIG_HOME === localRuntimeConfigHome) {
+      delete preparedRuntimeConfig.env.XDG_CONFIG_HOME;
+    }
 
     const cwdInvalid = checks.some((check) => check.code === "opencode_cwd_invalid");
     if (cwdInvalid) {
@@ -234,7 +238,9 @@ export async function testEnvironment(
       });
       if (installCheck) checks.push(installCheck);
       try {
-        await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, runtimeEnv);
+        await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, preparedRuntimeConfig.env, {
+          localEnv: runtimeEnv,
+        });
         checks.push({
           code: "opencode_command_resolvable",
           level: "info",
@@ -411,7 +417,8 @@ export async function testEnvironment(
           args,
           {
             cwd: runtimeCwd,
-            env: runtimeEnv,
+            env: targetIsRemote ? preparedRuntimeConfig.env : runtimeEnv,
+            ...(targetIsRemote ? { localEnv: runtimeEnv } : {}),
             timeoutSec: helloProbeTimeoutSec,
             graceSec: 5,
             stdin: "Respond with hello.",
