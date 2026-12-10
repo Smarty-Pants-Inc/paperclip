@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { canonicalNativeJson, nativeSha256 } from "../../native-runtime/canonical.js";
+import runResultKeptKeys from "./run-result-kept-keys.json" with { type: "json" };
 
 export const RESULT_TEXT_KEYS = ["summary", "result", "message", "text", "output", "content", "body"];
 
@@ -50,46 +51,54 @@ export function withoutResultText(value: Record<string, unknown> | null): { valu
  * Every other key is removed, so an answer key (finalResponse and nextAction today, and any key added later) goes
  * without a change here. Kept values have already had their text cleared by withoutResultText and withoutRunAnswers.
  * Each key holds a status, a code, an id, accounting, a time, or control state that later work reads.
+ * The names are in run-result-kept-keys.json, by group:
+ * - answerEnvelopeAndTerminalState: The answer envelope with its text replaced, and terminal state: continuation and status reads need the shape.
+ * - publicationReceipts: Publication receipts (ids, hashes, state): without them the reply would be published again.
+ * - failureCodes: Failure codes and code-only failure records; free failure text is removed, as the error column is.
+ * - usageAndAccounting: Usage and accounting.
+ * - timeoutsAndRetryTimes: Timeouts and retry times.
+ * - stopsHoldsAndCancellations: Stops, holds and cancellations, with actor and record ids: they keep a person's stop from being undone.
+ * - recoveryAndContinuation: Recovery and continuation state.
+ * - committedToolReceipts: Committed tool receipts, reduced to RECEIPT_KEPT_FIELDS: owed-question, publication-proof and monitor reads need them.
  */
-export const RUN_RESULT_KEPT_KEYS: ReadonlySet<string> = new Set([
-  // The answer envelope with its text replaced, and terminal state: continuation and status reads need the shape.
-  "nativeResult", "acceptedResult", "semanticResult", "nativeTerminal", "terminal", "acceptedOutcome",
-  "prpRunTerminalState", "prpTurnTerminalState", "prpReportedWorkDisposition", "finalResponseRecorded", "finalResponseDisposition",
-  "finalizationPhase", "finalizationReasonCode", "finalizationFailureCount",
-  // Publication receipts (ids, hashes, state): without them the reply would be published again.
-  "presentationDecision", "responsePublication", "nativeCommittedChatResponse",
-  // Failure codes and code-only failure records; free failure text is removed, as the error column is.
-  "failureCode", "originalFailureCode", "errorFamily", "failureCause", "stopReason", "admissionBlockReason", "recoveryClassification",
-  "nativeTurnPromptRefusalCause", "providerFailure", "providerFailureAfterAcceptedResult", "recoveredExecutionFailure", "nativePreDispatchFailure",
-  "connectionFailure", "repoUrl", "projectAccessDenied", "configurationIncomplete", "modelSelection", "interactionDeliveryDenied",
-  "processLossDiagnostic", "unmanagedBackgroundTask", "workspaceValidation", "workspaceRestoreFailure", "workspaceRestoreDiagnostic",
-  // Usage and accounting.
-  "usage", "modelUsage", "costUsd", "cost_usd", "total_cost_usd", "billingType", "billing_type", "apiResponseCaptureBytes", "imageToolReceipts",
-  // Timeouts and retry times.
-  "effectiveTimeoutMs", "effectiveTimeoutSec", "timeoutConfigured", "timeoutFired", "timeoutSource", "adapterExecutionTimeout",
-  "retryNotBefore", "transientRetryNotBefore", "providerQuotaRetryNotBefore", "providerLimitWait", "nextAttemptAt", "retryAt",
-  "startupPreparationSettledAt", "preDispatchCancellationSettledAt", "freshContinuationSupersededAt",
-  // Stops, holds and cancellations, with actor and record ids: they keep a person's stop from being undone.
-  "cancellation", "startupCancellation", "nativeCancellation", "executionCancellation", "personStop", "personStopHeld", "personStopReadmitted",
-  "pauseStop", "pauseTurnStop", "operatorInterrupted", "interruptionSource", "interruptedByActorType", "interruptedByActorId", "interruptedIssueId",
-  "cancelledByActorType", "cancelledByActorId", "cancelledByUserId", "cancelledByIssueStatus", "cancelledIssueId", "cancelledInteractionId",
-  "cancelledInteractionIds", "cancelledWakeRequestIds", "withdrawnByActorType", "withdrawnByActorId", "withdrawnInteractionId",
-  "reassignmentStopRequested", "reassignmentStopConfirmed", "terminalizationStopConfirmed", "caseHandoffId", "caseHandoffYieldStop",
-  "caseHandoffExecutionReleased", "budgetAdmissionStop", "issueMutationStopId", "treeHoldSuppression", "treeHoldResume", "heldNativeConfigurationEnd",
-  "goalRolloverRequired", "conversationReset", "firstTurnDispatchCommitted", "externalChatContinuation",
-  // Recovery and continuation state.
-  "executionRecovery", "automaticRecovery", "executionWait", "preDispatchResponseWait", "workspaceRestoreRecovery", "workspaceExportRetry",
-  "sourceResolvedWatchdogFold", "systemRecoveryAdoption", "configurationSupersession", "conversationContinuation", "continuationScheduling",
-  "queuedCommentInterruptQueueId", "queuedSteeringAcknowledgements", "continuousReplies", "replacedProviderLeaseIds", "nativeStartupCleanup",
-  "executionBeforeRestore", "remoteWorkspaceRestore", "workspaceRestorePath", "externalWorkspaceInspection", "environmentProvider",
-  "claudeCodeEngine", "savedPlanRevisionId", "instructionSave",
+export const RUN_RESULT_KEPT_KEYS: ReadonlySet<string> = new Set(Object.values(runResultKeptKeys).flat());
+
+/**
+ * Fields of a semantic tool receipt (at any depth) that a deletion keeps: the operation, its disposition, ids, sizes and
+ * hashes. Settled-run reads use exactly these: a progress post's commentId (an owed question stays owed), a document's
+ * id and revision and a file's attachment, size and hash (publication proof), and a monitor's task, status and time.
+ * The tool's arguments and results otherwise go. A filename is the attachment's own name, which the deletion keeps.
+ */
+export const RECEIPT_KEPT_FIELDS: ReadonlySet<string> = new Set([
+  "operationId", "input", "result", "disposition", "status", "commandId", "source", "entityRefs", "id",
+  "commentId", "sourceCommentId", "document", "latestRevisionId", "attachmentId", "prepared", "filename", "byteSize", "sha256",
+  "uploadId", "workSessionId", "taskId", "monitor", "nextCheckAt", "interaction", "sourceRunId",
 ]);
 
-/** Keeps only RUN_RESULT_KEPT_KEYS at the top level of a run's result_json. */
+function receiptMetadata(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(receiptMetadata);
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => RECEIPT_KEPT_FIELDS.has(key))
+    .map(([key, entry]) => [key, receiptMetadata(entry)]));
+}
+
+/** Kept keys whose value still holds text: each is reduced to its non-text fields. */
+const KEPT_KEY_CLEANERS: Readonly<Record<string, (value: unknown) => unknown>> = {
+  semanticToolReceipts: (receipts) => isRecord(receipts)
+    ? Object.fromEntries(Object.entries(receipts).map(([key, receipt]) => [key, receiptMetadata(receipt)]))
+    : receipts,
+  // The repaired run's former error column: keep its schema, code and time, not its text.
+  recoveredExecutionFailure: (failure) => isRecord(failure)
+    ? Object.fromEntries(Object.entries(failure).filter(([key]) => key !== "error"))
+    : failure,
+};
+
+/** Keeps only RUN_RESULT_KEPT_KEYS at the top level of a run's result_json, with KEPT_KEY_CLEANERS applied. */
 export function withOnlyKeptRunKeys(value: Record<string, unknown> | null): { value: Record<string, unknown> | null; changed: boolean } {
   if (!isRecord(value)) return { value, changed: false };
-  const kept = Object.fromEntries(Object.entries(value).filter(([key]) => RUN_RESULT_KEPT_KEYS.has(key)));
-  const changed = Object.keys(kept).length !== Object.keys(value).length;
+  const kept = Object.fromEntries(Object.entries(value).filter(([key]) => RUN_RESULT_KEPT_KEYS.has(key))
+    .map(([key, entry]) => [key, KEPT_KEY_CLEANERS[key]?.(entry) ?? entry]));
+  const changed = canonicalNativeJson(kept) !== canonicalNativeJson(value);
   return { value: changed ? kept : value, changed };
 }
 
