@@ -221,18 +221,17 @@ async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
   return newest ? { ...newest, pendingStop, inFlight: newest.metadata?.pendingCleanupInFlight === true } : null;
 }
 
-/** Outside any fence: watches the newest lease until the attempt in flight settles or the deadline passes. */
-async function observePredecessorStop(db: Db, plan: PredecessorStopPlan, signal?: AbortSignal) {
-  for (;;) {
-    signal?.throwIfAborted();
-    const newest = await newestScopedReusableLease(db, plan);
-    if (newest?.id !== plan.leaseId) return "superseded" as const;
-    if (!newest.pendingStop) return "settled" as const;
-    if (!newest.inFlight) return "missed" as const;
-    const remaining = plan.deadlineAt - performance.now();
-    if (remaining <= 0) return "deadline" as const;
-    await delay(Math.min(500, remaining), undefined, signal ? { signal } : undefined);
-  }
+/** Outside any fence: the predecessor stop's state as its owner leaves it. `owned` is an attempt in flight, or a
+ * run that still holds another active lease (its run-end release is still to come). */
+async function observePredecessorStop(db: Db, plan: PredecessorStopPlan) {
+  const newest = await newestScopedReusableLease(db, plan);
+  if (newest?.id !== plan.leaseId) return "superseded" as const;
+  if (!newest.pendingStop) return "settled" as const;
+  if (newest.inFlight) return "owned" as const;
+  const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, plan.companyId), eq(environmentLeases.heartbeatRunId, plan.predecessorRunId),
+    eq(environmentLeases.status, "active"))).limit(1);
+  return active ? "owned" as const : "missed" as const;
 }
 
 // ---------------------------------------------------------------------------
@@ -427,34 +426,48 @@ export function environmentRunOrchestrator(
   }): Promise<PredecessorStopArbitration> {
     const elapsed = () => Math.round(performance.now() - plan.enteredAt);
     const log = { runId: plan.heartbeatRunId, predecessorRunId: plan.predecessorRunId, leaseId: plan.leaseId };
-    const observed = await observePredecessorStop(db, plan, options.signal);
-    logger.info({ ...log, observed, atMs: elapsed() }, "predecessor sandbox stop observed");
-    if (observed === "missed" && plan.deadlineAt > performance.now()) {
-      const claim = await options.claimFence(async () => {
-        const newest = await newestScopedReusableLease(db, plan);
-        if (newest?.id !== plan.leaseId || !newest.pendingStop || newest.inFlight || plan.deadlineAt <= performance.now()) return null;
-        // The run-end release acts on the run's leases; a run with an active lease is left to it.
-        const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-          eq(environmentLeases.companyId, plan.companyId), eq(environmentLeases.heartbeatRunId, plan.predecessorRunId),
-          eq(environmentLeases.status, "active"))).limit(1);
-        return active ? null : environmentRuntime.claimPredecessorStopOnly({ companyId: plan.companyId, leaseId: plan.leaseId,
-          heartbeatRunId: plan.predecessorRunId });
-      });
-      logger.info({ ...log, claimed: Boolean(claim), atMs: elapsed() }, "predecessor sandbox stop claim");
-      if (claim && (options.signal?.aborted || plan.deadlineAt <= performance.now())) {
-        // The owned attempt is settled without a receipt before any exit: no call after abort or the deadline.
-        await environmentRuntime.abandonClaimedStopOnly(claim);
-        logger.info({ ...log, atMs: elapsed() }, "predecessor sandbox stop claim settled without a call");
-      } else if (claim) {
-        logger.info({ ...log, remainingMs: Math.floor(plan.deadlineAt - performance.now()), atMs: elapsed() },
-          "predecessor sandbox stop dispatching");
-        const confirmed = await environmentRuntime.confirmClaimedStopOnly(claim, { deadlineAt: plan.deadlineAt,
-          ...(options.signal ? { signal: options.signal } : {}) }).catch((error: unknown) => {
-          logger.info({ ...log, err: error }, "predecessor sandbox stop is still unconfirmed; acquiring as before");
-          return false;
+    // One loop, outside any fence, until the stop settles, is superseded, our one attempt ends, or D passes.
+    // A declined claim is not a decision: the owner is observed again, and a new claim waits for a change.
+    let last: string | null = null;
+    let declined = false;
+    for (;;) {
+      options.signal?.throwIfAborted();
+      const observed = await observePredecessorStop(db, plan);
+      const remaining = plan.deadlineAt - performance.now();
+      if (observed !== last) logger.info({ ...log, observed, atMs: elapsed() }, "predecessor sandbox stop observed");
+      if (observed === "owned") declined = false;
+      last = observed;
+      if (observed === "superseded" || observed === "settled" || remaining <= 0) break;
+      if (observed === "missed" && !declined) {
+        const claim = await options.claimFence(async () => {
+          const newest = await newestScopedReusableLease(db, plan);
+          if (newest?.id !== plan.leaseId || !newest.pendingStop || newest.inFlight || plan.deadlineAt <= performance.now()) return null;
+          // The run-end release acts on the run's leases; a run with an active lease is left to it.
+          const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+            eq(environmentLeases.companyId, plan.companyId), eq(environmentLeases.heartbeatRunId, plan.predecessorRunId),
+            eq(environmentLeases.status, "active"))).limit(1);
+          return active ? null : environmentRuntime.claimPredecessorStopOnly({ companyId: plan.companyId, leaseId: plan.leaseId,
+            heartbeatRunId: plan.predecessorRunId });
         });
-        logger.info({ ...log, confirmed, atMs: elapsed() }, "predecessor sandbox stop settled");
+        logger.info({ ...log, claimed: Boolean(claim), atMs: elapsed() }, "predecessor sandbox stop claim");
+        if (!claim) { declined = true; continue; }
+        if (options.signal?.aborted || plan.deadlineAt <= performance.now()) {
+          // The owned attempt is settled without a receipt before any exit: no call after abort or the deadline.
+          await environmentRuntime.abandonClaimedStopOnly(claim);
+          logger.info({ ...log, atMs: elapsed() }, "predecessor sandbox stop claim settled without a call");
+        } else {
+          logger.info({ ...log, remainingMs: Math.floor(plan.deadlineAt - performance.now()), atMs: elapsed() },
+            "predecessor sandbox stop dispatching");
+          const confirmed = await environmentRuntime.confirmClaimedStopOnly(claim, { deadlineAt: plan.deadlineAt,
+            ...(options.signal ? { signal: options.signal } : {}) }).catch((error: unknown) => {
+            logger.info({ ...log, err: error }, "predecessor sandbox stop is still unconfirmed; acquiring as before");
+            return false;
+          });
+          logger.info({ ...log, confirmed, atMs: elapsed() }, "predecessor sandbox stop settled");
+        }
+        break;
       }
+      await delay(Math.min(500, remaining), undefined, options.signal ? { signal: options.signal } : undefined);
     }
     options.signal?.throwIfAborted();
     // Selection rechecks that this lease is still the scope's newest before the arbitration counts.
