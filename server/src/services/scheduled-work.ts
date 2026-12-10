@@ -74,23 +74,6 @@ export function registerScheduledWork(
   return { routines, monitors, timers };
 }
 
-/** Cross-process work: a ready controller stands by while an older ready one runs the instance-wide
- * scans, by the timer election below. A process that is not ready runs them itself. */
-export function standsByForInstanceWork(): boolean {
-  return crossProcessWorkEnabled() && timerLeadership() === "standby";
-}
-
-/** Wakes a worker when this process stops standing by, as when the older controller's lease lapses. */
-export function wakeOnInstanceWorkTakeover(wake: () => void): () => void {
-  if (!crossProcessWorkEnabled()) return () => {};
-  let standing = standsByForInstanceWork();
-  return subscribeRunControllerReadiness(() => {
-    const next = standsByForInstanceWork();
-    if (standing && !next) wake();
-    standing = next;
-  });
-}
-
 function timerLeadership() {
   const { self, peers } = readRunControllerReadiness();
   if (!self) return "unready";
