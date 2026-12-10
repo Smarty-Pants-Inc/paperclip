@@ -14,20 +14,34 @@ type Run = typeof heartbeatRuns.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type PersonStop = { pressedAt: string; userId: string | null };
 
+const queuedStopWakes = (stopped: { companyId: string; agentId: string; issueId: string }) => and(
+  eq(agentWakeupRequests.companyId, stopped.companyId), eq(agentWakeupRequests.agentId, stopped.agentId),
+  inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"]), isNull(agentWakeupRequests.runId),
+  sql`${agentWakeupRequests.payload}->>'issueId' = ${stopped.issueId}`);
+
+/** A routed Stop's order: issue, then these wakes in id order, then the run, as the wake writers take
+ * them (issue admission, budget pause), so it never holds the run while it waits for a wake. */
+export async function lockQueuedStopWakes(tx: Tx, stopped: { companyId: string; agentId: string; issueId: string }) {
+  await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(queuedStopWakes(stopped))
+    .orderBy(agentWakeupRequests.id).for("update");
+}
+
 /** Seam 0247: the person's messages still QUEUED behind a stopped turn (never delivered) go back with the Stop, beside 0237's.
- * Issue -> run -> wake input, inside the caller's transaction. */
+ * Issue -> run -> wake input, inside the caller's transaction. A routed Stop (lockedWakes) has already
+ * locked issue, wakes and run in that order; it reads the wakes again here. */
 export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; companyId: string; agentId: string; issueId: string },
-  { userId, pressedAt }: { userId: string; pressedAt: string }, options: { cutoff?: "press"; waitForWakes?: true } = {}) {
+  { userId, pressedAt }: { userId: string; pressedAt: string }, options: { cutoff?: "press"; lockedWakes?: true } = {}) {
   const { id: runId, issueId } = stopped;
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issueId), eq(issues.companyId, stopped.companyId))).for("no key update");
-  const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
-  const wakes = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, stopped.companyId),
-    eq(agentWakeupRequests.agentId, stopped.agentId), inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"]),
-    // A routed Stop answers from this transaction, so it waits for a wake another writer holds (after the
-    // issue and run, in id order) and reads it again, rather than skipping it and leaving the input queued.
-    isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(agentWakeupRequests.id)
-    .for("update", options.waitForWakes ? {} : { skipLocked: true });
+  // A routed Stop keeps the run's key lock weaker than event inserts need (it never changes the run's key).
+  const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
+    .for(options.lockedWakes ? "no key update" : "update");
+  const wakes = options.lockedWakes
+    ? await tx.select().from(agentWakeupRequests).where(queuedStopWakes(stopped)).orderBy(agentWakeupRequests.id).for("update")
+    : await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, stopped.companyId),
+      eq(agentWakeupRequests.agentId, stopped.agentId), inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"]),
+      isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(agentWakeupRequests.id).for("update", { skipLocked: true });
   // A message this run already received (an acknowledged steer) stays in the thread (product rule). One sent after the press is a new message, not returned.
   const received = Object.keys(asRecord(asRecord(run?.result)?.queuedSteeringAcknowledgements) ?? {}) // stock's first-turn receipt: sealed into its first prompt
     .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? []);
