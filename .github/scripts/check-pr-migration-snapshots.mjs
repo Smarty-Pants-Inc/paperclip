@@ -9,8 +9,9 @@
 // brings upstream commits the base lacks. The upstream point is the newest upstream commit the head contains
 // (`git merge-base head <upstream master>`) when the base does not contain it yet. This covers a merge of upstream
 // with follow-up commits on top, and an upstream line brought in without a merge commit (as in #270).
-// Then a deleted or renamed snapshot passes only if it is upstream's own file that upstream itself has removed:
-// it is in the upstream point's history and no longer in its tree.
+// Then a deleted or renamed snapshot passes only if upstream itself removed the SAME file: the path is gone at the
+// upstream point, and the target branch's copy is byte-identical (same git blob) to the copy upstream deleted.
+// A matching path alone is not enough, and a fork renumber is never covered by the label.
 // Every other deletion or rename in the PR still fails, whichever commit made it.
 //
 // Usage: check-pr-migration-snapshots.mjs <base SHA> <head SHA> <upstream master SHA>
@@ -46,22 +47,35 @@ export function upstreamPoint(baseSha, headSha, upstreamSha) {
   return point && !gitOk('merge-base', '--is-ancestor', point, baseSha) ? point : null;
 }
 
-/** True when upstream once had the file and no longer has it at the upstream point (upstream removed it itself). */
-function upstreamRemoved(path, point) {
-  return !gitOk('cat-file', '-e', `${point}:${path}`) && git('rev-list', '-1', point, '--', path).trim() !== '';
+const blob = (commit, path) => gitOk('cat-file', '-e', `${commit}:${path}`) ? git('rev-parse', `${commit}:${path}`).trim() : null;
+
+/**
+ * Why upstream's own removal does not cover this file, or null when it does: upstream removed the path by the upstream
+ * point, and the blob upstream deleted is the target branch's blob.
+ */
+export function upstreamRemovalGap(path, point, baseSha) {
+  if (blob(point, path)) return 'upstream still has it';
+  const removal = git('rev-list', '-1', point, '--', path).trim();
+  if (!removal) return 'not an upstream file';
+  const ours = blob(baseSha, path);
+  const deleted = git('rev-list', '--parents', '-n', '1', removal).trim().split(' ').slice(1)
+    .map((parent) => blob(parent, path)).filter(Boolean);
+  if (ours && deleted.includes(ours)) return null;
+  return `upstream deleted blob ${deleted.map((id) => id.slice(0, 8)).join('/') || '(none)'} in ${removal.slice(0, 10)}, the target branch has ${ours ? ours.slice(0, 8) : '(none)'}`;
 }
 
-export function checkSnapshotPreservation(changes, { upstream = null, labelled = false } = {}) {
+export function checkSnapshotPreservation(changes, { upstream = null, labelled = false, baseSha = null } = {}) {
   const removed = changes.filter((change) => (change.status === 'D' || change.status.startsWith('R'))
     && SNAPSHOT_FILE_PATTERN.test(change.path));
   if (removed.length === 0) return { passed: true, message: 'No migration snapshot is deleted or renamed.' };
   const describe = (change) => change.status === 'D' ? `deleted ${change.path}` : `renamed ${change.path} -> ${change.newPath}`;
   const exempt = labelled && upstream !== null;
-  const blocked = exempt ? removed.filter((change) => !upstreamRemoved(change.path, upstream)) : removed;
+  const gaps = new Map(removed.map((change) => [change, exempt ? upstreamRemovalGap(change.path, upstream, baseSha) : 'no upstream exception']));
+  const blocked = removed.filter((change) => gaps.get(change) !== null);
   if (blocked.length === 0) {
     return {
       passed: true,
-      message: ['Upstream merge: these snapshots were removed by upstream itself, so the PR follows upstream:',
+      message: ['Upstream merge: upstream itself deleted these same snapshots (same blob), so the PR follows upstream:',
         ...removed.map((change) => `- ${describe(change)}`)].join('\n'),
     };
   }
@@ -69,12 +83,12 @@ export function checkSnapshotPreservation(changes, { upstream = null, labelled =
     passed: false,
     message: [
       'This PR deletes or renames migration snapshots that the target branch has:',
-      ...blocked.map((change) => `- ${describe(change)}`),
+      ...blocked.map((change) => `- ${describe(change)}${exempt ? ` (${gaps.get(change)})` : ''}`),
       '',
       '`pnpm db:generate` prunes all but the newest five snapshots. Restore each one from the target branch',
       '(`git checkout <target branch> -- <path>`) and keep only the snapshots this PR adds.',
       exempt
-        ? 'This PR is an upstream merge, but upstream did not remove these files itself, so the exception does not cover them.'
+        ? 'This PR imports upstream, but upstream did not delete these same files itself, so the exception does not cover them. A fork renumber needs its own review.'
         : `An upstream merge (label ${UPSTREAM_MERGE_LABEL}, bringing upstream commits the base lacks) may drop the snapshots upstream removed.`,
     ].join('\n'),
   };
@@ -100,7 +114,7 @@ function main() {
   const labelled = eventLabels().includes(UPSTREAM_MERGE_LABEL);
   const upstream = labelled ? upstreamPoint(baseSha, headSha, upstreamSha) : null;
   if (labelled) console.log(`Label ${UPSTREAM_MERGE_LABEL}; upstream point brought by the PR: ${upstream ?? 'none'}`);
-  const result = checkSnapshotPreservation(changes, { upstream, labelled });
+  const result = checkSnapshotPreservation(changes, { upstream, labelled, baseSha });
   if (result.passed) {
     console.log(result.message);
     return;
