@@ -3817,6 +3817,15 @@ impl CodexCommandExecutor {
                         )))
             {
                 next_state.config.instructions = config.instructions.clone();
+                // A prepared checkpoint can still belong to the same run.
+                // Only a fresh run may rebind the model for the next Pi launch.
+                if config.provider == "pi_rpc"
+                    && self.awaiting_new_run_attach
+                    && next_state.provider_process_generation > 0
+                    && config.model.is_some()
+                {
+                    next_state.config.model = config.model.clone();
+                }
             }
             if config != next_state.config {
                 return Err(DurableRunnerError::invalid(
