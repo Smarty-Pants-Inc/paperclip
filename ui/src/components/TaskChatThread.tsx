@@ -2538,7 +2538,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       const item = commentItems[index];
       if (!item || (queuedCommentIds.has(comment.id) && (returnedCommentIds.has(comment.id) || !steeringAnchorByCommentId.has(comment.id)))) return;
+      // The generation stamp can arrive before the consuming run. Never draw that divider at send time.
+      if (conversationMode && item.kind === "marker" && item.variant === "session_start" &&
+        comment.authorType === "user" && !comment.conversationAnchorAt) return;
       const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
+      const useSavedAnchor = (item.kind === "marker" && item.variant === "session_start") ||
+        (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
       const sourceAnchor =
         comment.origin === "fast_response" && comment.fastResponseSourceCommentId
           ? sourceAnchorByCommentId.get(comment.fastResponseSourceCommentId)
@@ -2552,7 +2557,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? toMs(comment.createdAt)
           : !isInput && replyPlacementByCommentId.has(comment.id)
           ? replyPlacementByCommentId.get(comment.id)!.atMs
-          : !isInput && comment.conversationAnchorAt
+          : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
             ? toMs(comment.conversationAnchorAt)
             : toMs(comment.createdAt),
         // A standalone opening reply can share its request's exact send time.
@@ -2747,6 +2752,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
   }, [
+    conversationMode,
     createdProjectItems,
     createdSkillItems,
     createdTaskItems,

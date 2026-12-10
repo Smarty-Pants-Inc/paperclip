@@ -254,6 +254,7 @@ import {
   type IssueChatRunFinalizationAction,
 } from "../components/IssueChatThread";
 import { TaskChatThread, type TaskChatThreadProps } from "../components/TaskChatThread";
+import { isConversationSessionStartComment } from "../components/task-chat/task-chat-adapter";
 import { isTerminalRunStatus } from "../components/task-chat/transcript-adapter";
 import { TaskChatStatusProvider, TaskStatusBoundary } from "../components/task-chat/TaskChatStatusContext";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "../components/task-chat/queued-message-auto-steer";
@@ -512,6 +513,11 @@ type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
   conversationAnchorAt?: Date | string | null;
   conversationAnchorSequence?: number;
 };
+
+function isUserConversationReset(comment: IssueDetailComment): boolean {
+  return comment.authorType === "user" && comment.origin !== "fast_response" &&
+    (isConversationSessionStartComment(comment) || comment.body.trim() === "/new");
+}
 
 // First snapshot wins; authoritative rows replace echoes, never their render keys.
 function reconcileThreadComments(comments: readonly IssueDetailComment[]): IssueDetailComment[] {
@@ -1746,8 +1752,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   }, [endedRunStatus, endedRunRead, linkedRunsPending, refetchLinkedRuns]);
   const observedRunIds = useMemo(() => [...new Set([
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
-    ...(inputFacts.data ?? []).flatMap(event => [event.runId, event.details?.targetRunId]),
-  ].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort(), [comments, inputFacts.data]);
+    ...(inputFacts.data ?? []).flatMap(event =>
+      conversationMode && event.action === "issue.conversation_session_started" && typeof event.details?.boundaryCommentId === "string"
+        ? [] // The reset receipt itself places the divider; no by-ID run read is needed.
+        : [event.runId, event.details?.targetRunId]),
+  ].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort(), [comments, conversationMode, inputFacts.data]);
   const commentRuns = useIssueIdBatches(
     [...queryKeys.issues.runs(issueQueryRef), "comment-window"], observedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
@@ -2093,7 +2102,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                 : null,
           }
         : activityMeta;
-      const inputPlacement = comment.id === welcomeChoice?.sourceCommentId
+      const inputPlacement = comment.id === welcomeChoice?.sourceCommentId || (conversationMode && isUserConversationReset(comment))
         ? undefined
         : inputPlacementByCommentId.get(comment.id);
       const submittedAtMs = new Date(comment.createdAt).getTime();
@@ -2423,7 +2432,30 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const byId = new Map(canonicalComments.map(comment => [comment.id, comment]));
     const sentCommentIds = new Set<string>();
     const hiddenThreadCommentIds = new Set<string>();
+    const resetReceipts = new Map<string, { runId: string; anchorAt: string }>();
+    if (conversationMode) for (const event of resolvedActivity) {
+      if (event.action !== "issue.conversation_session_started" || !event.runId || !event.createdAt) continue;
+      const { boundaryCommentId, generation } = event.details ?? {};
+      if (typeof boundaryCommentId !== "string" || typeof generation !== "number" || generation <= 0) continue;
+      const anchorMs = new Date(event.createdAt).getTime();
+      if (Number.isFinite(anchorMs)) resetReceipts.set(`${boundaryCommentId}:${generation}`, {
+        runId: event.runId, anchorAt: new Date(anchorMs).toISOString(),
+      });
+    }
     const commentsForThread = [...byId.values()].flatMap((comment): IssueDetailComment[] => {
+      // Gate after reconciliation so neither a queue snapshot nor a retained
+      // row can bypass the stamp/receipt pair. Unstamped commands reconcile like ordinary messages.
+      if (conversationMode && comment.authorType === "user" && isConversationSessionStartComment(comment)) {
+        if (discardedQueuedCommentIds.has(comment.id)) return [];
+        hiddenQueuedCommentIds.add(comment.id);
+        const receipt = resetReceipts.get(`${comment.id}:${comment.conversationSessionGeneration}`);
+        if (!receipt) return [];
+        sentCommentIds.add(comment.id);
+        return [{ ...comment,
+          consumedByRunId: receipt.runId, conversationAnchorAt: receipt.anchorAt, conversationAnchorSequence: 0,
+          clientStatus: undefined, queueState: undefined, queueTargetRunId: null, queueReason: undefined,
+        }];
+      }
       const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
       const inThread = sent || incomingIds.has(comment.id);
       if (inThread) { sentCommentIds.add(comment.id); hiddenQueuedCommentIds.add(comment.id); }
@@ -2452,7 +2484,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     } : null;
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedCommentIds,
-    consumedQueuedCommentIds, startingCommentIds, localInterruptPlacements, retainedSubmissionId, classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds]);
+    consumedQueuedCommentIds, startingCommentIds, localInterruptPlacements, retainedSubmissionId, classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds,
+    conversationMode, resolvedActivity]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));

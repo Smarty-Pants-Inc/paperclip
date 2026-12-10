@@ -2065,6 +2065,10 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(ref) });
         }
         if (action === "issue.conversation_session_started") {
+          // Signed-in events carry the checked hint; only trusted events carry details.
+          const boundaryCommentId = details?.automatic === true ? null
+            : readString(payload.commentInputId) ?? readString(details?.boundaryCommentId);
+          if (boundaryCommentId) void invalidateCommentInputFacts(queryClient, ref, boundaryCommentId);
           queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state", ref] });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
         }
