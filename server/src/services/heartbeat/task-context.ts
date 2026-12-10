@@ -159,6 +159,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         })
       : null;
   context.executionContinuation = executionContinuation;
+  let parkedWithheld: string[] = [];
   const paperclipWakePayload = await buildPaperclipWakePayload({
     db,
     companyId: agent.companyId,
@@ -166,7 +167,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     runId: run.id,
     contextSnapshot: context,
     wakeCommentRows,
-    onParkedInputOpening: commentIds => { context.parkedInputOpening = { runId: run.id, commentIds }; },
+    onParkedInputOpening: ({ withheldCommentIds, ...opening }) => {
+      context.parkedInputOpening = { runId: run.id, ...opening };
+      parkedWithheld = withheldCommentIds;
+    },
     continuationSummary,
     issueSummary: issueRef
       ? {
@@ -383,6 +387,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       : null,
     ancestors: issueAncestors,
     wakeComment: safeWakeCommentContext,
+    ...(parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? { wakeComment: null } : {}),
     wakeComments: safeWakeComments,
     attachmentOmissions: paperclipWakePayload?.attachmentOmissions,
     addressedInteraction: paperclipWakePayload?.addressedInteraction ?? null,
@@ -474,6 +479,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   } else {
     delete context.paperclipWakeComment;
   }
+  if (parkedWithheld.includes(String(safeWakeCommentContext?.id))) delete context.paperclipWakeComment;
   if (taskMarkdown) {
     context.paperclipTaskMarkdown = taskMarkdown;
   } else {
@@ -562,5 +568,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
+  if (parkedWithheld.includes(String(safeWakeCommentContext?.id)))
+    return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext: null, pinnedSkillTest };
   return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
 }

@@ -2366,7 +2366,7 @@ export async function buildPaperclipWakePayload(input: {
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
-  onParkedInputOpening?: (commentIds: string[]) => void;
+  onParkedInputOpening?: (opening: { commentIds: string[]; withheldCommentIds: string[]; bodySha256: Record<string, string> }) => void;
   continuationSummary?: {
     key: string;
     title: string | null;
@@ -2647,13 +2647,30 @@ export async function buildPaperclipWakePayload(input: {
         inArray(issueAttachments.issueCommentId, parkedHeld.filter(id => attachmentCommentIds.includes(id)))))
       .groupBy(issueAttachments.issueCommentId)).map(row => [row.id, row.count])) : new Map<string | null, number>();
   const parkedWithheld = parkedHeld.filter(id => (attachmentsByCommentId.get(id)?.length ?? 0) < (parkedFiles.get(id) ?? 0));
+  let parkedRoom = 48_000;
+  for (const comment of comments) {
+    const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
+    if (!row) continue;
+    const full = (input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body;
+    const limit = Math.min(16_000, parkedRoom);
+    if (full.length > limit && limit < 16_000) {
+      parkedWithheld.push(row.id);
+      continue;
+    }
+    comment.body = full.length > limit ? `${full.slice(0, limit)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : full;
+    comment.bodyTruncated = full.length > limit;
+    parkedRoom -= Math.min(full.length, limit);
+  }
   if (parkedWithheld.length) {
     truncated = true;
     comments.splice(0, comments.length, ...comments.filter(({ id }) => !parkedWithheld.includes(String(id))));
     cutExistingIds.push(...parkedWithheld);
     cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
   }
-  if (parkedTaken.length) input.onParkedInputOpening?.(parkedHeld.filter(id => !parkedWithheld.includes(id)));
+  const parkedWhole = parkedHeld.filter(id => !parkedWithheld.includes(id));
+  if (parkedTaken.length) input.onParkedInputOpening?.({ commentIds: parkedWhole, withheldCommentIds: parkedWithheld,
+    bodySha256: Object.fromEntries(parkedWhole.flatMap(id => commentsById.has(id)
+      ? [[id, createHash("sha256").update(commentsById.get(id)!.body, "utf8").digest("hex")]] : [])) });
 
   const annotationDeltas =
     annotationCommentId && issueId

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
@@ -82,11 +83,22 @@ export function parkedInputOpeningIds(run: { id: string; contextSnapshot?: unkno
   return opening.runId === run.id ? stringIds(opening.commentIds) : [];
 }
 
+function parkedInputTakenIds(run: { id: string; contextSnapshot?: unknown }): string[] {
+  const context = record(run.contextSnapshot), taken = record(context.parkedInputTaken);
+  return taken.runId === run.id && record(context.parkedInputOpening).runId !== run.id ? stringIds(taken.commentIds) : [];
+}
+
+function parkedInputBodySha256(run: { id: string; contextSnapshot?: unknown }): Record<string, unknown> {
+  const opening = record(record(run.contextSnapshot).parkedInputOpening);
+  return opening.runId === run.id ? record(opening.bodySha256) : {};
+}
+
 /** Message ids a live run already took into its first turn; queue views hide them. */
 export function firstTurnClaimedCommentIds(run: { id: string; status?: string | null; contextSnapshot?: unknown } | null | undefined): Set<string> {
   if (!run || (run.status !== undefined && run.status !== "running")) return new Set();
   const receipt = readFirstTurnQueuedInputReceipt(run);
-  return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...parkedInputOpeningIds(run)]);
+  return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...parkedInputOpeningIds(run),
+    ...parkedInputTakenIds(run)]);
 }
 
 export class ParkedOpeningNotSealedError extends Error {
@@ -287,6 +299,20 @@ export async function claimFirstTurnQueuedInput(
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
     ]);
+    const bodySha256 = parkedInputBodySha256(run);
+    const stillParked = new Set(wakes.filter(wake => wake.runId === null && record(wake.payload).preDispatchInputOnly === true &&
+      wake.idempotencyKey === `continuous-unanswered:${String(record(wake.payload).preDispatchSourceRunId)}`)
+      .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+    if (opening.length) {
+      const current = await tx.select({ id: issueComments.id, body: issueComments.body, deletedAt: issueComments.deletedAt })
+        .from(issueComments).where(and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+          inArray(issueComments.id, opening)));
+      if (opening.some(id => {
+        const row = current.find(comment => comment.id === id);
+        return !stillParked.has(id) || !row || row.deletedAt !== null ||
+          createHash("sha256").update(row.body, "utf8").digest("hex") !== bodySha256[id];
+      })) throw new Error("parked_opening_changed");
+    }
     const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
     const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
