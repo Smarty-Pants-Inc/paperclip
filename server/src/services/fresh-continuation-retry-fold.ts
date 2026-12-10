@@ -18,7 +18,7 @@ function retrySourceRunId(payload: unknown): string | null {
  * Caller holds the issue lock and already authenticated the person's Retry. */
 export async function personRetryOwedQuestionIds(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean;
-}): Promise<string[]> {
+}): Promise<string[] | null> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, sessionId: heartbeatRuns.nativeSessionId,
     result: sql<Record<string, unknown> | null>`jsonb_build_object('queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements', 'continuedSessionInput', ${heartbeatRuns.resultJson}->'continuedSessionInput')`,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration', 'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds')`,
@@ -31,7 +31,8 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
     input.unstopped ? sql`${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)` : undefined,
   )).limit(1);
-  if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return [];
+  // null: no proof (no such source in the owner's chat, or another generation), unlike [] (it was handed messages, none owed).
+  if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return null;
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
   const sealed = readFirstTurnQueuedInputReceipt({ id: source.id, contextSnapshot: source.context });
   // What the source was handed, read as the recovery that this turn replaces reads it (execution recovery's retry):
@@ -47,7 +48,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   // that proof (the turn never started). Otherwise it takes neither, as before.
   const handed = input.automatic ? [...(source.held.length ? queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }) : []),
     ...source.held.flatMap(key => key?.startsWith("conversation-comment:") ? [key.slice(21)] : [])] : [...ids];
-  return unansweredHandedInputs(tx, input.companyId, input.issueId, handed);
+  return handed.length ? unansweredHandedInputs(tx, input.companyId, input.issueId, handed) : null;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -74,7 +75,7 @@ export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
     retries.includes(wake.id) && intent && !intent.initiatedBy && intent.actorId === wake.actorId)?.intent;
   if (retry) {
     const questionIds = await personRetryOwedQuestionIds(tx, { ...input, agentId: continuation.agentId,
-      sourceRunId: input.sourceRunId, userId: retry.actorId });
+      sourceRunId: input.sourceRunId, userId: retry.actorId }) ?? [];
     const ids = questionIds.length ? await inSavedOrder(tx, input.companyId, input.issueId, [...questionIds,
       ...queuedCommentIdsFromRunContext(continuation.context),
       ...(typeof continuation.context?.wakeCommentId === "string" ? [continuation.context.wakeCommentId] : [])]) : [];

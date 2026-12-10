@@ -5595,9 +5595,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }, issueActivityPublications);
           }
 
-          const retryQuestionCommentIds = personRetryQuestionSource
+          const owedBySource = personRetryQuestionSource
             ? await (await import("../fresh-continuation-retry-fold.js")).personRetryOwedQuestionIds(tx as unknown as Db,
-              { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource }) : [];
+              { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource }) : null;
+          const retryQuestionCommentIds = owedBySource ?? [];
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -5649,8 +5650,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
           if (!newRun) return { kind: "deferred" as const };
           // That run's own automatic retry goes in this transaction, and only for the one source this run continues. A Retry of
-          // that failed run supersedes it whatever the carry; a person's message only together with the messages it took.
-          if (personRetryQuestionSource && (retryQuestionCommentIds.length || !personRetryQuestionSource.unstopped)) await (await import("../native-runtime/native-status-retry-supersession.js"))
+          // that failed run supersedes it whatever the carry. So does the chat owner's message once the answer test ran on that run:
+          // with the messages it took, or when none it was handed is still owed. Without that proof the retry stays.
+          if (personRetryQuestionSource && (owedBySource !== null || !personRetryQuestionSource.unstopped)) await (await import("../native-runtime/native-status-retry-supersession.js"))
             .retireNativeStatusRetriesContinuedBy(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunIds: [personRetryQuestionSource.sourceRunId] });
 
           // executionRunId is NOT stamped here (enqueueWakeup queues the run but
