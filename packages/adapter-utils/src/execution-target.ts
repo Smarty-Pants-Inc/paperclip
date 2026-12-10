@@ -1973,7 +1973,14 @@ const isPreparedTemplate = () => {
         file.mode !== (name === 'package.json' ? 0o444 : 0o555)) fail();
     files[name] = readVerified(path.posix.join(input.templateDir, name), file.mode, file.sha256, 0).toString('utf8');
   }
-  const canonical = JSON.stringify({ ghSource: files.gh, gitSource: files.git, packageJson: files['package.json'] });
+  const canonicalJson = value => {
+    if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+    if (value !== null && typeof value === 'object') return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}';
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) fail();
+    return serialized;
+  };
+  const canonical = canonicalJson({ packageJson: files['package.json'], gitSource: files.git, ghSource: files.gh });
   if (sha256(Buffer.from(canonical, 'utf8')) !== input.variantSha256) fail();
   return files;
 };
@@ -2045,7 +2052,7 @@ type GitHubLauncherTemplateManifest = {
 
 function githubLauncherTemplateMetadata(files: Record<string, string>, brokerFile: boolean, anonymous: boolean) {
   const sources = { ghSource: files.gh!, gitSource: files.git!, packageJson: files["package.json"]! };
-  const variantSha256 = createHash("sha256").update(JSON.stringify(sources), "utf8").digest("hex");
+  const variantSha256 = createHash("sha256").update(canonicalLauncherTemplateJson(sources), "utf8").digest("hex");
   const templateFiles = [
     { name: "package.json", mode: 0o444, body: sources.packageJson },
     { name: "git", mode: 0o555, body: sources.gitSource },
@@ -2057,6 +2064,73 @@ function githubLauncherTemplateMetadata(files: Record<string, string>, brokerFil
   };
   const manifestBody = `${JSON.stringify(manifest)}\n`;
   return { variantSha256, manifest, manifestBody, manifestSha256: createHash("sha256").update(manifestBody, "utf8").digest("hex") };
+}
+
+type GitHubLauncherTemplateVariantHashes = {
+  "brokerFile=false,anonymous=false": string;
+  "brokerFile=false,anonymous=true": string;
+  "brokerFile=true,anonymous=false": string;
+  "brokerFile=true,anonymous=true": string;
+};
+
+function canonicalLauncherTemplateJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalLauncherTemplateJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalLauncherTemplateJson(record[key])}`).join(",")}}`;
+  }
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) throw new Error("Cannot canonicalize GitHub launcher template qualification");
+  return serialized;
+}
+
+function githubLauncherTemplateVariantHashes(): GitHubLauncherTemplateVariantHashes {
+  const variants = [
+    ["brokerFile=false,anonymous=false", false, false],
+    ["brokerFile=false,anonymous=true", false, true],
+    ["brokerFile=true,anonymous=false", true, false],
+    ["brokerFile=true,anonymous=true", true, true],
+  ] as const;
+  return Object.fromEntries(variants.map(([key, brokerFile, anonymous]) => {
+    const source = githubLauncherSource({ brokerFile, anonymous });
+    const files = { "package.json": '{"type":"commonjs"}\n', git: source, gh: source };
+    return [key, githubLauncherTemplateMetadata(files, brokerFile, anonymous).variantSha256];
+  })) as GitHubLauncherTemplateVariantHashes;
+}
+
+const githubLauncherTemplateVariantHashSet = githubLauncherTemplateVariantHashes();
+
+/** Validate the config's offline image qualification; no sandbox command is used to choose the path. */
+export function hasQualifiedGitHubLauncherTemplates(environmentConfig: unknown): boolean {
+  if (!environmentConfig || typeof environmentConfig !== "object" || Array.isArray(environmentConfig)) return false;
+  const config = environmentConfig as Record<string, unknown>;
+  const provider = typeof config.provider === "string" ? config.provider.trim() : "";
+  if (!provider) return false;
+  const from = typeof config.from === "string" ? config.from.trim() : "";
+  const image = typeof config.image === "string" ? config.image.trim() : "";
+  const binding = from
+    ? { kind: "snapshot", provider, value: from }
+    : /^\S+@sha256:[a-f0-9]{64}$/.test(image) ? { kind: "image", provider, value: image } : null;
+  if (!binding) return false;
+  try {
+    const qualificationValue = config.githubLauncherTemplateQualification;
+    if (!qualificationValue || typeof qualificationValue !== "object" || Array.isArray(qualificationValue)) return false;
+    const qualification = qualificationValue as Record<string, unknown>;
+    if (Object.keys(qualification).sort().join("\0") !== ["binding", "receiptSha256", "schema", "variants"].sort().join("\0") ||
+        qualification.schema !== "paperclip.github-launcher-template-qualification.v1") return false;
+    const qualificationBinding = qualification.binding;
+    const variants = qualification.variants;
+    if (!qualificationBinding || typeof qualificationBinding !== "object" || Array.isArray(qualificationBinding) ||
+        !variants || typeof variants !== "object" || Array.isArray(variants)) return false;
+    if (canonicalLauncherTemplateJson(qualificationBinding) !== canonicalLauncherTemplateJson(binding) ||
+        Object.keys(variants).sort().join("\0") !== Object.keys(githubLauncherTemplateVariantHashSet).sort().join("\0")) return false;
+    const unsigned = { schema: qualification.schema, binding: qualificationBinding, variants };
+    const receiptSha256 = createHash("sha256").update(canonicalLauncherTemplateJson(unsigned), "utf8").digest("hex");
+    return qualification.receiptSha256 === receiptSha256 &&
+      canonicalLauncherTemplateJson(variants) === canonicalLauncherTemplateJson(githubLauncherTemplateVariantHashSet);
+  } catch {
+    return false;
+  }
 }
 
 async function tryInstallGitHubLauncherTemplates(input: {
@@ -2136,10 +2210,23 @@ export async function prepareGitHubOperationLaunchers(input: {
   ]);
   if (remote) {
     const runner = adapterExecutionTargetCommandRunner(remote);
-    const installedFromTemplate = remote.transport === "sandbox" && await tryInstallGitHubLauncherTemplates({
-      runId: input.runId, remote, directory, configDirectory, files,
-      brokerFile: input.broker !== undefined, anonymous: input.anonymous === true,
-    });
+    let installedFromTemplate = false;
+    // Unqualified images keep today's staging path without a template-existence probe.
+    if (remote.transport === "sandbox" && remote.githubLauncherTemplatesQualified === true) {
+      try {
+        installedFromTemplate = await tryInstallGitHubLauncherTemplates({
+          runId: input.runId, remote, directory, configDirectory, files,
+          brokerFile: input.broker !== undefined, anonymous: input.anonymous === true,
+        });
+      } catch {
+        // Prepared templates are an optional accelerator; any check or install failure
+        // falls back to the established batch staging path without failing the run.
+      }
+      if (!installedFromTemplate) {
+        try { await remote.onGitHubLauncherTemplateFallback?.(); }
+        catch { /* Diagnostic logging must not prevent the existing batch fallback. */ }
+      }
+    }
     if (!installedFromTemplate) await syncRemoteTextFilesWithHashSkip({
       runner, remoteCwd: remote.remoteCwd,
       files: Object.entries(files).map(([program, body]) => ({

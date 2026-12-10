@@ -369,6 +369,7 @@ import {
 import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 import {
   cleanupGitHubOperationLaunchers,
+  hasQualifiedGitHubLauncherTemplates,
   prepareGitHubExecutionEnvironment,
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
@@ -3378,6 +3379,51 @@ export function heartbeatService(
       if (issueId && (!executionTarget || executionTarget.kind === "local")) {
         await recordLegacyCaseHandoffCleanupIntent(db, { runId: run.id, issueId, controllerBootId: legacyControllerBootId, scratch: runScratch });
       }
+      // Runtime selection is immutable once persisted. In particular, turning the instance flag
+      // off prevents new native runs without changing the recovery path for an already-native run.
+      // Resolve it here so the probe decision follows this run's backend, not a later agent edit.
+      const nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+        persisted: run,
+        enabled:
+          resolvedInstanceSettings.experimental.enableNativeRunner === true,
+        museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+        grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+        dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
+        runtimeConfig: agent.runtimeConfig,
+        adapterConfig: agent.adapterConfig,
+        agent: {
+          id: agent.id,
+          companyId: agent.companyId,
+          status: runningAgent.status,
+          adapterType: agent.adapterType,
+        },
+        issue: issueRef,
+        target: executionTarget,
+        workspaceId: persistedExecutionWorkspace?.id ?? null,
+      });
+      const freshManagedPiSandboxStart = !previousSessionParams && !run.nativeSessionId && !taskSessionForRun?.lastRunId
+        && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery
+        && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
+        && executionTarget.sandboxLeaseAcquisition?.outcome === "created"
+        && !executionTarget.sandboxLeaseAcquisition.restoredFromSnapshotAt
+        && !executionTarget.sandboxLeaseAcquisition.handledProcessRestartKey;
+      // This reads only the already-loaded environment config; it never probes the sandbox.
+      const launcherTemplatesQualified = selectedEnvironment?.driver === "sandbox"
+        && hasQualifiedGitHubLauncherTemplates(selectedEnvironment?.config);
+      const launcherTarget = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
+        && launcherTemplatesQualified
+        ? {
+            ...executionTarget,
+            githubLauncherTemplatesQualified: true,
+            onGitHubLauncherTemplateFallback: async () => {
+              await appendRunEvent(run, {
+                eventType: "lifecycle", stream: "system", level: "warn",
+                message: "Prepared GitHub launcher template was unavailable or invalid; using the full launcher staging batch.",
+                payload: { code: "github_launcher_template_fallback", environmentId: selectedEnvironment?.id ?? null },
+              }).catch((error) => logger.warn({ err: error, runId: run.id }, "Could not record GitHub launcher template fallback"));
+            },
+          }
+        : executionTarget;
       const gitExecutionEnv = await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
         target: executionTarget,
         cwd: executionWorkspace.cwd,
@@ -3388,9 +3434,10 @@ export function heartbeatService(
         ),
         hostCredentials: useHostGitHub,
         // The managed Pi connector does not consume the Codex Runner's Git/network roots.
-        skipExecutionTargetContextProbe: agent.adapterType === "paperclip_runner"
-          && parseObject(agent.adapterConfig).provider === "pi_rpc"
-          && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox",
+        skipExecutionTargetContextProbe: freshManagedPiSandboxStart
+          && agent.adapterType === "paperclip_runner"
+          && nativeRuntimeResolution.kind === "native"
+          && nativeRuntimeResolution.profile.backend === "pi_rpc",
         // Networking is a controller-owned trust decision, independent of
         // whether GitHub is configured or a credential can be acquired.
         networkAccess:
@@ -3407,7 +3454,7 @@ export function heartbeatService(
           warmProcess: warmReturnPreparationProcess(executionTarget, agent.companyId, agent.id, taskSessionForRun?.lastRunId),
           agentId: agent.id,
           runId: run.id,
-          target: executionTarget,
+          target: launcherTarget,
           cwd: executionWorkspace.cwd,
           env: gitExecutionEnv,
           brokerUrl: configuredPaperclipApiBaseUrl() ?? "",
@@ -3719,27 +3766,6 @@ export function heartbeatService(
           }
           throw new Error("direct_adapter_goal_controller_unavailable");
         }
-        // Runtime selection is immutable once persisted. In particular, turning the instance flag
-        // off prevents new native runs without changing the recovery path for an already-native run.
-        const nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
-          persisted: run,
-          enabled:
-            resolvedInstanceSettings.experimental.enableNativeRunner === true,
-          museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
-          grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
-          dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
-          runtimeConfig: agent.runtimeConfig,
-          adapterConfig: agent.adapterConfig,
-          agent: {
-            id: agent.id,
-            companyId: agent.companyId,
-            status: runningAgent.status,
-            adapterType: agent.adapterType,
-          },
-          issue: issueRef,
-          target: executionTarget,
-          workspaceId: persistedExecutionWorkspace?.id ?? null,
-        });
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
           ? adapter.supportsInstructionsBundle === true
           : nativeRuntimeHasInstructionFilesystem(nativeRuntimeResolution.profile.backend);
