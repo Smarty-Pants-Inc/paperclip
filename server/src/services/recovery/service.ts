@@ -988,6 +988,13 @@ function isOperatorCancelledRun(
     ].includes(latestRun.errorCode ?? "")
   )
     return true;
+  // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
+  if (
+    latestRun?.agentId === currentAgentId &&
+    latestRun.status === "succeeded" &&
+    parseObject(latestRun.resultJson).personStop != null
+  )
+    return true;
   if (!latestRun || latestRun.status !== "cancelled") return false;
   if (latestRun.errorCode === "operator_interrupted") return true;
   const result = parseObject(latestRun.resultJson);
