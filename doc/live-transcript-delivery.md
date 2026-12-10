@@ -37,8 +37,9 @@ isolated event can cost one set of permission reads for all of that person's
 pages in the company instead of one set per page, and one run binding read for
 every page that delivers it. A page joins a permission read only for the same
 event, person and company, and only before the read is sent: it is sent on the
-next turn of the event loop, so it reads permissions no older than the request
-of any page that shares it. A page that asks later makes its own read, so a
+next turn of the event loop, and it reads every permission input it uses itself,
+including the instance administrator status that selects the task privacy check,
+so it reads permissions no older than the request of any page that shares it. A page that asks later makes its own read, so a
 removal, revocation or erasure committed before a page asks applies to that
 page. With cross-process live events an event is identified by its publisher and
 its id. A finished read is not handed to another page, and a joined read is not

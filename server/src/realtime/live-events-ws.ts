@@ -270,8 +270,9 @@ export function setupLiveEventsWebSocketServer(
   const readActivityIdentity = createActivityToastIdentity(db);
   // Reads for one event, shared by the sockets delivering it and dropped after
   // 250 ms. A viewer's permission read is joined only by an identical authorization
-  // context, and only before it is sent: it is sent on the next turn, so it reads
-  // permissions no older than any joining socket's request, and a socket that asks
+  // context, and only before it is sent: it is sent on the next turn, in its own read
+  // scope, so every permission input it uses is read after the last socket joined it,
+  // never taken from an earlier read of the socket that opened it. A socket that asks
   // later makes its own read. A joined read is not kept for that socket's later events.
   // A failed read is not handed on either: each joining socket then makes its own read.
   const eventReads = new Map<number | string, LiveDeliveryReads>();
@@ -292,7 +293,7 @@ export function setupLiveEventsWebSocketServer(
     const pending = sharedDeliveryRead(shared, sharedKey, () => {
       started = true;
       return sharedDeliveryRead(reads, key, viewer
-        ? () => new Promise<void>(resolve => setImmediate(resolve)).then(() => { shared.delete(sharedKey); return read(); })
+        ? () => new Promise<void>(resolve => setImmediate(resolve)).then(() => { shared.delete(sharedKey); return withFreshAuthorizationReads(read); })
         : read);
     });
     return started ? pending : pending.catch(() => sharedDeliveryRead(reads, key, read));
