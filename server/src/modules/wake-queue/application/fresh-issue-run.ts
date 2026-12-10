@@ -98,6 +98,8 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
+    // A message parked after a failed start goes into the opening of the turn that runs, at its preparation.
+    payload.preDispatchInputOnly !== true &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 

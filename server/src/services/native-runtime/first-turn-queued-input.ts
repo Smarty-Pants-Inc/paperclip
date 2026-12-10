@@ -77,11 +77,25 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
   };
 }
 
-/** Message ids a live run already took into its first turn; queue views hide them. */
+/** The parked messages this run's assembled wake holds (`buildPaperclipWakePayload`); a copied context names another run. */
+export function parkedInputOpeningIds(run: { id: string; contextSnapshot?: unknown }): string[] {
+  const opening = record(record(run.contextSnapshot).parkedInputOpening);
+  return opening.runId === run.id ? stringIds(opening.commentIds) : [];
+}
+
+/** Message ids a live run already took into its first turn, or into the opening it assembled; queue views hide them. */
 export function firstTurnClaimedCommentIds(run: { id: string; status?: string | null; contextSnapshot?: unknown } | null | undefined): Set<string> {
   if (!run || (run.status !== undefined && run.status !== "running")) return new Set();
   const receipt = readFirstTurnQueuedInputReceipt(run);
-  return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? [])]);
+  return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...parkedInputOpeningIds(run)]);
+}
+
+/** The seal failed for a run whose opening holds parked messages: the turn must not start without the seal's proof. */
+export class ParkedOpeningNotSealedError extends Error {
+  constructor(readonly runId: string, cause: unknown) {
+    super("parked_opening_not_sealed", { cause });
+    this.name = "ParkedOpeningNotSealedError";
+  }
 }
 
 /**
@@ -111,9 +125,9 @@ export function deferredWakeJoinsFirstTurn(
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester &&
-    // Ordinary Agent Chat wakes start their own runs. A passive handback has no such route.
-    (!issue?.conversationAgentId || (payload.preDispatchInputOnly === true &&
-      issue.conversationUserId === run.responsibleUserId && context.conversationSessionGeneration === issue.conversationSessionGeneration)) &&
+    // Ordinary Agent Chat wakes start their own runs. A message parked after a failed start goes into the opening of the
+    // turn that runs, at its preparation (native-predispatch-input.ts), never into a first turn here.
+    !issue?.conversationAgentId && payload.preDispatchInputOnly !== true &&
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
     !payload.queuedCommentInterrupt && context.resumeIntent !== true &&
@@ -262,17 +276,17 @@ export async function claimFirstTurnQueuedInput(
       eq(heartbeatRuns.agentId, binding.agentId))).for("update").limit(1);
     if (!run || run.status !== "running" || run.runtimeMode !== "native" || !run.responsibleUserId) return null;
     const receipt = readFirstTurnQueuedInputReceipt(run);
-    // A restart before the provider accepted the turn repeats the sealed input.
+    const opening = parkedInputOpeningIds(run);
+    // A restart before the provider accepted the turn repeats the sealed input (the opening already holds the parked part).
     if (receipt) {
       const messages = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
-        commentIds: receipt.commentIds, excludeDelivered: false });
+        commentIds: receipt.commentIds.filter(id => !opening.includes(id)), excludeDelivered: false });
       return renderFirstTurnQueuedInput(await redact(messages));
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
-    const handback = joining.some(wake => wake.payload?.preDispatchInputOnly === true);
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
@@ -283,7 +297,6 @@ export async function claimFirstTurnQueuedInput(
       commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
-    if (handback) taken.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
     const selected = await redact(taken);
     const text = renderFirstTurnQueuedInput(selected);
     // Seal even when nothing joined: later messages wait for the turn boundary.
@@ -292,15 +305,26 @@ export async function claimFirstTurnQueuedInput(
       runId: run.id,
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
         .some(id => selected.some(message => message.id === id))).map(wake => wake.id),
-      commentIds: selected.map(message => message.id),
+      // The parked messages the assembled opening holds are this first prompt's input too.
+      commentIds: [...new Set([...opening, ...selected.map(message => message.id)])],
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({
-      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed,
-        ...(handback ? { preDispatchInputHandback: true } : {}) })}::jsonb`,
+      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed })}::jsonb`,
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, run.id));
     return text;
+  });
+}
+
+/**
+ * The dispatch's seal. `parkedOpening` is read before it, under the dispatch reservation's locks: an opening that holds parked
+ * messages never starts without its seal, whatever step fails, so they stay owed. Any other first turn fails open as before.
+ */
+export function claimFirstTurnQueuedInputOrWithhold(db: Db, binding: Parameters<typeof claimFirstTurnQueuedInput>[1],
+  parkedOpening: boolean): Promise<string | null> {
+  return claimFirstTurnQueuedInput(db, binding).catch((error: unknown) => {
+    throw parkedOpening ? new ParkedOpeningNotSealedError(binding.runId, error) : error;
   });
 }
 

@@ -2366,6 +2366,8 @@ export async function buildPaperclipWakePayload(input: {
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
+  /** Receives the parked messages this wake holds, for the run's context (`parkedInputOpening`). */
+  onParkedInputOpening?: (commentIds: string[]) => void;
   continuationSummary?: {
     key: string;
     title: string | null;
@@ -2544,11 +2546,6 @@ export async function buildPaperclipWakePayload(input: {
     cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
   }
   const comments = selectedComments.reverse();
-  const cutCount = cutExistingIds.length;
-  const cutCommentIds = cutExistingIds
-    .slice()
-    .reverse()
-    .slice(0, MAX_WAKE_CUT_COMMENT_IDS);
 
   const attachmentCommentIds = comments.flatMap((comment) =>
     typeof comment.id === "string" &&
@@ -2640,6 +2637,31 @@ export async function buildPaperclipWakePayload(input: {
     const attachments = attachmentsByCommentId.get(comment.id);
     if (attachments?.length) comment.attachments = attachments;
   }
+  // The parked messages this run took into its opening (native-predispatch-input.ts) that this wake holds whole, every file
+  // of theirs included. The first turn's seal carries them: only these leave the board, and only an accepted first turn
+  // settles them. One whose file the budget cut is withheld from this opening like a cut message, so this turn is not asked
+  // to answer it without its file; a cut message stays owed for the next turn.
+  const parkedTaken = extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: input.contextSnapshot.parkedInputCommentIds });
+  const parkedHeld = comments.map(({ id }) => String(id)).filter(id => parkedTaken.includes(id));
+  const parkedFiles = issueId && cutAttachmentCount && parkedHeld.some(id => attachmentCommentIds.includes(id))
+    ? new Map((await input.db.select({ id: issueAttachments.issueCommentId, count: sql<number>`count(*)::int` }).from(issueAttachments)
+      .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, input.companyId)))
+      .where(and(eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, issueId),
+        inArray(issueAttachments.issueCommentId, parkedHeld.filter(id => attachmentCommentIds.includes(id)))))
+      .groupBy(issueAttachments.issueCommentId)).map(row => [row.id, row.count])) : new Map<string | null, number>();
+  const parkedWithheld = parkedHeld.filter(id => (attachmentsByCommentId.get(id)?.length ?? 0) < (parkedFiles.get(id) ?? 0));
+  if (parkedWithheld.length) {
+    truncated = true;
+    comments.splice(0, comments.length, ...comments.filter(({ id }) => !parkedWithheld.includes(String(id))));
+    cutExistingIds.push(...parkedWithheld);
+    cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
+  }
+  if (parkedTaken.length) input.onParkedInputOpening?.(parkedHeld.filter(id => !parkedWithheld.includes(id)));
+  const cutCount = cutExistingIds.length;
+  const cutCommentIds = cutExistingIds
+    .slice()
+    .reverse()
+    .slice(0, MAX_WAKE_CUT_COMMENT_IDS);
 
   const annotationDeltas =
     annotationCommentId && issueId
@@ -3007,8 +3029,10 @@ export async function buildPaperclipWakePayload(input: {
       : null,
     commentIds,
     latestCommentId: commentIds[commentIds.length - 1] ?? null,
-    // The carried messages in this wake, still unanswered, so the prompt can say they are owed; absent when none.
-    ...(carriedFirst.size ? { carriedCommentIds: commentIds.filter((id) => carriedFirst.has(id)) } : {}),
+    // The carried messages this wake actually holds, still unanswered, so the prompt can say they are owed; absent when none
+    // (a carried message cut by the budget is not in this batch).
+    ...(comments.some(({ id }) => carriedFirst.has(String(id)))
+      ? { carriedCommentIds: comments.map(({ id }) => String(id)).filter((id) => carriedFirst.has(id)) } : {}),
     comments,
     annotationDeltas,
     planReviewContext,

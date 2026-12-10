@@ -170,8 +170,14 @@ export async function prepareConversationTurn(
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
       .for("update");
-    if (!isConversation(issue))
-      return { context, reset: false, conversation: false };
+    // A message parked after a failed start goes into the opening of the turn that actually runs (any Pi task).
+    const takeParked = async (from: Record<string, unknown>) => (await import("./native-runtime/native-predispatch-input.js"))
+      .takeParkedInputIntoOpening(tx as unknown as Db, issue, run, from);
+    if (!isConversation(issue)) {
+      const taken = issue ? await takeParked(context) : null;
+      if (taken) await tx.update(heartbeatRuns).set({ contextSnapshot: taken }).where(eq(heartbeatRuns.id, run.id));
+      return { context: taken ?? context, reset: false, conversation: false };
+    }
     let generation = issue.conversationSessionGeneration;
     if (
       typeof context.conversationSessionGeneration === "number" &&
@@ -317,7 +323,7 @@ export async function prepareConversationTurn(
       })
       .where(eq(issues.id, issue.id));
     const next = {
-      ...context,
+      ...(await takeParked({ ...context, conversationSessionGeneration: generation }) ?? context),
       conversationSessionGeneration: generation,
       conversationMode: true,
     };

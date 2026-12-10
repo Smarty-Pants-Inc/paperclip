@@ -50,8 +50,8 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     ...source.held.flatMap(key => key?.startsWith("conversation-comment:") ? [key.slice(21)] : [])] : [...ids];
   if (!handed.length) return null;
   const owed = await unansweredHandedInputs(tx, input.companyId, input.issueId, handed);
-  // A message parked on its own receipt after a failed start is the next turn's first-turn claim to deliver, and that claim
-  // settles the receipt (native-predispatch-input.ts): it is not carried, so it is not delivered twice or left showing queued.
+  // A message parked on its own receipt after a failed start goes into the opening of the turn that actually runs, at its
+  // preparation, on every route (native-predispatch-input.ts): the carry never lists it, so it has one source.
   const parked = owed.length ? new Set((await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
