@@ -14,7 +14,7 @@ import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
-import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
+import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { useRetryDrawn, useVerifiedTaskRetry } from "../hooks/useVerifiedTaskRetry";
 import {
@@ -1853,8 +1853,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return ids;
   }, [resolvedActiveRun, resolvedLiveRuns]);
   // The live-run records keep their first execution projection between status
-  // events; the run history the page polls every second while live has the
-  // current execution and runtime mode. Both status and transcript selection need them.
+  // events; the run history has the current execution and runtime mode. Both
+  // status and transcript selection need them.
   const polledRunMetaById = useMemo(() => new Map((Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []).map((run) => [run.runId, {
     ...(run.execution ? { execution: run.execution } : {}),
     ...(run.runtimeMode ? { runtimeMode: run.runtimeMode } : {}),
@@ -1864,6 +1864,24 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   [resolvedLiveRuns, polledRunMetaById]);
   const freshActiveRun = resolvedActiveRun && polledRunMetaById.has(resolvedActiveRun.id)
     ? { ...resolvedActiveRun, ...polledRunMetaById.get(resolvedActiveRun.id) } : resolvedActiveRun;
+  // A run's rows say `legacy` until runtime selection commits, and its first native
+  // event frame comes after that commit. Read the rows once then so the thread draws it as native.
+  const modeReadRunIds = useRef(new Set<string>());
+  useCompanyLiveEvent((event) => {
+    const runId = event.payload.runId;
+    if (event.type !== "heartbeat.run.event" || typeof runId !== "string") return;
+    const inner = event.payload.payload;
+    if (!inner || typeof inner !== "object" || !("prpEvent" in inner)) return;
+    const row = freshLiveRuns.find((run) => run.id === runId) ?? (freshActiveRun?.id === runId ? freshActiveRun : null);
+    if (!row) return;
+    // Forget a run once its rows say native: a configuration supersession can put the same run back to legacy.
+    if (row.runtimeMode === "native") { modeReadRunIds.current.delete(runId); return; }
+    if (modeReadRunIds.current.has(runId)) return;
+    modeReadRunIds.current.add(runId);
+    for (const queryKey of [queryKeys.issues.liveRuns(issueQueryRef), queryKeys.issues.activeRun(issueQueryRef), queryKeys.issues.runs(issueQueryRef)])
+      // A read already in flight may predate the selection commit: end it and read again.
+      void queryClient.invalidateQueries({ queryKey });
+  });
   // The thread also needs the polled reply/input receipts while a run is live.
   // It merges these records with liveRuns by ID; dropping them until settlement
   // withholds answer ownership and changes the conversation when the hold ends.
