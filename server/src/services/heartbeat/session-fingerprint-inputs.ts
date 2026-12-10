@@ -230,15 +230,13 @@ export function* previousPiSessionLevelInputs(adapterConfig: Record<string, unkn
     adapterConfig: { ...base, ...inherited, ...levels },
     issueOverrides: withPiTaskConfig(issueOverrides, { ...task, ...levels }),
   });
-  // After the composer writes one canonical task level, replay only the documented raw tuples.
-  if (PI_SESSION_THINKING_LEVELS.some(level => level === taskLevel)) {
-    if (inheritedKeys.length === 1 && PI_SESSION_THINKING_LEVELS.some(level => level === inherited.piRpcThinkingLevel)) {
-      yield replayTask({ effort: "auto", piRpcThinkingLevel: "low" });
-      yield replayTask({ effort: "none", piRpcThinkingLevel: "off" });
-      yield replayTask({ effort: " " });
-    } else if (inheritedKeys.length === 2 && inherited.piRpcThinkingLevel === "off" && inherited.effort === null) {
-      yield replayTask({ piRpcThinkingLevel: "none" });
-    }
+  // The composer writes a canonical choice or no level (Default). In either
+  // case, overlay these four historical task shapes on the same saved hire.
+  if (!taskKeys.length || PI_SESSION_THINKING_LEVELS.some(level => level === taskLevel)) {
+    yield replayTask({ effort: "auto", piRpcThinkingLevel: "low" });
+    yield replayTask({ effort: "none", piRpcThinkingLevel: "off" });
+    yield replayTask({ effort: " " });
+    yield replayTask({ piRpcThinkingLevel: "none" });
   }
 
   if (inheritedKeys.length > 1 && !(inheritedKeys.length === 2 && inheritedAlias &&
