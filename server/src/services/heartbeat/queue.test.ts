@@ -256,7 +256,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     return { user, company, agent, issue, deps, queue: createHeartbeatQueue(db, deps) };
   }
 
-  it.each(["agent", "self", "person", "unavailable", "stopped", "reset", "fresh", "closing", "chat-disabled", "chat-enabled",
+  it.each(["agent", "self", "person", "unavailable", "stopped", "reset", "fresh", "closing", "chat-disabled", "chat-default",
     "system", "notice", "presentation", "completion", "stage", "unsupported"] as const)(
     "automatically steers committed comments through the existing ACK path (%s)", async scenario => {
       const f = await waitingConversationFixture();
@@ -272,7 +272,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
         resultJson: scenario === "stopped" ? { personStop: { requestedAt: new Date().toISOString() } } : {},
       }).returning();
       await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issue.id));
-      if (scenario === "agent" || scenario === "closing" || scenario === "chat-enabled") {
+      if (scenario === "agent" || scenario === "closing" || scenario === "chat-default") {
         await appendHeartbeatRunEvent(db, { companyId: f.company.id, runId: run.id, agentId: recipient.id,
           eventType: "turn.started", payload: { prpEvent: { turnId: "automatic-comment-turn" } } });
       }
@@ -286,7 +286,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
         ...(scenario === "presentation" ? { metadata: { version: 1 as const, authorizationReason: "allow_chat_run_presentation", sections: [] } } : {}),
       }).returning();
       const flag = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
-      if (scenario === "chat-enabled") process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
+      if (scenario === "chat-disabled") process.env.PAPERCLIP_AGENT_CHAT_STEERING = "false";
       else delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
       automaticSteering.available = scenario !== "unavailable";
       automaticSteering.closing = scenario === "closing";
@@ -299,7 +299,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
           contextSnapshot: { issueId: f.issue.id, wakeCommentId: comment.id, wakeCommentIds: [comment.id],
             ...(scenario === "fresh" ? { forceFreshSession: true } : {}) },
         });
-        const expected = scenario === "agent" || scenario === "chat-enabled";
+        const expected = scenario === "agent" || scenario === "chat-default";
         const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
         const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, recipient.id));
         expect(automaticSteering.sent).toEqual(expected ? [comment.id] : []);
