@@ -382,8 +382,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         const row = rows.find((candidate) => candidate.id === commentId);
         return Boolean(row && !row.deletedAt && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId));
       });
-      // Promoting a saved wake whose comments a completed run already
-      // received would deliver them twice and can reopen finished work.
+      // Promoting a wake whose comments a completed run already received would
+      // deliver them twice. This read is inside the issue-locked release transaction,
+      // so receipts committed before the admission decision are checked here.
       const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId: wakeAgentId,
         commentIds: liveAndUnauthored });
       const liveNonSelfCommentIds = retainDeliveredCommentBindings
