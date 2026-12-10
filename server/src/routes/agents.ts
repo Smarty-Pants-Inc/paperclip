@@ -85,7 +85,7 @@ import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issues as issuesTable, nativeRunFinalizations, projects as projectsTable } from "@paperclipai/db";
-import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput } from "../services/person-stop-before-turn.js";
+import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry } from "../services/person-stop-before-turn.js";
 import { cancelCaseHandoffsForIssue } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { and, desc, eq, inArray, not, or, sql } from "drizzle-orm";
@@ -7706,11 +7706,15 @@ export function agentRoutes(
     const agent = preparing ? await svc.getById(existing.agentId) : null;
     // Setup may have failed before this request even read the run. Stop still
     // owns its undelivered input, not its already-recorded terminal status.
-    if (!["running", "queued"].includes(existing.status)) {
+    // A Stop that carries a request id is the ordinary door's: its request-id rules decide it.
+    if (!requestId && !["running", "queued"].includes(existing.status)) {
+      // A failed start's scheduled retry belongs to the stopped run: the same Stop withdraws it, on both doors.
+      // It goes first, so a Stop that is refused here has handed nothing back.
+      if (existing.status === "failed") await withdrawRetry(existing);
       const settled = await settleStartupStop();
       if (settled) {
         // The same accepted Stop of an already-failed run that the ordinary door below records in Activity.
-        if (!requestId && existing.status === "failed" && settled.status === "failed") await logStopActivity(settled);
+        if (existing.status === "failed" && settled.status === "failed") await logStopActivity(settled);
         res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId)); return;
       }
     }
@@ -7828,21 +7832,31 @@ export function agentRoutes(
         details: { agentId: run.agentId },
       });
     }
+    async function withdrawRetry(stopped: { id: string; companyId: string }) {
+      const retry = await withdrawScheduledRetry(db, stopped, retryRunId => heartbeat.cancelRun(retryRunId, "Cancelled by a board operator", {
+        expectedStatus: "scheduled_retry", resultJson: { cancelledByActorType: "user", cancelledByUserId: req.actor.userId ?? null } }));
+      if (retry) await logStopActivity(retry);
+    }
     async function cancelStoppedRun() { if (!existing) return;
     // Re-read under the same ownership locks if setup/runtime selection changed
     // while Stop was interrupting or waiting. Never cancel first, then try a
     // receipt write guarded on the old running status.
-    if (existing.status !== "queued") await settleStartupStop();
+    if (existing.status !== "queued" && !(requestId && !["running", "queued"].includes(existing.status))) await settleStartupStop();
     // Stamp the cancellation as operator-initiated (this route is board-only).
     // Recovery reads this to stand down instead of classifying the cancelled
     // run as agent stranding and re-waking the agent the operator just stopped.
-    const run = await heartbeat.cancelRun(runId, "Cancelled by a board operator", {
+    let run = await heartbeat.cancelRun(runId, "Cancelled by a board operator", {
       ...(requestId ? { cancellationRequestId: requestId, cancellationRequestedByUserId: req.actor.userId ?? null } : {}),
       resultJson: {
         cancelledByActorType: "user",
         cancelledByUserId: req.actor.userId ?? null,
       },
     });
+    if (run?.status === "cancelled" && existing.status === "scheduled_retry") {
+      run = await confirmNeverStartedStop(db, run);
+      // Its message goes back only now, with the accepted Stop: a refused Stop hands nothing back.
+      if (await returnWakeComments(db, run)) run = (await heartbeat.getRun(runId)) ?? run;
+    }
 
     if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation ||
         (!requestId && existing.status === "failed" && run.status === "failed"))) {
