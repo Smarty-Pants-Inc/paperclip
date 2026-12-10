@@ -1919,8 +1919,9 @@ export function environmentService(db: Db) {
       expectedAttempt?: { pendingCleanupAttemptId: string | null },
     ): Promise<EnvironmentLease | null> => {
       // A copy that carries its read state (withLeaseReadState) writes only while the lease still has
-      // that status, cleanup attempt and lease controller.
-      const { state, metadata } = takeLeaseReadState(copy);
+      // that status, cleanup attempt and lease controller. A malformed read state writes nothing.
+      const { state, metadata, refuse } = takeLeaseReadState(copy);
+      if (refuse) return null;
       const expected: LeaseReadState | undefined = state ?? expectedAttempt;
       const row = await db.transaction(async tx => {
         const [lease] = await tx.select({ companyId: environmentLeases.companyId, heartbeatRunId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
