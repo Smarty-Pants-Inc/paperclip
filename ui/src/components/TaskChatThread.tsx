@@ -45,8 +45,10 @@ import { ReasoningDisplayAgentContext } from "@/components/task-chat/reasoning-d
 import { TaskChatInitialOverflow, TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
   cloneElement,
+  createContext,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -639,6 +641,10 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   /** Existing host controls only; explicit server remedies still own visibility. */
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
+  /** The page's own task Retry for the failed run it names. The thread may draw it beside that run's saved notice. */
+  taskRetryControl?: { runId: string; enabled: boolean; pending: boolean; onRetry: () => void } | null;
+  /** Reported by the drawn control while it is on screen; the page then drops its own copy. */
+  onRetryPlacementChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
   onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[]) => Promise<boolean>;
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
@@ -780,6 +786,22 @@ const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation
 
 // One bounded, in-memory preference list per app instance, independent of thread remounts.
 const FULL_TOOL_CHATS = ["agent-chat-full-tool-chats"] as const;
+
+const TaskRetryRevealContext = createContext(false);
+
+/** The page's task Retry drawn in the thread. It tells the page it is on screen only once the history is revealed. */
+function TaskRetryInlineControl({ control, onPlacement }: {
+  control: NonNullable<TaskChatThreadProps["taskRetryControl"]>; onPlacement?: (runId: string | null) => void;
+}) {
+  const revealed = useContext(TaskRetryRevealContext);
+  useLayoutEffect(() => {
+    if (!revealed) return;
+    onPlacement?.(control.runId);
+    return () => onPlacement?.(null);
+  }, [revealed, control.runId, onPlacement]);
+  return <Button type="button" variant="outline" size="xs" disabled={!control.enabled} onClick={control.onRetry}>
+    {control.pending ? "Retrying…" : "Retry"}</Button>;
+}
 
 export function TaskChatThread(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
@@ -4995,13 +5017,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // buttons render only when the host wired a vote handler.
   const renderMessageActions = useCallback(
     (item: TaskChatMessageItem) => {
-      const failedRunId = [...failureNoticeIds].find(([, id]) => id === item.id)?.[0];
-      const retryAnswered = failedRunId && [...runChainIdsById].some(([id, chain]) => id !== failedRunId && chain.includes(failedRunId) &&
-        linkedRunMetaById.get(id)?.status === "succeeded" && settledReplyRunIds.has(id));
-      if (failedRunId && !retryRefusedRunIds.has(failedRunId) && onRetryFailedRun && !retryAnswered) return <Button type="button" variant="outline" size="xs"
-        disabled={!canRetryFailedRun || !!liveRun || !!retryFailedRunId || props.retryPreparing}
-        onClick={() => { void Promise.resolve().then(() => retryFailedRunHandler?.(failedRunId)).catch(() => undefined); }}>
-        {retryFailedRunId === failedRunId ? "Retrying…" : "Retry"}</Button>;
+      // Only the page's task Retry, beside the saved notice of the run it names (R-23124).
+      const retryControl = props.taskRetryControl;
+      if (retryControl && failureNoticeIds.get(retryControl.runId) === item.id && !retryRefusedRunIds.has(retryControl.runId))
+        return <TaskRetryInlineControl control={retryControl} onPlacement={props.onRetryPlacementChange} />;
       if (item.author !== "agent" || item.optimistic) return null;
       return (
         <TaskChatBubbleActions
@@ -5021,8 +5040,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       );
     },
     [
-      failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
-      runChainIdsById, linkedRunMetaById, settledReplyRunIds,
+      failureNoticeIds, retryRefusedRunIds, props.taskRetryControl, props.onRetryPlacementChange,
       onVote,
       feedbackVoteByTargetId,
       feedbackDataSharingPreference,
@@ -5884,6 +5902,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatStatusContext.Provider>
     </TaskChatAnswerPlacementProvider>
   );
-  const scoped = <ReasoningDisplayAgentContext.Provider value={issueAssigneeAgentId}>{thread}</ReasoningDisplayAgentContext.Provider>;
+  const scoped = <ReasoningDisplayAgentContext.Provider value={issueAssigneeAgentId}>
+    <TaskRetryRevealContext.Provider value={historyRevealed}>{thread}</TaskRetryRevealContext.Provider></ReasoningDisplayAgentContext.Provider>;
   return toolDisplay ? <ToolDisplayContext.Provider value={toolDisplay}>{scoped}</ToolDisplayContext.Provider> : scoped;
 }

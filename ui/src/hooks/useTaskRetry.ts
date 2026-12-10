@@ -105,18 +105,20 @@ export function useTaskRetry(issue: Issue | undefined) {
     setRequestError(null);
     mutation.reset();
   }, [issue?.id]);
-  return { retry: () => {
+  // A failed attempt's Retry is bound to the run its control verified, not re-read from the task at press time.
+  const start = (verifiedRunId: string | null) => {
     if (!issue) return;
     setReconcile(null);
     setRequestError(null);
     if (!request.current) requestIssue.current = issue;
     mutation.reset();
     request.current ??= { issueId: issue.id, identifier: issue.identifier, idempotencyKey: createUuid(),
-      observedRunId: issue.interruption?.observedRunId ?? issue.executionBlocker?.runId ?? null,
+      observedRunId: verifiedRunId ?? issue.interruption?.observedRunId ?? issue.executionBlocker?.runId ?? null,
       ...(issue.interruption?.retryAction === "move_forward" ? { retryAction: "move_forward" as const } : {}) };
     setOptimistic(true);
     setTakingLonger(false);
     mutation.mutate(request.current);
-  }, optimistic, takingLonger, error: requestError && (requestError.key === presentationKey || requestError.replyKey === presentationKey)
+  };
+  return { retry: () => start(null), retryRun: (runId: string) => start(runId), optimistic, takingLonger, error: requestError && (requestError.key === presentationKey || requestError.replyKey === presentationKey)
     ? requestError.error : null };
 }
