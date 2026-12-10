@@ -1545,13 +1545,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     props.compactHistory && (conversationMode || props.onExpandHistory) && !scrollNavigation.hash,
   );
   const visibleAgentCommentIdsByRun = useMemo(() => indexVisibleAgentCommentIdsByRun(projectedComments), [projectedComments]);
-  // Creation cards and heard steers sit inside their run's work, so a compact
-  // open needs that run's tool calls and read points, not only its answer.
+  // Creation cards, heard steers and a person's Stop sit inside their run's work,
+  // so a compact open needs that run's tool calls and read points, not only its answer.
   const placedWorkRunIds = useMemo(() => new Set([
     ...taskHandoffs.handoffs.map(handoff => handoff.sourceRunId),
     ...(props.createdTasks ?? []).map(task => task.createdFrom?.run?.id),
     ...projectedComments.map(comment => comment.deletedAt ? undefined : comment.steeredIntoRunId),
-  ]), [taskHandoffs.handoffs, props.createdTasks, projectedComments]);
+    ...(linkedRuns ?? []).filter(run => isPersonStoppedRun(run)).map(run => run.runId),
+  ]), [taskHandoffs.handoffs, props.createdTasks, projectedComments, linkedRuns]);
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
     if (!deferSavedCompletedTranscripts) return deferred;
