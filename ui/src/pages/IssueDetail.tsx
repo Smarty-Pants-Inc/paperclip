@@ -157,6 +157,7 @@ import { useIssueWorkProducts } from "../hooks/useIssueWorkProducts";
 import {
   isQueuedInterruptHandoff,
   mergePendingIssueQueuedComments,
+  hasIssueReadBody,
   normalizeIssueQueuedCommentQueue,
   startingQueuedCommentIds,
 } from "../lib/issue-queued-comment-queue";
@@ -2646,8 +2647,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         ? effectiveQueuedCommentQueue.queueId : null;
       const row = effectiveQueuedCommentQueue?.entries.find(entry => entry.comment.id === commentId)
         ?? effectiveQueuedCommentQueue?.pendingQueue?.entries.find(entry => entry.comment.id === commentId);
-      // Snapshot the displayed row, never the body returned by a mutation.
-      let text = row && !row.source && !commentId.startsWith("interaction-response:") && currentUserId && row.comment.authorUserId === currentUserId ? row.comment.body : "";
+      // Even a saved row can still be the create reply, before the filtered read arrives.
+      let text = row && !row.source && !commentId.startsWith("interaction-response:") && currentUserId &&
+        row.comment.authorUserId === currentUserId && hasIssueReadBody(row.comment) ? row.comment.body : "";
       const offer = (title: string) => {
         const body = text; text = ""; // one offer per Trash, even if a later refresh fails
         if (!body.trim()) return;

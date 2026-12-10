@@ -7,6 +7,15 @@ import type {
 } from "@paperclipai/shared";
 import type { RunForIssue } from "../api/activity";
 
+// Only filtered GETs stamp a row. The stamp survives row spreads, not JSON or a mutation reply.
+const issueRead = Symbol("issue comment read");
+export function markIssueReadComment(comment: IssueComment): IssueComment {
+  return Object.assign(comment, { bodySource: issueRead });
+}
+export function hasIssueReadBody(comment: IssueComment) {
+  return "bodySource" in comment && comment.bodySource === issueRead;
+}
+
 /** Presentation only. Admission has accepted these inputs, but has not consumed them. */
 export function startingQueuedCommentIds(
   queue: IssueQueuedCommentQueue | null | undefined,
