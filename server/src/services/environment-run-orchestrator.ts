@@ -18,8 +18,9 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  * and transport logic.
  */
 
-import { environmentLeases, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, type RemoteRecoveryLeaseMismatchField } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
@@ -168,6 +169,81 @@ function formatProvisionFailureDetail(result: {
   const detail = firstNonEmptyLine(result.stderr) ?? firstNonEmptyLine(result.stdout);
   const status = `exit code ${result.exitCode ?? "null"}${signal}`;
   return detail ? `${status}: ${detail}` : status;
+}
+
+/**
+ * A finished run in the same scope can end with a stop its provider confirms
+ * only after the stop call's deadline. Its lease then stays `pending_cleanup`
+ * until the cleanup sweep's next attempt, minutes later, and the next run in
+ * that scope gets a new sandbox and refuses the session's backup
+ * (`backup_without_reusable_lease`). When the scope's newest reusable lease is
+ * such a stop, make its run's next stop-only attempt now, through the ordinary
+ * run-end release. A confirmed stop leaves the lease released with its receipt,
+ * and acquisition resumes it as usual. A stop that is still unconfirmed leaves
+ * the lease, and acquisition, as before. An older pending stop is left to the
+ * sweep: the sandbox of the scope's last run is the one to resume, and a
+ * confirmation would rank the older sandbox above it. A stop attempt that is
+ * still running (often the run's own run-end stop, which a follow-up can be
+ * admitted beside) is waited for first, for at most the stop call's 60 s.
+ */
+const PREDECESSOR_STOP_IN_FLIGHT_WAIT_MS = 65_000;
+
+export async function confirmPredecessorSandboxStops(
+  db: Db,
+  environmentRuntime: Pick<EnvironmentRuntimeService, "releaseRunLeases">,
+  input: {
+    companyId: string;
+    environmentId: string;
+    heartbeatRunId: string;
+    agentId: string;
+    issueId: string | null;
+    executionWorkspaceId: string | null;
+  },
+): Promise<void> {
+  if (!input.executionWorkspaceId && !input.issueId) return;
+  const [found] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata,
+    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
+      eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+    .where(and(
+      eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.environmentId, input.environmentId),
+      eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+      ne(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+      input.executionWorkspaceId
+        ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
+        : and(isNull(environmentLeases.executionWorkspaceId), eq(environmentLeases.issueId, input.issueId!)),
+      sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
+    ))
+    .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.createdAt))
+    .limit(1);
+  let newest = found;
+  const runId = newest?.runId;
+  const pendingStop = () => newest.status === "pending_cleanup" && Object.hasOwn(newest.metadata ?? {}, SANDBOX_STOP_AND_RETAIN_KEY);
+  if (!runId || !pendingStop() || !["succeeded", "failed", "cancelled", "timed_out"].includes(newest.runStatus)) return;
+  const deadline = Date.now() + PREDECESSOR_STOP_IN_FLIGHT_WAIT_MS;
+  while (newest.metadata?.pendingCleanupInFlight === true && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const [row] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
+      .from(environmentLeases).where(eq(environmentLeases.id, newest.id));
+    if (!row) return;
+    newest = { ...newest, ...row };
+  }
+  if (!pendingStop() || newest.metadata?.pendingCleanupInFlight === true) return;
+  // The run-end release acts on every lease the run still holds. Leave a run
+  // with an active lease to its own release.
+  const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, runId),
+    eq(environmentLeases.status, "active"))).limit(1);
+  if (active) return;
+  const released = await environmentRuntime.releaseRunLeases(runId, "released", (leaseId) => {
+    logger.info({ leaseId, predecessorRunId: runId, runId: input.heartbeatRunId },
+      "predecessor sandbox stop is still unconfirmed; acquiring as before");
+  }, "stop_and_retain");
+  for (const record of released) {
+    logger.info({ leaseId: record.lease.id, predecessorRunId: runId, runId: input.heartbeatRunId },
+      "confirmed the predecessor's sandbox stop before acquiring");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -371,6 +447,20 @@ export function environmentRunOrchestrator(
       // a stop recorded before a held release is not enough here.
       if (errors.length || (prior.length && !await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId))) {
         throw new Error("native_plugin_recovery_termination_unconfirmed", { cause: errors[0] });
+      }
+    }
+
+    if (environment.driver === "sandbox" && environment.config.reuseLease === true
+      && !input.reattachRemoteLease && !input.recoverPluginTask) {
+      try {
+        await confirmPredecessorSandboxStops(db, environmentRuntime, {
+          companyId: input.companyId, environmentId: environment.id, heartbeatRunId: input.heartbeatRunId,
+          agentId: input.agentId, issueId: input.issueId,
+          executionWorkspaceId: input.persistedExecutionWorkspace?.id ?? null,
+        });
+      } catch {
+        // The check never blocks acquisition; without it, acquisition proceeds as before.
+        logger.warn({ runId: input.heartbeatRunId }, "predecessor sandbox stop check failed; acquiring as before");
       }
     }
 
