@@ -344,6 +344,7 @@ export const issueExecutionWorkspaceSettingsSchema = z
     environmentId: z.string().guid().optional().nullable(),
     workspaceStrategy: executionWorkspaceStrategySchema.optional().nullable(),
     workspaceRuntime: z.record(z.string(), z.unknown()).optional().nullable(),
+    sandboxSize: z.string().optional(),
     networkEgress: z
       .object({
         allowFqdns: z

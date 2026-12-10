@@ -94,7 +94,7 @@ import { TaskChatPausedTakeover, type TaskComposerPause } from "./TaskChatPaused
 import { ComposerImageAttachments, type ComposerImageAttachment } from "./ComposerImageAttachments";
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
-import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip } from "./ComposerAddMenu";
+import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip, type ComposerSandboxSize } from "./ComposerAddMenu";
 import { supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import type { Agent, IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
@@ -147,6 +147,7 @@ interface TaskChatComposerProps {
     /** Lock the editor, e.g. while a submitted create waits to resend. */
     readOnly?: boolean;
     privacy?: { private: boolean; inherited?: string; onChange: (value: boolean) => void };
+    sandbox?: ComposerSandboxSize;
     onSelectFiles: (files: File[]) => void;
     images?: ComposerImageAttachment[];
     onRemoveImage?: (id: string) => void;
@@ -1718,6 +1719,7 @@ export function TaskChatComposer({
             ) : null}
             <ComposerAddMenu
               privacy={creation?.privacy}
+              sandbox={creation?.sandbox}
               mode={pendingMode}
               onModeChange={!queuedEdit && onWorkModeChange ? changeMode : undefined}
               onAttachFile={canAcceptFiles ? () => fileInputRef.current?.click() : undefined}

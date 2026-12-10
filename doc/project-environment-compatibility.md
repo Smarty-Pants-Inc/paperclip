@@ -105,3 +105,6 @@ Runs use the agent default, then the instance default, then local execution. An
 operator-selected low-trust task sandbox and enforced sandbox policies retain
 precedence. A project does not change run placement. Older clients may still send
 `executionWorkspacePolicy.environmentId`; the service drops it.
+
+**New task → Add → Sandbox size** lists sizes declared by the provider in `x-paperclip-task-sandbox-sizes`.
+The provider receives the saved `executionWorkspaceSettings.sandboxSize` on sandbox creation. Leaving it unset uses the environment default; it never resizes a retained sandbox.
