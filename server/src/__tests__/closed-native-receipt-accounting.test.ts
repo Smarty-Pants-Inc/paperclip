@@ -3,14 +3,18 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agentWakeupRequests, agents, budgetIncidents, budgetPolicies, budgetReservations, companies, costEvents, createDb, environmentLeases, environments,
-  heartbeatRunEvents, heartbeatRuns, issues,
+  heartbeatRunEvents, heartbeatRuns, issues, runUsageReceipts,
   activityLog, completionContracts, nativeRunFinalizations, nativeRunResults, type Db,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { budgetService, flushBudgetEvaluationWork, recheckAdmittedRunBudgetReadOnly } from "../services/budgets.js";
+import { budgetService, computeObservedSpend, flushBudgetEvaluationWork, recheckAdmittedRunBudgetReadOnly } from "../services/budgets.js";
 import { accountRunCost, readCostAccountingWork, reconcileRunCosts } from "../services/run-cost-accounting.js";
-import { persistUsageReceipt } from "../services/usage-receipts.js";
+import { persistUsageReceipt, type UsageReceiptEnvelope } from "../services/usage-receipts.js";
 import { recheckRunBudgetReservationInTransaction, reserveRunBudget } from "../services/budget-reservations.js";
+import { costService } from "../services/costs.js";
+import { NATIVE_TURN_LOST_ON_RESTORE } from "../services/native-runtime/native-usage-accounting.js";
+import { createNativeUsageDelivery } from "../services/native-runtime/native-usage-delivery.js";
+import { QUALIFIED_PI_RPC_PROFILE, type PrpEvent } from "../vendor/paperclip-runner/index.js";
 
 // A control-plane SIGKILL during a provider turn that reports usage only at
 // turn end leaves the run terminal with an incomplete receipt. Once native
@@ -31,6 +35,16 @@ const support = await getEmbeddedPostgresTestSupport();
   }); });
   afterAll(async () => { await database?.cleanup(); });
 
+  async function seedCompany() {
+    const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Chaos Lab", issuePrefix: "CHA" });
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Claude", role: "engineer", status: "idle", adapterType: "paperclip_runner" },
+      { id: otherAgentId, companyId, name: "Codex", role: "engineer", status: "idle", adapterType: "paperclip_runner" },
+    ]);
+    return { companyId, agentId, otherAgentId };
+  }
+
   async function fixture(options: {
     unpricedUsagePolicy?: "block" | "allow";
     phase?: string;
@@ -38,12 +52,8 @@ const support = await getEmbeddedPostgresTestSupport();
     stopEvidence?: boolean;
     failureCode?: string;
   } = {}) {
-    const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID(), sourceId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Chaos Lab", issuePrefix: "CHA" });
-    await db.insert(agents).values([
-      { id: agentId, companyId, name: "Claude", role: "engineer", status: "idle", adapterType: "paperclip_runner" },
-      { id: otherAgentId, companyId, name: "Codex", role: "engineer", status: "idle", adapterType: "paperclip_runner" },
-    ]);
+    const { companyId, agentId, otherAgentId } = await seedCompany();
+    const sourceId = randomUUID();
     const [policy] = await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId,
       metric: "billed_cents", windowKind: "calendar_month_utc", amount: 500, notifyEnabled: false,
       unpricedUsagePolicy: options.unpricedUsagePolicy ?? "allow" }).returning();
@@ -246,6 +256,96 @@ const support = await getEmbeddedPostgresTestSupport();
     // Without the recovery ownership, the same dispatch is refused.
     expect(await recheckAdmittedRunBudgetReadOnly(db, { companyId: f.companyId, agentId: f.otherAgentId, runId: recovering,
       projectId: null, reservationId: own.id })).not.toBeNull();
+  });
+
+  it.each([
+    { label: "fully measured after an interim unmeasured report", lost: false, providerCostUsd: 0.99 },
+    { label: "known partial charge after restore loss", lost: true, providerCostUsd: 0.99 },
+    { label: "rate-card estimate after restore loss", lost: true, providerCostUsd: undefined },
+  ])("settles native usage and enforces budget admission: $label", async ({ lost, providerCostUsd }) => {
+    const { companyId, agentId, otherAgentId } = await seedCompany();
+    const runnerInstanceId = randomUUID(), normalizedSessionId = randomUUID(), turnId = randomUUID();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Native usage", assigneeAgentId: agentId }).returning();
+    const [{ id: runId }] = await db.insert(heartbeatRuns).values({ companyId, agentId, runnerInstanceId,
+      status: "running", runtimeMode: "native", scopeKind: "issue", issueId: issue.id, nativeIssueId: issue.id,
+      startedAt: new Date(), contextSnapshot: { issueId: issue.id } }).returning();
+    await reserveRunBudget(db, companyId, runId, null, { issueId: issue.id });
+
+    const rateCard = providerCostUsd === undefined;
+    const billing = { provider: "anthropic", biller: "anthropic", billingType: "metered_api" } as const;
+    const input = { companyId, runId, runnerInstanceId, billing,
+      provider: { kind: "pi_rpc" as const, profile: QUALIFIED_PI_RPC_PROFILE, piRpcThinkingLevel: "xhigh" as const,
+        model: rateCard ? "claude-opus-5-5" : "paperclip/claude-opus-5-5" } };
+    const events: PrpEvent[] = [];
+    const emit = (eventType: PrpEvent["eventType"], payload: PrpEvent["payload"] = {}, eventTurn = turnId) => {
+      events.push({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId: runnerInstanceId,
+        sourceEventId: randomUUID(), sourceSeq: events.length + 1, priority: 0, runId, normalizedSessionId,
+        emittedAt: new Date().toISOString(), eventType, turnId: eventTurn, payload });
+    };
+    if (lost) emit("turn.failed", { error: { code: NATIVE_TURN_LOST_ON_RESTORE, recoverable: true } }, randomUUID());
+    const tokens = { inputTokens: 11, outputTokens: 3 };
+    emit("turn.started");
+    if (!lost) emit("usage.reported", { runDeltaAvailable: false, runDelta: {}, accountingComplete: false });
+    emit("usage.reported", { runDeltaAvailable: true, runDeltaBasis: "run",
+      runDelta: rateCard ? tokens : { ...tokens, providerCostUsd } });
+    emit("turn.completed");
+    for (let replay = 0; replay < 2; replay++) {
+      const delivery = await createNativeUsageDelivery(db, input);
+      for (const value of events) await delivery.capture(value);
+    }
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    expect(await accountRunCost(db, runId)).toBe(true);
+
+    const receipts = await db.select().from(runUsageReceipts).where(eq(runUsageReceipts.runId, runId));
+    expect(receipts).toHaveLength(events.length);
+    expect(receipts.filter(row => (row.receiptJson as UsageReceiptEnvelope).producerEvent?.lostOnRestore === true))
+      .toHaveLength(lost ? 1 : 0);
+    const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(settled).toMatchObject({ costAccountingPending: false, costAccountedAt: expect.any(Date),
+      usageJson: { accountingReceiptReady: true } });
+    expect(settled.usageJson?.accountingUsageLost === true).toBe(lost);
+    const holds = (id: string) => db.select().from(budgetReservations).where(eq(budgetReservations.runId, id));
+    expect(await holds(runId)).toMatchObject([{ state: "settled" }]);
+
+    const charges = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, runId));
+    expect(charges).toMatchObject([{ ...tokens, issueId: issue.id,
+      costStatus: rateCard ? "estimated" : lost ? "unpriced" : "reported",
+      pricingProvenance: { source: rateCard ? "rate_card" : "provider_reported" } }]);
+    const costs = costService(db);
+    const summary = await costs.summary(companyId);
+    const unpriced = lost && !rateCard;
+    expect(summary).toMatchObject({ accountingUsageLost: lost, pricingComplete: !lost, unpricedEventCount: unpriced ? 1 : 0 });
+    expect(await costs.issueTreeSummary(companyId, issue.id)).toMatchObject({ ...tokens, accountingUsageLost: lost,
+      costCentsExact: summary.spendCentsExact });
+    if (rateCard) {
+      expect(charges[0].costCents).toBeGreaterThan(0);
+      return;
+    }
+    expect(charges[0].costCents).toBe(99);
+    expect(summary.spendCentsExact).toBe("99.0000000");
+
+    const [policy] = await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId,
+      metric: "billed_cents", windowKind: "lifetime", amount: 100, notifyEnabled: false, unpricedUsagePolicy: "block" }).returning();
+    const attempt = async (allowed: boolean) => {
+      const [{ id }] = await db.insert(heartbeatRuns).values({ companyId, agentId: otherAgentId, status: "queued" }).returning();
+      const reservation = reserveRunBudget(db, companyId, id, null);
+      if (allowed) await expect(reservation).resolves.toMatchObject({ reused: false });
+      else await expect(reservation).rejects.toMatchObject({ status: 409 });
+      expect(await holds(id)).toMatchObject(allowed ? [{ state: "held" }] : []);
+    };
+    expect(await computeObservedSpend(db, policy)).toMatchObject({ totalExact: "99.0000000",
+      pendingTerminalRunCount: 0, unpricedEventCount: unpriced ? 1 : 0 });
+    await attempt(!unpriced);
+
+    // Allow unpriced usage so the over-cap refusal can only be monetary.
+    const block = () => budgetService(db).getInvocationBlock(companyId, otherAgentId);
+    await db.update(budgetPolicies).set({ unpricedUsagePolicy: "allow" }).where(eq(budgetPolicies.id, policy.id));
+    expect(await block()).toBeNull();
+    await costs.createEvent(companyId, { ...billing, agentId, model: input.provider.model, costStatus: "reported",
+      costCents: "2", inputTokens: 1, outputTokens: 1, occurredAt: new Date() });
+    expect(await computeObservedSpend(db, policy)).toMatchObject({ totalExact: "101.0000000" });
+    expect(await block()).toMatchObject({ scopeType: "company" });
+    await attempt(false);
   });
 
   // RC-06e: unpriced charges with no observed usage, or with a known partial
