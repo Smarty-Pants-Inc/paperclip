@@ -21,8 +21,8 @@ import "./composer-run-settings.css";
 
 const MOBILE_SHELL_QUERY = "(max-width: 767px)";
 const sandboxLabels = new Map([["", "Use environment default"], ["small", "Small"], ["default", "Medium"], ["large", "Large"], ["xlarge", "Extra large"]]);
-const sandboxLabel = (size: string) => sandboxLabels.get(size) ?? size;
-export type ComposerSandboxSize = { options: string[]; value?: string; onChange: (size: string | undefined) => void } | { unavailableReason: string };
+export const sandboxLabel = (size: string) => sandboxLabels.get(size) ?? size;
+export type ComposerSandboxSize = { options: string[]; value?: string; onChange: (size: string | undefined) => void; refused?: boolean; unavailableReason?: string };
 
 interface ComposerAddMenuProps {
   mode: IssueWorkMode;
@@ -54,8 +54,8 @@ export function ComposerAddMenu({
   }, []);
   const mobile = mobileProp ?? narrow;
   if (!onModeChange && !onAttachFile && !onGoal && !privacy && !sandboxState) return null;
-  const sandbox = sandboxState && "options" in sandboxState ? sandboxState : undefined;
-  const sandboxNotice = sandboxState && "unavailableReason" in sandboxState && (
+  const sandbox = sandboxState?.options.length ? sandboxState : undefined;
+  const sandboxNotice = sandboxState?.unavailableReason && (
     <p role="status" className="px-2 py-1 text-sm text-muted-foreground">
       Sandbox size unavailable. {sandboxState.unavailableReason}
     </p>
@@ -96,6 +96,7 @@ export function ComposerAddMenu({
         <Server className="size-4 shrink-0 text-muted-foreground" aria-hidden /> Sandbox size
         <select className="min-w-0 flex-1 rounded-md bg-background text-foreground focus-visible:ring-2 focus-visible:ring-ring" value={sandbox.value ?? ""} onChange={(event) => { sandbox.onChange(event.target.value || undefined); setOpen(false); }}>
           {["", ...sandbox.options].map(size => <option key={size} value={size}>{sandboxLabel(size)}</option>)}
+          {sandbox.value && !sandbox.options.includes(sandbox.value) ? <option value={sandbox.value} disabled>{sandboxLabel(sandbox.value)}</option> : null}
         </select>
       </label>}{sandbox && <p className="px-2 pb-2 text-xs text-muted-foreground">A reused sandbox keeps its size.</p>}</div>
     </DialogContent>
@@ -143,6 +144,13 @@ export function ComposerModeChip({ mode, onRemove, disabled, testId, mobile = fa
     <Icon className="size-3.5" aria-hidden />
     <span className={mobile ? "sr-only" : "max-sm:sr-only"}>{meta.label}</span>
     <X className="size-3.5" aria-hidden />
+  </button>;
+}
+
+export function ComposerSandboxChip({ size, refused, onRemove, disabled }: { size: string; refused?: boolean; onRemove: () => void; disabled?: boolean }) {
+  return <button type="button" onClick={onRemove} disabled={disabled} aria-label={`Remove sandbox size ${sandboxLabel(size)}`} aria-invalid={refused || undefined}
+    data-testid="composer-sandbox-chip" className={cn("inline-flex h-8 shrink-0 items-center gap-1 rounded-full border bg-muted px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50", refused ? "border-destructive text-destructive" : "border-border text-foreground")}>
+    <Server className="size-3.5" aria-hidden /><span>{sandboxLabel(size)}</span><X className="size-3.5" aria-hidden />
   </button>;
 }
 
