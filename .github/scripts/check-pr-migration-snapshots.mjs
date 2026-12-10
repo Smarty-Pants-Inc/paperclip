@@ -11,7 +11,8 @@
 // with follow-up commits on top, and an upstream line brought in without a merge commit (as in #270).
 // Then a deleted or renamed snapshot passes only if upstream itself removed the SAME file: the path is gone at the
 // upstream point, and the target branch's copy is byte-identical (same git blob) to the copy upstream deleted.
-// A matching path alone is not enough, and a fork renumber is never covered by the label.
+// A rename also needs its destination to be upstream's own file at the upstream point, with the same blob as the
+// PR's new file. A matching path alone is not enough, and a fork renumber is never covered by the label.
 // Every other deletion or rename in the PR still fails, whichever commit made it.
 //
 // Usage: check-pr-migration-snapshots.mjs <base SHA> <head SHA> <upstream master SHA>
@@ -64,18 +65,33 @@ export function upstreamRemovalGap(path, point, baseSha) {
   return `upstream deleted blob ${deleted.map((id) => id.slice(0, 8)).join('/') || '(none)'} in ${removal.slice(0, 10)}, the target branch has ${ours ? ours.slice(0, 8) : '(none)'}`;
 }
 
-export function checkSnapshotPreservation(changes, { upstream = null, labelled = false, baseSha = null } = {}) {
+/** For a rename's destination: null when the PR's new file is upstream's own file at the upstream point (same blob). */
+export function upstreamDestinationGap(change, point, headSha) {
+  const ours = blob(headSha, change.newPath);
+  const theirs = blob(point, change.newPath);
+  if (ours && theirs === ours) return null;
+  return `fork renumber: needs its own review: ${change.path} -> ${change.newPath}; the PR's ${change.newPath} is blob ${ours ? ours.slice(0, 8) : '(none)'}, `
+    + `upstream at ${point.slice(0, 10)} has ${theirs ? `blob ${theirs.slice(0, 8)}` : 'no such file'}`;
+}
+
+export function checkSnapshotPreservation(changes, { upstream = null, labelled = false, baseSha = null, headSha = null } = {}) {
   const removed = changes.filter((change) => (change.status === 'D' || change.status.startsWith('R'))
     && SNAPSHOT_FILE_PATTERN.test(change.path));
   if (removed.length === 0) return { passed: true, message: 'No migration snapshot is deleted or renamed.' };
   const describe = (change) => change.status === 'D' ? `deleted ${change.path}` : `renamed ${change.path} -> ${change.newPath}`;
   const exempt = labelled && upstream !== null;
-  const gaps = new Map(removed.map((change) => [change, exempt ? upstreamRemovalGap(change.path, upstream, baseSha) : 'no upstream exception']));
+  const gapOf = (change) => {
+    if (!exempt) return 'no upstream exception';
+    const source = upstreamRemovalGap(change.path, upstream, baseSha);
+    if (source !== null || change.status === 'D') return source;
+    return upstreamDestinationGap(change, upstream, headSha);
+  };
+  const gaps = new Map(removed.map((change) => [change, gapOf(change)]));
   const blocked = removed.filter((change) => gaps.get(change) !== null);
   if (blocked.length === 0) {
     return {
       passed: true,
-      message: ['Upstream merge: upstream itself deleted these same snapshots (same blob), so the PR follows upstream:',
+      message: ['Upstream merge: upstream itself deleted these same snapshots (same blob), and each rename lands on upstream\'s own file, so the PR follows upstream:',
         ...removed.map((change) => `- ${describe(change)}`)].join('\n'),
     };
   }
@@ -114,7 +130,7 @@ function main() {
   const labelled = eventLabels().includes(UPSTREAM_MERGE_LABEL);
   const upstream = labelled ? upstreamPoint(baseSha, headSha, upstreamSha) : null;
   if (labelled) console.log(`Label ${UPSTREAM_MERGE_LABEL}; upstream point brought by the PR: ${upstream ?? 'none'}`);
-  const result = checkSnapshotPreservation(changes, { upstream, labelled, baseSha });
+  const result = checkSnapshotPreservation(changes, { upstream, labelled, baseSha, headSha });
   if (result.passed) {
     console.log(result.message);
     return;
