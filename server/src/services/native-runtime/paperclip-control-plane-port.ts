@@ -499,6 +499,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         canonicalPayload: event as unknown as Record<string, unknown>,
       },
       assertWritable: () => this.#assertActive(options),
+      // Across processes a remote run's events commit only while its coordinator still names this owner.
+      ...(this.#nativeRecovery && crossProcessWorkEnabled() ? { owner: this.#nativeRecovery.owner } : {}),
     };
     if (this.pipelinedEventTypes.has(event.eventType) && !options?.deferPostCommitObservers) {
       return this.#appendStreamingEvent({ event, input, options, startedAtMs: persistenceStartedAt, startedClock: persistenceClock },
