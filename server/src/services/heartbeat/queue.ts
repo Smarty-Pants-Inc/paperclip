@@ -4041,6 +4041,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 });
               return { kind: "skipped" as const };
             }
+            // A status retry the dispatcher claimed before a later turn took over its failed run and that run's
+            // unanswered messages: that turn owns the work, so the retry gets no run after it (retired, not deferred).
+            const statusRetryDispatch = opts.requestedByActorId ?? "";
+            const statusRetryIntentId = statusRetryDispatch.startsWith("native-status-wake-dispatch:")
+              ? statusRetryDispatch.slice("native-status-wake-dispatch:".length) : null;
+            if (!executionWaitRequestId && statusRetryIntentId && isUuidLike(statusRetryIntentId) &&
+                await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryTakenOver(
+                  tx as unknown as Db, { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId })) {
+              await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason,
+                payload, status: "cancelled", error: "native_status_retry_superseded", requestedByActorType: "system",
+                requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
+              return { kind: "skipped" as const };
+            }
           }
 
           const durableReceipt = await existingDurableReceipt(
@@ -5635,8 +5648,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
-          // That run's own automatic retry goes with its messages, in this transaction; never without them.
-          if (personRetryQuestionSource?.unstopped && retryQuestionCommentIds.length) await (await import("../native-runtime/native-status-retry-supersession.js"))
+          // That run's own automatic retry goes with its messages, in this transaction; never without them. The same for
+          // a person's message and a Retry: only the one source whose messages this run took, never another or an empty carry.
+          if (personRetryQuestionSource && retryQuestionCommentIds.length) await (await import("../native-runtime/native-status-retry-supersession.js"))
             .retireNativeStatusRetriesContinuedBy(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunIds: [personRetryQuestionSource.sourceRunId] });
 
           // executionRunId is NOT stamped here (enqueueWakeup queues the run but

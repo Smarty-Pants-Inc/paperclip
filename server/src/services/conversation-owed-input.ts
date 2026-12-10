@@ -1,5 +1,6 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { issueComments, issues, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
  * can promise another turn. Correlated with the current issue/assignee; no
@@ -78,7 +79,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               else (not coalesce(answer_run.result_json ? 'presentationDecision', false)
                 or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text) end)
             and not coalesce(answer_run.status = 'failed'
-              and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary', false)
+              and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
+              and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text, false)
             and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
               then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
               where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = reply.id::text))
@@ -98,10 +100,20 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
 /** The carry's question, not the chat's. Of the messages a stopped run was handed, the ones no run has
  * answered, oldest first: the test above, asked of each message instead of only the chat's newest. */
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
-  const owed: Array<{ commentId: string; createdAt: Date }> = [];
+  const owed: string[] = [];
   for (const id of new Set(commentIds)) {
-    const input = (await conversationOwedInputs(db, companyId, [issueId], undefined, id)).get(issueId);
-    if (input) owed.push(input);
+    if ((await conversationOwedInputs(db, companyId, [issueId], undefined, id)).has(issueId)) owed.push(id);
   }
-  return owed.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.commentId.localeCompare(b.commentId)).map(input => input.commentId);
+  return inSavedOrder(db, companyId, issueId, owed);
+}
+
+/** Messages in the order they were saved: the stored (created_at, id), never a JS time rounded to the
+ * millisecond or the order of the receipts that listed them. An id that is not on the task keeps its place after. */
+export async function inSavedOrder(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
+  const ids = [...new Set(commentIds)];
+  const known = ids.filter(isUuidLike);
+  if (known.length < 2) return ids;
+  const saved = (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+    eq(issueComments.issueId, issueId), inArray(issueComments.id, known))).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
+  return [...saved, ...ids.filter(id => !saved.includes(id))];
 }

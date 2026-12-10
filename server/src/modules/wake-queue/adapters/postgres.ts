@@ -63,6 +63,7 @@ import { issueService } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation, undeliveredLegacyUserCommentIds } from "../../../services/explicit-native-continuation.js";
+import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
@@ -1801,6 +1802,9 @@ export function createFreshIssueRunStore(
         await tx.update(agentWakeupRequests).set({ payload: adopted.payload }).where(primaryReceipt);
       }
       if (primary?.issueId) await upsertParkedAgentMessageNotice(tx, { companyId, issueId: primary.issueId });
+    },
+    orderCommentIds(issueId, commentIds) {
+      return inSavedOrder(tx, companyId, issueId, commentIds);
     },
     async bindCarriedReceipt(wakeId, payload) {
       await tx.update(agentWakeupRequests).set({ payload, updatedAt: new Date() })

@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { FRESH_CONTINUATION_SCHEMA, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
 
@@ -18,7 +19,8 @@ function retrySourceRunId(payload: unknown): string | null {
 export async function personRetryOwedQuestionIds(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean;
 }): Promise<string[]> {
-  const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
+  const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, sessionId: heartbeatRuns.nativeSessionId,
+    result: sql<Record<string, unknown> | null>`jsonb_build_object('queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements', 'continuedSessionInput', ${heartbeatRuns.resultJson}->'continuedSessionInput')`,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration', 'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds')`,
     generation: issues.conversationSessionGeneration, held: sql<string[]>`array(select w.idempotency_key from agent_wakeup_requests w where w.company_id = heartbeat_runs.company_id and w.run_id = heartbeat_runs.id
       and (select e.payload->'remoteRunnerRecovery' @> '{"stage":"process_verification","reason":"process_not_running","runnerLifecycle":"connecting"}' from heartbeat_run_events e where e.run_id = heartbeat_runs.id and e.event_type = 'native.remote_runner_recovery_failed' order by e.seq desc limit 1)
@@ -32,13 +34,24 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return [];
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
   const sealed = readFirstTurnQueuedInputReceipt({ id: source.id, contextSnapshot: source.context });
+  // What the source was handed, read as the recovery that this turn replaces reads it (execution recovery's retry):
+  // its wake, its sealed first input, messages it acknowledged mid-turn and the input its own session continued with.
+  const steering = record(source.result?.queuedSteeringAcknowledgements), inherited = record(source.result?.continuedSessionInput);
   const ids = new Set([...queuedCommentIdsFromRunContext(source.context),
-    ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? [])]);
+    ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? []),
+    ...Object.entries(steering).flatMap(([id, receipt]) => record(receipt).status === "acknowledged" ? [id] : []),
+    ...(inherited.runId === source.id && inherited.sessionId === source.sessionId && Array.isArray(inherited.commentIds)
+      ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [])]);
   // Each message the source was handed, not only the chat's newest: a later message must not drop an earlier unanswered one.
-  // The server's own Retry also takes what was carried into the source, under the same proof, so a second failure keeps it.
+  // The server's own Retry takes what was carried into the source exactly when it takes the source's own message: only under
+  // that proof (the turn never started). Otherwise it takes neither, as before.
   const handed = input.automatic ? [...(source.held.length ? queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }) : []),
     ...source.held.flatMap(key => key?.startsWith("conversation-comment:") ? [key.slice(21)] : [])] : [...ids];
-  return (await import("./conversation-owed-input.js")).unansweredHandedInputs(tx, input.companyId, input.issueId, handed);
+  return unansweredHandedInputs(tx, input.companyId, input.issueId, handed);
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
@@ -62,8 +75,9 @@ export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
   if (retry) {
     const questionIds = await personRetryOwedQuestionIds(tx, { ...input, agentId: continuation.agentId,
       sourceRunId: input.sourceRunId, userId: retry.actorId });
-    const ids = [...new Set([...questionIds, ...queuedCommentIdsFromRunContext(continuation.context),
-      ...(typeof continuation.context?.wakeCommentId === "string" ? [continuation.context.wakeCommentId] : [])])];
+    const ids = questionIds.length ? await inSavedOrder(tx, input.companyId, input.issueId, [...questionIds,
+      ...queuedCommentIdsFromRunContext(continuation.context),
+      ...(typeof continuation.context?.wakeCommentId === "string" ? [continuation.context.wakeCommentId] : [])]) : [];
     const [carrier] = questionIds.length ? await tx.update(heartbeatRuns).set({ contextSnapshot:
       sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ ...withQueuedCommentIdsInRunContext({}, ids),
         carriedQuestionCommentIds: [...new Set([...questionIds,

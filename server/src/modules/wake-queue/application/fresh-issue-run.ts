@@ -59,6 +59,8 @@ export type FreshIssueRunStore<Run> = {
   }): Promise<void>;
   /** A claim rebuilds the run's input from its primary receipt when that lists messages, so it lists the carried ones too. */
   bindCarriedReceipt?(wakeId: string, payload: Record<string, unknown>): Promise<void>;
+  /** The task's messages in the order they were saved. */
+  orderCommentIds?(issueId: string, commentIds: string[]): Promise<string[]>;
 };
 
 type FreshIssueRunInput = {
@@ -158,10 +160,10 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
-    // Delivery to a failed attempt is not an answer: the carried questions survive the legacy filter. One that this wake or an
-    // adopted receipt already lists keeps its place; the rest were handed to the stopped run before those existed, so they go first.
-    const carried = input.retryQuestionCommentIds ?? [], held = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
-    commentIds = [...new Set([...carried.filter((id) => !held.includes(id) && !commentIds.includes(id)), ...held.filter((id) => carried.includes(id) || commentIds.includes(id)), ...commentIds])];
+    // Delivery to a failed attempt is not an answer: the carried questions survive the legacy filter. With this wake's and any
+    // adopted receipt's messages they are one list in saved order, whichever receipt listed each, so the newest stays latest.
+    const carried = input.retryQuestionCommentIds ?? [];
+    if (carried.length) commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
     // Marked on the run, so its wake budgets the carried messages before its own (run preparation).
     if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
 
