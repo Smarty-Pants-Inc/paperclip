@@ -548,6 +548,7 @@ async function waitForNativeSessionStartup(
 export async function detachNativeSessionsForRestart(
   runIds: readonly string[],
   leaseOwner?: string,
+  options: { ownerLost?: boolean } = {},
 ): Promise<{
   detachedRunIds: string[];
   inactiveRunIds: string[];
@@ -564,8 +565,9 @@ export async function detachNativeSessionsForRestart(
     // A governed stop already revoked new work and is collecting terminal
     // accounting. Give that exact owner a bounded chance to persist it before
     // fencing callbacks and relinquishing the runner. Timeout is not success.
+    // An owner that lost the run can persist nothing, so it does not wait.
     const settling = nativeSessionStartups.get(runId);
-    if (settling?.governedWait) {
+    if (settling?.governedWait && !options.ownerLost) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([settling.settled, new Promise<void>(resolve => {
@@ -12359,7 +12361,7 @@ async function executePaperclipNativeSessionAttempt(
   const loseRemoteRun = (startup: NativeSessionStartup) => remoteRunLoss ??= (() => {
     startup.providerPackSourceAbort.abort(new Error("native_session_lease_lost"));
     startup.executionContext?.abort(new Error("native_session_lease_lost"));
-    return detachNativeSessionsForRestart([input.execution.binding.runId], leaseOwner);
+    return detachNativeSessionsForRestart([input.execution.binding.runId], leaseOwner, { ownerLost: true });
   })();
   const controller = await currentNativeControllerIdentity();
   const controllerHostHash = (await currentControllerProcess()).hostHash;
