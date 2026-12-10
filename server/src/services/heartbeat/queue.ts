@@ -5653,13 +5653,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // one post-commit door. admitIssueWake awaits its transaction before
             // executing these effects; comment creation has already committed.
             // Never steer under admission's issue lock: this use case owns it.
-            if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot)) {
-              // This admission has committed. Drain oldest steerable input in
-              // the background; a Send must never wait for the provider ACK.
-              void import("../../modules/wake-queue/index.js").then(({ reconsiderQueuedCommentSteering }) =>
-                reconsiderQueuedCommentSteering(db, { companyId: agent.companyId, issueId: issueId!, agentId }),
-              ).catch(err => logger.warn({ err, issueId, commentId: wakeCommentId },
-                "automatic comment steering left message queued"));
+            if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot) &&
+                !opts.idempotencyKey?.startsWith(CONVERSATION_COMMENT_KEY_PREFIX)) {
+              // Conversation outbox admissions are drained by their outer
+              // post-commit boundary. Other comment admissions retain their
+              // existing awaited post-commit steering behavior.
+              const { reconsiderQueuedCommentSteering } = await import("../../modules/wake-queue/index.js");
+              await reconsiderQueuedCommentSteering(db, { companyId: agent.companyId, issueId: issueId!, agentId });
             }
             if (!oldestPersonWake) return;
             // The newer receipt is committed before retrying the oldest. Normal

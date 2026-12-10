@@ -30,14 +30,17 @@ const runScope = ({ issue, targetRunId }: SteerQueuedCommentInput) =>
 const sameCommand = (saved: NativeSteeringCommand, input: SteerQueuedCommentInput) =>
   saved.input.queueId === input.queueId && saved.input.commentId === input.commentId;
 
-export function nativeSteeringReserved(result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) {
-  const local = result?.queuedSteeringReservations;
-  const reservation = typeof local === "object" && local !== null && !Array.isArray(local)
-    ? (local as Record<string, unknown>)[commentId] : null;
+export function nativeSteeringReserved(result: Record<string, unknown> | null | undefined, queueId: string, commentId: string,
+  wakePayload?: Record<string, unknown> | null) {
+  const isReserved = (reservations: unknown) => {
+    const reservation = typeof reservations === "object" && reservations !== null && !Array.isArray(reservations)
+      ? (reservations as Record<string, unknown>)[commentId] : null;
+    return typeof reservation === "object" && reservation !== null && !Array.isArray(reservation)
+      && (reservation as Record<string, unknown>).queueId === queueId;
+  };
   return commands(result).some(command => command.state === "pending" && command.reserved === true
     && command.input.queueId === queueId && command.input.commentId === commentId)
-    || (typeof reservation === "object" && reservation !== null && !Array.isArray(reservation)
-      && (reservation as Record<string, unknown>).queueId === queueId);
+    || isReserved(result?.queuedSteeringReservations) || isReserved(wakePayload?.queuedSteeringReservations);
 }
 
 /** The owner's send claim: the caller already holds the coordinator (lockNativeSteeringOwner). */

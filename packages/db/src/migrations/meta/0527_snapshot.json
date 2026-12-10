@@ -1,6 +1,6 @@
 {
-  "id": "4acccdbd-723c-4fa8-ba1f-3fcf08ca70ff",
-  "prevId": "2a9c6e70-ad7f-42b9-978a-418d7757ee11",
+  "id": "a28551df-ecce-45aa-b2f4-8f48a03e37c8",
+  "prevId": "4a48531a-2e1d-4595-a64f-274b5d7ffb9a",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1621,6 +1621,22 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"action\" NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_log_source_issue_idx": {
+          "name": "activity_log_source_issue_idx",
+          "columns": [
+            {
+              "expression": "(\"details\" ->> 'sourceIssueId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity_log\".\"action\" in ('project.created', 'company.skill_created')",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -37598,6 +37614,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "log_excerpt_ref": {
+          "name": "log_excerpt_ref",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "log_span_index": {
+          "name": "log_span_index",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "log_bytes": {
           "name": "log_bytes",
           "type": "bigint",
@@ -40878,6 +40906,12 @@
         },
         "metadata": {
           "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "chat_delivery_intent": {
+          "name": "chat_delivery_intent",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
