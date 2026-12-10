@@ -29,8 +29,12 @@ export function hasAcknowledgedNativeRunStopReceipt(run: Parameters<typeof hasAc
 }
 
 export function hasAcknowledgedNativeStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
-  return run.resultJson?.cancelledByActorType === "user" &&
-    typeof run.resultJson.cancelledByUserId === "string" && Boolean(run.resultJson.cancelledByUserId) &&
+  const result = run.resultJson;
+  // Only the issue-comment interrupt records an agent's Stop, and it admits only the run agent's
+  // hiring manager: the same deliberate Stop as a person's. Every Stop reader keeps this field.
+  const byManager = result?.cancelledByActorType === "agent";
+  return (byManager || (result?.cancelledByActorType === "user" &&
+    typeof result.cancelledByUserId === "string" && Boolean(result.cancelledByUserId))) &&
     hasAcknowledgedNativeRunStopReceipt(run);
 }
 
