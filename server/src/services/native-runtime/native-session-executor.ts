@@ -20285,7 +20285,7 @@ async function createRunnerdBackendWithinSessionClaim(
             startedAtMs: acquisitionRecordedAtMs,
             endedAtMs: acquisitionRecordedAtMs,
             attributes: {
-              provider: remoteTarget?.providerKey ?? "sandbox",
+              provider: remoteTarget?.transport === "sandbox" ? remoteTarget.providerKey : "sandbox",
               harness: input.execution.session.driverKind,
               lifecycleMode: input.execution.session.lifecyclePolicy.mode,
               outcome: sandboxLeaseAcquisition?.outcome ?? "unknown",
