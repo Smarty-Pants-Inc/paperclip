@@ -54,7 +54,13 @@ const keepBot = (key: string, entry: BotEntry) => {
   bots.set(key, entry);
   if (bots.size > 4096) bots.delete(bots.keys().next().value!);
 };
-const noBotIdentity = (connectionId: string, error: unknown) => logger.warn({ connectionId, reason: error instanceof Error ? error.message : String(error) },
+/** A failed lookup's fixed reason and GitHub's HTTP status, if it answered. The warning carries only these: never an
+ * exception's message, which (a JSON parser's, say) can quote GitHub's response text. */
+class BotLookupFailure {
+  constructor(readonly reason: string, readonly status?: number) {}
+}
+const noBotIdentity = (connectionId: string, failure: BotLookupFailure, waitMs?: number) => logger.warn(
+  { connectionId, reason: failure.reason, ...(failure.status === undefined ? {} : { status: failure.status }), ...(waitMs === undefined ? {} : { waitMs }) },
   "GitHub App bot identity unavailable; commits use the default author");
 /** The App's bot account (`<slug>[bot]`), which Git commits are attributed to; its user id is fixed per slug.
  * A miss starts one lookup that later callers share. A success is kept. A definite wrong answer (not a Bot, another
@@ -70,23 +76,27 @@ export async function gitHubAppBotIdentity(connectionId: string, appSlug: string
   if (known) keepBot(key, known);
   else {
     // One request, no retry: a 429 or 5xx answers at once instead of holding every waiter for its Retry-After.
+    let status: number | undefined;
     const lookup: Promise<BotIdentity | undefined> = fetch(`https://api.github.com/users/${encodeURIComponent(`${slug}[bot]`)}`, {
       redirect: "error", signal: AbortSignal.timeout(10_000),
       headers: { accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", authorization: `Bearer ${token}` },
     }).then(async response => {
+      status = response.status;
       if (!response.ok) await response.body?.cancel();
-      if (!response.ok && response.status !== 404) throw unprocessable(`GitHub rejected this operation (HTTP ${response.status}).`);
+      if (!response.ok && response.status !== 404) throw new BotLookupFailure("GitHub rejected the bot lookup", status);
       const user = (response.ok ? await response.json() : {}) as { id?: number; login?: string; type?: string };
       if (!Number.isSafeInteger(user.id) || user.id! <= 0 || user.type !== "Bot" || user.login?.toLowerCase() !== `${slug}[bot]`.toLowerCase()) {
         if (bots.get(key) === lookup) keepBot(key, { failedUntil: Date.now() + 5 * 60_000 });
-        throw unprocessable(response.ok ? "The GitHub App bot account is unavailable" : "The GitHub App bot account does not exist (HTTP 404).");
+        throw new BotLookupFailure(response.ok ? "The GitHub App bot account is unavailable" : "The GitHub App bot account does not exist", status);
       }
       const identity = { userId: String(user.id), login: user.login! };
       if (bots.get(key) === lookup) keepBot(key, identity);
       return identity;
     }).catch((error: unknown) => {
       if (bots.get(key) === lookup) bots.delete(key);
-      noBotIdentity(connectionId, error);
+      noBotIdentity(connectionId, error instanceof BotLookupFailure ? error : new BotLookupFailure(
+        error instanceof Error && error.name === "TimeoutError" ? "The GitHub App bot lookup timed out"
+          : status === undefined ? "The GitHub App bot lookup failed" : "GitHub's answer to the bot lookup was unreadable", status));
       return undefined;
     });
     keepBot(key, known = lookup);
@@ -98,7 +108,7 @@ export async function gitHubAppBotIdentity(connectionId: string, appSlug: string
   const identity = await Promise.race([known, new Promise<"late">(resolve => { timer = setTimeout(() => resolve("late"), Math.max(0, waitMs)); })])
     .finally(() => clearTimeout(timer));
   if (identity !== "late") return identity;
-  noBotIdentity(connectionId, new Error(`The GitHub App bot lookup did not answer within ${Math.max(0, Math.round(waitMs))} ms`));
+  noBotIdentity(connectionId, new BotLookupFailure("The GitHub App bot lookup did not answer in time"), Math.max(0, Math.round(waitMs)));
   return undefined;
 }
 
