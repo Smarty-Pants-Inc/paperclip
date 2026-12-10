@@ -33,6 +33,7 @@ import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
+import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
@@ -42,7 +43,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, prepareSupersededWarmSandboxStop, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -292,7 +293,7 @@ export {
   type EnvironmentDriverCapabilitySupport,
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
-import { warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
+import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -4235,6 +4236,42 @@ async function runStopRequested(db: Db, runId: string): Promise<boolean> {
   return run?.status === "cancelled";
 }
 
+/**
+ * A warm runner's session is saved only when it closes. While the lease's run has
+ * no backup stamp from after that run started, its sandbox holds the only copy of
+ * the run's last turn: it is never destroyed. Stop-and-keep stays allowed, so the
+ * destroy becomes a stop that keeps the disk; the lease keeps no backup stamp, so
+ * a check for sessions without a newer backup still finds it.
+ */
+export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
+  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">): Promise<boolean> {
+  const window = lease.metadata?.[WARM_SANDBOX_IDLE_TIMEOUT_KEY];
+  if (lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId || !lease.providerLeaseId
+    || !lease.provider || lease.provider === "local" || typeof window !== "number" || window <= 0) return false;
+  const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
+  if (!run?.startedAt || run.runtimeMode !== "native") return false;
+  if (await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) return false;
+  const stamp = lease.metadata?.nativeHarnessBackup;
+  const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
+  return !(Number.isFinite(completedAt) && completedAt >= run.startedAt.getTime());
+}
+
+async function keepSandboxForUnsavedWarmSession(db: Db,
+  lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">,
+  failureReason: string): Promise<boolean> {
+  if (!(await warmSessionBackupOwed(db, lease))) return false;
+  const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
+    eq(environmentLeases.companyId, lease.companyId)));
+  const stopping = !row || row.metadata?.pendingCleanupInFlight === true ? null
+    : row.status === "active" ? await prepareSandboxStopAndRetain(db, row, { warmSessionBackupOwed: true })
+      : row.status === "retained" ? await prepareSupersededWarmSandboxStop(db, row, { warmSessionBackupOwed: true })
+        : null;
+  logger.warn({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId, failureReason,
+    stopAndKeep: Boolean(stopping) }, "refused to destroy a sandbox whose warm session has no backup newer than its run");
+  return true;
+}
+
 export function environmentRuntimeService(
   db: Db,
   options: {
@@ -4376,6 +4413,7 @@ export function environmentRuntimeService(
     releasesKeptSandbox?: boolean;
   }): Promise<EnvironmentLease | null> {
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
+    if (await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason)) return null;
     if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.leaseRow))) return null;
     const now = new Date();
     const attemptId = randomUUID();
@@ -5368,6 +5406,7 @@ export function environmentRuntimeService(
 
     async destroyRunLease(input: EnvironmentDriverLeaseInput): Promise<EnvironmentLease | null> {
       if (await nativeWorkspaceExportPendingForLease(db, input.lease)) return null;
+      if (await keepSandboxForUnsavedWarmSession(db, input.lease, input.failureReason ?? "destroy_run_lease")) return null;
       if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
       if (input.lease.metadata?.legacyShutdownWorkspaceSettlement) {
         if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.lease))) return null;
