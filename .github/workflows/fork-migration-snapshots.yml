@@ -1,0 +1,36 @@
+name: Fork migration snapshots
+
+# Fork-only workflow: upstream has no file of this name, so upstream merges never conflict with it.
+# Fails a PR whose diff deletes or renames a migration snapshot; see .github/scripts/check-pr-migration-snapshots.mjs.
+# The label events re-run it when `upstream-merge` is added or removed.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-migration-snapshots-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  snapshots:
+    name: Migration snapshots kept
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch upstream master
+        run: git fetch --no-tags --quiet https://github.com/paperclipai/paperclip.git master
+
+      - name: Check that no migration snapshot is deleted or renamed
+        run: >-
+          node .github/scripts/check-pr-migration-snapshots.mjs
+          "${{ github.event.pull_request.base.sha }}"
+          "${{ github.event.pull_request.head.sha }}"
+          "$(git rev-parse FETCH_HEAD)"

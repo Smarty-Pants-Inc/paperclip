@@ -2,7 +2,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { checkPrSnapshots } from './check-pr-migration-snapshots.mjs';
 
 const MIGRATIONS_DIRECTORY = 'packages/db/src/migrations/';
 const MIGRATION_FILE_PATTERN = /^packages\/db\/src\/migrations\/(\d{4})_[^/]+\.sql$/;
@@ -116,8 +115,6 @@ async function main() {
     console.error('Usage: check-pr-migration-order.mjs <40-character base SHA> <40-character head SHA>');
     process.exit(2);
   }
-
-  if (!checkPrSnapshots(baseSha, headSha, { escape: escapeWorkflowCommand })) process.exit(1);
 
   const baseMigrationFiles = gitPaths([
     'ls-tree', '-r', '--name-only', '-z', baseSha, '--', MIGRATIONS_DIRECTORY,
