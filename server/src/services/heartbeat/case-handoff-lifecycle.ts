@@ -143,6 +143,8 @@ export async function cancelCaseHandoffsForIssue(db: Db, input: {
   agentTransfersOnly?: boolean;
   /** Entering review: also cancel terminal intents that are not this holder's. */
   keepTerminalIntentFromAgentId?: string | null;
+  /** Entering review without the holder's own submission: also cancel one an earlier entry bound. */
+  dropBoundTerminalIntents?: boolean;
   /** Advancing a stage: also cancel terminal intents that no review entry bound to a submission. */
   dropUnboundTerminalIntents?: boolean;
   /** The holder stays: cancel no agent transfer. */
@@ -159,6 +161,7 @@ export async function cancelCaseHandoffsForIssue(db: Db, input: {
       and(eq(caseHandoffs.destinationKind, "done"), or(
         input.keepTerminalIntentFromAgentId !== undefined
           ? sql`${caseHandoffs.fromAgentId} is distinct from ${input.keepTerminalIntentFromAgentId}` : sql`false`,
+        input.dropBoundTerminalIntents ? sql`${caseHandoffs.appliedIssueStatusVersion} is not null` : undefined,
         input.dropUnboundTerminalIntents ? isNull(caseHandoffs.appliedIssueStatusVersion) : undefined))) : undefined,
     input.exceptId ? sql`${caseHandoffs.id} <> ${input.exceptId}` : undefined,
   )).returning();
