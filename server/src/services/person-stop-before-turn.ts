@@ -9,6 +9,7 @@ import { logger } from "../middleware/logger.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -212,6 +213,22 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       .where(eq(heartbeatRuns.id, run.id));
     if (Object.keys(readmitted).length) await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId });
   });
+}
+
+/** No executor ever claimed a scheduled retry, so none will confirm a person's Stop on it.
+ * Confirm it here with the product's own evidence check; otherwise the task stays held for it. */
+export async function confirmNeverStartedStop(db: Db, run: Run) {
+  return (await settleCancelledLegacyPreparation(db, { run, providerDispatchStarted: false })) ?? run;
+}
+
+/** A failed start's scheduled retry is that start's own automatic work: a person's Stop on the start takes it too. */
+export async function withdrawScheduledRetry(db: Db, stopped: Pick<Run, "id" | "companyId">,
+  cancel: (retryRunId: string) => Promise<Run | null | undefined>) {
+  const [retry] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, stopped.companyId), eq(heartbeatRuns.retryOfRunId, stopped.id),
+    eq(heartbeatRuns.status, "scheduled_retry"))).limit(1);
+  const cancelled = retry ? await cancel(retry.id) : null;
+  return cancelled?.status === "cancelled" ? confirmNeverStartedStop(db, cancelled) : null;
 }
 
 /** lockedWakeIds: a routed Stop already holds the task's queued wakes; it takes no others (its run's own
