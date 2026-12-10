@@ -21,6 +21,7 @@ import {
   chatActions,
   environmentLeases,
   heartbeatRuns,
+  issueComments,
   issueRecoveryActions,
   issues,
   nativeRunFinalizations,
@@ -59,6 +60,7 @@ import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-que
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
 const RECOVERY_CONTINUATION_PAGES_PER_PASS = 8;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
 /**
@@ -600,7 +602,7 @@ export async function deliverReconciledExecutions(
         const inherited = parseObject(result.continuedSessionInput);
         const inheritedIds = inherited.runId === retried?.id && inherited.sessionId === retried?.nativeSessionId && Array.isArray(inherited.commentIds)
           ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [];
-        const inputIds = [...new Set([
+        const owedIds = [...new Set([
           ...queuedCommentIdsFromRunContext(retried?.contextSnapshot),
           ...(typeof wakeId === "string" ? [wakeId] : []),
           ...(retried ? readFirstTurnQueuedInputReceipt(retried)?.commentIds ?? [] : []),
@@ -608,6 +610,11 @@ export async function deliverReconciledExecutions(
             .filter(([, receipt]) => parseObject(receipt).status === "acknowledged").map(([id]) => id),
           ...inheritedIds,
         ])].filter(id => !settled.has(id));
+        const uuids = owedIds.filter(id => UUID.test(id));
+        const commentIds = new Set(uuids.length ? (await db.select({ id: issueComments.id }).from(issueComments).where(and(
+          eq(issueComments.companyId, action.companyId), eq(issueComments.issueId, task.id), inArray(issueComments.id, uuids))))
+          .map(row => row.id) : []);
+        const inputIds = owedIds.filter(id => commentIds.has(id));
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
         const run = await wake(action.returnOwnerAgentId, {
