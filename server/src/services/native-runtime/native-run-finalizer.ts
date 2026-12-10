@@ -1985,10 +1985,17 @@ export async function finalizeNativeRun(input: {
       .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim()).filter(id => id.length > 0);
     if (returnedIds.length) await settleProviderReturnedStopInput(input.db, run, returnedIds);
     // A person's Stop (0236) or manual agent pause ends the turn, never the task.
+    // A person's Stop also starts no turn by itself: its decision carries no continuation wake.
+    const stoppedContinuation = record(savedStop?.personStop).requestedAt !== undefined
+      && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation");
     if (nativeRunTurnStopRequested(savedStop)
       && authoritativeIssue.status === "in_progress"
-      && ["done", "in_review"].includes(proposedDecision.statusAction))
+      && (["done", "in_review"].includes(proposedDecision.statusAction) || stoppedContinuation))
       proposedDecision = { ...proposedDecision, statusAction: "in_progress", toStatus: "in_progress",
+        reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    // On any other status the task keeps the status and unblock note the person gave it.
+    else if (stoppedContinuation)
+      proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
     const decision = conversationNativeDecision({
