@@ -976,6 +976,14 @@ export function createHeartbeatScheduling(
     }
   }
 
+  /** A paused assignee's check is held, not dispatched: dispatch would refuse
+   * the wake and clear the check. Resume re-notifies the monitor queue. */
+  function assigneeNotPaused() {
+    return sql`not exists (select 1 from ${agents} monitor_assignee
+      where monitor_assignee.id = ${issues.assigneeAgentId}
+        and monitor_assignee.status = 'paused')`;
+  }
+
   function noActiveNativeMonitorRun() {
     return sql`not exists (select 1 from ${heartbeatRuns} monitor_run
       where monitor_run.company_id = ${issues.companyId}
@@ -1094,6 +1102,7 @@ export function createHeartbeatScheduling(
         and(
           eq(companies.status, "active"),
           noActiveNativeMonitorRun(),
+          assigneeNotPaused(),
           sql`${issues.monitorNextCheckAt} is not null`,
           lte(issues.monitorNextCheckAt, now),
           eligibleDeferredMonitorCondition(now),
@@ -1126,6 +1135,7 @@ export function createHeartbeatScheduling(
             and(
               eq(issues.id, due.id),
               noActiveNativeMonitorRun(),
+              assigneeNotPaused(),
               sql`${issues.monitorNextCheckAt} is not null`,
               lte(issues.monitorNextCheckAt, now),
               eligibleDeferredMonitorCondition(now),
@@ -1183,7 +1193,7 @@ export function createHeartbeatScheduling(
     if ((await getSchedulingSuppression(true)).suppressed) return null;
     const [row] = await db.select({ at: nextIssueMonitorAtSelectSql() })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
-      .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
+      .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(), assigneeNotPaused(),
         sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(),
         isNull(issues.assigneeUserId),
         sql`${issues.assigneeAgentId} is not null`, inArray(issues.status, ["in_progress", "in_review"])));

@@ -5279,7 +5279,12 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         agent.lifecycleHolds.includes("manual") &&
         (issue.status === "todo" || issue.status === "in_progress") &&
-        !latestRun
+        (!latestRun ||
+          // A task waiting on its own durable path (a check its agent scheduled,
+          // a committed wait) is not stranded by a person's pause either: it
+          // keeps waiting, and the resumed agent's pass handles it as before.
+          (latestRun.agentId === agentId && latestRun.status === "succeeded" &&
+            await hasPersistedDurableWaitPath(issue, latestRun, pass)))
       ) {
         result.skipped += 1;
         continue;
