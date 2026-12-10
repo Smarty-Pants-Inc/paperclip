@@ -318,6 +318,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
 
   const executeTurn = async (): Promise<AdapterExecutionResult> => {
     const envConfig = parseObject(config.env);
+    // Track the caller binding before workspace defaults are merged.
+    const hasConfiguredAgentHome = Object.prototype.propertyIsEnumerable.call(envConfig, "AGENT_HOME") &&
+      typeof envConfig.AGENT_HOME === "string";
     const env: Record<string, string> = {
       ...buildPaperclipEnv(agent, ctx.agentIdentity),
       ...buildRuntimeToolsEnv(ctx.runtimeTools),
@@ -400,13 +403,19 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       asNumber(config.timeoutSec, 0),
     );
     const graceSec = asNumber(config.graceSec, 20);
+    const installEnv = { ...env };
+    if (executionTargetIsRemote) {
+      if (!hasConfiguredAgentHome) delete installEnv.AGENT_HOME;
+      // Before staging, this is a controller credential home, not a guest path.
+      if (isGrokSubscriptionMode || config.managedAiConnection) delete installEnv.GROK_HOME;
+    }
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,
       target: executionTarget,
       installCommand: ctx.runtimeCommandSpec?.installCommand,
       detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env,
+      env: installEnv,
       timeoutSec,
       graceSec,
       onLog,
@@ -502,7 +511,13 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       ),
     );
     const runtimeEnv = ensurePathInEnv(effectiveEnv);
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+    const guestEnv = { ...env };
+    if (executionTargetIsRemote && !hasConfiguredAgentHome) delete guestEnv.AGENT_HOME;
+    if (executionTargetIsRemote && config.managedAiConnection && (!isGrokSubscriptionMode || useSshHostAuth)) {
+      delete guestEnv.GROK_HOME;
+    }
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, executionTargetIsRemote ? guestEnv : runtimeEnv, {
+      ...(executionTargetIsRemote ? { localEnv: runtimeEnv } : {}),
       installCommand: ctx.runtimeCommandSpec?.installCommand ?? null,
       timeoutSec,
     });

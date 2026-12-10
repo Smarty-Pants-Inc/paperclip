@@ -274,6 +274,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 
   const envConfig = parseObject(config.env);
+  // Track the caller binding before workspace defaults are merged.
+  const hasConfiguredAgentHome = Object.prototype.propertyIsEnumerable.call(envConfig, "AGENT_HOME") &&
+    typeof envConfig.AGENT_HOME === "string";
   const env: Record<string, string> = {
     ...buildPaperclipEnv(agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
@@ -329,6 +332,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (authToken) {
     env.PAPERCLIP_API_KEY = authToken;
   }
+  const guestEnv = buildGeminiHeadlessEnv(env);
+  // Only a caller-configured AGENT_HOME belongs in remote command prep.
+  if (executionTargetIsRemote && !hasConfiguredAgentHome) delete guestEnv.AGENT_HOME;
   const runtimeEnv = buildGeminiRuntimeEnv(env);
   const billingType = resolveGeminiBillingType(runtimeEnv);
   const timeoutSec = resolveAdapterExecutionTargetTimeoutSec(
@@ -342,12 +348,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
     cwd,
-    env: runtimeEnv,
+    env: guestEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, guestEnv, {
+    localEnv: runtimeEnv,
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });
