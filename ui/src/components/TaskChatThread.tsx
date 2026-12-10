@@ -4667,6 +4667,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   [currentPendingInputs]);
   const currentPendingKeys = useMemo(() => new Set(currentPendingInputs.map(input => input.key)), [currentPendingInputs]);
   const [takeoverMode, setTakeoverMode] = useState<"open" | "normal">("open");
+  const [openRequests, setOpenRequests] = useState(0);
   const [selectedPendingKey, setSelectedPendingKey] = useState<string | null>(
     null,
   );
@@ -5074,6 +5075,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     explicitlyOpenedInputRef.current = key;
     setSelectedPendingKey(key);
     setTakeoverMode("open");
+    setOpenRequests(count => count + 1);
   }, [pendingComposerInputs]);
 
   const renderInteraction = useCallback(
@@ -5184,6 +5186,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     takeoverMode === "open" && selectedPendingInput && takeoverContent
       ? {
           id: selectedPendingInput.key,
+          openRequests,
           label: selectedPendingInput.label,
           hideLabel:
             selectedPendingInput.kind === "durable" &&
