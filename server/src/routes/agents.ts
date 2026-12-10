@@ -343,6 +343,7 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
+import { isHiringManagerOf } from "../services/hiring-manager.js";
 import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
@@ -6421,7 +6422,10 @@ export function agentRoutes(
     if (!existing) {
       return;
     }
-    await assertBoardCanTerminateAgent(req, existing);
+    // The agent that hired a direct report may retire it. A pending hire stays
+    // a Board decision.
+    const byHiringManager = existing.status !== "pending_approval" && await isHiringManagerOf(db, req.actor, existing);
+    if (!byHiringManager) await assertBoardCanTerminateAgent(req, existing);
 
     const agent = existing.status === "pending_approval"
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
@@ -6447,10 +6451,12 @@ export function agentRoutes(
       AGENT_TERMINATED_STOP_REASON,
     );
 
+    const manager = byHiringManager ? getActorInfo(req) : null;
     await logActivity(db, {
       companyId: agent.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
+      actorType: manager ? "agent" : "user",
+      actorId: manager ? manager.actorId : req.actor.userId ?? "board",
+      ...(manager ? { agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId } : {}),
       action: "agent.terminated",
       entityType: "agent",
       entityId: agent.id,
