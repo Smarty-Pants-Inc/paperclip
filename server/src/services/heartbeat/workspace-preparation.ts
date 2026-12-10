@@ -1658,14 +1658,17 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   }
   const environmentAcquireStartedAtMs = workspaceAcquireStartedAtMs ?? Date.now();
   // What a resumed acquisition must still find: the live run, the task's
-  // assignee and workspace binding, the workspace's remote authority and the
+  // assignee and workspace binding, the prepared workspace (its status,
+  // lifecycle generation, source identities and remote authority) and the
   // selected environment.
   const preparationAuthority = async () => {
     const [current] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
     const [task] = issueId ? await db.select({ assignee: issues.assigneeAgentId, workspace: issues.executionWorkspaceId,
       revision: issues.workspaceBindingRevision }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))) : [];
-    const [workspace] = persistedExecutionWorkspace ? await db.select({ metadata: executionWorkspacesTable.metadata })
+    const [workspace] = persistedExecutionWorkspace ? await db.select({ status: executionWorkspacesTable.status,
+      sourceIssueId: executionWorkspacesTable.sourceIssueId, projectId: executionWorkspacesTable.projectId,
+      projectWorkspaceId: executionWorkspacesTable.projectWorkspaceId, metadata: executionWorkspacesTable.metadata })
       .from(executionWorkspacesTable).where(and(eq(executionWorkspacesTable.id, persistedExecutionWorkspace.id),
         eq(executionWorkspacesTable.companyId, agent.companyId))) : [];
     const environmentId = selectedEnvironmentId ?? localEnvironment.id;
@@ -1673,7 +1676,11 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       config: environmentsTable.config }).from(environmentsTable)
       .where(eq(environmentsTable.id, environmentId));
     if (current?.status !== "running") throw new Error("workspace_preparation_superseded");
-    return JSON.stringify({ task, remote: workspace ? readRemoteWorkspaceAuthority(workspace.metadata) : null, environment });
+    if (persistedExecutionWorkspace && !workspace) throw new Error("workspace_preparation_superseded");
+    return JSON.stringify({ task, environment, workspace: workspace ? { status: workspace.status, sourceIssueId: workspace.sourceIssueId,
+      projectId: workspace.projectId, projectWorkspaceId: workspace.projectWorkspaceId,
+      lifecycleGeneration: workspace.metadata?.lifecycleGeneration ?? null,
+      remote: readRemoteWorkspaceAuthority(workspace.metadata) } : null });
   };
   const finishFromAcquisition = async (predecessorStopArbitration?: PredecessorStopArbitration) => {
     let acquiredEnvironment: Awaited<
@@ -1749,7 +1756,9 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           revalidate: async () => {
             input.signal?.throwIfAborted();
             await controllerLease.assertOwned();
-            await assertRemotePreparationOwned();
+            // Native preparation authority where it applies: a native run that holds a lease owner.
+            if (run.runtimeMode === "native" && (runOptions.nativeLeaseOwner ?? runOptions.nativeRestartRecovery?.leaseOwner))
+              await assertRemotePreparationOwned();
             if (await preparationAuthority() !== authority) throw new Error("workspace_preparation_superseded");
           },
           resume: finishFromAcquisition } satisfies PredecessorStopDeferral;

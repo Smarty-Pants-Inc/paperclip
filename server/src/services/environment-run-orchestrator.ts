@@ -441,11 +441,15 @@ export function environmentRunOrchestrator(
           heartbeatRunId: plan.predecessorRunId });
       });
       logger.info({ ...log, claimed: Boolean(claim), atMs: elapsed() }, "predecessor sandbox stop claim");
-      options.signal?.throwIfAborted();
-      if (claim) {
-        const timeoutMs = Math.max(1, Math.ceil(plan.deadlineAt - performance.now()));
-        logger.info({ ...log, timeoutMs, atMs: elapsed() }, "predecessor sandbox stop dispatched");
-        const confirmed = await environmentRuntime.confirmClaimedStopOnly(claim, timeoutMs).catch((error: unknown) => {
+      if (claim && (options.signal?.aborted || plan.deadlineAt <= performance.now())) {
+        // The owned attempt is settled without a receipt before any exit: no call after abort or the deadline.
+        await environmentRuntime.abandonClaimedStopOnly(claim);
+        logger.info({ ...log, atMs: elapsed() }, "predecessor sandbox stop claim settled without a call");
+      } else if (claim) {
+        logger.info({ ...log, remainingMs: Math.floor(plan.deadlineAt - performance.now()), atMs: elapsed() },
+          "predecessor sandbox stop dispatching");
+        const confirmed = await environmentRuntime.confirmClaimedStopOnly(claim, { deadlineAt: plan.deadlineAt,
+          ...(options.signal ? { signal: options.signal } : {}) }).catch((error: unknown) => {
           logger.info({ ...log, err: error }, "predecessor sandbox stop is still unconfirmed; acquiring as before");
           return false;
         });
@@ -453,7 +457,8 @@ export function environmentRunOrchestrator(
       }
     }
     options.signal?.throwIfAborted();
-    return { deadlineAt: plan.deadlineAt };
+    // Selection rechecks that this lease is still the scope's newest before the arbitration counts.
+    return { deadlineAt: plan.deadlineAt, leaseId: plan.leaseId };
   }
 
   /**
