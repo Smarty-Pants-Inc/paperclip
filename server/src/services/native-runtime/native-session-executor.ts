@@ -489,6 +489,9 @@ export class NativeControllerDetachedForRestartError extends Error {
   }
 }
 
+/** The claim that recorded a retired Runner's exit, and that exit's command id. */
+type NativeRetiredRunnerExitReceipt = { commandId: string; bootId: string; generation: number; leaseOwner: string };
+
 /** A remote attempt whose guarded write found another owner. The layers above
  * take it as the hand-over it is; its message keeps the lease-loss diagnostic. */
 export class NativeRemoteRunLostError extends NativeControllerDetachedForRestartError {
@@ -10922,6 +10925,8 @@ export function cancelNativeSession(
     /** Internal: this process's fresh executor for the run exited before
      * dispatch, so no owner exists whose acknowledgement this Stop could await. */
     localExecutorExitedBeforeDispatch?: boolean;
+    /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
+    retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
   },
 ): Promise<{
   dispatched: boolean;
@@ -10942,6 +10947,8 @@ export async function cancelNativeSession(
     /** Internal: this process's fresh executor for the run exited before
      * dispatch, so no owner exists whose acknowledgement this Stop could await. */
     localExecutorExitedBeforeDispatch?: boolean;
+    /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
+    retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
   },
 ): Promise<
   | boolean
@@ -10968,9 +10975,10 @@ async function performNativeCancellation(
   runId: string,
   reason: string,
   options?: { db: Db; scope?: "turn" | "run" | "issue"; replacementAccepted?: boolean; cancellationRequestId?: string;
-    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean },
+    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean; retiredRunnerExit?: NativeRetiredRunnerExitReceipt },
 ) {
   const runStop = (options?.scope ?? "run") === "run";
+  const retiredRunnerExit = runStop ? options?.retiredRunnerExit : undefined;
   let decision: NativeStatusDecision | null = null;
   let decisionContext: {
     companyId: string;
@@ -11268,7 +11276,7 @@ async function performNativeCancellation(
     // The unsettled owner is another server, or this one after a restart
     // detach. A fresh executor that exited here before dispatch cannot
     // acknowledge itself, and no provider work exists to stop.
-    if (!options.localExecutorExitedBeforeDispatch && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
+    if (!options.localExecutorExitedBeforeDispatch && !retiredRunnerExit && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
       && await nativeCancellationHasUnsettledOwner(options.db, runId)) {
       const acknowledged = await waitForNativeCancellation(options.db, {
         companyId: cancellationContext.companyId, runId, intentId: intent.intentId,
@@ -11287,7 +11295,8 @@ async function performNativeCancellation(
   }
   // Startup already owns a provider lifetime even before publishing its handle.
   // Do not acknowledge a no-op Stop and let that owner submit a turn afterwards.
-  const startup = runStop && !activeNativeSessions.has(runId) ? nativeSessionStartups.get(runId) : undefined;
+  // A recorded exit of the retired Runner is the Stop's effect: its claim settles it without waiting on startup.
+  const startup = runStop && !retiredRunnerExit && !activeNativeSessions.has(runId) ? nativeSessionStartups.get(runId) : undefined;
   let settleStartupCancellation: (() => void) | undefined;
   let settleActiveCancellation: (() => void) | undefined;
   // Proof for the acknowledgement: this Stop reached startup before it
@@ -11304,7 +11313,7 @@ async function performNativeCancellation(
   try {
     const active = activeNativeSessions.get(runId) ??
       (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()) : null);
-    let dispatched = false;
+    let dispatched = retiredRunnerExit !== undefined;
     if (active) {
       dispatched = true;
       if (!active.cancelRequested) {
@@ -11382,6 +11391,15 @@ async function performNativeCancellation(
         await notifyNativeCancellation(tx, runId);
         const coordinatorWhere = and(eq(nativeRunFinalizations.runId, runId),
           eq(nativeRunFinalizations.companyId, cancellationContext.companyId), eq(nativeRunFinalizations.issueId, cancellationContext.issueId));
+        // The claim that recorded the retired Runner's exit still holds the run, and the receipt is that exact one.
+        if (retiredRunnerExit && !(await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(coordinatorWhere,
+          eq(nativeRunFinalizations.controllerBootId, retiredRunnerExit.bootId),
+          eq(nativeRunFinalizations.controllerGeneration, retiredRunnerExit.generation),
+          eq(nativeRunFinalizations.leaseOwner, retiredRunnerExit.leaseOwner),
+          gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
+          sql`${nativeRunFinalizations.runnerRetirement}->>'commandId' = ${retiredRunnerExit.commandId}`,
+          sql`${nativeRunFinalizations.runnerRetirement}->'stoppedAt' is not null`))
+          .for("update").limit(1)).length) throw new NativeCancellationPendingRecoveryError();
         // Across processes the acknowledging controller names itself; lock the coordinator before the run.
         const owner = crossProcessWorkEnabled() ? await tx.select({ bootId: nativeRunFinalizations.controllerBootId,
           generation: nativeRunFinalizations.controllerGeneration, leaseOwner: nativeRunFinalizations.leaseOwner })
@@ -11451,7 +11469,8 @@ async function performNativeCancellation(
           const [state] = await tx.select({ live: sql<boolean>`coalesce(${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp(), false)`,
             otherOwner: sql<boolean>`coalesce(${nativeRunFinalizations.controllerBootId} <> ${bootId}, false) and ${nativeCancellationOwnerCondition(bootId)}` })
             .from(nativeRunFinalizations).where(coordinatorWhere).limit(1);
-          const claim = active?.claim;
+          const claim = active?.claim ?? (retiredRunnerExit
+            ? { generation: retiredRunnerExit.generation, leaseOwner: retiredRunnerExit.leaseOwner } : undefined);
           const acting = dispatched
             ? owner.bootId === bootId && !!claim && owner.generation === claim.generation && owner.leaseOwner === claim.leaseOwner && state?.live === true
             : state?.otherOwner !== true;
@@ -11499,6 +11518,7 @@ async function performNativeCancellation(
             effects: cancellationDecision.effects.map((effect) => effect.kind),
             dispatched,
             decisionId,
+            ...(retiredRunnerExit ? { retiredRunnerExitCommandId: retiredRunnerExit.commandId } : {}),
           },
         });
         const acknowledgementAuditId = activity.activity?.id ?? null;
@@ -11518,6 +11538,7 @@ async function performNativeCancellation(
                 acknowledgementAuditId,
                 acknowledgedAt: new Date().toISOString(),
                 ...(beforeProviderTurn ? { beforeProviderTurn: true } : {}),
+                ...(retiredRunnerExit ? { retiredRunnerExitCommandId: retiredRunnerExit.commandId } : {}),
               },
             },
             updatedAt: new Date(),
@@ -12100,7 +12121,14 @@ async function executePaperclipNativeSessionAttempt(
     const retired = claim.retiredRunner;
     if (!retiredRunnerExitProven) await completeRetiredRemoteRunnerStop(input, claim, retired);
     retiredRunnerExitProven = true;
-    if (cleanupOnly) throw new NativeCancellationPendingRecoveryError();
+    if (cleanupOnly) {
+      // A person's Stop is the reason for this cleanup. The recorded exit is its effect:
+      // settle that Stop under this claim, then the usual cancellation finishes the run.
+      await cancelNativeSession(input.execution.binding.runId, "Recovered durable native run cancellation", { db: input.db,
+        scope: "run", retiredRunnerExit: { commandId: retired.commandId, bootId: (await currentNativeControllerIdentity()).bootId,
+          generation: claim.controllerGeneration, leaseOwner: claim.leaseOwner } });
+      throw new NativeCancellationPendingRecoveryError();
+    }
     const onSpawn = input.onSpawn;
     const binding = input.execution.binding;
     input = { ...input, restartRecovery: { ...claim, kind: "resume_dead_runner" },
