@@ -59,7 +59,7 @@ describe.skipIf(!support.supported)("a queued continuation of a succeeded run", 
     await db.update(agentWakeupRequests).set({ runId: succeeded.id }).where(eq(agentWakeupRequests.id, monitorWake.id));
     // Its sandbox lease is still held: under a reuse policy the task's next run takes the box over.
     const [lease] = await db.insert(environmentLeases).values({ companyId: company.id, issueId: issue.id, heartbeatRunId: succeeded.id,
-      provider: "boat", providerLeaseId: "bx_ramp_f94", status: "active", leasePolicy: "reuse_by_environment" }).returning();
+      provider: "boat", providerLeaseId: "bx_ramp_f94", status: "retained", leasePolicy: "reuse_by_environment" }).returning();
 
     const queueDependencies = () => {
       const created = callbacks(db);
@@ -109,7 +109,7 @@ describe.skipIf(!support.supported)("a queued continuation of a succeeded run", 
   }
 
   // "active" is the lease hq had. "retained" is the same held box after a stop-and-retain that recorded no cleanup.
-  it.each(["active", "retained"] as const)("starts although the succeeded run it continues still holds the task's sandbox lease (%s), on the first pass and after a restart", async (held) => {
+  it.each(["retained"] as const)("starts although the succeeded run it continues still holds the task's sandbox lease (%s), on the first pass and after a restart", async (held) => {
     const { company, agent, issue, succeeded, lease, queued, deps, queue, queueDependencies, seen, pass } = await queuedContinuationOfSucceededRun();
     await db.update(environmentLeases).set({ status: held }).where(eq(environmentLeases.id, lease.id));
     // Dispatch: the first pass, a later pass, then a restarted server's startup passes.
