@@ -1613,10 +1613,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // new isolated workspace), so its cleanup continues without holding it.
         // A succeeded run named only as this run's source (a continuation of a
         // finished turn, not the task's execution owner) is not an attempt
-        // this run replaces. The reusable sandbox lease it merely still holds
-        // is the box the task's next run takes over, and nothing else
-        // releases it: waiting for it here waited for this run's own start,
-        // so the run stayed queued for good. Only that lease is left out.
+        // this run replaces. A reusable sandbox lease it kept as `retained` is
+        // a box this run can take over, so that lease alone does not hold it.
+        // An `active` lease still holds: this run never takes over another
+        // run's active lease, and the source's own settlement releases it.
         // The source's finalization and any lease cleanup that is pending,
         // failed or in flight hold this run as they hold any other.
         const continuesFinishedTurn = previousRunId !== executionOwnerId && previous?.status === "succeeded";

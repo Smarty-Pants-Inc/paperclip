@@ -131,7 +131,7 @@ export async function pendingRunCleanupRunIds(
           WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
             ${recoveredStopped.length ? sql`AND ${environmentLeases.id}::text NOT IN (${sql.join(recoveredStopped.map((id) => sql`${id}`), sql`, `)})` : sql``}
             ${options?.ignoreHeldReusableLease ? sql`AND NOT (${environmentLeases.releasedAt} IS NULL
-              AND ${environmentLeases.status} IN ('active', 'retained') AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+              AND ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
               AND COALESCE(${environmentLeases.cleanupStatus}, 'success') = 'success'
               AND COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'false')` : sql``}
             AND (( ${environmentLeases.releasedAt} IS NULL AND NOT COALESCE(
@@ -162,12 +162,13 @@ export async function pendingRunCleanupRunIds(
  * `ignoreHeldReusableLease` is for one caller, the queue's claim of a run that
  * continues a SUCCEEDED run which is not the task's execution owner. It leaves
  * out one kind of lease row and nothing else: a `reuse_by_environment` lease
- * the run merely still holds (active or retained, not released) with no
- * cleanup pending, failed or in flight. That lease is the box the task's next
- * run takes over, so nothing releases it before that run starts. Every other
- * hold stays: the manual-admission hold, the finalization owner, an owned or
- * open finalization row, and any lease in `pending_cleanup`, with a pending or
- * failed cleanup, or with a cleanup in flight.
+ * the run kept as `retained` (not released) with no cleanup pending, failed or
+ * in flight. The task's next run can take that box over. An `active` lease
+ * still holds: the next run never takes over another run's active lease, and
+ * the run's own settlement releases it. Every other hold stays: the
+ * manual-admission hold, the finalization owner, an owned or open finalization
+ * row, and any lease in `pending_cleanup`, with a pending or failed cleanup, or
+ * with a cleanup in flight.
  */
 export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string, options?: {
   ignoreHeldReusableLease?: boolean;
