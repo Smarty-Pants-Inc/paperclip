@@ -4130,7 +4130,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Retry stays visible whenever it does not, so a retryable hold never dead-ends.
   const [retainedRecoveryOwnsRetry, setRetainedRecoveryOwnsRetry] = useState(true);
   // One Retry for a failed attempt, drawn not enabled until a fresh read confirms the run the task names.
-  const verifiedRetry = useVerifiedTaskRetry(queryClient, issue ?? undefined, issueId);
+  const verifiedRetry = useVerifiedTaskRetry(queryClient, chatViewer === "owner" ? issue ?? undefined : undefined, issueId);
   const [retryPlacementRunId, setRetryPlacementRunId] = useState<string | null>(null);
   const pageCanRetry = canResolveBoardRecoveryAction && !(issue?.executionBlocker?.workspaceRepairRequired
     && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry);
