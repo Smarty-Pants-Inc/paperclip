@@ -168,7 +168,7 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
     return { kind: "bind_reviewer", requestKey, ownerAgentId, ownerUserId,
       prompt: single ? texts[0]! : texts.length ? "Answer each question in the details, then review the latest submitted work on this task."
         : "Review the latest submitted work on this task.",
-      detailsMarkdown: [...(single ? [] : texts), ...(report ? [report] : [])].join("\n\n").slice(0, 20_000) || null };
+      detailsMarkdown: [...(single ? [] : texts), ...(report ? [report] : [])].join("\n\n").slice(0, 20_000).replace(/[\uD800-\uDBFF]$/, "") || null };
   };
   const carried = new Set<string>();
   const reviewers: NativeStatusEffect[] = asked.flatMap(interaction => {
