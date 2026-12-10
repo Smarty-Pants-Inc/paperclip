@@ -677,6 +677,8 @@ interface IssueChatThreadProps {
   suggestedAssigneeValue?: string;
   mentions?: MentionOption[];
   composerPause?: TaskComposerPause | null;
+  /** Whether owner-only Agent Chat projections can be loaded for this viewer. */
+  canReadConversationDetails?: boolean;
   composerDisabledReason?: string | null;
   composerHint?: string | null;
   onWorkModeChange?: (workMode: IssueWorkMode) => Promise<void> | void;

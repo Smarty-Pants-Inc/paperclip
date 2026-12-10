@@ -878,6 +878,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     mentions,
     enableReassign,
     conversationMode,
+    canReadConversationDetails = true,
     reassignOptions,
     currentAssigneeValue,
     suggestedAssigneeValue,
@@ -1063,9 +1064,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? undefined
       : onRetryFailedRun && ((runId: string) => retryRefusedRunIds.has(runId) ? Promise.resolve() : onRetryFailedRun(runId));
   const canRetryFailedRun = Boolean(retryFailedRunHandler);
-  const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, conversationMode);
-  const pendingQuestions = useCoordinatorChatPendingQuestions(issueId, conversationMode);
-  const taskHandoffs = useCoordinatorChatTaskHandoffs(issueId, conversationMode === true);
+  const ownerOnlyReadsEnabled = conversationMode === true && canReadConversationDetails;
+  const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, ownerOnlyReadsEnabled);
+  const pendingQuestions = useCoordinatorChatPendingQuestions(issueId, ownerOnlyReadsEnabled);
+  const taskHandoffs = useCoordinatorChatTaskHandoffs(issueId, ownerOnlyReadsEnabled);
   const scrollingHistory: ScrollingHistory | undefined = props.scrollingHistory ? {
     hasMore: props.scrollingHistory.hasMore || !!decisionReceipts.hasNextPage || !!taskHandoffs.hasNextPage,
     loading: props.scrollingHistory.loading || decisionReceipts.isFetchingNextPage || taskHandoffs.isFetchingNextPage,
