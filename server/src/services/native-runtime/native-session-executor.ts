@@ -18462,14 +18462,6 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
 };
 
 /**
- * How far this run's transcript has applied its Runner's events: the newest of its events from this
- * driver source that names the Runner event it was mapped from, and the canonical events the transcript
- * holds for that same Runner event. Reads newest first along heartbeat_run_events_run_source_seq_uq and
- * stops at the first older Runner event, so a reattach reads one or two short pages however long the run.
- * Source sequence 0 means the transcript applied no Runner event; null, that it cannot tell (a transcript
- * written before its rows named their Runner events, or one too long to read back).
- */
-/**
  * Which of the given agent message items of one provider turn this run's transcript holds any completion
  * record for from its Runner: the item's completion, or a plan or memory citation its completion derives.
  */
@@ -18489,6 +18481,14 @@ async function recordedRunnerTurnItemIds(db: Db, binding: { companyId: string; r
   return rows.flatMap(row => row.itemId ? [row.itemId] : []);
 }
 
+/**
+ * How far this run's transcript has applied its Runner's events: the newest of its events from this
+ * driver source that names the Runner event it was mapped from, and the canonical events the transcript
+ * holds for that same Runner event. Reads newest first along heartbeat_run_events_run_source_seq_uq and
+ * stops at the first older Runner event, so a reattach reads one or two short pages however long the run.
+ * Source sequence 0 means the transcript applied no Runner event; null, that it cannot tell (a transcript
+ * written before its rows named their Runner events, or one too long to read back).
+ */
 async function runnerApplicationFrontier(db: Db, binding: { companyId: string; runId: string },
   sourceInstanceId: string): Promise<RunnerApplicationFrontier | null> {
   const PAGE = 64, UNNAMED_LIMIT = 512;
