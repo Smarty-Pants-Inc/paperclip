@@ -124,6 +124,9 @@ export async function reconcileAbandonedExecutionControl(
           await tx.execute(
             sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
           );
+          // FOR UPDATE, not NO KEY UPDATE: preserving a failed native workspace locks this issue and run
+          // FOR UPDATE again later in this transaction, and a weaker first lock would make that an
+          // upgrade, which deadlocks with a reader that holds the issue's KEY SHARE and waits for the run.
           const task = candidate.issueId
             ? (
                 await tx
