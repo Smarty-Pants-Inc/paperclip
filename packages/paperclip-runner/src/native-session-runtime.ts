@@ -1296,6 +1296,8 @@ async function consumeTurn(
   providerTurnWaitOptions?: ProviderTurnWaitOptions,
   resumedProviderTurnWait?: PrpEvent,
   checkpointProviderTurn?: (signal: AbortSignal, sourceSeq: number) => Promise<unknown>,
+  /** Questions a recovered session holds that a lost controller asked. */
+  restoredInputRequests?: PersistedNativeSession["pendingRuntimeRequests"],
 ) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const providerTurnWait = createProviderTurnWait({
@@ -1343,6 +1345,54 @@ async function consumeTurn(
     if (inputTimer !== undefined) clearTimeout(inputTimer);
     inputTimers.delete(requestId);
   };
+  // A question's live window: when it passes without an answer, the question
+  // is handed off to a durable card and the provider turn is interrupted.
+  const armInputHandoff = (requestId: string, turnId: string) => {
+    clearInputTimer(requestId);
+    const inputTimer = setTimeout(() => {
+      // Clearing a timeout does not revoke a callback that is already
+      // queued. The map entry is the per-request authority token.
+      if (inputTimers.get(requestId) !== inputTimer) return;
+      inputTimers.delete(requestId);
+      // A timer callback can already be queued when teardown clears
+      // its handle. Re-check the live-turn authority inside the
+      // callback before starting or registering durable work.
+      if (stopConsumer || appendAbort.signal.aborted) return;
+      if (session.handoffRuntimeRequest === undefined) {
+        rejectHandoff?.(
+          new Error("native_runtime_request_handoff_unavailable"),
+        );
+        return;
+      }
+      let handoffCleanup: Promise<unknown>;
+      try {
+        const handoff = session.handoffRuntimeRequest({
+          requestId,
+          turnId,
+          reason: "durable_handoff",
+          signal: appendAbort.signal,
+        });
+        // Durable handoff mutation is synchronous. The returned
+        // promise owns provider interruption only, so it can remain
+        // observed without acquiring authority to delay or reverse
+        // a provider terminal fact.
+        handoffCleanup = handoff.cleanup;
+      } catch (error) {
+        rejectHandoff?.(error);
+        return;
+      }
+      handoffCleanupOperations.add(handoffCleanup);
+      void handoffCleanup
+        .catch((error) => {
+          if (!stopConsumer && !appendAbort.signal.aborted) {
+            rejectHandoff?.(error);
+          }
+        })
+        .finally(() => handoffCleanupOperations.delete(handoffCleanup));
+    }, runtimeInputLiveWindowMs);
+    inputTimer.unref?.();
+    inputTimers.set(requestId, inputTimer);
+  };
   // Delta appends the consumer started and that have not settled. The consumer
   // joins them before it settles, whatever way it ends, so their observers
   // never outlive the turn's cleanup.
@@ -1352,6 +1402,17 @@ async function consumeTurn(
     controlPlane.flushStreamingEvents?.();
     await Promise.allSettled([...outstandingDeltas]);
   };
+  // A recovered session can hold questions a lost controller asked. Their
+  // live windows ended with that controller, so they start again here.
+  for (const pending of restoredInputRequests ?? []) {
+    if (pending.input === undefined) continue;
+    try {
+      parsePaperclipQuestionSet(pending.input);
+      armInputHandoff(pending.requestId, pending.turnId);
+    } catch {
+      // Not a durable question.
+    }
+  }
   const consumerBody = (async () => {
     let eventCount = 0;
     let highestContiguousSourceSeq = 0;
@@ -1649,50 +1710,7 @@ async function consumeTurn(
           parsePaperclipQuestionSet(request.input);
           const requestId = request.requestId;
           const turnId = request.turnId;
-          clearInputTimer(requestId);
-          const inputTimer = setTimeout(() => {
-            // Clearing a timeout does not revoke a callback that is already
-            // queued. The map entry is the per-request authority token.
-            if (inputTimers.get(requestId) !== inputTimer) return;
-            inputTimers.delete(requestId);
-            // A timer callback can already be queued when teardown clears
-            // its handle. Re-check the live-turn authority inside the
-            // callback before starting or registering durable work.
-            if (stopConsumer || appendAbort.signal.aborted) return;
-            if (session.handoffRuntimeRequest === undefined) {
-              rejectHandoff?.(
-                new Error("native_runtime_request_handoff_unavailable"),
-              );
-              return;
-            }
-            let handoffCleanup: Promise<unknown>;
-            try {
-              const handoff = session.handoffRuntimeRequest({
-                requestId,
-                turnId,
-                reason: "durable_handoff",
-                signal: appendAbort.signal,
-              });
-              // Durable handoff mutation is synchronous. The returned
-              // promise owns provider interruption only, so it can remain
-              // observed without acquiring authority to delay or reverse
-              // a provider terminal fact.
-              handoffCleanup = handoff.cleanup;
-            } catch (error) {
-              rejectHandoff?.(error);
-              return;
-            }
-            handoffCleanupOperations.add(handoffCleanup);
-            void handoffCleanup
-              .catch((error) => {
-                if (!stopConsumer && !appendAbort.signal.aborted) {
-                  rejectHandoff?.(error);
-                }
-              })
-              .finally(() => handoffCleanupOperations.delete(handoffCleanup));
-          }, runtimeInputLiveWindowMs);
-          inputTimer.unref?.();
-          inputTimers.set(requestId, inputTimer);
+          armInputHandoff(requestId, turnId);
         } catch {
           // Invalid structured inputs remain rejected by the driver and never become durable questions.
         }
@@ -3512,6 +3530,7 @@ export async function executeNativeSession(
               options.providerTurnWait,
               resumedProviderTurnWait,
               checkpoint,
+              recovered ? recoveredSnapshot.pendingRuntimeRequests : undefined,
             )
           : Promise.resolve({
               event: recoveryTerminal,

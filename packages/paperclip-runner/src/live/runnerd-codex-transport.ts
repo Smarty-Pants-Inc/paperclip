@@ -4878,6 +4878,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // checkpoint-backed thread is exposed to the driver.
       const restoreRuntimeRequests = this.#recoveryTurnBindingPending
         && this.options.adoptExistingRunner !== undefined && this.options.provider === "acpx";
+      // Other providers' Runners report no pending requests in their snapshot;
+      // their journal still holds each question the provider is waiting on.
+      const restoreJournalRequests = this.#recoveryTurnBindingPending
+        && this.options.adoptExistingRunner !== undefined && this.options.provider !== "acpx";
       const snapshot = await this.#commandResult("session.snapshot", restoreRuntimeRequests
         ? { includePendingRuntimeRequests: true } : {});
       this.#confirmCheckpointProviderIdentity(
@@ -4922,6 +4926,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             permission: request.method === "session/request_permission",
           });
         }
+      } else if (restoreJournalRequests && activeProviderTurnId !== null) {
+        this.#restoreJournalQuestions();
       }
       // A controller can lose the checkpoint after a continuation is accepted.
       // Keep its prior terminal as the history anchor, so driver recovery can
@@ -5025,6 +5031,45 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /** Whether this exact reattachment delivers the acknowledged Runner events again from the transcript's frontier. */
   redeliversAcknowledgedEvents(): boolean {
     return this.#redeliveredThroughSourceSeq !== null;
+  }
+
+  /**
+   * Restore the questions the provider is still waiting on from the Runner's
+   * journal: each question it created with no later resolution, cancellation
+   * or expiry. A lost controller held them in memory only; restored, the new
+   * driver holds them (instead of cancelling them as stale), so an answer can
+   * reach the provider. Their creation is already durable, so it is not
+   * emitted again.
+   */
+  #restoreJournalQuestions(): void {
+    const core = this.#core;
+    if (core === null) return;
+    const runId = core.store.state.identity.runId;
+    const open = new Map<string, DurableRecoveryCommittedEvent>();
+    for (const event of core.store.state.committedEvents) {
+      if (event.envelope.runId !== runId) continue;
+      const payload = record(record(event.envelope.payload).payload);
+      if (event.eventType === "runtime_request.created") {
+        const requestId = record(payload.request).requestId;
+        if (typeof requestId === "string" && requestId) open.set(requestId, event);
+      } else if (["runtime_request.resolved", "runtime_request.cancelled", "runtime_request.expired"].includes(event.eventType)
+        && typeof payload.requestId === "string") {
+        open.delete(payload.requestId);
+      }
+    }
+    for (const [requestId, event] of open) {
+      const request = record(record(record(event.envelope.payload).payload).request);
+      const method = typeof record(request.origin).method === "string" ? String(record(request.origin).method) : "";
+      if (request.type !== "input" || !["item/tool/requestUserInput", "tool/requestUserInput", "mcpServer/elicitation/request"].includes(method)
+        || this.#bridgedRuntimeInputs.has(requestId)) continue;
+      const params = bridgedCodexQuestionParams(request, method, this.#threadId, this.#turnId);
+      if (!params) continue;
+      this.#restoredRuntimeRequests.push({ id: requestId, method, params });
+      this.#bridgedRuntimeInputs.set(requestId, {
+        durableTurnId: typeof event.envelope.turnId === "string" ? event.envelope.turnId : this.#durableTurnId,
+        permission: false,
+      });
+    }
   }
 
   takeRestoredRuntimeRequests(): CodexRpcServerRequest[] {
