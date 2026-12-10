@@ -666,7 +666,10 @@ emits only the canonical events the transcript lacks. A `paperclip_finish` or
 `paperclip_block` whose outcome the lost controller had already returned is
 mapped again for its canonical events only; nothing goes back to the Runner.
 A frontier that the journal window no longer holds is not delivered again:
-delivery resumes after the ACK, as before.
+delivery resumes after the ACK, as before. Whenever delivery resumes after the
+ACK, the agent messages of the turn the checkpoint names that the journal
+acknowledged and the transcript holds no completion record for are delivered
+again, once, naming no Runner event; nothing else is.
 
 The Codex driver maps ahead of the transcript, so its session checkpoint can be
 saved ahead of it. The checkpoint records the source sequence of the result

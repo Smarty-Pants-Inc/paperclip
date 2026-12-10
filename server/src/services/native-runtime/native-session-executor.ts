@@ -18469,6 +18469,26 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
  * Source sequence 0 means the transcript applied no Runner event; null, that it cannot tell (a transcript
  * written before its rows named their Runner events, or one too long to read back).
  */
+/**
+ * Which of the given agent message items of one provider turn this run's transcript holds any completion
+ * record for from its Runner: the item's completion, or a plan or memory citation its completion derives.
+ */
+async function recordedRunnerTurnItemIds(db: Db, binding: { companyId: string; runId: string },
+  providerTurnId: string, itemIds: readonly string[]) {
+  if (itemIds.length === 0) return [];
+  const itemId = sql<string | null>`coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,messageItemId}',
+    ${heartbeatRunEvents.payload} #>> '{prpEvent,itemId}')`;
+  const rows = await db.selectDistinct({ itemId }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, binding.companyId),
+    eq(heartbeatRunEvents.runId, binding.runId),
+    inArray(heartbeatRunEvents.eventType, ["item.completed", "plan.proposed", "memory.citation.referenced"]),
+    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,sourceKind}' = 'runner'`,
+    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${providerTurnId}`,
+    inArray(itemId, [...itemIds]),
+  ));
+  return rows.flatMap(row => row.itemId ? [row.itemId] : []);
+}
+
 async function runnerApplicationFrontier(db: Db, binding: { companyId: string; runId: string },
   sourceInstanceId: string): Promise<RunnerApplicationFrontier | null> {
   const PAGE = 64, UNNAMED_LIMIT = 512;
@@ -18752,9 +18772,12 @@ async function createRunnerdBackendWithinSessionClaim(
     } : undefined,
   };
   // A lost controller can leave the Runner's ACK ahead of this run's transcript.
-  // Reattaching, the transport resumes at the Runner event the transcript last applied.
+  // Reattaching, the transport resumes at the Runner event the transcript last applied, or, when it
+  // cannot, after the ACK, asking which of the reattached turn's agent messages the transcript holds.
   const reattachTransportOptions = input.restartRecovery?.kind === "reattach_remote_runner" ? {
     applicationFrontier: () => runnerApplicationFrontier(input.db, input.execution.binding, effectiveRunnerInstanceId),
+    recordedTurnItemIds: (providerTurnId: string, itemIds: readonly string[]) =>
+      recordedRunnerTurnItemIds(input.db, input.execution.binding, providerTurnId, itemIds),
   } : {};
   const effectiveRunnerInstanceId =
     durableBinding?.runnerInstanceId ?? input.runnerInstanceId;
