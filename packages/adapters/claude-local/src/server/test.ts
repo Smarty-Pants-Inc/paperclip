@@ -156,7 +156,9 @@ export async function testEnvironment(
     const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
     let localRuntimeCommand: string | null = null;
     try {
-      await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+      await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, env, {
+        localEnv: runtimeEnv,
+      });
       if (!targetIsRemote) {
         localRuntimeCommand = await resolveAdapterExecutionTargetCommandForLogs(
           command,

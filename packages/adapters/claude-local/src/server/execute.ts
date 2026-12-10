@@ -313,11 +313,24 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     env[key] = value;
   }
 
+  // Command prep precedes remote config staging. Do not send controller
+  // paths or ambient provider headers to the guest during bootstrap.
+  const commandPrepEnv = executionTargetIsRemote ? { ...env } : env;
+  if (executionTargetIsRemote) {
+    if (agentHome && typeof shapedEnvConfig.AGENT_HOME !== "string") delete commandPrepEnv.AGENT_HOME;
+    if (config.managedAiConnection && adapterExecutionTargetUsesManagedHome(executionTarget, true)) {
+      delete commandPrepEnv.CLAUDE_CONFIG_DIR;
+    }
+    if (isOpenRouterUrl(commandPrepEnv.ANTHROPIC_BASE_URL)) {
+      commandPrepEnv.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(commandPrepEnv.ANTHROPIC_CUSTOM_HEADERS);
+    }
+  }
   if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)) {
     env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS);
   }
   if (authToken) {
     env.PAPERCLIP_API_KEY = authToken;
+    if (executionTargetIsRemote) commandPrepEnv.PAPERCLIP_API_KEY = authToken;
   }
 
   const runtimeEnv = Object.fromEntries(
@@ -336,12 +349,13 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     installCommand: runtimeCommandSpec?.installCommand,
     detectCommand: runtimeCommandSpec?.detectCommand,
     cwd,
-    env: runtimeEnv,
+    env: commandPrepEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandPrepEnv, {
+    localEnv: runtimeEnv,
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });
