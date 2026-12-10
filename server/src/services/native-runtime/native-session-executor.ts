@@ -30,7 +30,7 @@ import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { bindRunAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
+import { bindRunAttemptOwner, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
@@ -12986,16 +12986,19 @@ async function executePaperclipNativeSessionAttempt(
       throw new NativeControllerDetachedForRestartError();
     }
   };
-  // With cross-process work, an attempt that lost the run leaves its instruction copy to the successor.
-  // This only saves the work: each copy write also requires ownership in its own statement.
-  const collectStoppedWhileOwner = (collect: () => Promise<void>) => async () => {
-    if (crossProcessWorkEnabled() && nativeRunsDetachingForRestart.has(input.execution.binding.runId)) return;
-    try {
-      await collect();
-    } catch (error) {
-      if (!(error instanceof RunAttemptOwnerLostError)) throw error;
-    }
-  };
+  // An attempt bound to its claim (cross-process work, remote run) that lost the run leaves its
+  // instruction copy to the successor. This only saves the work: each copy write also requires
+  // ownership in its own statement. An unbound attempt collects exactly as before: a detach request
+  // or an ongoing Stop never skips its collection.
+  const collectStoppedWhileOwner = (collect: () => Promise<void>) => !runAttemptOwner(input.execution.binding.runId)
+    ? collect : async () => {
+      if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) return;
+      try {
+        await collect();
+      } catch (error) {
+        if (!(error instanceof RunAttemptOwnerLostError)) throw error;
+      }
+    };
   const startupForAdmission = nativeSessionStartups.get(input.execution.binding.runId);
   const assertRunAdmissionActive = () => {
     if (startupForAdmission?.restartAdmissionPending
