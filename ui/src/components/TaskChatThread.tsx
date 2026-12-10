@@ -1399,6 +1399,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     }
     for (const r of liveRuns ?? []) {
+      if (isTerminalRunStatus(map.get(r.id)?.status ?? "")) continue;
       map.set(r.id, {
         id: r.id,
         createdAt: r.createdAt,
@@ -1410,7 +1411,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         lastOutputBytes: r.lastOutputBytes,
       });
     }
-    if (activeRun) {
+    if (activeRun && !isTerminalRunStatus(map.get(activeRun.id)?.status ?? "")) {
       map.set(activeRun.id, {
         id: activeRun.id,
         createdAt: activeRun.createdAt,
@@ -4058,19 +4059,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : showSettlingTail
       ? settlingRun!.id
       : null;
+  const settlingAnswerText = useMemo(() => {
+    if (!showSettlingTail || !settlingRun || isNativePaperclipRunnerRun(settlingRunSource)) return null;
+    const answer = (transcriptByRun.get(settlingRun.id) ?? []).findLast(entry => entry.kind === "assistant" && !entry.delta && entry.text.trim());
+    return answer?.kind === "assistant" ? normalizedMessageText(answer.text) : null;
+  }, [showSettlingTail, settlingRun, settlingRunSource, transcriptByRun]);
   // Suggestions retain their stock tail; direct creations live inside turns.
   const [threadItems, tailSuggestionItems] = useMemo<[TaskChatItem[], TaskChatItem[]]>(() => {
     if (!tailRunId) return [items, []];
     const body: TaskChatItem[] = [];
     const tail: TaskChatItem[] = [];
     for (const item of items) {
+      if (settlingAnswerText && item.kind === "message" && item.author === "agent" && item.sourceRunId === tailRunId &&
+        normalizedMessageText(item.text) === settlingAnswerText) continue;
       if (item.kind === "turn" && !runnerSegmentsById.has(item.id) && (runChainIdsById.get(tailRunId) ?? [tailRunId])
         .some((id) => item.id.startsWith(`${id}:turn`) && !(id === liveRun?.id && isNativePaperclipRunnerRun(liveRun) && item.id.startsWith(`${id}:turn:`)))) continue;
       if (item.kind === "task_handoff" && item.handoff.sourceRunId === tailRunId) continue;
       (coordinatorEnabled && taskCreationSourceRunId(item) === tailRunId ? tail : body).push(item);
     }
     return [body, tail];
-  }, [items, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById]);
+  }, [items, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById, settlingAnswerText]);
   const tailStreaming = Boolean(liveRun) && !stoppingReply;
   const tailRunSource = tailRunId
     ? runs.find((run) => run.id === tailRunId)
@@ -4916,7 +4924,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     state={{ label: "Getting ready", working: true }}
   /> : null);
 
-  const latestRun = runs.reduce<(typeof runs)[number] | undefined>((latest, run) =>
+  const settlingRowOnlyId = settlingRun && !linkedRunMetaById.has(settlingRun.id) && activeRun?.id !== settlingRun.id &&
+    !liveRuns?.some(run => run.id === settlingRun.id) ? settlingRun.id : null;
+  const executionRuns = settlingRowOnlyId ? runs.filter(run => run.id !== settlingRowOnlyId) : runs;
+  const latestRun = executionRuns.reduce<(typeof runs)[number] | undefined>((latest, run) =>
     !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
   const latestRunStatus = terminalStatuses.get(latestRun?.id ?? "") ?? latestRun?.status;
   // Saved replies have createdAt, not the streaming item's atMs. Progress is not an answer.
@@ -4932,7 +4943,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const blockedChat = conversationMode && issueStatus === "blocked" && latestUserComment &&
     latestUserComment.body.trim() !== "/new" && !requestStopped && !requestAnswered && !savedAnswer &&
     !failureNoticeIds.has(requestRun?.id ?? "") && !failureNoticeIds.has(latestRun?.id ?? "") &&
-    !liveRun && !runs.some(run => ["queued", "running", "scheduled_retry"].includes(terminalStatuses.get(run.id) ?? run.status)) &&
+    !liveRun && !executionRuns.some(run => ["queued", "running", "scheduled_retry"].includes(terminalStatuses.get(run.id) ?? run.status)) &&
     !props.retryPreparing && !props.scheduledRetry && !composerPause &&
     !interactions?.some(interaction => interaction.status === "pending") &&
     (!props.interruption || props.interruption.state === "resolved");
