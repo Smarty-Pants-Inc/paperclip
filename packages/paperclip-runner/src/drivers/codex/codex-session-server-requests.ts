@@ -7,7 +7,7 @@ import {
 } from "../../contracts/codex.js";
 import { validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
 import { prpSemanticResultConflictMessage } from "../../contracts/completion-result.js";
-import type { CodexRpcServerRequest } from "./app-server-transport.js";
+import { runnerDeliveryOf, type CodexRpcServerRequest } from "./app-server-transport.js";
 import {
   boundedCodexValue,
   codexToolAcceptsResult as toolAcceptsResult,
@@ -25,7 +25,7 @@ import {
   runtimeRequestProtocolPayload,
 } from "./codex-question-adapter.js";
 import { safeCodexRequestResponse as safeRequestResponse } from "./codex-thread-normalization.js";
-import type { CodexSessionState } from "./codex-session-state.js";
+import { withinRunnerDelivery, type CodexSessionState } from "./codex-session-state.js";
 import { admitResult } from "./codex-session-terminal.js";
 import { boundedText, dynamicToolResponse, record, text } from "./codex-driver-values.js";
 
@@ -37,7 +37,8 @@ export async function handleServerRequest(
     const sourceSequenceBefore = state.sourceSequence;
     let rejected = false;
     try {
-      const response = await handleServerRequestBody(state, request, options.restored === true);
+      const response = await withinRunnerDelivery(state, runnerDeliveryOf(request),
+        () => handleServerRequestBody(state, request, options.restored === true));
       rejected = response.success === false;
       return response;
     } catch (error) {

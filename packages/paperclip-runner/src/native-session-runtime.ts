@@ -2239,12 +2239,18 @@ async function reconcileRecoveryCheckpoint(input: {
   runId: string;
   sourceInstanceId: string;
   signal: AbortSignal;
+  /** The same run reattaching to its live Runner, which delivers again what the transcript lacks. */
+  exactReattachment?: boolean;
 }): Promise<PersistedNativeSession> {
+  // The transcript's high water is recomputed at every recovery.
+  const { transcriptSourceSeq: _previous, ...checkpoint } = input.checkpoint;
+  input = { ...input, checkpoint };
   const checkpointHighWater = checkpointCursor(input.checkpoint.cursor);
   let afterSourceSeq = checkpointHighWater;
   let persistedHighWater = checkpointHighWater;
   let proposalTurnId = input.checkpoint.activeTurnId ?? null;
   let recoveredResult: PrpStructuredRunResult | null = null;
+  let recoveredResultSourceSeq = 0;
   while (true) {
     const replay = await input.controlPlane.replayEvents(
       {
@@ -2283,6 +2289,7 @@ async function reconcileRecoveryCheckpoint(input: {
           throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict");
         }
         recoveredResult = validation.result;
+        recoveredResultSourceSeq = event.sourceSeq;
       }
     }
     const pageHighWater = replay.events.reduce(
@@ -2295,6 +2302,23 @@ async function reconcileRecoveryCheckpoint(input: {
     persistedHighWater = Math.max(persistedHighWater, pageHighWater);
     afterSourceSeq = pageHighWater;
   }
+  // Only the Codex app-server driver records where it emitted its result and
+  // terminals, and only an exact reattachment has the Runner deliver again
+  // what the transcript lacks; other recoveries keep the checkpoint as saved.
+  if (persistedHighWater === checkpointHighWater && checkpointHighWater > 0
+    && input.exactReattachment === true && input.checkpoint.driverKind === "codex_app_server") {
+    // The driver maps ahead of the transcript, so a checkpoint can be saved
+    // ahead of it: its cursor, and a result or terminal whose event never
+    // committed. Record the transcript's highest event; the driver restores
+    // itself to it only when its transport delivers the acknowledged Runner
+    // events again (one decision), which writes what was never written. An
+    // empty transcript keeps the checkpoint: its cursor is then this run's
+    // only evidence that it advanced past its start.
+    const transcriptHighWater = await transcriptHighWaterAtOrBelow(input, checkpointHighWater);
+    if (transcriptHighWater !== null && transcriptHighWater > 0 && transcriptHighWater < checkpointHighWater) {
+      return { ...input.checkpoint, transcriptSourceSeq: transcriptHighWater };
+    }
+  }
   if (
     persistedHighWater === checkpointHighWater &&
     input.checkpoint.cursor === String(checkpointHighWater) &&
@@ -2305,8 +2329,28 @@ async function reconcileRecoveryCheckpoint(input: {
   return {
     ...input.checkpoint,
     cursor: String(persistedHighWater),
-    ...(recoveredResult === null ? {} : { semanticResult: recoveredResult }),
+    ...(recoveredResult === null ? {} : { semanticResult: recoveredResult, semanticResultSourceSeq: recoveredResultSourceSeq }),
   };
+}
+
+/** The highest source sequence the transcript holds at or below `cursor`, or null when it is not near. */
+async function transcriptHighWaterAtOrBelow(
+  input: { controlPlane: ControlPlanePort; runId: string; sourceInstanceId: string; signal: AbortSignal },
+  cursor: number,
+): Promise<number | null> {
+  for (const span of [64, 1_000]) {
+    const afterSourceSeq = Math.max(0, cursor - span);
+    const replay = await input.controlPlane.replayEvents(
+      { runId: input.runId, sourceInstanceId: input.sourceInstanceId, afterSourceSeq, limit: span },
+      { signal: input.signal },
+    );
+    input.signal.throwIfAborted();
+    const highest = replay.events.reduce(
+      (high, event) => event.sourceSeq <= cursor ? Math.max(high, event.sourceSeq) : high, -1);
+    if (highest >= 0) return highest;
+    if (afterSourceSeq === 0) return 0;
+  }
+  return null;
 }
 
 async function replayCheckpointedTurnTerminal(input: {
@@ -2795,6 +2839,7 @@ export async function executeNativeSession(
           runId: input.binding.runId,
           sourceInstanceId: options.runnerInstanceId,
           signal,
+          exactReattachment: options.retainedRunnerReattachment === true,
         }),
     });
     reconciledRecoveryCheckpoint = persistedSession;

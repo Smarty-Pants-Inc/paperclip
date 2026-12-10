@@ -654,6 +654,53 @@ The ACK means that every source event through sequence 9 is committed or
 deduplicated. The runner rejects an ACK that moves backward or beyond its
 produced source cursor. It removes only events at or below a valid ACK.
 
+The ACK records the controller's journal, not the run's transcript. A
+controller can be lost after its journal saved an event and before the
+transcript committed what the driver made of it. Each canonical event a driver
+makes of a Runner event names that event (`runnerDelivery`: its source event
+ID and sequence, and the canonical event's position among them), so the
+transcript records how far it has applied the Runner's events. An exact
+reattach reads that frontier and delivers again from the Runner event it
+names, in source order, through the ACK and on. Mapping that event again
+emits only the canonical events the transcript lacks. A `paperclip_finish` or
+`paperclip_block` whose outcome the lost controller had already returned is
+mapped again for its canonical events only; nothing goes back to the Runner.
+A frontier that the journal window no longer holds is not delivered again:
+delivery resumes after the ACK, as before. Whenever delivery resumes after the
+ACK, the agent messages of the turn the checkpoint names that the journal
+acknowledged and the transcript holds no completion record for are delivered
+again, once, naming no Runner event; nothing else is.
+
+The Codex driver maps ahead of the transcript, so its session checkpoint can be
+saved ahead of it. The checkpoint records the source sequence of the result
+proposal and of each turn terminal the driver emitted. When an exact
+reattachment recovers a Codex app-server checkpoint whose cursor is above the
+transcript's highest event for the driver's source, and the transport delivers
+the acknowledged Runner events again from the transcript's frontier, the driver
+restores itself to that event: it drops a result or terminal emitted above it
+(that turn is active again), and the Runner events delivered again write its
+events. Without that redelivery the checkpoint is kept as saved, so nothing is
+dropped that no event would write again. The driver then numbers new events
+after the transcript's highest, so a late row of a lost controller collides on
+the unique source sequence instead of landing beside the successor's. A
+collision is never a deduplication: the later writer's append fails with
+`native_event_replay_conflict`. When the successor wrote that sequence first,
+the lost controller's append fails; when the lost controller's row landed
+first, the successor's append fails, and so does its run. A checkpoint saved
+before this change records no such sequences: its cursor is restored to the
+transcript's, and nothing is dropped.
+
+An exact reattach of a transcript that names no Runner event delivers every
+retained Runner event again, unless the transcript holds a provider turn's
+start: then it was written before its rows named their Runner events, and
+delivery resumes after the ACK, as before.
+
+The transport hands the driver a Runner event's notifications and requests in
+source order. A semantic tool call starts only after the driver has mapped
+every earlier Runner event, and a `paperclip_finish` or `paperclip_block` holds
+later events until it returns, so its verifications and proposed result fall
+between the canonical events of the Runner events around it.
+
 The controller stages routine priority 1 and 2 event snapshots with asynchronous
 file writes and file fsyncs. Those operations let unrelated HTTP requests run
 while the volume is slow. Rename and directory fsync remain synchronous. The
@@ -671,7 +718,9 @@ authentication, and semantic tool input retain synchronous persistence. The
 lifecycle rule also covers producers that label a terminal event priority 1.
 A terminal suffix remains in the same
 control-loop turn. Semantic tool admission and dispatch cannot yield to a
-replacement connection between those operations.
+replacement connection between those operations. Once dispatched, the call may
+wait for the driver to map earlier Runner events. A successor that finds an
+admitted call without its result dispatches it again.
 Controller replacement must still stop ingress and drain admitted processing
 before a successor reuses the journal. External control routes stop their
 reconnect loop before the controller joins admitted work. An incomplete drain
