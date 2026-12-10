@@ -114,17 +114,16 @@ export function invalidateInteractionRecordViews(
         void queryClient.invalidateQueries(late);
       }, () => undefined);
     }
-    if (cancelAttention) void queryClient.cancelQueries({ queryKey: attentionKey });
-    for (const name of names) {
-      for (const view of ["interactions", "pending-questions", "decision-receipts"]) {
-        void queryClient.cancelQueries({ queryKey: ["issues", view, name] });
-      }
-    }
-  } else {
-    for (const queryKey of keys) {
-      if (!cancelAttention && queryKey === attentionKey) continue;
-      void queryClient.cancelQueries({ queryKey });
-    }
+    for (const name of names) void queryClient.cancelQueries({ queryKey: ["issues", "interactions", name] });
+  }
+  for (const queryKey of keys) {
+    if (!cancelAttention && queryKey === attentionKey) continue;
+    // With the answered interaction known, its task's lists were cancelled just
+    // above and no other task's are. The chat's pending question and receipts
+    // are keyed by the conversation that shows them, which is not known here,
+    // so those reads are cancelled for every conversation, as before.
+    if (interaction && queryKey === keys[0]) continue;
+    void queryClient.cancelQueries({ queryKey });
   }
   if (interaction) {
     // UUID and identifier routes can both be mounted. Give every cached copy
