@@ -818,7 +818,12 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       envelope: Record<string, unknown>;
     }
   >();
-  type CompletedContent = { payload: Record<string, unknown>; ts: string; contentVersion: TranscriptEntry["contentVersion"] };
+  type CompletedContent = {
+    payload: Record<string, unknown>;
+    ts: string;
+    contentVersion: TranscriptEntry["contentVersion"];
+    prpItemTurnId?: string;
+  };
   const completedAgentMessages = new Map<string, CompletedContent>();
   const completedReasoning = new Map<string, CompletedContent>();
   const emittedCompletedItems = new Set<string>();
@@ -900,7 +905,12 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType !== "item.completed") continue;
     const kind = identity.kind;
     if (isAssistantItemKind(kind) && itemId && normalizedItemText(payload)) {
-      completedAgentMessages.set(itemId, { payload, ts: timestamp(event, envelope), contentVersion: canonicalRunnerContentVersion(envelope) });
+      const turnId = text(envelope.turnId);
+      completedAgentMessages.set(itemId, {
+        payload, ts: timestamp(event, envelope), contentVersion: canonicalRunnerContentVersion(envelope),
+        ...(envelope.sourceKind === "runner" && envelope.itemId === itemId &&
+          text(envelope.sourceEventId)?.trim() && turnId?.trim() ? { prpItemTurnId: turnId } : {}),
+      });
     }
     if (kind === "reasoning" && itemId && normalizedItemText(payload)) {
       completedReasoning.set(itemId, { payload, ts: timestamp(event, envelope), contentVersion: canonicalRunnerContentVersion(envelope) });
@@ -1068,6 +1078,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         kind: "assistant", ts, text: startsNewMessage && !value.startsWith("\n") ? `\n\n${value}` : value,
         ...(delta ? { delta: true } : {}), completedAt: completion?.ts, contentVersion: completion?.contentVersion,
         channel: contentIdentity.assistantChannel,
+        // Do not lend completion ownership to a delta or a rendered summary.
+        ...(!delta && value === raw && completion?.prpItemTurnId ? { prpItemTurnId: completion.prpItemTurnId } : {}),
         ...(itemId ? { itemId } : {}),
       });
       if (streamedMessage) {

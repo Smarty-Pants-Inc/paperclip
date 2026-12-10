@@ -17,6 +17,8 @@ export type TranscriptEntry = SharedTranscriptEntry & {
   /** A completed-only tool record supplied no durable call/start timestamp. */
   authoredAtUnknown?: boolean;
   providerEventId?: string;
+  /** Turn named by the validated native PRP item completion, not its payload. */
+  prpItemTurnId?: string;
   contentVersion?: TranscriptContentVersion;
   eventSeq?: number;
   steeringEvent?: { kind: "ack" | "input" | "end"; turnId: string | null; commentId?: string; inputId?: string; command?: boolean };
