@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useMutationState, useQueryClient } from "@tanstack/react-query";
+import { useMutationState, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import type { IssueThreadInteraction, RequestConfirmationInteraction } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
@@ -43,18 +43,21 @@ function useResumeReview(interaction: RequestConfirmationInteraction, disabled: 
   const resume = useAccountBoundMutation({
     mutationKey,
     mutationFn: () => issuesApi.resumeReview(interaction.issueId, interaction.id),
-    // An acknowledged Resume uses up the offer this page was showing. Stop any read of the card that
-    // left before the acknowledgement, then drop the offer under every key the page may be watching:
-    // only a read that succeeds after this can offer Resume again, whether or not the next one does.
-    // One refresh follows; the page's own rules retry a failed read, and the request is never repeated.
+    // An acknowledged Resume uses up the offer this page was showing. Stop any read of this task's
+    // card that left before the acknowledgement, then drop the offer under every name the task is
+    // cached by: only a read that succeeds after this can offer Resume again, whether or not the next
+    // one does. One refresh follows; the page's own rules retry a failed read, and the request is
+    // never repeated. Another task's card is none of this request's business: its reads are left alone.
     onSuccess: async () => {
-      await client.cancelQueries({ queryKey: ["issues", "interactions"] });
-      client.setQueriesData<IssueThreadInteraction[]>({ queryKey: ["issues", "interactions"] },
+      const cards = taskInteractionLists(client, interaction);
+      await client.cancelQueries(cards);
+      client.setQueriesData<IssueThreadInteraction[]>(cards,
         rows => Array.isArray(rows) ? rows.map(row => row.id === interaction.id ? { ...row, canResumeReview: false } : row) : rows);
-      void client.invalidateQueries({ queryKey: ["issues"] });
+      void client.invalidateQueries({ queryKey: ["issues"],
+        predicate: query => query.queryKey[1] !== "interactions" || cards.predicate(query) });
     },
-    // A refused Resume means this page's answer is old: read the card again.
-    onError: () => void client.invalidateQueries({ queryKey: ["issues", "interactions"] }),
+    // A refused Resume means this page's answer is old: read this task's card again.
+    onError: () => void client.invalidateQueries(taskInteractionLists(client, interaction)),
   });
   const press = () => {
     // Cache status changes synchronously in mutate(), before React rerenders:
@@ -64,6 +67,22 @@ function useResumeReview(interaction: RequestConfirmationInteraction, disabled: 
     resume.mutate();
   };
   return { pending, resume, press };
+}
+
+/** The cached interactions lists of this card's task, and no other task's. A task is cached by its
+ * id or by its identifier, whichever the page was opened with, and the card only knows the id: the
+ * other names are the key of any list that holds the card, and what a cached copy of the task says. */
+function taskInteractionLists(client: QueryClient, interaction: RequestConfirmationInteraction) {
+  const names = new Set<unknown>([interaction.issueId]);
+  for (const [key, rows] of client.getQueriesData<IssueThreadInteraction[]>({ queryKey: ["issues", "interactions"] })) {
+    if (Array.isArray(rows) && rows.some(row => row.id === interaction.id)) names.add(key[2]);
+  }
+  for (const [key, task] of client.getQueriesData<{ id?: string; identifier?: string | null }>({ queryKey: ["issues", "detail"] })) {
+    if (task?.id !== interaction.issueId) continue;
+    names.add(key[2]);
+    if (task.identifier) names.add(task.identifier);
+  }
+  return { queryKey: ["issues", "interactions"], predicate: (query: Query) => names.has(query.queryKey[2]) };
 }
 
 /** A pending native completion review has one action footer, and Resume owns its leading cell. */
