@@ -55,6 +55,23 @@ import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
 import { markIssueReadComment } from "../lib/issue-queued-comment-queue";
 
+type ChatDelivery = Pick<NonNullable<IssueComment["chatDeliveryIntent"]>, "mode" | "runId">;
+export type QueuedInterruptWitness = {
+  queueId: string; revision: string;
+  target: { commentId: string; revision: string; targetRunId: string | null };
+};
+
+export function queuedInterruptWitness(queue: IssueQueuedCommentQueue, commentId: string): QueuedInterruptWitness {
+  const comment = queue.entries.find(entry => entry.comment.id === commentId)?.comment;
+  if (!queue.queueId || !comment) throw new Error("The queued messages changed. Refresh and try again.");
+  const intent = comment.chatDeliveryIntent;
+  return {
+    queueId: queue.queueId, revision: queue.revision,
+    target: { commentId, revision: intent?.revision ?? new Date(comment.updatedAt).toISOString(),
+      targetRunId: intent?.mode === "interrupt" ? intent.runId : queue.targetRunId },
+  };
+}
+
 function hasCommentReceipt(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
@@ -599,16 +616,16 @@ export const issuesApi = {
     ),
   interruptQueuedComments: (
     id: string,
-    data: { queueId: string; targetRunId: string | null; revision: string },
+    data: QueuedInterruptWitness,
   ) => api.post<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments/interrupt`, data),
   interruptLatestQueuedComments: async (id: string, expectedTargetRunId: string | null): Promise<IssueQueuedCommentQueue> => {
     const queue = await issuesApi.getQueuedComments(id);
     if (!queue.queueId || (queue.targetRunId && queue.targetRunId !== expectedTargetRunId)) {
       throw new Error("The queued messages changed. Refresh and try again.");
     }
-    return issuesApi.interruptQueuedComments(id, {
-      queueId: queue.queueId, revision: queue.revision, targetRunId: queue.targetRunId,
-    });
+    const first = queue.entries[0];
+    if (!first) throw new Error("The queued messages changed. Refresh and try again.");
+    return issuesApi.interruptQueuedComments(id, queuedInterruptWitness(queue, first.comment.id));
   },
   steerQueuedComment: (
     id: string,
@@ -750,16 +767,18 @@ export const issuesApi = {
     attachmentIds?: string[],
     clientRequestId?: string,
     nativeCommand?: "swarm",
+    chatDelivery?: ChatDelivery,
   ) =>
     confirmedCommentResponse(
-      api.post<IssueComment>(`/issues/${id}/comments`, {
+      api.post<IssueComment | { comment: IssueComment }>(`/issues/${id}/comments`, {
         body,
         ...(nativeCommand ? { nativeCommand } : {}),
+        ...(chatDelivery ? { chatDelivery } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),
         ...(attachmentIds?.length ? { attachmentIds } : {}),
-      }),
+      }).then(receipt => receipt && typeof receipt === "object" && "comment" in receipt ? receipt.comment : receipt),
       hasCommentReceipt,
     ),
   cancelComment: (id: string, commentId: string) =>
