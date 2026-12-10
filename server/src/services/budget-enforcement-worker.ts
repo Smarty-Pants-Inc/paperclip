@@ -13,10 +13,13 @@ import {
 } from "./budgets.js";
 import { hasPendingBudgetEvaluation } from "./budget-evaluation-work.js";
 import { hasDeliverableBudgetResume, hasPendingBudgetResumeForRun, nextBudgetResumeClaimExpiryAt } from "./budget-resume-continuation.js";
+import type { createInstanceScanLease } from "./instance-scan-lease.js";
 import { readCostAccountingWork } from "./run-cost-accounting.js";
+import { indexPendingUsageReceipts, replayUsageReceipts } from "./usage-receipts.js";
 import { subscribeAllCompanyLiveEvents } from "./live-events.js";
 
 type Coordinator = Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">;
+type InstanceScanLease = ReturnType<typeof createInstanceScanLease>;
 const accountingWakes = new WeakMap<Db, () => void>();
 
 /** A durable filesystem receipt can need recovery even when its database
@@ -95,16 +98,38 @@ export function registerBudgetEnforcementWork(db: Db, coordinator: Coordinator, 
 
 /** Accounting repairs admitted work and never dispatches another paid turn.
  * A waiting partial receipt stays held without polling unchanged debt. */
-export function registerCostAccountingWork(db: Db, coordinator: Coordinator, reconcile: () => Promise<unknown>) {
+export function registerCostAccountingWork(
+  db: Db, coordinator: Coordinator, reconcile: () => Promise<unknown>, scanLease?: InstanceScanLease,
+) {
   let nextDeadline: number | null = null;
+  let sharedPassRan = false;
   const worker = coordinator.register(DELIVERY_QUEUES.accounting, {
     retryMs: 5_000,
     runDuringDrain: true,
     async run(signal) {
       if (signal.aborted) return;
+      if (scanLease) {
+        const admitted = await scanLease.tryAcquire();
+        if (signal.aborted) return;
+        if (!admitted) {
+          // Keep this pass's retry even if cleanup changes the shared cache
+          // while local receipt replay is in flight.
+          nextDeadline = scanLease.nextCheckAt()?.getTime() ?? null;
+          await replayUsageReceipts(db);
+          return;
+        }
+      }
       await withBudgetSpan("budget.accounting.recover", reconcile);
+      if (scanLease) sharedPassRan = !signal.aborted;
     },
-    async hasPending() {
+    async hasPending(runAllowed = true) {
+      if (scanLease) {
+        // Consume only this accounting pass's admission. The coordinator can
+        // skip run(), and a cleanup pass can update the shared lease meanwhile.
+        const canInspectSharedWork = sharedPassRan && runAllowed;
+        sharedPassRan = false;
+        if (!canInspectSharedWork) return (await indexPendingUsageReceipts()).size > 0;
+      }
       const work = await readCostAccountingWork(db);
       nextDeadline = work.nextRunAt;
       return work.pending;

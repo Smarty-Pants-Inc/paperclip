@@ -98,6 +98,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
 import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
   registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
+import { createInstanceScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
 import { setSentryRunLinkResolver } from "./sentry-links.js";
 import { createSentryRunLinkResolver } from "./services/sentry-run-links.js";
@@ -794,8 +795,11 @@ async function startServerWithDatabaseTeardown(
   startupDatabase.close = closeDatabaseClients;
   installRunIntakeStallWatch(db);
   startupTimeline.mark("database");
-  // Split-process claims use a table that the migration sequence leaves out.
-  if (crossProcessWorkEnabled()) await provisionProcessWorkClaims(pluginMigrationDb);
+  // Split-process coordination tables are outside the migration sequence.
+  if (crossProcessWorkEnabled()) {
+    await provisionProcessWorkClaims(pluginMigrationDb);
+    await provisionInstanceScanLease(pluginMigrationDb);
+  }
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
   await migrateCloudConfiguration(db as any);
   await initializeAdapterSettings(db as any);
@@ -1601,7 +1605,8 @@ async function startServerWithDatabaseTeardown(
   });
   // Its stop also removes the run-status listener that wakes resume delivery.
   server.on("close", () => { void budgetEnforcementWorker.stop(); });
-  const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting);
+  const instanceScanLease = crossProcessWork ? createInstanceScanLease(db) : undefined;
+  const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting, instanceScanLease);
   server.on("close", accountingWorker.stop);
   const personCommentWaitWorker = registerPersonCommentWaitWork(db, deliveryWork);
   server.on("close", personCommentWaitWorker.stop);
@@ -1662,6 +1667,8 @@ async function startServerWithDatabaseTeardown(
   const startEnvironmentCleanup = async () => {
     const worker = registerEnvironmentCleanupWork(db, deliveryWork, {
       sweepPending: runEnvironmentLeaseCleanupSweep,
+      instanceScanLease,
+      flushLocalOrphanCleanups: cleanupInspectionRuntime.flushLocalOrphanCleanups,
       historical: isCloudManagedInstance() ? historicalCleanup : undefined,
       canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
       minimumSpacingMs: config.heartbeatSchedulerIntervalMs,
