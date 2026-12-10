@@ -3466,6 +3466,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       for (const replies of repliesByText.values()) replies.sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
       let combinedBoardFinalId: string | undefined;
+      let combinedBoardCommentAnchor: string | undefined;
       const settledSegmentFinalResponse = (
         segmentIndex: number,
         parsed: readonly TaskChatItem[],
@@ -3507,9 +3508,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               !progressCommentIds.has(comment.id) &&
               !replyPlacementByCommentId.has(comment.id) &&
               (decidedCommentId === undefined || decidedCommentId === comment.id) && comment.body === body);
-            const saved = matches.length === 1 ? messageItemsById.get(matches[0]!.id) : undefined;
-            if (saved) {
+            const comment = matches.length === 1 ? matches[0] : undefined;
+            const saved = comment && messageItemsById.get(comment.id);
+            if (comment && saved) {
               combinedBoardFinalId = final.id;
+              // A standalone row retained under a different client key keeps its anchor.
+              if ((comment.clientId ?? saved.id) === saved.id) combinedBoardCommentAnchor = saved.id;
               return { ...saved, completedAtMs: final.completedAtMs, atMs: final.atMs ?? toMs(saved.createdAtIso) };
             }
           }
@@ -3627,6 +3631,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnId,
           workHistory: segmentWorkHistory,
           finalResponse: finalResponse ?? null,
+          finalCommentAnchorId: combinedBoardCommentAnchor,
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
