@@ -11,6 +11,8 @@ import { logActivity } from "./activity-log.js";
 import { taskHistoryReadsForRun } from "./queued-comment-delivery.js";
 import { undeliveredLegacyUserCommentIds } from "./explicit-native-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
@@ -138,6 +140,59 @@ type Input = {
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as const;
+
+async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }) {
+  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+    .from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+      sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+    )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).for("update");
+  const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx, input.companyId, input.issueId, input.agentId,
+    saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
+  const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+  if (!head) return;
+  const payload = object(head.payload);
+  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), forceFreshSession: true, previousRunId: input.sourceRunId,
+    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
+  await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
+    .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
+}
+
+export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;
+  context: Record<string, unknown> }) {
+  const sourceRunId = await savedInputContinuationSource(tx, input);
+  if (!sourceRunId) return;
+  const [wake] = await tx.select({ payload: agentWakeupRequests.payload, actorType: agentWakeupRequests.requestedByActorType,
+    actorId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.wakeId)));
+  if (!wake || wake.actorType !== "user" || !wake.actorId) return;
+  const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
+  const owed = await personRetryOwedQuestionIds(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
+    sourceRunId, userId: wake.actorId, unstopped: true }) ?? [];
+  if (!owed.length) return;
+  const { inSavedOrder } = await import("./conversation-owed-input.js");
+  const ids = await inSavedOrder(tx, input.companyId, input.issueId, [...owed, ...queuedCommentIdsFromRunContext(input.context)]);
+  Object.assign(input.context, withQueuedCommentIdsInRunContext(input.context, ids), { carriedQuestionCommentIds: owed });
+  if (!queuedCommentIdsFromWakePayload(wake.payload).length) return;
+  await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(wake.payload, ids), updatedAt: new Date() })
+    .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.wakeId)));
+}
+
+export async function savedInputContinuationSource(db: Db, input: { companyId: string; issueId: string; context: Record<string, unknown> })
+  : Promise<string | null> {
+  const sourceRunId = object(input.context[SAVED_INPUT_CONTINUATION_KEY]).sourceRunId;
+  if (typeof sourceRunId !== "string" || input.context.previousRunId !== sourceRunId) return null;
+  const [record] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${sourceRunId}`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'saved_input'`)).limit(1);
+  return record ? sourceRunId : null;
+}
 
 function holdRunId(evidence: Record<string, unknown>): string | null {
   const value = evidence.runId ?? evidence.sourceRunId;
@@ -651,6 +706,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
+  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
   if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
 
   let primaryId: string;
