@@ -86,24 +86,27 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
   const parked = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
     .filter(isUuidLike);
   const copiedTake = parseObject(context.parkedInputTaken);
-  const settledCopy = copiedTake.runId !== run.id && Array.isArray(copiedTake.commentIds)
-    ? copiedTake.commentIds.filter((id): id is string => typeof id === "string" && !parked.includes(id)) : [];
+  const copiedAdded = (key: string) => copiedTake.runId !== run.id && Array.isArray(copiedTake[key])
+    ? (copiedTake[key] as unknown[]).filter((id): id is string => typeof id === "string") : [];
+  const addedInput = copiedAdded("inputAdded"), addedMarks = copiedAdded("marksAdded");
   const own = [...queuedCommentIdsFromRunContext(context), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : [])]
-    .filter(id => !settledCopy.includes(id));
+    .filter(id => !addedInput.includes(id));
   const carried = Array.isArray(context.carriedQuestionCommentIds)
-    ? context.carriedQuestionCommentIds.filter((id): id is string => typeof id === "string" && !settledCopy.includes(id)) : [];
+    ? context.carriedQuestionCommentIds.filter((id): id is string => typeof id === "string" && !addedMarks.includes(id)) : [];
+  const copiedAdditions = addedInput.length > 0 || addedMarks.length > 0;
   const ownInputOnly = () => ({ ...withQueuedCommentIdsInRunContext(context, [...new Set(own)]), carriedQuestionCommentIds: carried });
-  if (!parked.length) return settledCopy.length ? ownInputOnly() : null;
+  if (!parked.length) return copiedAdditions ? ownInputOnly() : null;
   const taken = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, parked),
     eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
     isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
     sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
   )).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
-  if (!taken.length) return settledCopy.length ? ownInputOnly() : null;
+  if (!taken.length) return copiedAdditions ? ownInputOnly() : null;
   const ids = [...taken, ...new Set(own.filter(id => !taken.includes(id)))];
   return { ...withQueuedCommentIdsInRunContext(context, ids), carriedQuestionCommentIds: [...new Set([...taken, ...carried])],
-    parkedInputTaken: { runId: run.id, commentIds: taken } };
+    parkedInputTaken: { runId: run.id, commentIds: taken, inputAdded: taken.filter(id => !own.includes(id)),
+      marksAdded: taken.filter(id => !carried.includes(id)) } };
 }
 
 /** Issue-release hook: settle proved Pi input, or park input from a failed start. */
