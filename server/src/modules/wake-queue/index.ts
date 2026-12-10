@@ -174,7 +174,7 @@ export function createQueuedCommentQueue(db: Db, deps: QueuedCommentQueuePostgre
   return {
     readBoardQueue: readBoardQueuedComments,
     lockBoardQueue: lockBoardQueuedComments,
-    steerQueuedComment: createBoardQueuedCommentSteering(db),
+    steerQueuedComment: createBoardQueuedCommentSteering(db, { requireQueueHead: true }),
     editQueuedComment: createEditQueuedComment({ issueLock }),
     reorderQueuedComments: createReorderQueuedComments({ issueLock }),
     discardQueuedComment: createDiscardQueuedComment({ issueLock }),

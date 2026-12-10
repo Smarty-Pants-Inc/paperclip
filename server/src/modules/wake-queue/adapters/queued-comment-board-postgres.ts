@@ -195,7 +195,7 @@ export async function findAutomaticSteeringHead(
   const claimed = firstTurnClaimedCommentIds(activeRun as IssueQueueRun);
   for (const wake of wakes) {
     const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id));
-    if (!ids.length || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext))) continue;
+    if (!ids.length || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) continue;
     const comments = await executor.select().from(issueComments).where(and(
       eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
       inArray(issueComments.id, ids), isNull(issueComments.deletedAt),
@@ -264,7 +264,7 @@ export async function closeConversationResetHold(executor: Db, scope: { companyI
     const comments = await queueCommentsForWake(executor, scope.issueId, wake, null);
     const head = comments[0];
     if (head && isAutomaticSteeringComment(head, current.issue.conversationAgentId) &&
-        isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext))) {
+        isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) {
       if (!head.authorAgentId) continue;
     }
     return closeHeldNativeTurn(current.runId);
@@ -558,13 +558,17 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
             // Admission also takes this issue lock. Recheck the global FIFO
             // after locking, not just the optimistic snapshot: a concurrent
             // older person wake must not be overtaken by automatic delivery.
-            if (options.requireQueueHead) {
-              const first = run ? await findAutomaticSteeringHead(tx, issue, run) : null;
-              if (!first || first.queueId !== input.queueId || first.commentId !== commentId) {
-                throw new QueuedCommentMutationError("queued_comment_order_mismatch", "Older steerable input must be delivered first");
-              }
-              if (!wake || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext))) {
-                throw new QueuedCommentMutationError("steering_unsupported", "This wake needs ordinary admission");
+            if (options.requireQueueHead && run?.status === "running" && wake &&
+                isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) {
+              const [comment] = await tx.select().from(issueComments).where(and(
+                eq(issueComments.id, commentId), eq(issueComments.companyId, issue.companyId),
+                eq(issueComments.issueId, issue.id), isNull(issueComments.deletedAt),
+              )).limit(1);
+              if (comment && isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "")) {
+                const first = await findAutomaticSteeringHead(tx, issue, run);
+                if (!first || first.queueId !== input.queueId || first.commentId !== commentId) {
+                  throw new QueuedCommentMutationError("queued_comment_order_mismatch", "Older steerable input must be delivered first");
+                }
               }
             }
             // Recheck under the queue lock against edits and later-row delivery.
@@ -677,6 +681,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
     const identity = await adapter.reserveIdentity(input);
     const identityScope = identity ?? { companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId };
     let attempted = false;
+    let alreadyDispatching = false;
     let reservation: Record<string, unknown> | null = null;
     try {
       const prepared = await adapter.withLockedTarget(input, async (locked, tx, wake) => {
@@ -700,10 +705,14 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
         }
         const reservations = { ...parseObject(wake?.payload?.queuedSteeringReservations) };
         const existing = parseObject(reservations[input.commentId]);
-        const currentTurnId = await readActiveNativeTurn(tx as unknown as Db, input.issue.companyId, input.targetRunId);
-        const expectedTurnId = typeof existing.expectedTurnId === "string" ? existing.expectedTurnId : currentTurnId;
-        if (!expectedTurnId) throw new QueuedCommentMutationError("steering_temporarily_unavailable", "The runner has not announced an active turn yet");
         const savedAck = await storedSteeringAcknowledgement(tx as unknown as Db, identityScope);
+        if (existing.queueId && !savedAck) {
+          alreadyDispatching = true;
+          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
+        }
+        const expectedTurnId = typeof existing.expectedTurnId === "string" ? existing.expectedTurnId
+          : await readActiveNativeTurn(tx as unknown as Db, input.issue.companyId, input.targetRunId);
+        if (!expectedTurnId) throw new QueuedCommentMutationError("steering_temporarily_unavailable", "The runner has not announced an active turn yet");
         if (savedAck) {
           if (savedAck.turnId !== expectedTurnId) {
             throw new QueuedCommentMutationError("queued_comment_stale_target", "The saved receipt belongs to a different turn");
@@ -713,22 +722,11 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
           if (!recoveredQueue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
           return { queue: recoveredQueue, turnId: savedAck.turnId, duplicate: true as const };
         }
-        if (existing.queueId) {
-          if (existing.queueId !== input.queueId || existing.messageDigest !== messageDigest ||
-              existing.commentUpdatedAt !== commentUpdatedAt) {
-            throw new QueuedCommentMutationError("queued_comment_stale_target", "The reserved message revision changed");
-          }
-          if (existing.ownerId === localSteeringOwnerId) {
-            throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
-          }
-          reservation = existing;
-        } else {
-          reservation = { queueId: input.queueId, messageDigest, commentUpdatedAt, expectedTurnId, ownerId: localSteeringOwnerId };
-          reservations[input.commentId] = reservation;
-          await tx.update(agentWakeupRequests).set({
-            payload: { ...parseObject(wake?.payload), queuedSteeringReservations: reservations }, updatedAt: new Date(),
-          }).where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId)));
-        }
+        reservation = { queueId: input.queueId, messageDigest, commentUpdatedAt, expectedTurnId, ownerId: localSteeringOwnerId };
+        reservations[input.commentId] = reservation;
+        await tx.update(agentWakeupRequests).set({
+          payload: { ...parseObject(wake?.payload), queuedSteeringReservations: reservations }, updatedAt: new Date(),
+        }).where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId)));
         return { queue, message, turnId: expectedTurnId, messageDigest, commentUpdatedAt, duplicate: false as const };
       });
       if (prepared.duplicate) return { queue: prepared.queue, turnId: prepared.turnId, duplicate: true };
@@ -764,7 +762,8 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
       return { queue, turnId: acknowledgement.turnId, duplicate: false };
     } catch (error) {
       if (reservation && !steeringDeliveryIsUncertain(error, attempted)) await clearLocalSteeringReservation(db, input, reservation);
-      if (identity && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
+      // A refused retry must not reject the pending identity of the original dispatch.
+      if (identity && !alreadyDispatching && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
       throw error;
     }
   };
