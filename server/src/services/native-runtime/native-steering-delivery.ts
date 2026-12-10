@@ -72,9 +72,14 @@ export async function readNativeSteeringOwner(db: Pick<Db, "select">, input: Ste
 }
 
 export function nativeSteeringReserved(result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) {
+  const local = result?.queuedSteeringReservations;
+  const reservation = typeof local === "object" && local !== null && !Array.isArray(local)
+    ? (local as Record<string, unknown>)[commentId] : null;
   return commands(result).some(command => command.state === "pending" && command.reserved === true
     && command.input.queueId === queueId && command.input.commentId === commentId)
-    || automaticSteeringSends(result).some(send => send.state === "pending" && send.queueId === queueId && send.commentId === commentId);
+    || automaticSteeringSends(result).some(send => send.state === "pending" && send.queueId === queueId && send.commentId === commentId)
+    || (typeof reservation === "object" && reservation !== null && !Array.isArray(reservation)
+      && (reservation as Record<string, unknown>).queueId === queueId);
 }
 
 /** The owner's send claim: the caller already holds the coordinator (lockNativeSteeringOwner). */

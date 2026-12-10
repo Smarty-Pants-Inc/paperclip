@@ -686,6 +686,15 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       } catch {
       }
       await this.#onCommittedEvent?.(event, persisted.row.seq);
+      // Provider readiness can arrive after a comment was durably saved while
+      // the runner was unavailable. Reconsider it on the committed turn
+      // boundary; the adapter drains asynchronously and never blocks this ACK.
+      if (event.eventType === "turn.started" || event.eventType === "turn.accepted") {
+        void import("../../modules/wake-queue/index.js").then(({ reconsiderQueuedCommentSteering }) =>
+          reconsiderQueuedCommentSteering(this.#db, { companyId: this.#binding.companyId,
+            issueId: this.#binding.issueId, agentId: this.#binding.agentId }),
+        ).catch(() => {});
+      }
       const diagnosticCodes = extractRunPlatformDiagnosticsFromEvent(
         persisted.row.eventType,
         persisted.row.message,

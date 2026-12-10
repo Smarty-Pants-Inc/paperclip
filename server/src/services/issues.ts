@@ -165,6 +165,7 @@ import type {
   IssueComment,
   IssueCommentAuthorType,
   IssueCommentDerivedAuthorSource,
+  IssueCommentChatDeliveryIntent,
   IssueCommentMetadata,
   IssueCommentPresentation,
   IssueBlockerAttention,
@@ -13849,6 +13850,8 @@ export function issueService(db: Db) {
         kvLabels?: Record<string, string>;
         schemaBlocks?: SchemaBlock[];
         authorizationReason?: string | null;
+        /** Server-generated chat delivery intent, inserted atomically with the comment request receipt. */
+        chatDeliveryIntent?: IssueCommentChatDeliveryIntent | null;
         /** Server-only final assistant response, never a tool/progress comment. */
         completionReply?: boolean;
         /** Server-only plugin ingress: another agent's authored input, not the
@@ -14256,6 +14259,7 @@ export function issueService(db: Db) {
           clientRequestId: options?.clientRequestId ?? null,
           presentation,
           metadata,
+          chatDeliveryIntent: options?.chatDeliveryIntent ?? null,
           ...(options?.kvLabels !== undefined ? { kvLabels: options.kvLabels } : {}),
           ...(options?.schemaBlocks !== undefined ? { schemaBlocks: options.schemaBlocks } : {}),
           sourceTrust: resolvedSourceTrust ?? null,
