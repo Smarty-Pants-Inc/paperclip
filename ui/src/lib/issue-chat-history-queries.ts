@@ -6,6 +6,7 @@ import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { prefetchIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { isLiveRunStatus } from "@/lib/liveIssueIds";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -27,8 +28,13 @@ export function recentIssueRunWindowQueryKey(issueRef: string) {
   return [...queryKeys.issues.runs(issueRef), "recent-window"] as const;
 }
 
+// Runs a person stopped on this page, by history ref, until their row is no longer live. The compact window keeps only
+// the newest run and the runs it already shows; a stopped run older than a newer linked run would fall out of it.
+const stoppedRunIdsByRef = new Map<string, Set<string>>();
+
 /** A Stop changed the run's row on the server. Read both history shapes again, from requests sent after it. */
-export function rereadRunHistory(client: QueryClient, ref: string) {
+export function rereadRunHistory(client: QueryClient, ref: string, stoppedRunId?: string) {
+  if (stoppedRunId) stoppedRunIdsByRef.set(ref, new Set([...(stoppedRunIdsByRef.get(ref) ?? []), stoppedRunId]));
   // The next history read must not join a request sent before the Stop.
   detachInflightGet(`/issues/${ref}/runs?view=recent`);
   detachInflightGet(`/issues/${ref}/runs`);
@@ -124,6 +130,15 @@ export async function fetchRecentIssueRunWindow(
     reconciledFullHistory = true;
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));
+  }
+  // A run a person stopped here stays in the window, with the server's row: from this read when it is in it (the window
+  // otherwise keeps only the newest), else read by ID. Until it is no longer live.
+  const stopped = stoppedRunIdsByRef.get(issueRef);
+  if (stopped?.size) {
+    const missing = [...stopped].filter((runId) => !recent.some((run) => run.runId === runId));
+    const rows = [...recent.filter((run) => stopped.has(run.runId)), ...(missing.length ? await activityApi.runsByIdsForIssue(issueRef, missing) : [])];
+    previous = [...previous.filter((run) => !rows.some((row) => row.runId === run.runId)), ...rows];
+    for (const row of rows) if (!isLiveRunStatus(row.status)) stopped.delete(row.runId);
   }
   return buildRecentIssueRunWindow(recent, previous, reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true, reconciledFullHistory ? null : previousWindow?.earlierRun);
 }

@@ -5147,14 +5147,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     mutationFn: async (runId: string) => {
       const stoppedRun = await heartbeatsApi.cancel(runId);
       // The server has recorded the Stop and what it hands back. A queued run stops at once and nothing else reads the chat's run history again: read it now.
-      for (const ref of issueCacheRefs) void rereadRunHistory(queryClient, ref);
+      for (const ref of issueCacheRefs) void rereadRunHistory(queryClient, ref, runId);
       // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
     },
-    onSettled: () => Promise.all(
+    onSettled: (_data, _error, runId) => Promise.all(
       issueCacheRefs.flatMap((ref) => [
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
-        rereadRunHistory(queryClient, ref),
+        rereadRunHistory(queryClient, ref, runId),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
       ]),
