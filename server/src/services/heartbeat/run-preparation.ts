@@ -3007,6 +3007,8 @@ export async function buildPaperclipWakePayload(input: {
       : null,
     commentIds,
     latestCommentId: commentIds[commentIds.length - 1] ?? null,
+    // The carried messages in this wake, still unanswered, so the prompt can say they are owed; absent when none.
+    ...(carriedFirst.size ? { carriedCommentIds: commentIds.filter((id) => carriedFirst.has(id)) } : {}),
     comments,
     annotationDeltas,
     planReviewContext,
