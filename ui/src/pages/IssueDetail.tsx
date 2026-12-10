@@ -5064,8 +5064,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         await queryClient.cancelQueries({ queryKey: queryKeys.issues.runs(ref) }); // An older history read in flight must not land after this.
         const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null;
         const merge = (runs: RunForIssue[]) => { const prior = runs.find(run => run.runId === stoppedRun.id);
-          const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: stoppedRun.usageJson }),
-            runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt), resultJson: stoppedRun.resultJson };
+          const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: null }),
+            runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt),
+            // History holds server summaries. Only the Stop receipt belongs here before the next history read.
+            resultJson: { ...prior?.resultJson, personStop: stoppedRun.resultJson?.personStop } };
           return prior ? runs.map(run => run.runId === row.runId ? row : run) : [row, ...runs]; };
         // Both history shapes: the full list (expanded) and the recent window (compact).
         queryClient.setQueryData<RunForIssue[]>(queryKeys.issues.runs(ref), runs => Array.isArray(runs) ? merge(runs) : runs);
