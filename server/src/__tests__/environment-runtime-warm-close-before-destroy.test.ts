@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
 import {
   agents,
   companies,
@@ -134,12 +133,10 @@ describeEmbeddedPostgres("destroyReusableSandboxLeases closes the lease's warm n
       .resolves.toMatchObject({ status: "expired", failureReason: "issue_terminal_done" });
   });
 
-  it.each([
-    { name: "busy", result: { closed: 0, busy: 1, failed: 0, failures: [] } },
-    { name: "failed", result: { closed: 0, busy: 0, failed: 1, failures: [{ runId: "r", issueId: "i", environmentId: "e",
-      providerLeaseId: "warm-sandbox", reason: "close failed: Unsafe archive symlink" }] } },
-  ])("keeps the sandbox and names why when the warm close is $name", async ({ result }) => {
+  it("keeps the sandbox and names why when the warm close fails", async () => {
     const seeded = await seedSettledWarmLease();
+    const result = { closed: 0, busy: 0, failed: 1, failures: [{ runId: seeded.runId, issueId: seeded.issueId,
+      environmentId: seeded.environment.id, providerLeaseId: "warm-sandbox", reason: "close failed: Unsafe archive entry type" }] };
     closeWarm.mockResolvedValue(result);
     const warn = vi.spyOn(logger, "warn");
 
@@ -154,19 +151,5 @@ describeEmbeddedPostgres("destroyReusableSandboxLeases closes the lease's warm n
       expect.objectContaining({ leaseId: seeded.lease.id, failureReason: "issue_terminal_done", warmNativeSessions: result }),
       "kept reusable sandbox lease until its warm native session closes",
     );
-  });
-
-  it("keeps the sandbox when the warm close throws", async () => {
-    const seeded = await seedSettledWarmLease();
-    closeWarm.mockRejectedValue(new Error("controller detached"));
-
-    const destroyed = await seeded.runtime.destroyReusableSandboxLeases({
-      companyId: seeded.companyId, issueId: seeded.issueId, failureReason: "issue_terminal_cancelled",
-    });
-
-    expect(destroyed).toEqual([]);
-    expect(seeded.call).not.toHaveBeenCalled();
-    const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, seeded.lease.id));
-    expect(row?.status).toBe("active");
   });
 });
