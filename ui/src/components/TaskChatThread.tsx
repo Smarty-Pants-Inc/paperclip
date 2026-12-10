@@ -1545,13 +1545,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     props.compactHistory && (conversationMode || props.onExpandHistory) && !scrollNavigation.hash,
   );
   const visibleAgentCommentIdsByRun = useMemo(() => indexVisibleAgentCommentIdsByRun(projectedComments), [projectedComments]);
-  // Creation cards and heard steers sit inside their run's work, so a compact
-  // open needs that run's tool calls and read points, not only its answer.
+  // Creation cards, heard steers and a person's Stop sit inside their run's work,
+  // so a compact open needs that run's tool calls and read points, not only its answer.
   const placedWorkRunIds = useMemo(() => new Set([
     ...taskHandoffs.handoffs.map(handoff => handoff.sourceRunId),
     ...(props.createdTasks ?? []).map(task => task.createdFrom?.run?.id),
     ...projectedComments.map(comment => comment.deletedAt ? undefined : comment.steeredIntoRunId),
-  ]), [taskHandoffs.handoffs, props.createdTasks, projectedComments]);
+    ...(linkedRuns ?? []).filter(run => isPersonStoppedRun(run)).map(run => run.runId),
+  ]), [taskHandoffs.handoffs, props.createdTasks, projectedComments, linkedRuns]);
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
     if (!deferSavedCompletedTranscripts) return deferred;
@@ -2200,13 +2201,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // comments and ACKs arrived may choose a different slot on another device.
   const { continuousReplyPlacements, replyPlacementByCommentId } = useMemo(() => {
     const replyPlacementByCommentId = new Map<string, { segmentIndex: number; atMs: number }>();
-    const placements = new Map<string, { byItem: Map<string, number>; bySegment: Map<number, string[]> }>();
+    const placements = new Map<string, { bySegment: Map<number, string[]> }>();
     const authoredByKey = new Map<string, Extract<TranscriptEntry, { kind: "assistant" }>>();
     const authoredSlotsByRun = new Map<string, Map<string, number>>();
     for (const [runId, entries] of transcriptByRun) {
       const authoredSlots = new Map<string, number>();
       const slots = steeringSlotsByRun.get(runId) ?? [];
-      splitTranscriptAtAnchors(entries, 0, slots.map(slot => slot.readMs), undefined,
+      splitTranscriptAtAnchors(entries, 0, slots.map(slot => slot.readMs),
         slots.map(slot => slot.afterEventSeq)).forEach((segment, index) => {
         for (const entry of segment.entries) if (entry.kind === "assistant" && entry.channel === "final" && entry.itemId) {
           if (!authoredSlots.has(entry.itemId)) authoredSlots.set(entry.itemId, index);
@@ -2222,7 +2223,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const placementForRun = (runId: string) => {
       let placement = placements.get(runId);
       if (!placement) {
-        placement = { byItem: new Map(), bySegment: new Map() };
+        placement = { bySegment: new Map() };
         placements.set(runId, placement);
       }
       return placement;
@@ -2258,7 +2259,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const authoredMs = nativeAnswer ? toMs(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : 0;
       const atMs = authoredMs || (segmentIndex === 0 ? openingMs : (slots[segmentIndex - 1]?.atMs ?? toMs(comment?.createdAt)));
       const placement = placementForRun(runId);
-      if (itemId) placement.byItem.set(itemId, segmentIndex);
       if (comment && atMs !== undefined) {
         const replies = placement.bySegment.get(segmentIndex) ?? [];
         if (!replies.includes(commentId)) replies.push(commentId);
@@ -2310,7 +2310,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       openingSends.length ? Math.min(...openingSends.map(comment => toMs(comment!.serverCreatedAt ?? comment!.createdAt))) : null;
     const slots = steeringSlotsByRun.get(run.id) ?? [];
     const clocks = splitTranscriptAtAnchors(transcriptByRun.get(run.id) ?? [], 0,
-      slots.map(slot => slot.readMs), undefined, slots.map(slot => slot.afterEventSeq)).map((segment, index) => {
+      slots.map(slot => slot.readMs), slots.map(slot => slot.afterEventSeq)).map((segment, index) => {
       const finals = segment.entries.filter(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
       const saved = (continuousReplyPlacements.get(run.id)?.bySegment.get(index) ?? [])
         .map(id => commentsById.get(id)).filter(comment => comment && !comment.deletedAt);
@@ -3372,7 +3372,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         entries,
         startSlotMs,
         timelineAnchors,
-        continuousReplyPlacements.get(source.id)?.byItem,
         steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq),
       );
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
@@ -3466,6 +3465,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           replyByItem.set(comment.clientRequestId.slice(`native-final:${source.id}:`.length), comment);
       }
       for (const replies of repliesByText.values()) replies.sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
+      let combinedBoardFinalId: string | undefined;
       const settledSegmentFinalResponse = (
         segmentIndex: number,
         parsed: readonly TaskChatItem[],
@@ -3494,6 +3494,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         if (deferredAnswer && segmentIndex === projectedSegments.length - 1) return sourcePresentationItem;
         if (openSegments && !final) return undefined;
         const lastSegment = segmentIndex === lastPopulatedSegmentIndex;
+        // A Board response-wake can save the completed final and accepted summary
+        // in one unkeyed comment. Match that exact body, not a prose prefix.
+        if (!conversationMode && timelineAnchors.length === 0 && sourceAcceptedResponseWake &&
+            final && finalEntry?.kind === "assistant" && finalEntry.channel === "final" && !finalEntry.delta && meta?.agentId) {
+          const summary = sourceAcceptedResponseWake.summary.trim();
+          // The writer does not append a summary already present in the final.
+          if (!normalizedMessageText(final.text).includes(normalizedMessageText(summary))) {
+            const body = `${final.text.trim()}\n\n${summary}`;
+            const matches = sourceReplies.filter(comment => comment.createdByRunId === source.id &&
+              comment.authorAgentId === meta.agentId && !comment.presentation && !comment.clientRequestId &&
+              !progressCommentIds.has(comment.id) &&
+              !replyPlacementByCommentId.has(comment.id) &&
+              (decidedCommentId === undefined || decidedCommentId === comment.id) && comment.body === body);
+            const saved = matches.length === 1 ? messageItemsById.get(matches[0]!.id) : undefined;
+            if (saved) {
+              combinedBoardFinalId = final.id;
+              return { ...saved, completedAtMs: final.completedAtMs, atMs: final.atMs ?? toMs(saved.createdAtIso) };
+            }
+          }
+        }
         if (final || timelineAnchors.length > 0 || openSegments) {
           const segment = segments[segmentIndex]!;
           // Persistence may lag the next question; match repeated answers in transcript order.
@@ -3553,11 +3573,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           (item.status === "in_progress" || item.status === "pending"));
         const segmentStreaming = openSegments && (runningTool || (segmentIndex === activeSegmentIndex &&
           (!finalResponse || finalStreaming)));
+        const timelineItems = timelineItemsBySegment[segmentIndex] ?? [];
         const runHealth = {
           failures: projectedSegments[segmentIndex]?.mcpStartupFailures ?? [],
-          rest: partitionRunHealthItems(omitProgressRepeatedByResponseAcrossSegments(
-            [timelineItemsBySegment[segmentIndex] ?? []], finalResponse?.text,
-          )[0] ?? []).rest,
+          // The combined reply owns one authored item, not other matching prose.
+          rest: partitionRunHealthItems(combinedBoardFinalId
+            ? timelineItems.filter(item => item.id !== combinedBoardFinalId)
+            : omitProgressRepeatedByResponseAcrossSegments([timelineItems], finalResponse?.text)[0] ?? []).rest,
         };
         const children = settledRunChildren(runHealth.rest);
         // Reserved/read input is not work. Empty slots draw no group.
@@ -3846,6 +3868,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     logErrorsByRun,
     hydratedLogRunIds,
     coordinatorEnabled,
+    conversationMode,
     conversationWindowStart,
     decisionReceipts.receipts,
     pendingQuestions.questions,
@@ -4020,7 +4043,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailSegments = splitTranscriptAtAnchors(tailRunId ? (transcriptByRun.get(tailRunId) ?? []) : [],
     (paperclipRunnerTail ? openingInputsByRun.get(tailRunId ?? "")?.atMs : undefined) ??
       toMs(linkedRunMetaById.get(tailRunId ?? "")?.startedAt ?? tailRunSource?.createdAt), tailTimelineAnchors,
-    continuousReplyPlacements.get(tailRunId ?? "")?.byItem,
     steeringSlotsByRun.get(tailRunId ?? "")?.map(slot => slot.afterEventSeq));
   const tailSegmentIndex = Math.max(0, tailSegments.findLastIndex((segment, index) =>
     segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(tailRunId ?? "")?.bySegment.has(index)));

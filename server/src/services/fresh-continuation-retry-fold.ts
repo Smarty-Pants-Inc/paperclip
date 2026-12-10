@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, chatConversations, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "./issue-queued-comment-queue.js";
 import { FRESH_CONTINUATION_SCHEMA, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 
@@ -8,16 +8,6 @@ const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
 function retrySourceRunId(payload: unknown): string | null {
   const taskRetry = (payload as { taskRetry?: { sourceRunId?: unknown } } | null)?.taskRetry;
   return typeof taskRetry?.sourceRunId === "string" ? taskRetry.sourceRunId : null;
-}
-
-/** A person's chat (Agent Chat or a connected chat); unknown counts as a chat. */
-export async function isChatTask(tx: Pick<Db, "select">, companyId: string, issueId: string) {
-  const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId, originKind: issues.originKind })
-    .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-  if (!issue || issue.conversationAgentId || issue.originKind === "chat_channel") return true;
-  const [chat] = await tx.select({ id: chatConversations.id }).from(chatConversations)
-    .where(and(eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId))).limit(1);
-  return Boolean(chat);
 }
 
 /** A Retry is not a new question. Carry the source's still-owed question into

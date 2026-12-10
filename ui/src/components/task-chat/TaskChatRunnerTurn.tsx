@@ -337,6 +337,7 @@ export function TaskChatRunnerTurn({
   ) => void | Promise<void>;
 }) {
   const [workHistoryExpanded, setWorkHistoryExpanded] = useTaskChatExpansion(`${turnId}:work`, false);
+  const [stoppedWorkExpanded, setStoppedWorkExpanded] = useTaskChatExpansion(`${turnId}:stopped-work`, true);
   const answerFor = useTaskChatAnswerLookup();
   const dockRunId = useTaskChatSessionRun();
   const placeWorkAt = useTaskChatRunItemPlacement(runId, true);
@@ -417,14 +418,14 @@ export function TaskChatRunnerTurn({
   ));
   // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
   const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff");
-  const completedDisclosure = !failed && !carriesTaskCards && Boolean(response || savedResponses?.length);
+  const completedDisclosure = !failed && !personStopped && !carriesTaskCards && Boolean(response || savedResponses?.length);
   const compactWorkDisclosure = completedDisclosure && Boolean(workHistory?.label);
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
   const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
     row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row}
-      expanded={compactWorkDisclosure ? workHistoryExpanded : undefined}
-      onExpandedChange={compactWorkDisclosure ? setWorkHistoryExpanded : undefined} />
+      expanded={personStopped ? stoppedWorkExpanded : compactWorkDisclosure ? workHistoryExpanded : undefined}
+      onExpandedChange={personStopped ? setStoppedWorkExpanded : compactWorkDisclosure ? setWorkHistoryExpanded : undefined} />
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />

@@ -117,7 +117,6 @@ describe("PaperclipControlPlanePort conformance", () => {
       temporary = await startRecoveryPostgres("paperclip-native-port-");
       db = createDb(temporary.connectionString);
     }
-    await instanceSettingsService(db).updateExperimental({ autoFreshSessionOnRecovery: true });
     const identity = CONTROL_PLANE_CONFORMANCE_OPEN.identity;
     await db.insert(companies).values({ id: identity.companyId, name: "Phase 6", issuePrefix: "P6C" });
     await db.insert(agents).values({

@@ -536,9 +536,6 @@ export const PROVIDER_SIDE_EFFECT_PENDING = "provider_side_effect_pending";
  * repeats on the same sandbox. */
 export const PROVIDER_PROCESS_CRASHED = "provider_process_crashed";
 const PROVIDER_PROCESS_SIGNAL_CODE = /^process_signal:(SIG[A-Z0-9]{2,12})$/;
-export function isProviderStartupCrash(failure: ProviderFailure | null | undefined): boolean {
-  return providerStartupCrashSignal(failure) !== null;
-}
 /** The signal that killed the provider process at startup (SIGSEGV...), or null. */
 export function providerStartupCrashSignal(failure: ProviderFailure | null | undefined): string | null {
   return failure?.phase === "startup" ? PROVIDER_PROCESS_SIGNAL_CODE.exec(failure.providerCode ?? "")?.[1] ?? null : null;

@@ -1,5 +1,4 @@
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
-import { PI_TASK_LEVEL_KEYS } from "../native-runtime/provider-profile.js";
 import {
   isPaperclipRunnerProvider,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
@@ -150,20 +149,6 @@ export function paperclipRunnerSessionAdapterConfig(config: Record<string, unkno
     .flatMap(capability => capability.configurable ? [capability.configKey] : [])
     .filter(key => key !== activeKey);
   return omitKeys(result, [...inactivePermissionKeys, ...(provider === "codex" ? [] : CODEX_ONLY_KEYS)]);
-}
-
-/**
- * A Pi reasoning level is a next-turn setting, not session identity: the Runner sends it with every Pi turn
- * (turn.start `effort`), so a level change continues the same Pi session at the new level. Omits the keys a
- * native Pi run reads its level from, from the agent config and from a task's overrides. Overrides left with
- * no setting hash as no overrides, as parseIssueAssigneeAdapterOverrides reads them.
- */
-export function sessionPiTurnSettings(config: Record<string, unknown>, issueOverrides: unknown) {
-  const adapterConfig = omitKeys(config, PI_TASK_LEVEL_KEYS);
-  if (!isRecord(issueOverrides) || !isRecord(issueOverrides.adapterConfig)) return { adapterConfig, issueOverrides };
-  const overrideConfig = omitKeys(issueOverrides.adapterConfig, PI_TASK_LEVEL_KEYS);
-  const overrides = { ...issueOverrides, adapterConfig: Object.keys(overrideConfig).length ? overrideConfig : null };
-  return { adapterConfig, issueOverrides: Object.values(overrides).some(value => value != null) ? overrides : null };
 }
 
 /** Classify saved live inputs without changing next-run session compatibility. */
