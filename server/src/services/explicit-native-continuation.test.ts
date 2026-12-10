@@ -69,6 +69,21 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     return { companyId, issueId, agentId, sourceRunId, commentId, successorRunId,
       actorType: "user", actorId: "board", reason: "issue_commented" };
   }
+  it.each([false, true])("keeps a fresh session the wake asked for when the continued run was stopped: providerWork=%s", async providerWork => {
+    const f = await seed(), sid=randomUUID(), parent=randomUUID();
+    await db.insert(heartbeatRuns).values({id:parent,companyId:f.companyId,agentId:f.agentId,nativeIssueId:f.issueId,nativeSessionId:sid,runtimeMode:"native",status:"succeeded",finishedAt:new Date("2026-09-11T09:00:00Z")});
+    await db.insert(heartbeatRuns).values({companyId:f.companyId,agentId:f.agentId,status:"running"});
+    await db.update(heartbeatRuns).set({status:"cancelled",nativeSessionId:sid,runnerProfileJson:{inheritedProcessIdentityRunId:parent,sessionCheckpoint:{identity:{runId:f.sourceRunId,sessionId:sid,companyId:f.companyId,agentId:f.agentId,issueId:f.issueId},providerSessionId:"fixture",terminalTurns:[],pendingRuntimeRequests:[]}},resultJson:{cancelledByActorType:"user",cancelledByUserId:"board",nativeCancellation:{schema:"paperclip.native-cancellation.v1",runId:f.sourceRunId,companyId:f.companyId,issueId:f.issueId,scope:"run",reasonCode:"cancellation_run_only",dispatchState:"acknowledged",dispatched:true,intentAuditId:randomUUID(),acknowledgementAuditId:randomUUID()}}}).where(eq(heartbeatRuns.id,f.sourceRunId));
+    await db.update(nativeRunFinalizations).set({failureCode:"native_retry_cancelled"}).where(eq(nativeRunFinalizations.runId,f.sourceRunId));
+    await appendHeartbeatRunEvent(db,{companyId:f.companyId,runId:f.sourceRunId,agentId:f.agentId,eventType:providerWork?"turn.started":"native.process_start_requested",stream:"system"});
+    const lease={id:randomUUID(),companyId:f.companyId,heartbeatRunId:f.sourceRunId,provider:"daytona",providerLeaseId:randomUUID()};
+    await db.insert(environmentLeases).values({...lease,status:"released",releasedAt:new Date(),cleanupStatus:"success",metadata:{remoteExecutionTermination:remoteTerminationReceipt(lease,{providerLeaseId:lease.providerLeaseId,state:"stopped"})}});
+    const incoming={source:"issue.comment",issueId:f.issueId,wakeCommentId:f.commentId,forceFreshSession:true,workspaceRefreshReason:"accepted_plan_confirmation"};
+    await heartbeatService(db).wakeup(f.agentId,{source:"on_demand",triggerDetail:"manual",reason:"issue_commented",requestedByActorType:"user",requestedByActorId:"board",payload:{issueId:f.issueId,commentId:f.commentId},contextSnapshot:incoming});
+    const runs=await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId,f.companyId),eq(heartbeatRuns.status,"queued")));
+    const observed={incomingFresh:incoming.forceFreshSession,providerWork,successors:runs.length,explicit:!!runs[0]?.contextSnapshot?.explicitUserContinuation,storedFresh:runs[0]?.contextSnapshot?.forceFreshSession??null};
+    expect(observed.successors).toBe(1); expect(observed.explicit).toBe(true); expect(observed.storedFresh).toBe(true);
+  });
   type Fixture = Awaited<ReturnType<typeof seed>>;
   async function readAdmission(f: Fixture, full: boolean) {
     const reads: Array<Array<Record<string, unknown>>> = [];

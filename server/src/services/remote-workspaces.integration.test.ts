@@ -2385,6 +2385,36 @@ require('node:module').syncBuiltinESMExports();`);
     }, 60_000,
   );
 
+  it("does not prove unchanged a stopped follow-up that has no controller journal", async () => {
+    const reserved = await reserve({ kind: "empty" }), first = await target("probe-first");
+    const a = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: first });
+    await fs.writeFile(path.join(a.remoteRoot, "example.txt"), "original\n");
+    await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run, lease: await lease(), target: first, assertOwned: async () => undefined });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+    const b = randomUUID(), leaseId = randomUUID(), sid = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: b, companyId: ids.company, agentId: ids.agent, issueId: ids.issue, nativeIssueId: ids.issue, nativeSessionId: sid, status: "running", runtimeMode: "native", contextSnapshot: {issueId: ids.issue} });
+    const [l] = await db.insert(environmentLeases).values({id: leaseId, companyId: ids.company, environmentId: ids.environment, heartbeatRunId: b, issueId: ids.issue, provider: "daytona", providerLeaseId: `allocation-${leaseId}`, status: "active"}).returning();
+    const wb = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: b, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: reserved.id, source: {kind: "empty"} });
+    const tb = {...await target("probe-follow"), leaseId, sandboxId: l.providerLeaseId!};
+    await prepareRemoteWorkspace({db, storage, workspace: wb, runId: b, lease: l as EnvironmentLease, target: tb});
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id,b));
+    await db.update(heartbeatRuns).set({status:"cancelled", finishedAt:new Date(), runnerProfileJson: {...run.runnerProfileJson, inheritedProcessIdentityRunId:ids.run, sessionCheckpoint: {identity:{runId:b,companyId:ids.company,issueId:ids.issue,agentId:ids.agent,sessionId:sid},providerSessionId:"fixture",activeTurnId:null,pendingRuntimeRequests:[],terminalTurns:[],terminal:null,semanticResult:null}}, resultJson:{cancelledByActorType:"user",cancelledByUserId:"board",nativeCancellation:{schema:"paperclip.native-cancellation.v1",runId:b,companyId:ids.company,issueId:ids.issue,scope:"run",reasonCode:"cancellation_run_only",dispatchState:"acknowledged",dispatched:true,intentAuditId:randomUUID(),acknowledgementAuditId:randomUUID()}}}).where(eq(heartbeatRuns.id,b));
+    await appendHeartbeatRunEvent(db,{companyId:ids.company,runId:b,agentId:ids.agent,eventType:"native.process_start_requested",stream:"system"});
+    const { proveRemoteWorkspaceUnchanged } = await import("./remote-workspace-unchanged-proof.js");
+    const workspaceNow = await workspace(wb.id);
+    const proof = async () => db.transaction(async tx => {
+      await tx.select({id:executionWorkspaces.id}).from(executionWorkspaces).where(eq(executionWorkspaces.id,wb.id)).for("update");
+      const answer=await proveRemoteWorkspaceUnchanged(tx,{workspace:workspaceNow,authority:readRemoteWorkspaceAuthority(workspaceNow.metadata)!,callerOwnsWriter:true,isSavedRepository:()=>true});
+      return answer.proven ? "proven" : answer.reason;
+    });
+    const journalAbsent = await proof();
+    await appendHeartbeatRunEvent(db,{companyId:ids.company,runId:b,agentId:ids.agent,eventType:"turn.started",stream:"system"});
+    const providerEvent = await proof();
+    // No journal: nothing shows the follow-up's handover or its Stop, so the work is recorded.
+    expect(journalAbsent).toBe("execution_recorded");
+    expect(providerEvent).toBe("execution_recorded");
+  }, 60000);
+
   it("releases an unchanged failed legacy preparation instead of recording a restore hold", async () => {
     const reserved = await reserve({ kind: "empty" }), first = await target("unchanged-prep-first");
     const prepared1 = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
