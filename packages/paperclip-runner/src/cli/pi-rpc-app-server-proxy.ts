@@ -215,6 +215,7 @@ export function createPiRpcAppServerProxy(options: PiRpcAppServerProxyOptions) {
   const announcedTurnIds = new Set<string>();
   const turnFailures = new Map<string, Record<string, unknown>>();
   const usageTotals: Record<string, number> = {};
+  const summaryUsageUnknownRuns = new Set<string>();
   const usageByTurn = new Map<string, {
     receipts: Map<string, string>;
     total: Record<string, number>;
@@ -275,13 +276,18 @@ export function createPiRpcAppServerProxy(options: PiRpcAppServerProxyOptions) {
 
   function reportUsage(opened: PiRpcProxySession, event: {
     runId: string; turnId?: string; itemId?: string;
-  }, payload: Record<string, unknown>): void {
+  }, payload: Record<string, unknown>, summaryOnly = false): void {
+    if (payload.summaryUsage === "unknown") summaryUsageUnknownRuns.add(event.runId);
+    const summaryAccounting = summaryUsageUnknownRuns.has(event.runId)
+      ? { summaryUsage: "unknown", accountingUsageLost: true } : {};
     const delta = record(payload.runDelta);
     const cumulative = record(payload.cumulative);
     let total = cumulative;
     let last = delta;
     let complete = payload.runDeltaAvailable === true && payload.accountingComplete !== false;
-    if (Object.keys(cumulative).length === 0) {
+    if (summaryOnly) {
+      total = { ...usageTotals };
+    } else if (Object.keys(cumulative).length === 0) {
       // Pi's final receipts are per MESSAGE, whereas Codex/Rust `last` is a
       // TURN snapshot. Keep one ledger keyed by captured run/turn and receipt,
       // including settled turns so late replay cannot charge a message twice.
@@ -317,6 +323,7 @@ export function createPiRpcAppServerProxy(options: PiRpcAppServerProxyOptions) {
       method: "thread/tokenUsage/updated",
       params: {
         ...payload,
+        ...summaryAccounting,
         threadId: opened.ids().driverSessionId,
         ...(typeof event.turnId === "string" ? { turnId: event.turnId } : {}),
         // Rust derives runDeltaAvailable from last's presence. Never put a
@@ -357,10 +364,13 @@ export function createPiRpcAppServerProxy(options: PiRpcAppServerProxyOptions) {
           // settled turn may contain status alone. Retain only until settlement.
           turnFailures.set(event.turnId, { code: payload.code, message: payload.message });
         }
-        // Unaccounted summarization/child work can invalidate a previously
-        // complete turn even without another assistant usage receipt.
-        if (payload.kind === "usage" && record(payload.usage).runDeltaComplete === false) {
-          reportUsage(opened, { runId: event.runId, turnId: event.turnId }, { runDeltaAvailable: false, accountingComplete: false });
+        const usage = record(payload.usage);
+        if (payload.kind === "usage" && usage.runDeltaComplete === false) {
+          const summaryOnly = usage.source === "pi_summarization_unaccounted" && usage.summaryUsage === "unknown";
+          reportUsage(opened, { runId: event.runId, turnId: event.turnId }, {
+            runDeltaAvailable: false, accountingComplete: false,
+            ...(summaryOnly ? { summaryUsage: "unknown" } : {}),
+          }, summaryOnly);
         }
         send(openCodeProxyItemNotification({
           eventType: event.eventType,
@@ -534,6 +544,7 @@ export function createPiRpcAppServerProxy(options: PiRpcAppServerProxyOptions) {
     // run.attach/turn.start must not reset its cumulative total.
     for (const key of Object.keys(usageTotals)) delete usageTotals[key];
     usageByTurn.clear();
+    summaryUsageUnknownRuns.clear();
     session = opened;
     piNativeAdmission = (opened as PiRpcProxySession & { piNativeAdmission?(): Record<string, unknown> }).piNativeAdmission?.();
     if (!options.createDriver && !piNativeAdmission) throw new Error("Native Pi omitted admitted model/thinking metadata");

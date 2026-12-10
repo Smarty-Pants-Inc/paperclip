@@ -868,6 +868,10 @@ pub(crate) fn normalize_pi_usage_notification(params: &Value) -> Vec<NormalizedP
         if params.get("childUsage").and_then(Value::as_str) == Some("unknown") {
             event.payload["childUsage"] = json!("unknown");
         }
+        if params.get("summaryUsage").and_then(Value::as_str) == Some("unknown") {
+            event.payload["summaryUsage"] = json!("unknown");
+            event.payload["accountingUsageLost"] = json!(true);
+        }
     }
     events
 }
