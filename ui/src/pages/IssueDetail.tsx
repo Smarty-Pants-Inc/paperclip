@@ -8,7 +8,7 @@ import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hoo
 import { taskChatHashAnchor } from "@/components/task-chat/scroll-navigation";
 import { AgentChatReadProvider } from "@/hooks/useAgentChatRead";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
+import { agentChatOwnerId, useAgentChatViewer } from "@/hooks/useAgentChatOwnership";
 import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
@@ -1526,15 +1526,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   externalReferences,
   linkCaseReferences,
 }: IssueDetailChatTabProps) {
-  const resolvedViewer = useResolvedViewerId({ enabled: Boolean(conversationMode && conversationUserId) });
-  const canReadConversationDetails = !conversationMode || !conversationUserId || resolvedViewer.userId === conversationUserId;
-  const conversationReadOnlyNotice = conversationMode && conversationUserId
-    ? !resolvedViewer.userId
-      ? "Checking access to this chat…"
-      : resolvedViewer.userId === conversationUserId
-        ? null
-        : `${userLabelMap?.get(conversationUserId) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
-    : null;
+  const chatViewer = useAgentChatViewer(conversationUserId);
+  const canReadConversationDetails = chatViewer === "owner";
+  const conversationReadOnlyNotice = chatViewer === "checking"
+    ? "Checking access to this chat…"
+    : chatViewer === "other"
+      ? `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
+      : null;
   const welcome = useContext(OnboardingWelcomeContext);
   const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
   const firstUserComment = welcome ? comments.find(comment =>
@@ -2875,9 +2873,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             feedbackDataSharingPreference={feedbackDataSharingPreference}
             feedbackTermsUrl={feedbackTermsUrl}
             linkedRuns={welcomeRunId ? timelineRuns.filter(run => run.runId !== welcomeRunId) : timelineRuns}
-            onRetryFailedRun={(runId) =>
-              retryFailedRun.mutateAsync(runId).then(() => undefined)
-            }
+            onRetryFailedRun={canReadConversationDetails
+              ? (runId) => retryFailedRun.mutateAsync(runId).then(() => undefined)
+              : undefined}
             retryFailedRunId={
               retryFailedRun.isPending ? retryFailedRun.variables : null
             }
@@ -3000,7 +2998,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             resumeFromBacklogPending={resumeFromBacklogPending}
             onResumeAssignee={onResumeAssignee}
             resumeAssigneePending={resumeAssigneePending}
-            onTryAgainNoLiveExecutionPath={onTryAgainNoLiveExecutionPath}
+            onTryAgainNoLiveExecutionPath={canReadConversationDetails ? onTryAgainNoLiveExecutionPath : undefined}
             tryAgainNoLiveExecutionPathPending={
               tryAgainNoLiveExecutionPathPending
             }
@@ -9356,7 +9354,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  conversationUserId={conversation && !conversation.issue ? null : issue.conversationUserId ?? null}
+                  conversationUserId={agentChatOwnerId(issue)}
                   onboardingAnalyticsUserId={conversation && session?.browserAnalytics && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
                   composerPause={activePauseHold ? {

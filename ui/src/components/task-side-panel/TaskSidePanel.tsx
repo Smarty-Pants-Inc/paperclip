@@ -1,6 +1,6 @@
 import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
+import { agentChatOwnerId, useAgentChatViewer } from "@/hooks/useAgentChatOwnership";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
@@ -313,8 +313,7 @@ function TaskSidePanelForScope({
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
   const conversationAgentId = agentChatEnabled ? issue.conversationAgentId ?? null : null;
-  const resolvedViewer = useResolvedViewerId({ enabled: Boolean(conversationAgentId && issue.conversationUserId) });
-  const canReadConversationDetails = !conversationAgentId || !issue.conversationUserId || resolvedViewer.userId === issue.conversationUserId;
+  const canReadConversationDetails = useAgentChatViewer(agentChatOwnerId(issue)) === "owner";
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
