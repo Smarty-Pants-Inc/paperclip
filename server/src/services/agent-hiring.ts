@@ -121,7 +121,8 @@ export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireReco
   const approvedPatch = approvedPayload ? configPatchFromApprovalPayload(approvedPayload) : {};
   const patch = { ...approvedPatch } as AgentConfigurationPatch;
   // The approved hire becomes a live report: serialize with a manager's retirement and refuse a retired manager.
-  const managerId = patch.reportsTo !== undefined ? patch.reportsTo : existing.reportsTo;
+  const managerId = patch.reportsTo !== undefined ? patch.reportsTo
+    : (await txDb.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, existing.id)))[0]?.reportsTo;
   if (managerId) await lockAgentWork(txDb, existing.companyId, managerId);
   const hasApprovedAdapterConfig = Object.prototype.hasOwnProperty.call(patch, "adapterConfig") && isPlainRecord(patch.adapterConfig);
   if (
