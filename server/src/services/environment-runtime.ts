@@ -4919,8 +4919,10 @@ export function environmentRuntimeService(
         // A settled warm turn leaves its runner idle on this sandbox, and its
         // close is what saves the session. Close it before teardown; keep the
         // sandbox when the close is busy or fails, as the run-release road does.
-        // A refused suspend is a failed close here, never a forced stop, and a
-        // failed close keeps its bounded idle-close retry so it can still save.
+        // A refused suspend is a failed close here, never a forced stop (also on
+        // its retries), and a failed close keeps its bounded idle-close retry so
+        // it can still save. When a later close or release forgets that owner,
+        // this destroy runs again for the same scope.
         if (leaseRow.providerLeaseId) {
           const failureReason = input.failureReason ?? "reusable_lease_destroyed";
           const warmSessions = await (await import("./native-runtime/native-session-executor.js"))
@@ -4931,6 +4933,11 @@ export function environmentRuntimeService(
               reason: failureReason,
               forceStopUnsettled: false,
               retryIdleCloseOnFailure: true,
+              onLaterClose: () => {
+                void this.destroyReusableSandboxLeases(input).catch((err) => {
+                  logger.warn({ err, leaseId: leaseRow.id }, "reusable sandbox lease destroy after its warm close failed");
+                });
+              },
             })
             .catch((err) => {
               logger.warn({ err, leaseId: leaseRow.id }, "failed to close warm native sessions before reusable lease destruction");
