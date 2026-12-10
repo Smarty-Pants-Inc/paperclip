@@ -30,12 +30,34 @@ const runScope = ({ issue, targetRunId }: SteerQueuedCommentInput) =>
 const sameCommand = (saved: NativeSteeringCommand, input: SteerQueuedCommentInput) =>
   saved.input.queueId === input.queueId && saved.input.commentId === input.commentId;
 
-/** An automatic steer recorded before its send (written only by the sending process, never by the
- * owner's steering worker). Pending until its receipt, its refusal, or the end of the run. */
+/** An automatic steer recorded before its send by the run's owner (boot and generation) for the turn it
+ * targets (written only by the sending process, never by the owner's steering worker). Pending until its
+ * receipt, its refusal, or the end of the run. */
 export type AutomaticSteeringSend = { attemptId: string; queueId: string; commentId: string; ownerBootId: string;
-  state: "pending" | "acknowledged" | "rejected"; recordedAt: string; turnId?: string };
+  ownerGeneration: number; turnId: string; state: "pending" | "acknowledged" | "rejected"; recordedAt: string };
 export const automaticSteeringSends = (result: Record<string, unknown> | null | undefined): AutomaticSteeringSend[] =>
   Array.isArray(result?.automaticSteeringSends) ? result.automaticSteeringSends : [];
+export const pendingAutomaticSteeringSend = (result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) =>
+  automaticSteeringSends(result).find(send => send.state === "pending" && send.queueId === queueId && send.commentId === commentId);
+
+/** A receipt for a queue entry settles every automatic send of that entry still pending: the message is
+ * in the session and its queue entry is consumed. Without such a send the run's result is unchanged. */
+export function settleAutomaticSteeringSends(result: Record<string, unknown>, queueId: string, commentId: string) {
+  if (!pendingAutomaticSteeringSend(result, queueId, commentId)) return result;
+  return { ...result, automaticSteeringSends: automaticSteeringSends(result).map(send => send.state === "pending"
+    && send.queueId === queueId && send.commentId === commentId ? { ...send, state: "acknowledged" as const } : send) };
+}
+
+/** This process as the run's owner: its boot on the run's coordinator row, at that row's generation.
+ * A hint only: each owner transaction locks that row for this boot and generation first, and checks its
+ * lease by the database clock after its last wait (lockNativeSteeringOwner, assertNativeSteeringOwnerLive). */
+export async function readNativeSteeringOwner(db: Pick<Db, "select">, input: SteerQueuedCommentInput): Promise<NativeCommandOwner | null> {
+  const { bootId } = await currentNativeControllerIdentity();
+  const [row] = await db.select({ generation: nativeRunFinalizations.controllerGeneration }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.runId, input.targetRunId), eq(nativeRunFinalizations.companyId, input.issue.companyId),
+    eq(nativeRunFinalizations.controllerBootId, bootId)));
+  return row ? { bootId, generation: row.generation } : null;
+}
 
 export function nativeSteeringReserved(result: Record<string, unknown> | null | undefined, queueId: string, commentId: string) {
   return commands(result).some(command => command.state === "pending" && command.reserved === true
