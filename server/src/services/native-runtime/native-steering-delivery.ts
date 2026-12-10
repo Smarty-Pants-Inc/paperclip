@@ -74,7 +74,7 @@ export async function readRemoteSteeringDisposition(db: Pick<Db, "select">, comp
     inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.capabilities.updated"]),
     sql`(${heartbeatRunEvents.eventType} <> 'session.capabilities.updated' or ${payload}->'turnControls' is not null)`,
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  if (session?.supportsSteering == null) return "temporarily_unavailable";
+  if (session?.supportsSteering == null) return run?.providerKind === "pi_rpc" ? "available" : "temporarily_unavailable";
   return session.supportsSteering ? "available" : "unsupported";
 }
 
