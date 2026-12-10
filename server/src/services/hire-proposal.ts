@@ -2,7 +2,6 @@ import { agents, type Db } from "@paperclipai/db";
 import { createAgentHireSchema } from "@paperclipai/shared";
 import { and, eq } from "drizzle-orm";
 import { assertPiHireModelPolicy, normalizePiHireConfig, piHireChoiceError } from "../adapters/pi-model-selection.js";
-import { MODEL_POLICY_EXCEPTION_KEY } from "./model-policy.js";
 import { unprocessable } from "../errors.js";
 import { isPlainRecord, type AgentHireRecord } from "../lib/agent-records.js";
 import { secretService } from "./secrets.js";
@@ -56,7 +55,7 @@ export async function resolveApprovedHireRunner(db: Db, companyId: string, paylo
       .where(and(eq(agents.companyId, companyId), eq(agents.id, pendingId))))[0]?.role ?? null;
   }
   // A new agent saved with no role gets the schema's default role.
-  assertPiHireModelPolicy(role ?? "general", { ...normalized, [MODEL_POLICY_EXCEPTION_KEY]: config[MODEL_POLICY_EXCEPTION_KEY] });
+  assertPiHireModelPolicy(role ?? "general", normalized);
 }
 
 /**

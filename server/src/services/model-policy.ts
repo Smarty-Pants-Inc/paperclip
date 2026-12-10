@@ -3,78 +3,91 @@ import { readFileSync } from "node:fs";
 import { HttpError, unprocessable } from "../errors.js";
 
 /**
- * The deployment's model policy: which provider/model and reasoning level a new agent or task assignment may use, by the
- * agent's server-bound role, read from a pinned copy of the policy table. The deployment supplies the file and its
- * sha256 (PAPERCLIP_MODEL_POLICY_FILE, PAPERCLIP_MODEL_POLICY_SHA256); Core holds no policy of its own. With
- * neither set there is no policy. With either set, a missing, unreadable, malformed or differently hashed copy
- * refuses every new agent and assignment (fail closed).
+ * The deployment's model policy: which model and reasoning level a new native Pi agent or task assignment may
+ * use, read from a pinned copy of the shared model-policy table (the same file and schema the deployment's own
+ * tooling reads). The deployment supplies the file and its expected digest (PAPERCLIP_MODEL_POLICY_FILE,
+ * PAPERCLIP_MODEL_POLICY_SHA256); Core holds no policy of its own. With neither set there is no policy. With
+ * either set, a missing, unreadable or malformed copy, or one whose own `sha256` or recomputed digest is not
+ * the expected one, refuses every new agent and assignment (fail closed).
+ *
+ * The digest is SHA-256 over the canonical JSON object {"rows", "exceptions"}: sorted keys, compact separators,
+ * UTF-8. A row is chosen by the agent's server-bound role: the row whose `v2_roles` include it and whose
+ * `v2_points` include the point. A role on no row is refused, never defaulted. A pick is admitted when the row
+ * allows it and it meets the floors, or when an unexpired recorded exception for that role or the row's class
+ * names exactly that model and level and it meets the floors. Both values must be named; nothing is inherited.
  */
 export type ModelPolicyPoint = "hire" | "task_create" | "task_reassign";
-type Choice = { provider: string; model: string; thinking: string };
-type Row = { id: string; role: string; points: string[]; allowed: Choice[] };
-type Floor = { model: string; min: string };
-type PolicyException = Choice & { id: string; row?: string; role?: string; points?: string[]; until: string; link: string };
-export type ModelPolicy = { version: string; rows: Row[]; floors: Floor[]; exceptions: PolicyException[] };
+type Pick = { model: string; thinking: string };
+type Row = { class: string; v1_roles: string[]; v2_roles: string[]; v2_points: string[]; allowed: Pick[] };
+type PolicyException = { seat_or_role: string; model: string; thinking: string; reason: string; recorded_by: string; until: string; link: string };
+export type ModelPolicy = { version: number; sha256: string; rows: Row[]; floors: Record<string, string>; exceptions: unknown[] };
 
-export const MODEL_POLICY_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-/** The request key that names a recorded exception, beside the model and level it covers. */
-export const MODEL_POLICY_EXCEPTION_KEY = "modelPolicyExceptionId";
+/** The table's levels; a Pi level outside them (off, minimal) is never admitted under a policy. */
+export const MODEL_POLICY_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 
-const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
-const list = (value: unknown) => (Array.isArray(value) ? value : []);
+const named = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 
-function parseChoice(value: unknown, where: string): Choice {
-  const raw = (value ?? {}) as Record<string, unknown>;
-  const choice = { provider: text(raw.provider), model: text(raw.model), thinking: text(raw.thinking) };
-  if (!choice.provider || !choice.model || !MODEL_POLICY_LEVELS.includes(choice.thinking)) {
-    throw new Error(`${where} needs provider, model and a thinking level`);
+/** Canonical JSON: sorted object keys, compact separators (as the table's own digest tool writes it). */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
   }
-  return choice;
+  return JSON.stringify(value);
 }
 
-function parsePolicy(raw: unknown): ModelPolicy {
-  const table = (raw ?? {}) as Record<string, unknown>;
-  const version = text(table.version);
-  if (!version) throw new Error("version is missing");
-  // A malformed section is an error, never read as empty.
-  if (!Array.isArray(table.rows) || !table.rows.length) throw new Error("rows must be a non-empty array");
-  for (const key of ["floors", "exceptions"]) {
-    if (table[key] !== undefined && !Array.isArray(table[key])) throw new Error(`${key} must be an array`);
+export function modelPolicyDigest(table: { rows: unknown; exceptions: unknown }): string {
+  return createHash("sha256").update(canonicalJson({ rows: table.rows, exceptions: table.exceptions }), "utf8").digest("hex");
+}
+
+function validate(raw: Record<string, unknown>): ModelPolicy {
+  const floors = raw.floors as Record<string, unknown> | undefined;
+  if (raw.version !== 1 || !Array.isArray(raw.rows) || !raw.rows.length || !Array.isArray(raw.exceptions)
+    || !floors || typeof floors !== "object" || Array.isArray(floors)
+    || Object.entries(floors).some(([pattern, level]) => !named(pattern) || !MODEL_POLICY_LEVELS.includes(level as string))) {
+    throw new Error("invalid model policy schema");
   }
-  const rows = list(table.rows).map((value, index) => {
-    const row = (value ?? {}) as Record<string, unknown>;
-    const id = text(row.id), role = text(row.role);
-    if (!id || !role) throw new Error(`rows[${index}] needs id and role`);
-    if (!Array.isArray(row.allowed) || !Array.isArray(row.v2_points)) throw new Error(`rows[${index}] needs allowed and v2_points arrays`);
-    const allowed = list(row.allowed).map((choice, at) => parseChoice(choice, `rows[${index}].allowed[${at}]`));
-    return { id, role, points: list(row.v2_points).map(text).filter(Boolean), allowed };
-  });
-  const floors = list(table.floors).map((value, index) => {
-    const floor = (value ?? {}) as Record<string, unknown>;
-    if (!text(floor.model) || !MODEL_POLICY_LEVELS.includes(text(floor.min))) throw new Error(`floors[${index}] needs model and min`);
-    return { model: text(floor.model).toLowerCase(), min: text(floor.min) };
-  });
-  const exceptions = list(table.exceptions).map((value, index) => {
-    const entry = (value ?? {}) as Record<string, unknown>;
-    const id = text(entry.id), until = text(entry.until), link = text(entry.link);
-    if (!id || !Number.isFinite(Date.parse(until)) || !/^https:\/\//.test(link)) {
-      throw new Error(`exceptions[${index}] needs id, until and an https link to the owner's recorded words`);
+  const aliases = new Set<string>();
+  const v2Seats = new Set<string>();
+  for (const value of raw.rows) {
+    const row = value as Record<string, unknown>;
+    const workload = row?.workload as Record<string, unknown> | undefined;
+    if (!row || typeof row !== "object" || !named(row.class) || !Array.isArray(row.v1_roles) || !row.v1_roles.every(named)
+      || (row.v2_roles !== undefined && (!Array.isArray(row.v2_roles) || !row.v2_roles.every(named)))
+      || !Array.isArray(row.v2_points) || !row.v2_points.every(named)
+      || !Array.isArray(row.allowed) || !row.allowed.length || typeof row.reviewer_provider_differs_from_writer !== "boolean"
+      || !workload || typeof workload !== "object" || !named(workload.id) || !named(workload.text)) {
+      throw new Error("invalid model policy row");
     }
-    return { ...parseChoice(entry, `exceptions[${index}]`), id, until, link,
-      ...(text(entry.row) ? { row: text(entry.row) } : {}), ...(text(entry.role) ? { role: text(entry.role) } : {}),
-      ...(entry.v2_points === undefined ? {} : Array.isArray(entry.v2_points) ? { points: list(entry.v2_points).map(text).filter(Boolean) }
-        : (() => { throw new Error(`exceptions[${index}].v2_points must be an array`); })()) };
-  });
-  return { version, rows, floors, exceptions };
+    // As the table's own reader: a row's class and v1 roles may not name another row.
+    const rowAliases = new Set([row.class, ...row.v1_roles] as string[]);
+    if ([...rowAliases].some(alias => aliases.has(alias))) throw new Error("ambiguous model policy row");
+    rowAliases.forEach(alias => aliases.add(alias));
+    // One row per (v2 role, point), so a v2 agent never resolves two ways.
+    const rowSeats = new Set(((row.v2_roles ?? []) as string[]).flatMap(role => (row.v2_points as string[]).map(point => `${role}\u0000${point}`)));
+    const twice = [...rowSeats].find(seat => v2Seats.has(seat));
+    if (twice) throw new Error(`ambiguous v2 role ${twice.split("\u0000").join(" at ")}`);
+    rowSeats.forEach(seat => v2Seats.add(seat));
+    for (const pick of row.allowed as Record<string, unknown>[]) {
+      if (!pick || !named(pick.model) || !MODEL_POLICY_LEVELS.includes(pick.thinking as string)
+        || !["openai", "anthropic"].includes(pick.provider_family as string)) {
+        throw new Error(`invalid allowed pair in ${row.class as string}`);
+      }
+    }
+  }
+  return { version: 1, sha256: raw.sha256 as string, floors: floors as Record<string, string>, exceptions: raw.exceptions,
+    rows: (raw.rows as Record<string, unknown>[]).map(row => ({ class: row.class as string, v1_roles: row.v1_roles as string[],
+      v2_roles: (row.v2_roles ?? []) as string[], v2_points: row.v2_points as string[], allowed: row.allowed as Pick[] })) };
 }
 
 let cached: { digest: string; policy: ModelPolicy } | null = null;
 
-/** The pinned policy copy, or null when this server configures none. Read on each check, so a swapped file is
- * seen at once; a copy whose bytes are not the configured sha256 is never used. */
+/** The pinned policy copy, or null when this server configures none. Read on each check, so a replaced file is
+ * seen at once; a copy that does not carry and hash to the expected digest is never used. */
 export function loadModelPolicy(env: NodeJS.ProcessEnv = process.env): ModelPolicy | null {
-  const file = text(env.PAPERCLIP_MODEL_POLICY_FILE);
-  const expected = text(env.PAPERCLIP_MODEL_POLICY_SHA256).toLowerCase();
+  const file = named(env.PAPERCLIP_MODEL_POLICY_FILE) ? env.PAPERCLIP_MODEL_POLICY_FILE.trim() : "";
+  const expected = named(env.PAPERCLIP_MODEL_POLICY_SHA256) ? env.PAPERCLIP_MODEL_POLICY_SHA256.trim().toLowerCase() : "";
   if (!file && !expected) return null;
   const refuse = (why: string) => new HttpError(503,
     `model_policy_unavailable: ${why}. No new agent or assignment is admitted until this server's pinned model policy copy is fixed.`,
@@ -82,58 +95,79 @@ export function loadModelPolicy(env: NodeJS.ProcessEnv = process.env): ModelPoli
   if (!file || !/^[a-f0-9]{64}$/.test(expected)) {
     throw refuse("PAPERCLIP_MODEL_POLICY_FILE and PAPERCLIP_MODEL_POLICY_SHA256 (64 hex) must both be set");
   }
-  let bytes: Buffer;
-  try { bytes = readFileSync(file); } catch { throw refuse("the policy file cannot be read"); }
-  const digest = createHash("sha256").update(bytes).digest("hex");
-  if (digest !== expected) throw refuse(`the policy file's sha256 is ${digest}, not the configured ${expected}`);
-  if (cached?.digest === digest) return cached.policy;
-  let policy: ModelPolicy;
-  try { policy = parsePolicy(JSON.parse(bytes.toString("utf8"))); } catch (error) {
-    throw refuse(`the policy file is not a valid table (${error instanceof Error ? error.message : String(error)})`);
+  let text: string;
+  try { text = readFileSync(file, "utf8"); } catch { throw refuse("the policy file cannot be read"); }
+  try {
+    const raw = JSON.parse(text) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object" || typeof raw.sha256 !== "string" || raw.sha256.toLowerCase() !== expected) {
+      throw new Error(`its sha256 is ${String(raw?.sha256)}, not the configured ${expected}`);
+    }
+    const digest = modelPolicyDigest(raw as { rows: unknown; exceptions: unknown });
+    if (digest !== expected) throw new Error(`its rows and exceptions hash to ${digest}, not the configured ${expected}`);
+    if (cached?.digest === digest) return cached.policy;
+    const policy = validate(raw);
+    cached = { digest, policy };
+    return policy;
+  } catch (error) {
+    throw refuse(`the policy file is not the pinned table (${error instanceof Error ? error.message : String(error)})`);
   }
-  cached = { digest, policy };
-  return policy;
 }
 
-/**
- * Admits one new agent or task assignment: the role's row for this point must allow the exact provider/model and level, or a recorded
- * exception for that exact pick, role or row, and point must be unexpired. Both values must be named whatever the
- * exception. A family floor (for example luna at xhigh) is never waived. Throws 422 model_policy_required.
- */
+/** fnmatch-style match of a floor pattern (* any run, ? one character, [...] a set), case-sensitive. */
+function matchesPattern(model: string, pattern: string): boolean {
+  let source = "";
+  for (let index = 0; index < pattern.length; index += 1) {
+    const char = pattern[index]!;
+    if (char === "*") source += ".*";
+    else if (char === "?") source += ".";
+    else if (char === "[" && pattern.indexOf("]", index + 1) > index + 1) {
+      const close = pattern.indexOf("]", index + 1);
+      const body = pattern.slice(index + 1, close).replace(/\\/g, "\\\\");
+      source += body.startsWith("!") ? `[^${body.slice(1)}]` : `[${body}]`;
+      index = close;
+    } else source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`).test(model);
+}
+
+function aboveFloor(policy: ModelPolicy, model: string, thinking: string): boolean {
+  return MODEL_POLICY_LEVELS.includes(thinking) && Object.entries(policy.floors).every(([pattern, floor]) =>
+    !matchesPattern(model, pattern) || MODEL_POLICY_LEVELS.indexOf(thinking) >= MODEL_POLICY_LEVELS.indexOf(floor));
+}
+
+/** The exact unexpired recorded exception for this role or the row's class, model and level (until inclusive). */
+function matchingException(policy: ModelPolicy, row: Row, role: string, model: string, thinking: string, now: Date) {
+  const today = now.toISOString().slice(0, 10);
+  return (policy.exceptions as Record<string, unknown>[]).find(value => {
+    const entry = value as Partial<PolicyException>;
+    return Boolean(entry) && (["seat_or_role", "model", "thinking", "reason", "recorded_by", "until", "link"] as const)
+      .every(key => named(entry[key])) && [role, row.class].includes(entry.seat_or_role!)
+      && entry.model === model && entry.thinking === thinking
+      && /^\d{4}-\d{2}-\d{2}$/.test(entry.until!) && entry.until! >= today;
+  }) ?? null;
+}
+
+/** Admits one new native Pi agent or task assignment, or throws 422 model_policy_required (before any write). */
 export function assertModelPolicy(policy: ModelPolicy, request: {
-  point: ModelPolicyPoint; role: string | null | undefined; model: unknown; thinking: unknown; exceptionId?: unknown; now?: Date;
+  point: ModelPolicyPoint; role: string | null | undefined; model: unknown; thinking: unknown; now?: Date;
 }): void {
-  const role = text(request.role);
-  const row = policy.rows.find(entry => entry.role === role && entry.points.includes(request.point))
-    ?? policy.rows.find(entry => entry.role === "*" && entry.points.includes(request.point));
+  const role = named(request.role) ? request.role.trim() : "";
+  const row = role ? policy.rows.find(entry => entry.v2_roles.includes(role) && entry.v2_points.includes(request.point)) : undefined;
   const refuse = (reason: string, fields: string[] = []) => unprocessable(
-    `model_policy_required: name an allowed provider/model and reasoning level; see hiring-models and policy ${policy.version}; `
-    + `an off-table pick needs a matching recorded exception id. ${reason}`,
-    { code: "model_policy_required", policyVersion: policy.version, point: request.point, role, row: row?.id ?? null,
-      allowed: (row?.allowed ?? []).map(choice => ({ model: `${choice.provider}/${choice.model}`, thinking: choice.thinking })),
+    `model_policy_required: name an allowed provider/model and reasoning level; see hiring-models and policy ${policy.sha256}; `
+    + `an off-table pick needs a matching recorded exception. ${reason}`,
+    { code: "model_policy_required", policy: policy.sha256, point: request.point, role, row: row?.class ?? null,
+      allowed: (row?.allowed ?? []).filter(pick => aboveFloor(policy, pick.model, pick.thinking))
+        .map(pick => ({ model: pick.model, thinking: pick.thinking })),
       ...(fields.length ? { fields } : {}) },
   );
-  const model = text(request.model), thinking = text(request.thinking);
-  const missing = [...(/^[^/\s]+\/\S+$/.test(model) ? [] : ["model"]), ...(MODEL_POLICY_LEVELS.includes(thinking) ? [] : ["thinking"])];
+  const model = named(request.model) ? request.model.trim() : "";
+  const thinking = named(request.thinking) ? request.thinking.trim() : "";
+  const missing = [...(/^[^/\s]+\/\S+$/.test(model) ? [] : ["model"]), ...(thinking ? [] : ["thinking"])];
   if (missing.length) throw refuse(`This request names no ${missing.join(" and no ")}; nothing is inherited.`, missing);
-  if (!row) throw refuse(`The policy has no row for role ${JSON.stringify(role)} at ${request.point}.`);
-  const slash = model.indexOf("/");
-  const pick = { provider: model.slice(0, slash), model: model.slice(slash + 1), thinking };
-  const floor = policy.floors.find(entry => pick.model.toLowerCase().includes(entry.model)
-    && MODEL_POLICY_LEVELS.indexOf(thinking) < MODEL_POLICY_LEVELS.indexOf(entry.min));
-  if (floor) throw refuse(`${model} runs at ${floor.min} or above; ${thinking} is below that floor, and no exception waives it.`);
-  const same = (choice: Choice) => choice.provider === pick.provider && choice.model === pick.model && choice.thinking === pick.thinking;
-  if (row.allowed.some(same)) return;
-  const exceptionId = text(request.exceptionId);
-  if (!exceptionId) throw refuse(`${model} at ${thinking} is not in row ${row.id}.`);
-  const entry = policy.exceptions.find(candidate => candidate.id === exceptionId);
-  if (!entry) throw refuse(`Exception ${exceptionId} is not recorded in policy ${policy.version}.`);
-  if (!same(entry)) throw refuse(`Exception ${exceptionId} covers ${entry.provider}/${entry.model} at ${entry.thinking}, not ${model} at ${thinking}.`);
-  const scoped = entry.row ? entry.row === row.id : entry.role ? entry.role === role : false;
-  if (!scoped) {
-    throw refuse(`Exception ${exceptionId} is for ${entry.row ? `row ${entry.row}` : entry.role ? `role ${entry.role}` : "no row or role"}, `
-      + `not row ${row.id} (role ${JSON.stringify(role)}).`);
-  }
-  if (entry.points && !entry.points.includes(request.point)) throw refuse(`Exception ${exceptionId} does not cover ${request.point}.`);
-  if (Date.parse(entry.until) <= (request.now ?? new Date()).getTime()) throw refuse(`Exception ${exceptionId} expired at ${entry.until}.`);
+  if (!row) throw refuse(`No policy row holds role ${JSON.stringify(role)} at ${request.point}; an unmapped role is refused.`);
+  if (!aboveFloor(policy, model, thinking)) throw refuse(`${model} at ${thinking} is below the policy's floor or not a policy level.`);
+  if (row.allowed.some(pick => pick.model === model && pick.thinking === thinking)) return;
+  if (matchingException(policy, row, role, model, thinking, request.now ?? new Date())) return;
+  throw refuse(`${model} at ${thinking} is not allowed for row ${row.class}, and no unexpired recorded exception for this role or class names it.`);
 }

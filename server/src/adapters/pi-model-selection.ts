@@ -5,7 +5,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { listGatewayModels } from "../services/gateway-models.js";
 import { parseObject } from "./utils.js";
 import { isUnchosenPiTaskLevel, PI_TASK_LEVEL_KEYS, PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
-import { assertModelPolicy, loadModelPolicy, MODEL_POLICY_EXCEPTION_KEY, type ModelPolicyPoint } from "../services/model-policy.js";
+import { assertModelPolicy, loadModelPolicy, type ModelPolicyPoint } from "../services/model-policy.js";
 
 export const PI_MODEL_PROVIDER_REQUIRED = "pi_model_provider_required";
 
@@ -51,7 +51,7 @@ export function assertPiHireModelPolicy(role: unknown, config: Record<string, un
   const policy = loadModelPolicy();
   if (!policy) return;
   assertModelPolicy(policy, { point: "hire", role: typeof role === "string" ? role : null, model: config.model,
-    thinking: config.piRpcThinkingLevel, exceptionId: config[MODEL_POLICY_EXCEPTION_KEY] });
+    thinking: config.piRpcThinkingLevel });
 }
 
 /** The native create_task and reassign_task tools carry no model or level (their input contracts are generated
@@ -86,8 +86,7 @@ export function assertAgentTaskModelPolicy(
   if (!policy) return;
   const config = parseObject(parseObject(overrides).adapterConfig);
   const thinking = PI_TASK_LEVEL_KEYS.map(key => config[key]).find(value => !isUnchosenPiTaskLevel(value));
-  assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: config.model, thinking,
-    exceptionId: config[MODEL_POLICY_EXCEPTION_KEY] });
+  assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: config.model, thinking });
 }
 
 /** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761): an incomplete request

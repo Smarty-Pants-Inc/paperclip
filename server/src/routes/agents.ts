@@ -348,7 +348,6 @@ import { remoteAgentProfileService } from "../services/remote-agent-profiles.js"
 import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { assertPiHireModelPolicy, normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
-import { MODEL_POLICY_EXCEPTION_KEY } from "../services/model-policy.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -2578,8 +2577,7 @@ export function agentRoutes(
     if (native && adapterConfig.provider === "pi_rpc") {
       const normalized = normalizePiHireConfig(adapterConfig, requestedConfig, setupOnly);
       // A setup draft is not an agent yet; every other native Pi hire or create meets the deployment's model policy.
-      if (!setupOnly) assertPiHireModelPolicy(role, { ...normalized, [MODEL_POLICY_EXCEPTION_KEY]:
-        requestedConfig[MODEL_POLICY_EXCEPTION_KEY] ?? (normalized as Record<string, unknown>)[MODEL_POLICY_EXCEPTION_KEY] });
+      if (!setupOnly) assertPiHireModelPolicy(role, normalized);
       return normalized;
     }
     const codex = native ? adapterConfig.provider === "codex" : adapterType === "codex_local";
