@@ -4860,7 +4860,11 @@ export function environmentRuntimeService(
       issueId?: string | null;
       executionWorkspaceId?: string | null;
       failureReason?: string;
-      /** Limit the teardown to this one lease of the scope (a deferred destroy). */
+      /**
+       * A deferred destroy: limit the teardown to this one lease, and claim it
+       * only while its issue is still done or cancelled (or its workspace still
+       * archived), checked in the claim itself so a reopen that commits first wins.
+       */
       leaseId?: string;
     }): Promise<EnvironmentRuntimeLeaseRecord[]> {
       const scopeConditions = [
@@ -4937,19 +4941,7 @@ export function environmentRuntimeService(
               forceStopUnsettled: false,
               retryIdleCloseOnFailure: true,
               onLaterClose: () => {
-                void (async () => {
-                  if (input.issueId) {
-                    const [issue] = await db.select({ status: issues.status }).from(issues)
-                      .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));
-                    if (issue?.status !== "done" && issue?.status !== "cancelled") return;
-                  } else if (input.executionWorkspaceId) {
-                    const [workspace] = await db.select({ status: executionWorkspaces.status }).from(executionWorkspaces)
-                      .where(and(eq(executionWorkspaces.id, input.executionWorkspaceId),
-                        eq(executionWorkspaces.companyId, input.companyId)));
-                    if (workspace?.status !== "archived" && workspace?.status !== "cleanup_failed") return;
-                  }
-                  await this.destroyReusableSandboxLeases({ ...input, leaseId: leaseRow.id });
-                })().catch((err) => {
+                void this.destroyReusableSandboxLeases({ ...input, leaseId: leaseRow.id }).catch((err) => {
                   logger.warn({ err, leaseId: leaseRow.id }, "reusable sandbox lease destroy after its warm close failed");
                 });
               },
@@ -4964,10 +4956,16 @@ export function environmentRuntimeService(
             continue;
           }
         }
+        const stillTerminal = !input.leaseId ? undefined : input.issueId
+          ? sql`EXISTS (SELECT 1 FROM ${issues} WHERE ${issues.id} = ${input.issueId}
+              AND ${issues.companyId} = ${input.companyId} AND ${issues.status} IN ('done', 'cancelled') FOR SHARE)`
+          : sql`EXISTS (SELECT 1 FROM ${executionWorkspaces} WHERE ${executionWorkspaces.id} = ${input.executionWorkspaceId}
+              AND ${executionWorkspaces.companyId} = ${input.companyId}
+              AND ${executionWorkspaces.status} IN ('archived', 'cleanup_failed') FOR SHARE)`;
         const lease = await destroyClaimedSandboxLease({
           environment,
           leaseRow,
-          scopeCondition: and(...scopeConditions),
+          scopeCondition: and(...scopeConditions, stillTerminal),
           failureReason: input.failureReason ?? "reusable_lease_destroyed",
         });
         if (!lease) continue;
