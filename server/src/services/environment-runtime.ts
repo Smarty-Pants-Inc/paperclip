@@ -4699,12 +4699,11 @@ export function environmentRuntimeService(
                   forceStopUnsettled: false,
                   retryIdleCloseOnFailure: true,
                 })
-                .catch((err) => {
-                  logger.warn({ err, leaseId: leaseRow.id }, "failed to close warm native sessions before sandbox stop");
-                  return { closed: 0, busy: 0, failed: 1, failures: [] };
-                });
+                .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
               if (warmSessions.busy > 0 || warmSessions.failed > 0) {
-                logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, warmNativeSessions: warmSessions },
+                // Counts only: a close failure's text can carry paths or provider output.
+                logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, closed: warmSessions.closed,
+                  busy: warmSessions.busy, failed: warmSessions.failed },
                   "kept sandbox running until its warm native session closes");
                 continue;
               }
