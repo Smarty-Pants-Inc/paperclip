@@ -2275,6 +2275,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       return;
     }
     if (decision.kind !== "enqueue") return;
+    // A person's Stop ended this run's turn (seam 0233): no recovery starts work after it.
+    const [stopped] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+      sql`${heartbeatRuns.resultJson} #> '{personStop,requestedAt}' is not null`)).limit(1);
+    if (stopped) return;
 
     const recoveryRun = await enqueueWakeup(issue.assigneeAgentId, {
       source: "automation",
