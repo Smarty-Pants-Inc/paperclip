@@ -132,6 +132,7 @@ export async function testEnvironment(
     env,
     config,
     useSourceGlobalPaths: !targetIsRemote,
+    controllerEnvFallback: !targetIsRemote,
   });
   const localRuntimeConfigHome =
     preparedRuntimeConfig.notes.length > 0 ? preparedRuntimeConfig.env.XDG_CONFIG_HOME : "";
