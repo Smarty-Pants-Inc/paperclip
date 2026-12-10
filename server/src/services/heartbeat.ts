@@ -410,6 +410,7 @@ import { conflict, HttpError, notFound } from "../errors.js";
 
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
+import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 
 import {
   queuedCommentIdsFromRunContext,
@@ -2554,8 +2555,49 @@ export function heartbeatService(
           issueContext.parentId === null &&
           issueContext.executionRunId === run.id &&
           (issueContext.checkoutRunId === null || issueContext.checkoutRunId === run.id);
-        if (skipRedundantConversationCheckout) {
-          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = issueContext.checkoutRunId === run.id;
+        // Empty checkout locks still need adopting so the Runner prompt can
+        // keep its checked-out marker without the full checkout repair path.
+        let checkedOutOnFastPath = false;
+        if (
+          skipRedundantConversationCheckout &&
+          issueContext.checkoutRunId === null
+        ) {
+          const [adopted] = await db.transaction(async (tx) => {
+            await notifyStatusCardIssueChange(tx, agent.companyId);
+            return tx
+              .update(issues)
+              .set({
+                checkoutRunId: run.id,
+                executionRunId: run.id,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(issues.id, issueId),
+                  eq(issues.companyId, agent.companyId),
+                  eq(issues.status, "in_progress"),
+                  eq(issues.assigneeAgentId, agent.id),
+                  isNull(issues.checkoutRunId),
+                  or(
+                    isNull(issues.executionRunId),
+                    eq(issues.executionRunId, run.id),
+                  ),
+                ),
+              )
+              .returning({ id: issues.id });
+          });
+          checkedOutOnFastPath = adopted !== undefined;
+          if (checkedOutOnFastPath) {
+            issueContext.checkoutRunId = run.id;
+            issueContext.executionRunId = run.id;
+          }
+        }
+
+        if (
+          skipRedundantConversationCheckout &&
+          (checkedOutOnFastPath || issueContext.checkoutRunId === run.id)
+        ) {
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
         } else {
           try {
             await timePreparation("issue_checkout", () => issuesSvc.checkout(
