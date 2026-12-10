@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
 import { readNativeStartupCleanup } from "./native-startup-cleanup.js";
+import { nativeSha256 } from "./canonical.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
@@ -616,11 +617,23 @@ export function isUnusedLegacyNativeRetryReplacement(input: {
   );
 }
 
+/** The Runner sends a Pi reasoning level with every turn; a changed level continues the session. */
+function nativeSessionProvider(provider: NativeExecutionInput["provider"]) {
+  return provider.kind === "pi_rpc" ? { ...provider, piRpcThinkingLevel: undefined } : provider;
+}
+
 export function nativeSessionProvidersMatch(
   previous: NativeExecutionInput["provider"],
   current: NativeExecutionInput["provider"],
 ): boolean {
-  return JSON.stringify(previous) === JSON.stringify(current);
+  return JSON.stringify(nativeSessionProvider(previous)) === JSON.stringify(nativeSessionProvider(current));
+}
+
+/** Digests of this same provider at every other Pi level, for session state saved before a level change. */
+export function nativeSessionProviderDigests(provider: NativeExecutionInput["provider"]): string[] {
+  return provider.kind === "pi_rpc"
+    ? [undefined, "off", "minimal", "low", "medium", "high", "xhigh", "max"].map(piRpcThinkingLevel => nativeSha256({ ...provider, piRpcThinkingLevel }))
+    : [];
 }
 
 function nativeCheckpointWorkspaceScope(
