@@ -2588,7 +2588,9 @@ export async function commitNativeStatusDecision(input: {
         input.issueId,
         {
           ...(reviewStage?.kind === "starts" ? reviewStage.patch : {}),
+          forwardExecutionStageVersion: reviewStage?.kind === "starts" && reviewStage.forwardExecutionStage ? issue.statusVersion : undefined,
           status: input.decision.toStatus,
+          nativeFinalizingRunId: input.decision.toStatus === "done" ? input.runId : undefined,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
           unblockDescriptor: input.decision.unblockDescriptor,

@@ -34,7 +34,7 @@ import { insertIssueComment } from "./issue-comment-writes.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
-import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
+import { assertNoCaseHandoffMutation, bindTerminalCaseHandoffToReviewEntry, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
@@ -234,6 +234,7 @@ import {
   assertExpectedExecutionStageMatch,
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
 } from "./issue-execution-policy.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -11631,6 +11632,9 @@ export function issueService(db: Db) {
         actorRunId?: string | null;
         /** Server-owned transfer being applied; never accepted from HTTP input. */
         caseHandoffId?: string;
+        /** Task version at which the server policy advanced to a pending stage. */
+        forwardExecutionStageVersion?: number;
+        nativeFinalizingRunId?: string;
         actorRunStopId?: string | null;
         actorUserId?: string | null;
         companyGuard?: string;
@@ -11739,6 +11743,8 @@ export function issueService(db: Db) {
         actorAgentId,
         actorRunId,
         caseHandoffId,
+        forwardExecutionStageVersion,
+        nativeFinalizingRunId,
         actorRunStopId,
         actorUserId,
         companyGuard,
@@ -12292,10 +12298,39 @@ export function issueService(db: Db) {
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
             reason: `Task was marked ${issueData.status}`, agentTransfersOnly: issueData.status === "done", publications: activityPublications });
         }
-        if ((issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== receiptExisting.assigneeAgentId)
-          || (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== receiptExisting.assigneeUserId)) {
+        const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
+          || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
+        // Only a forward policy transition can preserve the submitting worker's intent.
+        // A person picking the same reviewer explicitly is still a reassignment.
+        const nextStage = parseIssueExecutionState(patch.executionState);
+        const reviewer = nextStage?.status === "pending" && forwardExecutionStageVersion === receiptExisting.statusVersion
+          ? nextStage.currentParticipant : null;
+        const nextAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : receiptExisting.assigneeAgentId;
+        const nextUserId = patch.assigneeUserId !== undefined ? patch.assigneeUserId : receiptExisting.assigneeUserId;
+        const stageHandOver = reviewer?.type === "agent" ? reviewer.agentId === nextAgentId && !nextUserId
+          : reviewer?.type === "user" ? reviewer.userId === nextUserId && !nextAgentId : false;
+        // Entering review keeps only the outgoing holder's own request, also when
+        // the holder stays; if the holder did not submit, not one an earlier entry
+        // bound. A later stage keeps only a request that an entry bound to its
+        // holder's submission.
+        const enteringReview = nextStage?.status === "pending" && parseIssueExecutionState(receiptExisting.executionState)?.status !== "pending";
+        if (assigneeChanged || enteringReview) {
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
-            reason: "Task assignment changed", exceptId: caseHandoffId, publications: activityPublications });
+            reason: "Task assignment changed", exceptId: caseHandoffId,
+            agentTransfersOnly: stageHandOver || !assigneeChanged, terminalIntentsOnly: !assigneeChanged,
+            keepTerminalIntentFromAgentId: enteringReview && (stageHandOver || !assigneeChanged) ? receiptExisting.assigneeAgentId : undefined,
+            dropBoundTerminalIntents: enteringReview && !stageHandOver,
+            dropUnboundTerminalIntents: stageHandOver && !enteringReview,
+            publications: activityPublications });
+          // Bound only for the locked holder's own submission: a writer that names
+          // its acting agent must name that holder.
+          if (stageHandOver && enteringReview && receiptExisting.assigneeAgentId &&
+              (actorAgentId == null || actorAgentId === receiptExisting.assigneeAgentId)) {
+            await bindTerminalCaseHandoffToReviewEntry(tx, { companyId: receiptExisting.companyId, issueId: id,
+              fromAgentId: receiptExisting.assigneeAgentId, statusVersion: receiptExisting.statusVersion });
+          }
+        }
+        if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
@@ -12413,7 +12448,9 @@ export function issueService(db: Db) {
         if (!updated) return null;
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
-            publications: activityPublications });
+            priorReviewDecisionId: receiptExisting.status === "in_review"
+              ? parseIssueExecutionState(receiptExisting.executionState)?.lastDecisionId ?? null : undefined,
+            nativeFinalizingRunId, publications: activityPublications });
         }
         if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
           await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({
