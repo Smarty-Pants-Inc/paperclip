@@ -121,7 +121,7 @@ export function ComposerRunSettingsPicker({
   const mobileViewportStyle = useMobileEntityPickerViewportStyle(open);
   const agentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice(6) : "";
   const agent = agents.get(agentId);
-  const reasoning = useReasoningDisplay(agent?.adapterType);
+  const reasoning = useReasoningDisplay(agent?.adapterType, agentId || null);
   const toolDisplay = useContext(ToolDisplayContext);
   const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
