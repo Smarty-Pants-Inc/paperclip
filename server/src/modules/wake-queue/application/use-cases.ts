@@ -13,6 +13,7 @@ import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
   isWorkspaceValidationFailedRun,
+  parseObject,
   readNonEmptyString,
 } from "../domain/values.js";
 import type {
@@ -964,14 +965,15 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         )
       : input.activeExecutionRun;
 
+    const activeRunContext = parseObject(input.activeExecutionRun.contextSnapshot);
     const userCommentBehindInterruptCommentWake =
       input.requestedByActorType === "user" &&
       readNonEmptyString(input.requestedByActorId) !== null &&
       input.contextSnapshot.source === "issue.comment" &&
       input.contextSnapshot.wakeReason === "issue_commented" &&
       readNonEmptyString(input.contextSnapshot.wakeCommentId) !== null &&
-      input.activeExecutionRun.contextSnapshot.source === "issue.comment" &&
-      readNonEmptyString(input.activeExecutionRun.contextSnapshot.interruptedRunId) !== null;
+      activeRunContext.source === "issue.comment" &&
+      readNonEmptyString(activeRunContext.interruptedRunId) !== null;
     const sameWakeActor =
       (!input.durableReceipt && !userCommentBehindInterruptCommentWake) ||
       (await deps.reader.matchesActiveWakeActor({
