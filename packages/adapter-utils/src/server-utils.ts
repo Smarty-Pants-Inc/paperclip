@@ -905,6 +905,7 @@ type PaperclipWakePayload = {
   cutAttachmentCount: number;
   truncated: boolean;
   fallbackFetchNeeded: boolean;
+  carriedCommentIds?: string[];
 };
 
 function normalizePaperclipWakeRecovery(
@@ -2024,6 +2025,8 @@ export function normalizePaperclipWakePayload(
     cutAttachmentCount: asNumber(commentWindow.cutAttachmentCount, 0),
     truncated: asBoolean(payload.truncated, false),
     fallbackFetchNeeded: asBoolean(payload.fallbackFetchNeeded, false),
+    ...(asStringArray(payload.carriedCommentIds).some((id) => commentIds.includes(id))
+      ? { carriedCommentIds: asStringArray(payload.carriedCommentIds).filter((id) => commentIds.includes(id)) } : {}),
   };
 }
 
@@ -2677,6 +2680,9 @@ function renderPaperclipWakePromptBody(
           "",
         ]
       : [];
+  const carriedCommentLines = normalized.carriedCommentIds?.length
+    ? [`Messages ${normalized.carriedCommentIds.join(", ")} in this batch are still unanswered: they were sent to an earlier run that failed before it replied. Answer each of them, in order, as well as any newer comment. They are current requests, not history; the task question guidance does not apply to them.`]
+    : [];
   const lines = resumedSession
     ? [
         "## Paperclip Resume Delta",
@@ -2686,6 +2692,7 @@ function renderPaperclipWakePromptBody(
         addressedInteraction
           ? "Focus on the question card addressed to you below. This issue is not your assignment."
           : "Focus on the new wake delta below and continue the current task without restating the full heartbeat boilerplate.",
+        ...carriedCommentLines,
         ...(externalChatContract
           ? ["Use the supplied task and wake context before considering tools."]
           : [
@@ -2715,6 +2722,7 @@ function renderPaperclipWakePromptBody(
                 "Before generic repo exploration or boilerplate heartbeat updates, acknowledge the latest comment and explain how it changes your next action.",
               ]
           : []),
+        ...carriedCommentLines,
         externalChatContract
           ? "Use the supplied task and wake context before considering tools."
           : "Use this inline wake data first before refetching the issue thread.",

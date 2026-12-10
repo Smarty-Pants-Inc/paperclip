@@ -2366,6 +2366,7 @@ export async function buildPaperclipWakePayload(input: {
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
+  onParkedInputOpening?: (opening: { commentIds: string[]; withheldCommentIds: string[]; bodySha256: Record<string, string> }) => void;
   continuationSummary?: {
     key: string;
     title: string | null;
@@ -2472,6 +2473,10 @@ export async function buildPaperclipWakePayload(input: {
     continuationSummary && !input.exposeLowTrustRaw
       ? redactQuarantinedBodyForHigherTrust(continuationSummary)
       : continuationSummary;
+  const carriedFirst = new Set(extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: input.contextSnapshot.carriedQuestionCommentIds }));
+  const wakeOrder = [...commentIds], wakePlace = (id: unknown) => wakeOrder.indexOf(String(id));
+  const budgetRank = (id: string) => id === wakeOrder.at(-1) ? 2 : Number(carriedFirst.has(id));
+  if (carriedFirst.size) commentIds.sort((a, b) => budgetRank(a) - budgetRank(b));
 
   for (let index = commentIds.length - 1; index >= 0; index -= 1) {
     const commentId = commentIds[index];
@@ -2530,6 +2535,11 @@ export async function buildPaperclipWakePayload(input: {
           ? { type: "user", id: row.authorUserId }
           : { type: "system", id: null },
     });
+  }
+  if (carriedFirst.size) {
+    commentIds.splice(0, commentIds.length, ...wakeOrder);
+    selectedComments.sort((a, b) => wakePlace(b.id) - wakePlace(a.id));
+    cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
   }
   const comments = selectedComments.reverse();
   const cutCount = cutExistingIds.length;
@@ -2628,6 +2638,42 @@ export async function buildPaperclipWakePayload(input: {
     const attachments = attachmentsByCommentId.get(comment.id);
     if (attachments?.length) comment.attachments = attachments;
   }
+  const parkedTakenByRun = parseObject(input.contextSnapshot.parkedInputTaken);
+  const parkedTaken = input.runId && parkedTakenByRun.runId === input.runId
+    ? extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: parkedTakenByRun.commentIds }) : [];
+  const parkedHeld = comments.map(({ id }) => String(id)).filter(id => parkedTaken.includes(id));
+  const parkedFiles = issueId && cutAttachmentCount && parkedHeld.some(id => attachmentCommentIds.includes(id))
+    ? new Map((await input.db.select({ id: issueAttachments.issueCommentId, count: sql<number>`count(*)::int` }).from(issueAttachments)
+      .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, input.companyId)))
+      .where(and(eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, issueId),
+        inArray(issueAttachments.issueCommentId, parkedHeld.filter(id => attachmentCommentIds.includes(id)))))
+      .groupBy(issueAttachments.issueCommentId)).map(row => [row.id, row.count])) : new Map<string | null, number>();
+  const parkedWithheld = parkedHeld.filter(id => (attachmentsByCommentId.get(id)?.length ?? 0) < (parkedFiles.get(id) ?? 0));
+  let parkedRoom = 48_000;
+  for (const comment of comments) {
+    const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
+    if (!row) continue;
+    const full = (input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body;
+    const limit = Math.min(16_000, parkedRoom);
+    if (full.length > limit && limit < 16_000) {
+      parkedWithheld.push(row.id);
+      continue;
+    }
+    const cut = limit > 0 && /[\uD800-\uDBFF]/.test(full.charAt(limit - 1)) ? limit - 1 : limit;
+    comment.body = full.length > limit ? `${full.slice(0, cut)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : full;
+    comment.bodyTruncated = full.length > limit;
+    parkedRoom -= Math.min(full.length, limit);
+  }
+  if (parkedWithheld.length) {
+    truncated = true;
+    comments.splice(0, comments.length, ...comments.filter(({ id }) => !parkedWithheld.includes(String(id))));
+    cutExistingIds.push(...parkedWithheld);
+    cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
+  }
+  const parkedWhole = parkedHeld.filter(id => !parkedWithheld.includes(id));
+  if (parkedTaken.length) input.onParkedInputOpening?.({ commentIds: parkedWhole, withheldCommentIds: parkedWithheld,
+    bodySha256: Object.fromEntries(parkedWhole.flatMap(id => commentsById.has(id)
+      ? [[id, createHash("sha256").update(commentsById.get(id)!.body, "utf8").digest("hex")]] : [])) });
 
   const annotationDeltas =
     annotationCommentId && issueId
@@ -2995,6 +3041,8 @@ export async function buildPaperclipWakePayload(input: {
       : null,
     commentIds,
     latestCommentId: commentIds[commentIds.length - 1] ?? null,
+    ...(comments.some(({ id }) => carriedFirst.has(String(id)))
+      ? { carriedCommentIds: comments.map(({ id }) => String(id)).filter((id) => carriedFirst.has(id)) } : {}),
     comments,
     annotationDeltas,
     planReviewContext,
@@ -3005,6 +3053,8 @@ export async function buildPaperclipWakePayload(input: {
       missingCount: missingCommentCount,
       cutCount,
       cutCommentIds,
+      ...(parkedWithheld.length ? { cutCount: cutExistingIds.length,
+        cutCommentIds: cutExistingIds.slice().reverse().slice(0, MAX_WAKE_CUT_COMMENT_IDS) } : {}),
       cutAttachmentCount,
     },
     truncated: payloadTruncated,

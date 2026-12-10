@@ -64,6 +64,7 @@ import { issueService } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation, undeliveredLegacyUserCommentIds } from "../../../services/explicit-native-continuation.js";
+import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
@@ -1814,6 +1815,20 @@ export function createFreshIssueRunStore(
         await tx.update(agentWakeupRequests).set({ payload: adopted.payload }).where(primaryReceipt);
       }
       if (primary?.issueId) await upsertParkedAgentMessageNotice(tx, { companyId, issueId: primary.issueId });
+    },
+    orderCommentIds(issueId, commentIds) {
+      return inSavedOrder(tx, companyId, issueId, commentIds);
+    },
+    async bindCarriedReceipt(wakeId, runId) {
+      const [run] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "queued")));
+      if (!run || !queuedCommentIdsFromRunContext({ wakeCommentIds: run.context?.carriedQuestionCommentIds }).length) return;
+      const [receipt] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wakeId)));
+      const ids = queuedCommentIdsFromRunContext(run.context);
+      if (!receipt || !queuedCommentIdsFromWakePayload(receipt.payload).length || !ids.length) return;
+      await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(receipt.payload, ids), updatedAt: new Date() })
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wakeId)));
     },
   };
 }

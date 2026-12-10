@@ -1,5 +1,6 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { issueComments, issues, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
  * can promise another turn. Correlated with the current issue/assignee; no
@@ -43,7 +44,7 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
  * has a generation and must not be mistaken for new input. Select the newest
  * eligible person comment before checking its receipts: settling that input
  * must not revive older unmapped comments. */
-export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date) {
+export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
     input: sql<{ id: string; createdAt: string; awaitingFirstWake: boolean } | null>`(select jsonb_build_object(
@@ -55,7 +56,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
         and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null
         and coalesce(person.author_type, 'user') = 'user' and person.origin = 'comment'
         and person.deleted_at is null and person.conversation_session_generation is null
-        and btrim(person.body) <> '/new'
+        and btrim(person.body) <> '/new' ${only ? sql`and person.id::text = ${only}` : sql``}
         ${through ? sql`and person.created_at <= ${through.toISOString()}::timestamptz` : sql``}
         and (issues.conversation_boundary_comment_id is null or (person.created_at, person.id) >
           (select boundary.created_at, boundary.id from issue_comments boundary
@@ -77,13 +78,17 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                 where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
               else (not coalesce(answer_run.result_json ? 'presentationDecision', false)
                 or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text) end)
+            ${only ? sql`and not coalesce(answer_run.status = 'failed'
+              and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
+              and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
+              and btrim(reply.body) ~ '^The .+ run (failed|stopped) before it completed[.]$', false)` : sql``}
             and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
               then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
               where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = reply.id::text))
         and not exists (select 1 from heartbeat_runs stopped
           where stopped.company_id = person.company_id and stopped.agent_id = issues.assignee_agent_id
             and coalesce(stopped.native_issue_id::text, stopped.issue_id::text, stopped.context_snapshot->>'issueId') = person.issue_id::text
-            and stopped.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text
+            and coalesce(stopped.context_snapshot->>'conversationSessionGeneration', issues.conversation_session_generation::text) = issues.conversation_session_generation::text
             and coalesce(stopped.result_json#>'{personStop,returned}', '[]'::jsonb) ? person.id::text)
       )` }).from(issues).where(and(
     eq(issues.companyId, companyId), inArray(issues.id, issueIds),
@@ -91,4 +96,21 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
   ));
   return new Map(rows.flatMap(row => row.input ? [[row.issueId, { commentId: row.input.id,
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
+}
+
+export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
+  const owed: string[] = [];
+  for (const id of new Set(commentIds)) {
+    if ((await conversationOwedInputs(db, companyId, [issueId], undefined, id)).has(issueId)) owed.push(id);
+  }
+  return inSavedOrder(db, companyId, issueId, owed);
+}
+
+export async function inSavedOrder(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
+  const ids = [...new Set(commentIds)];
+  const known = ids.filter(isUuidLike);
+  if (known.length < 2) return ids;
+  const saved = (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+    eq(issueComments.issueId, issueId), inArray(issueComments.id, known))).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
+  return [...saved, ...ids.filter(id => !saved.includes(id))];
 }

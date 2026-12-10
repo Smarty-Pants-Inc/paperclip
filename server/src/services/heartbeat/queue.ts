@@ -3159,7 +3159,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
-    let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean } | undefined;
+    let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
       const [receipt] = await db.select().from(agentWakeupRequests).where(and(
@@ -4044,6 +4044,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   idempotencyKey: opts.idempotencyKey ?? null,
                   finishedAt: new Date(),
                 });
+              return { kind: "skipped" as const };
+            }
+            const statusRetryDispatch = opts.requestedByActorId ?? "";
+            const statusRetryIntentId = statusRetryDispatch.startsWith("native-status-wake-dispatch:")
+              ? statusRetryDispatch.slice("native-status-wake-dispatch:".length) : null;
+            if (!executionWaitRequestId && statusRetryIntentId && isUuidLike(statusRetryIntentId) &&
+                await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryTakenOver(
+                  tx as unknown as Db, { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId })) {
+              await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason,
+                payload, status: "cancelled", error: "native_status_retry_superseded", requestedByActorType: "system",
+                requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
               return { kind: "skipped" as const };
             }
           }
@@ -5576,6 +5587,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
+            if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
+              personRetryQuestionSource = { sourceRunId: explicitContinuation.previousRunId, userId: opts.requestedByActorId, unstopped: true };
           }
           // Ours: a task Retry keeps the task's session when the stopped run's own session is still the
           // saved one. Only the Retry's own fresh request is withdrawn; every later reset, selection and the provider decide.
@@ -5597,12 +5610,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }, issueActivityPublications);
           }
 
-          const retryQuestionCommentIds = personRetryQuestionSource
+          const owedBySource = personRetryQuestionSource
             ? await (await import("../fresh-continuation-retry-fold.js")).personRetryOwedQuestionIds(tx as unknown as Db,
-              { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource }) : [];
-          if (retryQuestionCommentIds.length) Object.assign(enrichedContextSnapshot, withQueuedCommentIdsInRunContext(enrichedContextSnapshot,
-            [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot),
-              ...(typeof enrichedContextSnapshot.wakeCommentId === "string" ? [enrichedContextSnapshot.wakeCommentId] : []), ...retryQuestionCommentIds])]));
+              { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource }) : null;
+          const retryQuestionCommentIds = owedBySource ?? [];
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -5653,6 +5664,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          if (personRetryQuestionSource && (owedBySource !== null || !personRetryQuestionSource.unstopped)) await (await import("../native-runtime/native-status-retry-supersession.js"))
+            .retireNativeStatusRetriesContinuedBy(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunIds: [personRetryQuestionSource.sourceRunId] });
 
           // executionRunId is NOT stamped here (enqueueWakeup queues the run but
           // doesn't start it). It will be stamped in claimQueuedRun() once the run
@@ -6260,6 +6273,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .where(eq(agentWakeupRequests.id, candidate.id));
         });
 
+        if (!wakeRun && delivered?.status === "cancelled" && delivered.error === "native_status_retry_superseded") {
+          recovered += 1;
+          continue;
+        }
         if (scopeKey) {
           deliveredByIssueScope.set(scopeKey, {
             runId: wakeRun?.id ?? delivered?.runId ?? null,

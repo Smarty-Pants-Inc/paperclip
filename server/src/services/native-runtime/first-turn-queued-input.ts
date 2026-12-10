@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
@@ -77,11 +78,34 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
   };
 }
 
+export function parkedInputOpeningIds(run: { id: string; contextSnapshot?: unknown }): string[] {
+  const opening = record(record(run.contextSnapshot).parkedInputOpening);
+  return opening.runId === run.id ? stringIds(opening.commentIds) : [];
+}
+
+function parkedInputTakenIds(run: { id: string; contextSnapshot?: unknown }): string[] {
+  const context = record(run.contextSnapshot), taken = record(context.parkedInputTaken);
+  return taken.runId === run.id && record(context.parkedInputOpening).runId !== run.id ? stringIds(taken.commentIds) : [];
+}
+
+function parkedInputBodySha256(run: { id: string; contextSnapshot?: unknown }): Record<string, unknown> {
+  const opening = record(record(run.contextSnapshot).parkedInputOpening);
+  return opening.runId === run.id ? record(opening.bodySha256) : {};
+}
+
 /** Message ids a live run already took into its first turn; queue views hide them. */
 export function firstTurnClaimedCommentIds(run: { id: string; status?: string | null; contextSnapshot?: unknown } | null | undefined): Set<string> {
   if (!run || (run.status !== undefined && run.status !== "running")) return new Set();
   const receipt = readFirstTurnQueuedInputReceipt(run);
-  return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? [])]);
+  return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...parkedInputOpeningIds(run),
+    ...parkedInputTakenIds(run)]);
+}
+
+export class ParkedOpeningNotSealedError extends Error {
+  constructor(readonly runId: string, cause: unknown) {
+    super("parked_opening_not_sealed", { cause });
+    this.name = "ParkedOpeningNotSealedError";
+  }
 }
 
 /**
@@ -111,9 +135,7 @@ export function deferredWakeJoinsFirstTurn(
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester &&
-    // Ordinary Agent Chat wakes start their own runs. A passive handback has no such route.
-    (!issue?.conversationAgentId || (payload.preDispatchInputOnly === true &&
-      issue.conversationUserId === run.responsibleUserId && context.conversationSessionGeneration === issue.conversationSessionGeneration)) &&
+    !issue?.conversationAgentId && payload.preDispatchInputOnly !== true &&
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
     !payload.queuedCommentInterrupt && context.resumeIntent !== true &&
@@ -262,28 +284,41 @@ export async function claimFirstTurnQueuedInput(
       eq(heartbeatRuns.agentId, binding.agentId))).for("update").limit(1);
     if (!run || run.status !== "running" || run.runtimeMode !== "native" || !run.responsibleUserId) return null;
     const receipt = readFirstTurnQueuedInputReceipt(run);
+    const opening = parkedInputOpeningIds(run);
     // A restart before the provider accepted the turn repeats the sealed input.
     if (receipt) {
       const messages = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
-        commentIds: receipt.commentIds, excludeDelivered: false });
+        commentIds: receipt.commentIds.filter(id => !opening.includes(id)), excludeDelivered: false });
       return renderFirstTurnQueuedInput(await redact(messages));
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
-    const handback = joining.some(wake => wake.payload?.preDispatchInputOnly === true);
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
     ]);
+    const bodySha256 = parkedInputBodySha256(run);
+    const stillParked = new Set(wakes.filter(wake => wake.runId === null && record(wake.payload).preDispatchInputOnly === true &&
+      wake.idempotencyKey === `continuous-unanswered:${String(record(wake.payload).preDispatchSourceRunId)}`)
+      .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+    if (opening.length) {
+      const current = await tx.select({ id: issueComments.id, body: issueComments.body, deletedAt: issueComments.deletedAt })
+        .from(issueComments).where(and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+          inArray(issueComments.id, opening)));
+      if (opening.some(id => {
+        const row = current.find(comment => comment.id === id);
+        return !stillParked.has(id) || !row || row.deletedAt !== null ||
+          createHash("sha256").update(row.body, "utf8").digest("hex") !== bodySha256[id];
+      })) throw new Error("parked_opening_changed");
+    }
     const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
     const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
       commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
-    if (handback) taken.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
     const selected = await redact(taken);
     const text = renderFirstTurnQueuedInput(selected);
     // Seal even when nothing joined: later messages wait for the turn boundary.
@@ -292,17 +327,17 @@ export async function claimFirstTurnQueuedInput(
       runId: run.id,
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
         .some(id => selected.some(message => message.id === id))).map(wake => wake.id),
-      commentIds: selected.map(message => message.id),
+      commentIds: [...new Set([...opening, ...selected.map(message => message.id)])],
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({
-      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed,
-        ...(handback ? { preDispatchInputHandback: true } : {}) })}::jsonb`,
+      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed })}::jsonb`,
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, run.id));
     return text;
   });
 }
+
 
 /** A trusted /swarm run (services/antigravity-swarm.ts records the request on the run). */
 function isAntigravitySwarmRun(run: { contextSnapshot?: unknown }): boolean {
