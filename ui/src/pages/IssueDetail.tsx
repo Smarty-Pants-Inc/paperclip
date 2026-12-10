@@ -9467,7 +9467,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  conversationUserId={conversation?.issue ? issue.conversationUserId ?? null : null}
+                  conversationUserId={conversation && !conversation.issue ? null : issue.conversationUserId ?? null}
                   onboardingAnalyticsUserId={conversation && session?.browserAnalytics && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
                   composerPause={activePauseHold ? {
