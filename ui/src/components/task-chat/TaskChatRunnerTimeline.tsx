@@ -5,7 +5,7 @@ import { useFinishedInlineReasoning } from "./reasoning-display";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { Terminal } from "lucide-react";
 import { ActivityDisclosureButton, CompletedActivityLabel, ExpandedActivity } from "./TaskChatRunnerActivityGroup";
-import { ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
+import { TaskChatExpansionState, ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { taskChatAuthoredEventSeq } from "./TaskChatAnswerPlacement";
 import { humanizeToolName } from "./tool-taxonomy";
@@ -91,7 +91,7 @@ export function TaskChatCompactWorkRow({ row, turnId, history }: {
   history: TaskChatWorkHistory;
 }) {
   return row.kind === "thinking" ? <TaskChatThinking item={row} inline active={false} />
-    : <RunnerWorkFold turnId={`${turnId}:${row.id}`} expansionKey={`${turnId}:span:${row.anchor}`}
+    : <RunnerWorkFold turnId={`${turnId}:${row.id}`} expansionKey={`${turnId}:span:${row.anchor}`} openedWith={`${turnId}:work`}
       rows={[]} completed history={{ ...history, label: row.label }} renderChild={() => null} />;
 }
 
@@ -115,7 +115,7 @@ export function TaskChatRunnerTimeline(props: TimelineProps) {
     const anchor = items.find(item => callName(item)) ?? items[0];
     const expansionKey = anchor ? `${props.spanScope}:span:${spanAnchor(taskChatAuthoredEventSeq(anchor), `item:${anchor.id}`)}` : undefined;
     return <RunnerWorkFold {...props} key={id} turnId={id} rows={rows} history={history} inlineFragment={inlineFragment}
-      expansionKey={expansionKey} expanded={expansionKey ? undefined : props.expanded} />;
+      expansionKey={expansionKey} openedWith={`${props.spanScope}:work`} expanded={expansionKey ? undefined : props.expanded} />;
   };
   if (!inline || !props.completed || !props.rows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking"))) return fold(props.rows, props.turnId);
@@ -149,11 +149,15 @@ export function TaskChatRunnerTimeline(props: TimelineProps) {
 }
 
 /** Plans, files and requests keep their slots; tool details still open on demand. */
-function RunnerWorkFold({ turnId, rows, completed, history, renderChild, expanded: controlledExpanded, onExpandedChange, inlineFragment = false, expansionKey }: TimelineProps & {
+function RunnerWorkFold({ turnId, rows, completed, history, renderChild, expanded: controlledExpanded, onExpandedChange, inlineFragment = false, expansionKey, openedWith }: TimelineProps & {
   inlineFragment?: boolean;
   expansionKey?: string;
+  /** The whole-reply disclosure this span replaced: a span the person has not touched keeps that choice. */
+  openedWith?: string;
 }) {
-  const [localExpanded, setLocalExpanded] = useTaskChatExpansion(expansionKey ?? `${turnId}:work`, false);
+  const memory = useContext(TaskChatExpansionState);
+  const [localExpanded, setLocalExpanded] = useTaskChatExpansion(expansionKey ?? `${turnId}:work`,
+    Boolean(expansionKey && openedWith && memory?.get(openedWith)));
   const full = useContext(ToolDisplayContext)?.full;
   const expanded = full || (controlledExpanded ?? localExpanded);
   const updateExpanded = (value: boolean) => {
