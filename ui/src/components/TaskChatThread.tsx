@@ -42,6 +42,7 @@ import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } fro
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { TaskChatExpansionState, ToolDisplayContext } from "@/components/task-chat/expansion-state";
 import { ReasoningDisplayAgentContext } from "@/components/task-chat/reasoning-display";
+import { useRetryDrawn } from "@/hooks/useVerifiedTaskRetry";
 import { TaskChatInitialOverflow, TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
   cloneElement,
@@ -641,7 +642,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
   /** The page's own task Retry for the failed run it names. The thread may draw it beside that run's saved notice. */
-  taskRetryControl?: { runId: string; enabled: boolean; pending: boolean; onRetry: () => void } | null;
+  taskRetryControl?: { runId: string; enabled: boolean; pending: boolean; onRetry: () => void; onDrawn?: (runId: string) => void } | null;
   /** Reported by the drawn control while it is on screen; the page then drops its own copy. */
   onRetryPlacementChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
@@ -793,6 +794,7 @@ function TaskRetryInlineControl({ control, onPlacement }: {
   control: NonNullable<TaskChatThreadProps["taskRetryControl"]>; onPlacement?: (runId: string | null) => void;
 }) {
   const revealed = useContext(TaskRetryRevealContext);
+  useRetryDrawn(revealed ? control.runId : null, control.onDrawn);
   useLayoutEffect(() => {
     if (!revealed) return;
     onPlacement?.(control.runId);

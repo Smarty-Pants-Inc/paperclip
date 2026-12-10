@@ -8,7 +8,22 @@ import { seedIssueDetailCache, seedIssueDetailProjections } from "../lib/issueDe
 import { queryKeys } from "../lib/queryKeys";
 
 /** The task chat's one Retry for a failed attempt: the run the task names, and whether it may be pressed. */
-export type VerifiedTaskRetry = { runId: string | null; state: "none" | "waiting" | "enabled" | "removed" };
+export type VerifiedTaskRetry = {
+  runId: string | null;
+  state: "none" | "waiting" | "enabled" | "removed";
+  /** Called by the drawn control once it has been painted; the verifying read is sent only after that. */
+  onDrawn: (runId: string) => void;
+};
+
+/** Reports, after the browser has painted it, that the control for this run is on screen. */
+export function useRetryDrawn(runId: string | null | undefined, onDrawn: ((runId: string) => void) | undefined) {
+  useEffect(() => {
+    if (!runId || !onDrawn) return;
+    let inner = 0;
+    const outer = requestAnimationFrame(() => { inner = requestAnimationFrame(() => onDrawn(runId)); });
+    return () => { cancelAnimationFrame(outer); cancelAnimationFrame(inner); };
+  }, [runId, onDrawn]);
+}
 
 type HeldRun = { runId?: string; id?: string; status?: string; createdAt?: string | Date | null; contextIssueId?: string | null };
 
@@ -38,7 +53,7 @@ function newestHeldRun(queryClient: QueryClient, refs: readonly string[], issueI
 
 /**
  * A Retry offer carried onto the page (cache, saved read, placeholder or the read that first named it) is only a
- * candidate: it is drawn, not enabled. One fresh full-detail read, sent after the candidate appeared and never
+ * candidate: it is drawn, not enabled. One fresh full-detail read, sent after the drawn candidate was painted and never
  * joined to an earlier one, must name the same run again, with no newer run of this task seen while it was in
  * flight. A later change in this task's runs asks for a new read. The server checks the run again on the press.
  */
@@ -56,6 +71,9 @@ export function useVerifiedTaskRetry(
   const heldNow = useRef(held);
   const readAgainNow = useRef(readAgainKey);
   useLayoutEffect(() => { heldNow.current = held; readAgainNow.current = readAgainKey; }, [held, readAgainKey]);
+  const [drawnRunId, setDrawnRunId] = useState<string | null>(null);
+  const onDrawn = useCallback((drawn: string) => setDrawnRunId(drawn), []);
+  const drawn = !!runId && drawnRunId === runId;
   const [verdict, setVerdict] = useState<{ runId: string; held: string; result: "enabled" | "removed" | "error"; readAgainKey: number } | null>(null);
   const current = verdict && verdict.runId === runId && verdict.held === held ? verdict : null;
   // A failed read stays waiting until the page reads the task again.
@@ -63,7 +81,7 @@ export function useVerifiedTaskRetry(
     (current?.result === "error" && current.readAgainKey === readAgainKey);
   const readAgainAfterError = current?.result === "error" ? readAgainKey : null;
   useEffect(() => {
-    if (!runId || !issueId || settled) return;
+    if (!runId || !issueId || !drawn || settled) return;
     let live = true;
     const sentHeld = held;
     for (const ref of refsKey.split("\n")) detachInflightGet(`/issues/${ref}`);
@@ -77,7 +95,7 @@ export function useVerifiedTaskRetry(
       if (live) setVerdict({ runId, held: sentHeld, result: "error", readAgainKey: readAgainNow.current });
     });
     return () => { live = false; };
-  }, [queryClient, runId, issueId, refsKey, held, settled, readAgainAfterError]);
-  if (!runId) return { runId: null, state: "none" };
-  return { runId, state: current?.result === "enabled" ? "enabled" : current?.result === "removed" ? "removed" : "waiting" };
+  }, [queryClient, runId, issueId, refsKey, held, drawn, settled, readAgainAfterError]);
+  if (!runId) return { runId: null, state: "none", onDrawn };
+  return { runId, state: current?.result === "enabled" ? "enabled" : current?.result === "removed" ? "removed" : "waiting", onDrawn };
 }

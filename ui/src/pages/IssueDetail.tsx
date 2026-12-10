@@ -16,7 +16,7 @@ import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
-import { useVerifiedTaskRetry } from "../hooks/useVerifiedTaskRetry";
+import { useRetryDrawn, useVerifiedTaskRetry } from "../hooks/useVerifiedTaskRetry";
 import {
   readIssueRunStateFromCache,
   resolveInterruptibleIssueRun,
@@ -1405,6 +1405,12 @@ type IssueDetailChatTabProps = {
 };
 
 const DesignSandboxTaskThread = lazy(() => import("../components/design-sandbox/DesignSandboxTaskThread"));
+
+/** Tells the task's Retry verification that the page's notice, with its Retry, has been painted. */
+function PageRetryDrawn({ runId, onDrawn }: { runId: string | null; onDrawn: (runId: string) => void }) {
+  useRetryDrawn(runId, onDrawn);
+  return null;
+}
 
 const IssueDetailChatTab = memo(function IssueDetailChatTab({
   queuedMessageAutoSteerDelayMs,
@@ -4061,8 +4067,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const retryRunRef = useRef(taskRetry.retryRun);
   useEffect(() => { retryRunRef.current = taskRetry.retryRun; });
   const taskRetryControl = useMemo(() => inlineRetryRunId ? { runId: inlineRetryRunId, enabled: inlineRetryEnabled,
-    pending: taskRetry.optimistic, onRetry: () => retryRunRef.current(inlineRetryRunId) } : null,
-  [inlineRetryRunId, inlineRetryEnabled, taskRetry.optimistic]);
+    pending: taskRetry.optimistic, onRetry: () => retryRunRef.current(inlineRetryRunId), onDrawn: verifiedRetry.onDrawn } : null,
+  [inlineRetryRunId, inlineRetryEnabled, taskRetry.optimistic, verifiedRetry.onDrawn]);
   // The break-glass override reconcile is `runtime:manage`-gated server-side, not gated on the
   // recovery-resolution permission — so hide its affordance behind the matching client check.
   const canManageBoardRuntime = canBoardManageRuntime(
@@ -8823,7 +8829,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             failureNoticeRunId && failureNoticeRunId === interruptionRunId && (noticeExplainsFailure && verifiedRetry.state === "none"
             || issue.interruption?.state === "failed" && issue.interruption.failure &&
               isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson))) && (
-            <TaskStatusBoundary><ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
+            <TaskStatusBoundary><PageRetryDrawn runId={verifiedRetry.state === "waiting" ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
+              <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
               queuedMessageWait={queuedMessageWait}
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
