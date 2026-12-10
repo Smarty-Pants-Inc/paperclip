@@ -345,6 +345,7 @@ import { managedAgentProfileService } from "../services/managed-agent-profiles.j
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
 import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
@@ -6446,13 +6447,28 @@ export function agentRoutes(
     else await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: req.actor.agentId, operation: "configure", targetAgentId: id });
 
     // A manager hands the hire's open tasks and reports back first. The check
-    // runs in the retiring transaction, serialized with new assignments.
+    // runs in the retiring transaction, serialized with new assignments. The
+    // manager's retirement record commits with the retirement itself, so a
+    // later failure to stop the hire's runs cannot lose it.
+    const manager = byHiringManager ? getActorInfo(req) : null;
+    const managerPublications: ActivityPublication[] = [];
     const agent = existing.status === "pending_approval"
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
-      : byHiringManager && stored
+      : manager && stored
         ? await svcLifecycle.updateAndTransition(id, "terminate", {}, { expectedConfigurationRevision: agentConfigurationRevision(stored) },
-          tx => assertManagerMayRetire(tx, existing.companyId, id))
+          async tx => {
+            managerPublications.length = 0;
+            await assertManagerMayRetire(tx, existing.companyId, id);
+            await logActivity(tx, {
+              companyId: existing.companyId, actorType: "agent", actorId: manager.actorId,
+              agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId,
+              action: "agent.terminated", entityType: "agent", entityId: id,
+              // No live report remains (the held-work check), so no chain becomes invalid.
+              details: { invalidOrgChain: { descendantCount: 0, descendantIds: [], state: "none" } },
+            }, managerPublications);
+          })
         : await svcLifecycle.terminateAgent(id);
+    for (const publication of managerPublications) publishActivity(publication);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -6474,12 +6490,11 @@ export function agentRoutes(
       AGENT_TERMINATED_STOP_REASON,
     );
 
-    const manager = byHiringManager ? getActorInfo(req) : null;
-    await logActivity(db, {
+    // The Board's record follows the cancellation; a manager's committed with the retirement.
+    if (!manager) await logActivity(db, {
       companyId: agent.companyId,
-      actorType: manager ? "agent" : "user",
-      actorId: manager ? manager.actorId : req.actor.userId ?? "board",
-      ...(manager ? { agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId } : {}),
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
       action: "agent.terminated",
       entityType: "agent",
       entityId: agent.id,
