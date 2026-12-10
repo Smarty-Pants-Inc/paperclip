@@ -43,7 +43,7 @@ import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
 import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
-import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused } from "../components/ExecutionBlockerNotice";
+import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused, isPersonStoppedRun } from "../components/ExecutionBlockerNotice";
 import { WorkspaceReconstructionRecovery } from "../components/WorkspaceReconstructionRecovery";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
@@ -4099,11 +4099,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const noticeExplainsFailure = !issue?.executionBlocker?.workspaceRepairRequired && !issue?.executionBlocker?.savedMessageCount &&
     queuedMessageWait?.reason !== "workspace_repair_required" && issue?.interruption?.retryWait?.reason !== "workspace_repair_required" &&
     issue?.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status);
+  // The page notice's own gates, shared with the inline control: wait until the run's record shows the ending the verdict
+  // names; never a person's Stop, nor a run whose agent no longer has the task.
+  const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
+    ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status));
+  const observedRunRefused = isPersonStoppedRun(interruptionRun) ||
+    !!interruptionRun?.agentId && !!issue?.assigneeAgentId && interruptionRun.agentId !== issue.assigneeAgentId;
   const inlineRetryRunId = verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
-    verifiedRetry.runId === interruptionRunId ? verifiedRetry.runId : null;
+    !observedRunRefused && verifiedRetry.runId === interruptionRunId ? verifiedRetry.runId : null;
   // Like the page's Retry: pressable again once a press is taking longer; the same request (same key) is sent.
   const inlineRetryPending = taskRetry.optimistic && !taskRetry.takingLonger;
-  const inlineRetryEnabled = verifiedRetry.state === "enabled" && !inlineRetryPending && issue?.executionBlocker?.canRetry !== false;
+  const inlineRetryEnabled = verifiedRetry.state === "enabled" && !inlineRetryPending && !observedRunPending;
   const retryRunRef = useRef(taskRetry.retryRun);
   useEffect(() => { retryRunRef.current = taskRetry.retryRun; });
   const taskRetryControl = useMemo(() => inlineRetryRunId ? { runId: inlineRetryRunId, enabled: inlineRetryEnabled,
@@ -8873,8 +8879,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
               queuedMessageWait={queuedMessageWait}
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
-              observedRunPending={!!interruptionRunId && (interruptionRunId === issue.interruption?.observedRunId && issue.interruption.observedRunStatus
-                ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status))}
+              observedRunPending={observedRunPending}
               observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
