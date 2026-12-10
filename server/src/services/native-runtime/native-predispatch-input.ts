@@ -96,7 +96,7 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
   const carried = Array.isArray(context.carriedQuestionCommentIds)
     ? context.carriedQuestionCommentIds.filter((id): id is string => typeof id === "string") : [];
   return { ...withQueuedCommentIdsInRunContext(context, ids), carriedQuestionCommentIds: [...new Set([...taken, ...carried])],
-    parkedInputCommentIds: taken, parkedInputTaken: { runId: run.id, commentIds: taken } };
+    parkedInputTaken: { runId: run.id, commentIds: taken } };
 }
 
 /** Issue-release hook: settle proved Pi input, or park input from a failed start. */

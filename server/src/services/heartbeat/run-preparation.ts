@@ -2638,7 +2638,9 @@ export async function buildPaperclipWakePayload(input: {
     const attachments = attachmentsByCommentId.get(comment.id);
     if (attachments?.length) comment.attachments = attachments;
   }
-  const parkedTaken = extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: input.contextSnapshot.parkedInputCommentIds });
+  const parkedTakenByRun = parseObject(input.contextSnapshot.parkedInputTaken);
+  const parkedTaken = input.runId && parkedTakenByRun.runId === input.runId
+    ? extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: parkedTakenByRun.commentIds }) : [];
   const parkedHeld = comments.map(({ id }) => String(id)).filter(id => parkedTaken.includes(id));
   const parkedFiles = issueId && cutAttachmentCount && parkedHeld.some(id => attachmentCommentIds.includes(id))
     ? new Map((await input.db.select({ id: issueAttachments.issueCommentId, count: sql<number>`count(*)::int` }).from(issueAttachments)
@@ -2657,7 +2659,8 @@ export async function buildPaperclipWakePayload(input: {
       parkedWithheld.push(row.id);
       continue;
     }
-    comment.body = full.length > limit ? `${full.slice(0, limit)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : full;
+    const cut = limit > 0 && /[\uD800-\uDBFF]/.test(full.charAt(limit - 1)) ? limit - 1 : limit;
+    comment.body = full.length > limit ? `${full.slice(0, cut)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : full;
     comment.bodyTruncated = full.length > limit;
     parkedRoom -= Math.min(full.length, limit);
   }
