@@ -312,13 +312,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     asNumber(config.timeoutSec, 0),
   );
   const graceSec = asNumber(config.graceSec, 20);
+  const envForCommandPrep = () => {
+    // Do not pass the controller agent home as guest identity.
+    if (!executionTargetIsRemote || !agentHome || typeof envConfig.AGENT_HOME === "string") return env;
+    const guestEnv = { ...env };
+    delete guestEnv.AGENT_HOME;
+    return guestEnv;
+  };
   await ensureAdapterExecutionTargetRuntimeCommandInstalled({
     runId,
     target: executionTarget,
     installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
     cwd,
-    env,
+    env: envForCommandPrep(),
     timeoutSec,
     graceSec,
     onLog,
@@ -449,7 +456,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     );
     const billingType = resolveCursorBillingType(effectiveEnv);
     const runtimeEnv = ensurePathInEnv(effectiveEnv);
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, envForCommandPrep(), {
+      localEnv: runtimeEnv,
       installCommand: SANDBOX_INSTALL_COMMAND,
       timeoutSec,
     });
