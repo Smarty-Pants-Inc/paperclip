@@ -35,6 +35,7 @@ import {
   sandboxCreationOperations,
   environments,
   executionWorkspaces,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
@@ -255,6 +256,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     await db.delete(environmentLeases);
     await db.delete(issues);
     await db.delete(costEvents);
+    await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(agents);
@@ -5563,6 +5565,103 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     } finally {
       closing.resolve();
       await release?.catch(() => undefined);
+      warmNativeSessionsForTests.delete(key);
+    }
+  }, 60_000);
+
+  it.each([
+    ["the next pass saves", "saves"],
+    ["the close never saves, until the hold ends", "never"],
+    ["the person cancels the held follow-up", "cancel"],
+  ] as const)("holds a same-task follow-up at the queue claim while a failed warm close keeps its finished predecessor's sandbox: %s", async (_name, mode) => {
+    // The chat path: the predecessor's executor has settled, and its warm close failed once, so a
+    // later deferred release pass owns the sandbox; the task's next message must wait for that pass.
+    const { createHeartbeatQueue } = await import("../services/heartbeat/queue.js");
+    const { createHeartbeatQueueTestDependencies } = await import("./helpers/heartbeat-queue.js");
+    const { warmNativeSessionsForTests } = await import("../services/native-runtime/native-session-executor.js");
+    const f = await seedSettlingWarmLease(new Date(), "succeeded");
+    const { companyId, agentId } = f.input;
+    const userId = `warm-follow-up-${randomUUID()}`;
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@paperclip.test`,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
+      status: "active", membershipRole: "operator" });
+    await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
+    const [agent] = await db.update(agents).set({ adapterType: "paperclip_runner", status: "idle" })
+      .where(eq(agents.id, agentId)).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Warm follow-up", status: "in_progress",
+      assigneeAgentId: agentId }).returning();
+    // The agent's other runs from the seed are long finished.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(Date.now() - 60 * 60_000) })
+      .where(and(eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.id} <> ${f.predecessorRunId}`));
+    // The predecessor was cancelled; its executor is still settling (its release runs below).
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), runtimeMode: "native",
+      nativeIssueId: issue.id, issueId: issue.id, contextSnapshot: { issueId: issue.id, taskId: issue.id } })
+      .where(eq(heartbeatRuns.id, f.predecessorRunId));
+    await db.update(environmentLeases).set({ issueId: issue.id }).where(eq(environmentLeases.id, f.predecessor.lease.id));
+    let closes = 0;
+    const key = randomUUID();
+    warmNativeSessionsForTests.set(key, { runId: f.predecessorRunId, companyId, agentId, issueId: issue.id,
+      environmentId: f.input.environment.id, providerLeaseId: f.predecessor.lease.providerLeaseId!, busy: false,
+      idleTimer: null, lastActivityAt: new Date().toISOString(), sandboxLeaseDb: db, onReleased: () => {},
+      session: { close: async () => { if (++closes === 1 || mode === "never") throw new Error("passing close failure"); } } } as never);
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockResolvedValue(agent);
+    deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    const queue = createHeartbeatQueue(db, deps);
+    const info = vi.spyOn(logger, "info");
+    try {
+      await f.runtime.releaseRunLeases(f.predecessorRunId, "expired", undefined, "stop_and_retain");
+      expect(closes).toBe(1);
+      const owing = (await environmentService(db).getLeaseById(f.predecessor.lease.id))!;
+      expect(owing.status).toBe("active");
+      expect((owing.metadata?.warmCloseOwed as { leaseId: string }).leaseId).toBe(owing.id);
+      // The next chat message on the task.
+      await queue.enqueueWakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: issue.id }, requestedByActorType: "system", requestedByActorId: null,
+        contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_commented" } });
+      await Promise.allSettled([...deps.activeRunExecutionPromises]);
+      await queue.startNextQueuedRunForAgent(agentId);
+      await Promise.allSettled([...deps.activeRunExecutionPromises]);
+      // The claim declined the follow-up for its predecessor's owed close.
+      const declines = info.mock.calls.map(([fields]) => fields as unknown as Record<string, unknown>)
+        .filter(fields => typeof fields?.runId === "string" && fields.predecessorRunId === f.predecessorRunId);
+      expect(declines.length).toBeGreaterThan(0);
+      const [followUp] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, declines[0]!.runId as string));
+      expect(followUp?.status).toBe("queued");
+      expect(deps.executeRun).not.toHaveBeenCalled();
+
+      expect(new Set(declines.map(fields => fields.reason))).toEqual(new Set(["predecessor_cleanup_pending"]));
+      if (mode === "cancel") {
+        // Cancelling the held message ends it: no run starts and it takes no lease. The sandbox stays held.
+        await heartbeatService(db, { environmentRuntime: f.runtime }).cancelRun(followUp!.id);
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, followUp!.id)))[0]?.status).toBe("cancelled");
+        await queue.startNextQueuedRunForAgent(agentId);
+        await Promise.allSettled([...deps.activeRunExecutionPromises]);
+        expect(deps.executeRun).not.toHaveBeenCalled();
+        expect(await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, followUp!.id))).toEqual([]);
+        expect((await environmentService(db).getLeaseById(f.predecessor.lease.id))?.status).toBe("active");
+        return;
+      }
+      if (mode === "never") {
+        // The deferred pass after the hold's end (WARM_CLOSE_HOLD_MS from the mark, never renewed).
+        await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+          warmCloseOwed: { ...owing.metadata?.warmCloseOwed as object, since: new Date(Date.now() - 5 * 60_000 - 1).toISOString() } })}::jsonb` })
+          .where(eq(environmentLeases.id, owing.id));
+      }
+      // The deferred pass: the close saves, or the hold has ended; the release stops and keeps the sandbox.
+      await f.runtime.releaseRunLeases(f.predecessorRunId, "expired", undefined, "stop_and_retain");
+      expect(closes).toBe(2);
+      expect(await remoteExecutionHasStopped(db, companyId, f.predecessorRunId)).toBe(true);
+      await queue.startNextQueuedRunForAgent(agentId);
+      await Promise.allSettled([...deps.activeRunExecutionPromises]);
+      expect(deps.executeRun.mock.calls.map(([runId]) => runId)).toEqual([followUp!.id]);
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, followUp!.id));
+      const resumed = await f.runtime.acquireRunLease({ ...f.input, issueId: issue.id, heartbeatRunId: followUp!.id });
+      expect(resumed.lease.providerLeaseId).toBe(f.predecessor.lease.providerLeaseId);
+      expect(f.call.mock.calls.filter(call => call[1] === "environmentAcquireLease")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(call => call[1] === "environmentDestroyLease")).toHaveLength(0);
+    } finally {
       warmNativeSessionsForTests.delete(key);
     }
   }, 60_000);
