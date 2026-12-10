@@ -2071,6 +2071,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             environment,
             lease,
             failureReason: "pending_cleanup_retry",
+            ownedCleanupAttemptId: claimed,
           });
           if (result && result.status !== "pending_cleanup") {
             destroyed += 1;

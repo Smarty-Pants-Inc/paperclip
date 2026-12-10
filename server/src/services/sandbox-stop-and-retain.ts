@@ -238,7 +238,7 @@ export async function prepareOwedWarmSandboxStop(db: Db, lease: typeof environme
     return prepareStopAndRetain(db, lease, lease.status, recovery, undefined, options.condition);
   }
   if (lease.status === "pending_cleanup" && typeof options.claimAttemptId === "string"
-    && lease.metadata?.pendingCleanupAttemptId === options.claimAttemptId) {
+    && lease.metadata?.pendingCleanupInFlight === true && lease.metadata?.pendingCleanupAttemptId === options.claimAttemptId) {
     return prepareStopAndRetain(db, lease, "pending_cleanup", recovery, undefined, options.condition);
   }
   return null;
