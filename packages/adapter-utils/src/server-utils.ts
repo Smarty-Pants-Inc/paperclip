@@ -905,7 +905,6 @@ type PaperclipWakePayload = {
   cutAttachmentCount: number;
   truncated: boolean;
   fallbackFetchNeeded: boolean;
-  /** Messages in this wake that an earlier run was handed and failed before answering; absent when none. */
   carriedCommentIds?: string[];
 };
 
@@ -2681,7 +2680,6 @@ function renderPaperclipWakePromptBody(
           "",
         ]
       : [];
-  // A carried message was handed to an earlier run that failed before it replied: it is owed, not history.
   const carriedCommentLines = normalized.carriedCommentIds?.length
     ? [`Messages ${normalized.carriedCommentIds.join(", ")} in this batch are still unanswered: they were sent to an earlier run that failed before it replied. Answer each of them, in order, as well as any newer comment. They are current requests, not history; the task question guidance does not apply to them.`]
     : [];

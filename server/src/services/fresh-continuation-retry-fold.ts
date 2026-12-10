@@ -31,27 +31,19 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
     input.unstopped ? sql`${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)` : undefined,
   )).limit(1);
-  // null: no proof (no such source in the owner's chat, or another generation), unlike [] (it was handed messages, none owed).
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return null;
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
   const sealed = readFirstTurnQueuedInputReceipt({ id: source.id, contextSnapshot: source.context });
-  // What the source was handed, read as the recovery that this turn replaces reads it (execution recovery's retry):
-  // its wake, its sealed first input, messages it acknowledged mid-turn and the input its own session continued with.
   const steering = record(source.result?.queuedSteeringAcknowledgements), inherited = record(source.result?.continuedSessionInput);
   const ids = new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? []),
     ...Object.entries(steering).flatMap(([id, receipt]) => record(receipt).status === "acknowledged" ? [id] : []),
     ...(inherited.runId === source.id && inherited.sessionId === source.sessionId && Array.isArray(inherited.commentIds)
       ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [])]);
-  // Each message the source was handed, not only the chat's newest: a later message must not drop an earlier unanswered one.
-  // The server's own Retry takes what was carried into the source exactly when it takes the source's own message: only under
-  // that proof (the turn never started). Otherwise it takes neither, as before.
   const handed = input.automatic ? [...(source.held.length ? queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }) : []),
     ...source.held.flatMap(key => key?.startsWith("conversation-comment:") ? [key.slice(21)] : [])] : [...ids];
   if (!handed.length) return null;
   const owed = await unansweredHandedInputs(tx, input.companyId, input.issueId, handed);
-  // A message parked on its own receipt after a failed start goes into the opening of the turn that actually runs, at its
-  // preparation, on every route (native-predispatch-input.ts): the carry never lists it, so it has one source.
   const parked = owed.length ? new Set((await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -96,7 +88,6 @@ export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
           ...queuedCommentIdsFromRunContext({ wakeCommentIds: continuation.context?.carriedQuestionCommentIds })])] })}::jsonb` })
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "queued")))
       .returning({ wakeId: heartbeatRuns.wakeupRequestId }) : [];
-    // A claim rebuilds the run's input from its receipt when that lists messages, so the receipt lists the carried ones too.
     const [receipt] = carrier?.wakeId ? await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
       .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, carrier.wakeId))) : [];
     if (receipt && queuedCommentIdsFromWakePayload(receipt.payload).length) await tx.update(agentWakeupRequests)

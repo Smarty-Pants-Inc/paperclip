@@ -6,7 +6,6 @@ const CONSUMED_WAKE_INPUT_KEYS = [
   "commentIds", "latestCommentId", "resumeIntent", "followUpRequested",
   "paperclipWake", "paperclipWakeComment", "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact",
   "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", "paperclipTurnContext",
-  // A carried message's mark goes with the message: kept below only for the messages the replacement keeps.
   "carriedQuestionCommentIds",
 ] as const;
 

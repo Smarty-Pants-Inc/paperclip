@@ -3,15 +3,11 @@ import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 
-/** A retry that carries no other input: no comment, interaction, queued message or manual wake, nothing coalesced
- * into it, and no other wake for this agent and task folded into it with no run (then it is that work's only delivery). */
 function inputFreeRetry(issueId: string, excludedIds: string[]) {
   return and(eq(agentWakeupRequests.coalescedCount, 0),
     sql`not (coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) ?| array['commentId', 'interactionId', 'queuedCommentInterrupt', 'manualUserWake'])`,
     sql`not (coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext', '{}'::jsonb) ?| array['commentId', 'wakeCommentId', 'interactionId'])`,
     sql`coalesce(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) = '[]'::jsonb`,
-    // The dispatcher can fold another wake for this agent and issue into a parked receipt by marking it
-    // coalesced with no run and no count on the receipt; then the receipt is that work's only delivery.
     sql`not exists (select 1 from agent_wakeup_requests other where other.company_id = ${agentWakeupRequests.companyId}
       and other.agent_id = ${agentWakeupRequests.agentId} and other.payload->>'issueId' = ${issueId}
       and other.status = 'coalesced' and other.run_id is null and other.id <> ${agentWakeupRequests.id}
@@ -59,10 +55,6 @@ export async function retireNativeStatusRetriesContinuedBy(db: Db, input: {
     finishedAt: new Date(), updatedAt: new Date() }).where(pending);
 }
 
-/** Caller holds the issue lock while admitting the run the dispatcher makes for a claimed status retry. A claimed
- * retry has no row the retirement above can cancel, so the turn that took over its run would otherwise be followed by
- * it. True only for the certified, input-free retry of an applied status decision whose failed run a later turn took
- * over together with that run's unanswered messages: that turn already owns the work. */
 export async function nativeStatusRetryTakenOver(db: Db, input: {
   companyId: string; issueId: string; agentId: string; intentId: string;
 }) {

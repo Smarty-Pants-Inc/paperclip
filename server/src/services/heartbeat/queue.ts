@@ -4041,8 +4041,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 });
               return { kind: "skipped" as const };
             }
-            // A status retry the dispatcher claimed before a later turn took over its failed run and that run's
-            // unanswered messages: that turn owns the work, so the retry gets no run after it (retired, not deferred).
             const statusRetryDispatch = opts.requestedByActorId ?? "";
             const statusRetryIntentId = statusRetryDispatch.startsWith("native-status-wake-dispatch:")
               ? statusRetryDispatch.slice("native-status-wake-dispatch:".length) : null;
@@ -5581,7 +5579,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
-            // A person's message that continues a failed run takes over that run's own unanswered messages, ahead of its own.
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
               personRetryQuestionSource = { sourceRunId: explicitContinuation.previousRunId, userId: opts.requestedByActorId, unstopped: true };
           }
@@ -5651,9 +5648,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
-          // That run's own automatic retry goes in this transaction, and only for the one source this run continues. A Retry of
-          // that failed run supersedes it whatever the carry. So does the chat owner's message once the answer test ran on that run:
-          // with the messages it took, or when none it was handed is still owed. Without that proof the retry stays.
           if (personRetryQuestionSource && (owedBySource !== null || !personRetryQuestionSource.unstopped)) await (await import("../native-runtime/native-status-retry-supersession.js"))
             .retireNativeStatusRetriesContinuedBy(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunIds: [personRetryQuestionSource.sourceRunId] });
 
@@ -6260,8 +6254,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .where(eq(agentWakeupRequests.id, candidate.id));
         });
 
-        // A retry retired because a later turn took over its run delivers nothing: it must not absorb another
-        // retry for this task later in this batch (that one is new work, from the later turn's own failure).
         if (!wakeRun && delivered?.status === "cancelled" && delivered.error === "native_status_retry_superseded") {
           recovered += 1;
           continue;

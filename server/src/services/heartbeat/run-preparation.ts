@@ -2366,7 +2366,6 @@ export async function buildPaperclipWakePayload(input: {
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
-  /** Receives the parked messages this wake holds, for the run's context (`parkedInputOpening`). */
   onParkedInputOpening?: (commentIds: string[]) => void;
   continuationSummary?: {
     key: string;
@@ -2474,9 +2473,6 @@ export async function buildPaperclipWakePayload(input: {
     continuationSummary && !input.exposeLowTrustRaw
       ? redactQuarantinedBodyForHigherTrust(continuationSummary)
       : continuationSummary;
-  // A failed run's unanswered messages carried into this run are budgeted right after the wake's latest message, so a
-  // large carry never cuts the request this run was started for, and before the rest, which keep the newest-first budget.
-  // The loop walks from the end, so they go last for it; the wake order is restored after it.
   const carriedFirst = new Set(extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: input.contextSnapshot.carriedQuestionCommentIds }));
   const wakeOrder = [...commentIds], wakePlace = (id: unknown) => wakeOrder.indexOf(String(id));
   const budgetRank = (id: string) => id === wakeOrder.at(-1) ? 2 : Number(carriedFirst.has(id));
@@ -2546,6 +2542,11 @@ export async function buildPaperclipWakePayload(input: {
     cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
   }
   const comments = selectedComments.reverse();
+  const cutCount = cutExistingIds.length;
+  const cutCommentIds = cutExistingIds
+    .slice()
+    .reverse()
+    .slice(0, MAX_WAKE_CUT_COMMENT_IDS);
 
   const attachmentCommentIds = comments.flatMap((comment) =>
     typeof comment.id === "string" &&
@@ -2637,10 +2638,6 @@ export async function buildPaperclipWakePayload(input: {
     const attachments = attachmentsByCommentId.get(comment.id);
     if (attachments?.length) comment.attachments = attachments;
   }
-  // The parked messages this run took into its opening (native-predispatch-input.ts) that this wake holds whole, every file
-  // of theirs included. The first turn's seal carries them: only these leave the board, and only an accepted first turn
-  // settles them. One whose file the budget cut is withheld from this opening like a cut message, so this turn is not asked
-  // to answer it without its file; a cut message stays owed for the next turn.
   const parkedTaken = extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: input.contextSnapshot.parkedInputCommentIds });
   const parkedHeld = comments.map(({ id }) => String(id)).filter(id => parkedTaken.includes(id));
   const parkedFiles = issueId && cutAttachmentCount && parkedHeld.some(id => attachmentCommentIds.includes(id))
@@ -2657,11 +2654,6 @@ export async function buildPaperclipWakePayload(input: {
     cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
   }
   if (parkedTaken.length) input.onParkedInputOpening?.(parkedHeld.filter(id => !parkedWithheld.includes(id)));
-  const cutCount = cutExistingIds.length;
-  const cutCommentIds = cutExistingIds
-    .slice()
-    .reverse()
-    .slice(0, MAX_WAKE_CUT_COMMENT_IDS);
 
   const annotationDeltas =
     annotationCommentId && issueId
@@ -3029,8 +3021,6 @@ export async function buildPaperclipWakePayload(input: {
       : null,
     commentIds,
     latestCommentId: commentIds[commentIds.length - 1] ?? null,
-    // The carried messages this wake actually holds, still unanswered, so the prompt can say they are owed; absent when none
-    // (a carried message cut by the budget is not in this batch).
     ...(comments.some(({ id }) => carriedFirst.has(String(id)))
       ? { carriedCommentIds: comments.map(({ id }) => String(id)).filter((id) => carriedFirst.has(id)) } : {}),
     comments,
@@ -3043,6 +3033,8 @@ export async function buildPaperclipWakePayload(input: {
       missingCount: missingCommentCount,
       cutCount,
       cutCommentIds,
+      ...(parkedWithheld.length ? { cutCount: cutExistingIds.length,
+        cutCommentIds: cutExistingIds.slice().reverse().slice(0, MAX_WAKE_CUT_COMMENT_IDS) } : {}),
       cutAttachmentCount,
     },
     truncated: payloadTruncated,

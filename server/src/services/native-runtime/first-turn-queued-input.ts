@@ -77,20 +77,18 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
   };
 }
 
-/** The parked messages this run's assembled wake holds (`buildPaperclipWakePayload`); a copied context names another run. */
 export function parkedInputOpeningIds(run: { id: string; contextSnapshot?: unknown }): string[] {
   const opening = record(record(run.contextSnapshot).parkedInputOpening);
   return opening.runId === run.id ? stringIds(opening.commentIds) : [];
 }
 
-/** Message ids a live run already took into its first turn, or into the opening it assembled; queue views hide them. */
+/** Message ids a live run already took into its first turn; queue views hide them. */
 export function firstTurnClaimedCommentIds(run: { id: string; status?: string | null; contextSnapshot?: unknown } | null | undefined): Set<string> {
   if (!run || (run.status !== undefined && run.status !== "running")) return new Set();
   const receipt = readFirstTurnQueuedInputReceipt(run);
   return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...parkedInputOpeningIds(run)]);
 }
 
-/** The seal failed for a run whose opening holds parked messages: the turn must not start without the seal's proof. */
 export class ParkedOpeningNotSealedError extends Error {
   constructor(readonly runId: string, cause: unknown) {
     super("parked_opening_not_sealed", { cause });
@@ -125,8 +123,6 @@ export function deferredWakeJoinsFirstTurn(
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester &&
-    // Ordinary Agent Chat wakes start their own runs. A message parked after a failed start goes into the opening of the
-    // turn that runs, at its preparation (native-predispatch-input.ts), never into a first turn here.
     !issue?.conversationAgentId && payload.preDispatchInputOnly !== true &&
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
@@ -277,7 +273,7 @@ export async function claimFirstTurnQueuedInput(
     if (!run || run.status !== "running" || run.runtimeMode !== "native" || !run.responsibleUserId) return null;
     const receipt = readFirstTurnQueuedInputReceipt(run);
     const opening = parkedInputOpeningIds(run);
-    // A restart before the provider accepted the turn repeats the sealed input (the opening already holds the parked part).
+    // A restart before the provider accepted the turn repeats the sealed input.
     if (receipt) {
       const messages = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
         commentIds: receipt.commentIds.filter(id => !opening.includes(id)), excludeDelivered: false });
@@ -305,7 +301,6 @@ export async function claimFirstTurnQueuedInput(
       runId: run.id,
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
         .some(id => selected.some(message => message.id === id))).map(wake => wake.id),
-      // The parked messages the assembled opening holds are this first prompt's input too.
       commentIds: [...new Set([...opening, ...selected.map(message => message.id)])],
       claimedAt: new Date().toISOString(),
     };
@@ -317,16 +312,6 @@ export async function claimFirstTurnQueuedInput(
   });
 }
 
-/**
- * The dispatch's seal. `parkedOpening` is read before it, under the dispatch reservation's locks: an opening that holds parked
- * messages never starts without its seal, whatever step fails, so they stay owed. Any other first turn fails open as before.
- */
-export function claimFirstTurnQueuedInputOrWithhold(db: Db, binding: Parameters<typeof claimFirstTurnQueuedInput>[1],
-  parkedOpening: boolean): Promise<string | null> {
-  return claimFirstTurnQueuedInput(db, binding).catch((error: unknown) => {
-    throw parkedOpening ? new ParkedOpeningNotSealedError(binding.runId, error) : error;
-  });
-}
 
 /** A trusted /swarm run (services/antigravity-swarm.ts records the request on the run). */
 function isAntigravitySwarmRun(run: { contextSnapshot?: unknown }): boolean {

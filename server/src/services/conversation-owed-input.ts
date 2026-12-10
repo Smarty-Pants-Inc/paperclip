@@ -43,12 +43,7 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
  * Ordinary person comments have a null generation; generated session context
  * has a generation and must not be mistaken for new input. Select the newest
  * eligible person comment before checking its receipts: settling that input
- * must not revive older unmapped comments. Only the carry's question of one
- * handed message (`only`) skips a failed run's own failure notice, the Runner's
- * fixed sentence (any reply the agent wrote is the answer); the
- * newest-only readers (the failure banner, the finished-turn check) still count
- * it, so a failed chat whose automatic retry waits behind the person's hold still
- * offers Retry. */
+ * must not revive older unmapped comments. */
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
@@ -103,8 +98,6 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
 }
 
-/** The carry's question, not the chat's. Of the messages a stopped run was handed, the ones no run has
- * answered, oldest first: the test above, asked of each message instead of only the chat's newest. */
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
   const owed: string[] = [];
   for (const id of new Set(commentIds)) {
@@ -113,8 +106,6 @@ export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: 
   return inSavedOrder(db, companyId, issueId, owed);
 }
 
-/** Messages in the order they were saved: the stored (created_at, id), never a JS time rounded to the
- * millisecond or the order of the receipts that listed them. An id that is not on the task keeps its place after. */
 export async function inSavedOrder(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
   const ids = [...new Set(commentIds)];
   const known = ids.filter(isUuidLike);

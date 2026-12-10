@@ -57,14 +57,12 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   }
 }
 
-/** Receipts the release left after a failed start, still holding that run's messages for a later turn. */
 function pendingParkedReceipts(tx: Pick<Db, "select">, issue: typeof issues.$inferSelect, run: { companyId: string; agentId: string }) {
   return tx.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
     sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
-    // Never an ordinary wake, or even a marker without our source receipt key.
     sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
     issue.conversationAgentId ? sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,conversationSessionGeneration}' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
     sql`exists (select 1 from ${heartbeatRuns} source_run
@@ -75,13 +73,6 @@ function pendingParkedReceipts(tx: Pick<Db, "select">, issue: typeof issues.$inf
   )).orderBy(asc(agentWakeupRequests.id));
 }
 
-/**
- * Called with the issue row locked, while the run that will execute prepares its turn, on every route that runs one. The
- * issue's execution owner takes the still-owed messages of the pending receipts above into its own opening: once, in saved
- * order, ahead of its own input, and marked owed; their files are staged with them, as for any opening message. The receipt
- * is not settled here: only a provider-accepted turn that actually held a message settles it (`settlePassiveInput`), so a
- * message cut from the opening, or a turn that fails before acceptance, leaves it owed for the next owner.
- */
 export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "selectDistinctOn" | "update">, issue: typeof issues.$inferSelect,
   run: typeof heartbeatRuns.$inferSelect, context: Record<string, unknown>): Promise<Record<string, unknown> | null> {
   const person = issue.conversationUserId ?? run.responsibleUserId;
@@ -89,14 +80,11 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
       ["done", "cancelled"].includes(issue.status) ||
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
         context.conversationSessionGeneration != null && context.conversationSessionGeneration !== issue.conversationSessionGeneration)) return null;
-  // Recheck delivery first, on the settle's own evidence, in case an earlier run's release did not settle what it delivered.
   await settlePassiveInput(tx, issue, { ...run, contextSnapshot: context });
   const parked = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
     .filter(isUuidLike);
   if (!parked.length) return null;
   const own = [...queuedCommentIdsFromRunContext(context), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : [])];
-  // The receipt now keeps exactly the messages no accepted turn has proved delivered, so every id it still lists is owed: a
-  // run that only listed one, or whose wake cut it, did not deliver it.
   const taken = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, parked),
     eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
@@ -104,8 +92,6 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
     sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
   )).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
   if (!taken.length) return null;
-  // The taken messages first, in saved order, then the run's own input without them: a run whose own input already lists some
-  // (an exact Retry or a scheduled retry copies its source's input) is not given them twice or out of order.
   const ids = [...taken, ...new Set(own.filter(id => !taken.includes(id)))];
   const carried = Array.isArray(context.carriedQuestionCommentIds)
     ? context.carriedQuestionCommentIds.filter((id): id is string => typeof id === "string") : [];

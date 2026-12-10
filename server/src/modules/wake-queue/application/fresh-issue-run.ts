@@ -57,10 +57,7 @@ export type FreshIssueRunStore<Run> = {
     failedChatRetryReceiptId?: string;
     adopted?: { wakeIds: string[]; payload: Record<string, unknown> };
   }): Promise<void>;
-  /** A claim rebuilds the run's input from its primary receipt when that lists messages. When the run carries messages
-   * (its own carry, or a Retry folded into it), the receipt lists the run's final list after every other bind. */
   bindCarriedReceipt?(wakeId: string, runId: string): Promise<void>;
-  /** The task's messages in the order they were saved. */
   orderCommentIds?(issueId: string, commentIds: string[]): Promise<string[]>;
 };
 
@@ -98,7 +95,6 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
-    // A message parked after a failed start goes into the opening of the turn that runs, at its preparation.
     payload.preDispatchInputOnly !== true &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
@@ -163,11 +159,10 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
-    // Delivery to a failed attempt is not an answer: the carried questions survive the legacy filter. With this wake's and any
-    // adopted receipt's messages they are one list in saved order, whichever receipt listed each, so the newest stays latest.
+    // Delivery to a failed attempt is not an answer. Preserve the Retry's
+    // independently validated owed-question attribution after legacy filtering.
     const carried = input.retryQuestionCommentIds ?? [];
     if (carried.length) commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
-    // Marked on the run, so its wake budgets the carried messages before its own (run preparation).
     if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
 
     await store.notifyRunMilestones(issue.id);
