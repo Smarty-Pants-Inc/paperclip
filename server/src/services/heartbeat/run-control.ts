@@ -17,6 +17,7 @@ import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-ret
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
+import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { pendingCaseHandoffForRun, cancelCaseHandoffsForIssue, isCaseHandoffSourceReleased } from "./case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -1890,6 +1891,32 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             "failed to append run event for cancellation",
           );
         });
+        const hasLiveLocalExecution = Boolean(
+          control
+          || running
+          || activeRunExecutions.has(cancelled.id)
+          || adapterExecutionControls.has(cancelled.id)
+          || runningProcesses.has(cancelled.id),
+        );
+        // Only this controller boot can prove from its local execution sets
+        // that no startup teardown is still unwinding. A run owned by another
+        // boot (even with an expired lease) stays with ownership-based recovery.
+        const ownedByThisBoot = cancelled.controllerBootId === legacyControllerBootId;
+        if (
+          ownedByThisBoot
+          && !hasLiveLocalExecution
+          && !cancelled.processPid
+          && !cancelled.processGroupId
+          && !readNativeStartupCleanup(cancelled)
+        ) {
+          await releaseEnvironmentLeasesForRun({
+            runId: cancelled.id,
+            companyId: cancelled.companyId,
+            agentId: cancelled.agentId,
+            status: cancelled.status,
+            failureReason: cancelled.error ?? reason,
+          });
+        }
         await releaseIssueExecutionAndPromote(cancelled, {
           suppressImmediateRecovery: options.suppressImmediateRecovery,
         });

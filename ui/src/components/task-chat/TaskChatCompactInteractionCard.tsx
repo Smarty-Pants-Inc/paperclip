@@ -1,3 +1,4 @@
+import { ProjectGitAuthorizationRequestCard } from "@/components/ProjectGitAuthorizationRequestCard";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import { Link } from "@/lib/router";
 import {
@@ -2072,7 +2073,7 @@ export function TaskChatCompactInteractionCard({
   if (coordinatorEnabled && presentation === "timeline" && ["accepted", "answered", "rejected"].includes(interaction.status)
     && interaction.kind !== "connection_intent"
     && interaction.kind !== "request_item_verdicts"
-    && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization))) {
+    && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
     return <>
       <CoordinatorInteractionReceipt interaction={interaction} />
       {interaction.kind === "request_confirmation" ? <ResumeReviewAction interaction={interaction} /> : null}
@@ -2150,6 +2151,10 @@ export function TaskChatCompactInteractionCard({
           onUploadImage={onUploadImage}
           mentions={mentions}
         />
+      ) : interaction.kind === "request_confirmation" && interaction.payload.projectGitAuthorization ? (
+        <ProjectGitAuthorizationRequestCard interaction={interaction} externalReferences={externalReferences}
+          onAccept={onAcceptInteraction ? grantId => onAcceptInteraction(interaction, undefined, [grantId]) : undefined}
+          onReject={onRejectInteraction ? () => onRejectInteraction(interaction) : undefined} />
       ) : interaction.kind === "request_confirmation" ? (
         <ConfirmationCard
           interaction={interaction}
