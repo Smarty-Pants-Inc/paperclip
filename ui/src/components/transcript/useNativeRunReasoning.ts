@@ -68,7 +68,6 @@ export function useNativeRunReasoning(source: NativeRunReasoningSource | undefin
       return settledReasoning(events, runId);
     },
     staleTime: Infinity,
-    retry: false,
     retryOnMount: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
