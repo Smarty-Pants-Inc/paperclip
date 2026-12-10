@@ -342,7 +342,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // Materialize custom Pi providers (PAPERCLIP_PI_PROVIDERS) into a managed
   // PI_CODING_AGENT_DIR before runtimeEnv is computed, so both local validation
   // and the spawned Pi process resolve models against the managed models.json.
-  const preparedRuntimeConfig = await preparePiRuntimeConfig({ env });
+  const preparedRuntimeConfig = await preparePiRuntimeConfig({ env, controllerEnvFallback: !executionTargetIsRemote });
   const localAgentConfigDir = preparedRuntimeConfig.agentConfigDir ?? "";
   // Snapshot guest command prep before adding the controller's Pi config asset path.
   const commandPrepEnv = executionTargetIsRemote ? { ...env } : env;
