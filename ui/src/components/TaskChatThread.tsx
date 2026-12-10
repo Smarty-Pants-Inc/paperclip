@@ -838,6 +838,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onSubmitInteractionVerdicts,
     externalReferences,
     threadHeader,
+    pinnedThreadHeader,
     browsers = EMPTY_BROWSERS,
     onOpenBrowser,
     hasOlderComments = false,
@@ -5306,7 +5307,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   ].filter(Boolean);
   const historyError = failedHistorySources.length > 0;
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(undefined);
-  const revealCachedHeader = connectionStatus !== "online" && Boolean(threadHeader);
+  const revealCachedHeader = connectionStatus !== "online" && Boolean(threadHeader || pinnedThreadHeader);
+  const threadHeaderRest = <>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>;
   const historyRevealed = revealedHistoryKey === historyKey || revealCachedHeader;
   // The still-loading notice reports a first load that outlived its reveal
   // budget. Once that load has finished, the short reads of a later turn (a
@@ -5511,7 +5513,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       <div
                         className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
                       >
-                        {threadHeaderWithBlockers || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
+                        {pinnedThreadHeader || threadHeaderWithBlockers || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
                           <div
                             className={cn(
                               "mx-auto flex w-full max-w-(--tc-shell-max-w) flex-col gap-6 px-4",
@@ -5520,6 +5522,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             )}
                             data-testid="task-chat-thread-header"
                           >
+                            {pinnedThreadHeader}
                             {threadHeaderWithBlockers}
                             <CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} />
                             <CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} />
@@ -5550,7 +5553,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         inputHeardPoints={inputHeardPoints}
                         runOutputRuns={placementItemRuns}
                         attachments={attachments}
-                        header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
+                        header={pinnedThreadHeader ?? threadHeaderRest}
+                        stickyHeader={Boolean(pinnedThreadHeader)}
+                        headerDetails={pinnedThreadHeader ? threadHeaderRest : undefined}
                         renderInteraction={renderInteraction}
                         renderBrief={renderBrief}
                         replayMask
