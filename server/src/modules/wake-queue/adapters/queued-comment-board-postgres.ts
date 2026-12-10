@@ -10,11 +10,11 @@ import { logActivity, publishActivity, type ActivityPublication } from "../../..
 import type { createDeliveryWorkCoordinator } from "../../../services/delivery-work-coordinator.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeSteeringSession, enqueueNativeSteering, lockNativeSteeringOwner,
-  nativeSteeringAttemptPending, readRemoteSteeringDisposition, registerNativeSteeringDelivery, reserveNativeSteering,
-  steeringMessageDigest, waitForNativeSteering, automaticSteeringSends, type AutomaticSteeringSend, type NativeSteeringCommand,
+  nativeSteeringAttemptPending, pendingAutomaticSteeringSend, pendingRoutedSteering, readNativeSteeringOwner, readRemoteSteeringDisposition,
+  registerNativeSteeringDelivery, reserveNativeSteering, settleAutomaticSteeringSends, steeringMessageDigest, waitForNativeSteering,
+  automaticSteeringSends, type AutomaticSteeringSend, type NativeSteeringCommand,
   type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
-import { currentNativeControllerIdentity } from "../../../services/native-runtime/native-restart-recovery.js";
-import type { NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
+import { readActiveNativeTurn, type NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
 import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
@@ -475,8 +475,8 @@ async function assertSteeringAccess(tx: IssueQueueTx, issue: IssueRow, authority
 }
 
 export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQueueHead?: boolean; command?: NativeSteeringCommand;
-  owner?: NativeCommandOwner; noSessionRead?: true } = {}) {
-  const { command, owner } = options;
+  owner?: NativeCommandOwner; noSessionRead?: true; automaticSend?: AutomaticSteeringSend } = {}) {
+  const { command, owner, automaticSend } = options;
   // A receipt or replay that holds the task, wake and run never asks the live session (THE RULE (d)).
   const lockedDisposition = command || options.noSessionRead ? "temporarily_unavailable" as const : undefined;
   return {
@@ -502,7 +502,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
       const publications: ActivityPublication[] | undefined = command ? [] : undefined;
       const result = await db.transaction(async (tx) => {
         // An owner's claim or receipt locks the run's coordinator first (coordinator, issue, run).
-        if (command && owner) await lockNativeSteeringOwner(tx, input, owner);
+        if (owner) await lockNativeSteeringOwner(tx, input, owner);
         const { issue, wake } = await lockBoardQueueRows({ ...input, tx });
         const { companyId } = issue;
         const { targetRunId, commentId, actor } = input;
@@ -562,9 +562,13 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
             if (command && turnId !== command.turnId) throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering receipt targets a different turn");
             // Only this still-pending attempt, under a live owner, takes the receipt and its effects.
             if (command && !nativeSteeringAttemptPending(acknowledgedRun.resultJson, command)) return null;
-            if (command && owner) await assertNativeSteeringOwnerLive(tx, input, owner);
+            // An automatic receipt is for its own attempt only: still pending, and for the turn it was recorded for.
+            if (automaticSend && (turnId !== automaticSend.turnId || !automaticSteeringSends(acknowledgedRun.resultJson).some(send =>
+              send.attemptId === automaticSend.attemptId && send.state === "pending"))) return null;
+            if (owner) await assertNativeSteeringOwnerLive(tx, input, owner);
             const previousResult = parseObject(acknowledgedRun.resultJson);
-            const result = command ? await acknowledgeNativeSteering(tx, previousResult, command) : previousResult;
+            const result = settleAutomaticSteeringSends(command ? await acknowledgeNativeSteering(tx, previousResult, command) : previousResult,
+              input.queueId, commentId);
             const providerAck = await storedSteeringAcknowledgement(tx, { companyId, runId: targetRunId, messageId: commentId });
             if (identity) await acceptSteeredIdentity(tx, identity);
 
@@ -611,75 +615,96 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
   } satisfies QueuedCommentSteeringPort<RunIdentityContext>;
 }
 
-/** Automatic steering. With cross-process work it takes THE RULE's three steps, as the routed Steer does:
- * a transaction records this send (its own id, this controller, the exact queue entry) before it, so a
- * Discard or a Stop's hand-back leaves the message alone; the send, with no transaction open; then the
- * receipt for that send only, which asks the live session nothing. An uncertain send stays recorded
- * and pending: it is never sent again, and the end of the run or the provider's stored acknowledgement
- * settles it. This process is the only sender of such a record (the owner's steering worker reads only
- * the routed commands). */
+/** Automatic steering. With cross-process work it takes THE RULE's three steps, as the routed Steer does,
+ * and only as the run's current owner. Each transaction locks the run's coordinator row for this boot and
+ * generation first (coordinator, issue, wake, run) and checks its lease after its last wait. The first
+ * records this send (its own id, this owner, the turn it targets, the exact queue entry), so a Discard or a
+ * Stop's hand-back leaves the message alone; the send, with no transaction open, to that turn only; then
+ * the receipt for that attempt only, while it is still pending, which asks the live session nothing. A
+ * failed check writes no queue, identity or acknowledgement change. An uncertain send stays recorded and
+ * pending: it is never sent again, by either sender; the receiver's stored acknowledgement or the end of
+ * the run settles it. This process is the only sender of such a record (the owner's steering worker reads
+ * only the routed commands). */
 export function createAutomaticQueuedCommentSteering(db: Db) {
-  const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: true, noSessionRead: true });
   if (!crossProcessWorkEnabled()) return createSteerQueuedComment(createQueuedCommentSteeringAdapter(db, { requireQueueHead: true }));
   return async (input: SteerQueuedCommentInput): Promise<SteerQueuedCommentResult> => {
-    const runScope = and(eq(heartbeatRuns.id, input.targetRunId), eq(heartbeatRuns.companyId, input.issue.companyId));
+    const { companyId } = input.issue;
+    const runScope = and(eq(heartbeatRuns.id, input.targetRunId), eq(heartbeatRuns.companyId, companyId));
+    const owner = await readNativeSteeringOwner(db, input);
+    if (!owner) throw new NativeSessionSteeringError("steering_temporarily_unavailable", "The active native session is not attached.");
+    const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: true, noSessionRead: true, owner });
     const replay = async (locked: LockedSteeringTarget) => {
       const prior = locked.previousAcknowledgement;
       return prior.status === "acknowledged" && prior.queueId === input.queueId ? { queue: await locked.readReplayQueue(),
         duplicate: true, turnId: typeof prior.turnId === "string" ? prior.turnId : null } : null;
     };
-    // Change this send's record under the run lock (after the issue and wake: the order).
-    const recordSend = async (tx: IssueQueueTx, change: (sends: AutomaticSteeringSend[]) => AutomaticSteeringSend[] | null) => {
-      const [run] = await tx.select({ result: heartbeatRuns.resultJson, status: heartbeatRuns.status }).from(heartbeatRuns)
-        .where(runScope).for("no key update");
-      const result = parseObject(run?.result);
-      const next = change(automaticSteeringSends(result));
-      if (next) await tx.update(heartbeatRuns).set({ resultJson: { ...result, automaticSteeringSends: next } }).where(runScope);
-      return run;
-    };
-    const controller = await currentNativeControllerIdentity();
+    // The run lock, after the coordinator, issue and wake (the order).
+    const lockRun = (tx: IssueQueueTx) => tx.select({ result: heartbeatRuns.resultJson, status: heartbeatRuns.status })
+      .from(heartbeatRuns).where(runScope).for("no key update").then(rows => rows[0]);
     const identity = await adapter.reserveIdentity(input);
     let attempted = false;
-    const attemptId = randomUUID();
+    let send: AutomaticSteeringSend | undefined;
     try {
-      const selected = await adapter.withLockedTarget(input, async (locked, tx) => {
+      const selected = await adapter.withLockedTarget(input, async (locked, tx): Promise<SteerQueuedCommentResult
+        | { settle: AutomaticSteeringSend } | { send: AutomaticSteeringSend; message: string }> => {
         const duplicate = await replay(locked);
         if (duplicate) return duplicate;
         const message = await readSteeringTarget(locked, input);
-        let inFlight = false as boolean;
-        const run = await recordSend(tx, sends => {
-          inFlight = sends.some(send => send.state === "pending" && send.queueId === input.queueId && send.commentId === input.commentId);
-          return inFlight ? null : [...sends, { attemptId, queueId: input.queueId, commentId: input.commentId,
-            ownerBootId: controller.bootId, state: "pending", recordedAt: new Date().toISOString() }];
-        });
-        if (run?.status !== "running" || parseObject(run.result).personStop) {
+        const run = await lockRun(tx);
+        const result = parseObject(run?.result);
+        if (run?.status !== "running" || result.personStop) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
         }
-        // An earlier send of this entry has an unknown outcome: never send it again.
-        if (inFlight) throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
-        return { message };
-      });
-      if (!("message" in selected)) return selected;
-      attempted = true;
-      const { turnId } = await deliverSteeredMessage(db, { companyId: input.issue.companyId, runId: input.targetRunId,
-        messageId: input.commentId, message: selected.message, identity });
-      return await adapter.withLockedTarget(input, async (locked, tx, wake) => {
-        const duplicate = await replay(locked);
-        if (duplicate) {
-          await recordSend(tx, sends => sends.map(send => send.attemptId === attemptId ? { ...send, state: "acknowledged" } : send));
-          return duplicate;
+        // One reservation for both senders: a routed Steer of this entry is the owner's worker's to send.
+        if (pendingRoutedSteering(result, input.queueId, input.commentId)) {
+          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
         }
+        const pending = pendingAutomaticSteeringSend(result, input.queueId, input.commentId);
+        if (pending) {
+          // An earlier send of this entry has an unknown outcome: never send it again. The receiver's own
+          // record of it, for the turn it targeted, settles that attempt in the receipt below.
+          const receipt = await storedSteeringAcknowledgement(tx, { companyId, runId: input.targetRunId, messageId: input.commentId });
+          if (receipt?.turnId !== pending.turnId) {
+            throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
+          }
+          return { settle: pending };
+        }
+        const turnId = await readActiveNativeTurn(tx, companyId, input.targetRunId);
+        if (!turnId) throw new NativeSessionSteeringError("steering_temporarily_unavailable", "The target turn is not active.");
+        await assertNativeSteeringOwnerLive(tx, input, owner);
+        const recorded: AutomaticSteeringSend = { attemptId: randomUUID(), queueId: input.queueId, commentId: input.commentId,
+          ownerBootId: owner.bootId, ownerGeneration: owner.generation, turnId, state: "pending", recordedAt: new Date().toISOString() };
+        await tx.update(heartbeatRuns).set({ resultJson: { ...result,
+          automaticSteeringSends: [...automaticSteeringSends(result), recorded] } }).where(runScope);
+        return { message, send: recorded };
+      });
+      if ("queue" in selected) return selected;
+      attempted = true;
+      send = "settle" in selected ? selected.settle : selected.send;
+      const { turnId } = "settle" in selected ? send : await deliverSteeredMessage(db, { companyId, runId: input.targetRunId,
+        messageId: input.commentId, message: selected.message, identity, expectedTurnId: send.turnId });
+      const receipt = createQueuedCommentSteeringAdapter(db, { noSessionRead: true, owner, automaticSend: send });
+      return await receipt.withLockedTarget(input, async (locked, _tx, wake) => {
+        // Whoever wrote this entry's acknowledgement settled its pending automatic sends in that write.
+        const duplicate = await replay(locked);
+        if (duplicate) return duplicate;
         const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
         const queue = await locked.acceptAcknowledgement({ identity, turnId, remainingIds });
         if (!queue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
-        await recordSend(tx, sends => sends.map(send => send.attemptId === attemptId ? { ...send, state: "acknowledged", turnId } : send));
         return { queue, turnId, duplicate: false };
       });
     } catch (error) {
       const uncertain = adapter.isDeliveryUncertain(error, attempted);
-      // A send that did not happen, or was refused, releases its record; an uncertain one keeps it.
-      if (attempted && !uncertain) await adapter.withLockedTarget(input, async (_locked, tx) => {
-        await recordSend(tx, sends => sends.map(send => send.attemptId === attemptId && send.state === "pending" ? { ...send, state: "rejected" } : send));
+      // A send that was refused releases its record, under the same owner checks; an uncertain one keeps it.
+      const refused = send;
+      if (refused && !uncertain) await adapter.withLockedTarget(input, async (_locked, tx) => {
+        const run = await lockRun(tx);
+        const result = parseObject(run?.result);
+        const sends = automaticSteeringSends(result);
+        if (!sends.some(saved => saved.attemptId === refused.attemptId && saved.state === "pending")) return;
+        await assertNativeSteeringOwnerLive(tx, input, owner);
+        await tx.update(heartbeatRuns).set({ resultJson: { ...result, automaticSteeringSends: sends.map(saved =>
+          saved.attemptId === refused.attemptId ? { ...saved, state: "rejected" as const } : saved) } }).where(runScope);
       }).catch(() => undefined);
       if (identity && !uncertain) await adapter.rejectIdentity(identity);
       throw error;

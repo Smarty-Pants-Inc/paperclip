@@ -1265,10 +1265,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (wakeupIds.length === 0) return 0;
 
     await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId });
+    const cancellable = (ids: string[]) => and(
+      inArray(agentWakeupRequests.id, ids),
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+      isNull(agentWakeupRequests.runId),
+      scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
+    );
     // A routed Stop locks a task's queued wakes in id order (then the run): take them in that order too.
-    if (crossProcessWorkEnabled()) await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-      .where(inArray(agentWakeupRequests.id, wakeupIds)).orderBy(agentWakeupRequests.id).for("update");
-    await tx
+    // Lock only the wakes this pause cancels, and write only those: a wake past the cutoff is not waited for.
+    const targetIds = crossProcessWorkEnabled()
+      ? (await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(cancellable(wakeupIds))
+        .orderBy(agentWakeupRequests.id).for("update")).map((row) => row.id)
+      : wakeupIds;
+    if (targetIds.length > 0) await tx
       .update(agentWakeupRequests)
       .set({
         status: "cancelled",
@@ -1276,12 +1285,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         error: "Cancelled due to budget pause",
         updatedAt: now,
       })
-      .where(and(
-        inArray(agentWakeupRequests.id, wakeupIds),
-        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
-        isNull(agentWakeupRequests.runId),
-        scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
-      ));
+      .where(cancellable(targetIds));
 
     return wakeupIds.length;
   }
