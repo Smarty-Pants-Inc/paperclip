@@ -5827,7 +5827,7 @@ export function nativePreProviderRetryAfterCleanupStateIsSafe(input: {
   }
 }
 
-async function verifyPriorRunnerdStateForSessionScope(input: {
+export async function verifyPriorRunnerdStateForSessionScope(input: {
   db: Db;
   root: string;
   identity: RunnerdDurableIdentity;
