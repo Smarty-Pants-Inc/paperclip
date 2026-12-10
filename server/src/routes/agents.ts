@@ -7735,13 +7735,14 @@ export function agentRoutes(
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
           if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("update");
-          const [owed] = foundNoTurn ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
-            sql`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb`)).for("update") : [];
+          // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
+          const [owed] = foundNoTurn ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
+            .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
           const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', (${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')`
             : sql`case when jsonb_array_length(${left}) = 0 and ${heartbeatRuns.resultJson}#>'{personStop,returned}' is null and ${heartbeatRuns.resultJson}->'startupCancellation' is null
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
-          if (owed && released) replay = released;
+          if (owed?.deferred && released) replay = released;
           // The run outlives this Stop, so apply cancelRun's own pending-intent fence here: a hand-over bound to it is cancelled, not released.
           if (confirmed && typeof stopIssueId === "string") await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: existing.companyId, issueId: stopIssueId, sourceRunId: runId, reason: "Cancelled by a board operator", publications });
         });
