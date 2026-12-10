@@ -264,6 +264,8 @@ export function TaskChatRunnerTurn({
   items,
   finalResponse,
   finalIsStopMarker = false,
+  nativeStopMarkerId,
+  savedStopMarkerId,
   savedResponses,
   readReceipt,
   status,
@@ -297,8 +299,11 @@ export function TaskChatRunnerTurn({
   items: readonly TaskChatItem[];
   /** Thread-owned final; null leaves saved replies in their own bubbles. */
   finalResponse?: TaskChatMessageItem | null;
-  /** The Pi driver's generated marker-only final, not an authored answer. */
+  /** The selected final is the generated marker, not an authored answer. */
   finalIsStopMarker?: boolean;
+  /** The exact native and saved copies may also be present outside the final slot. */
+  nativeStopMarkerId?: string;
+  savedStopMarkerId?: string;
   /** Every durable answer owned by this segment, in addition to its final. */
   savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
@@ -405,7 +410,7 @@ export function TaskChatRunnerTurn({
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
   const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
-    item.kind !== "message" || !savedIds.has(answerFor(item.id)?.answerId ?? item.id),
+    item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
@@ -415,9 +420,11 @@ export function TaskChatRunnerTurn({
   const streamingProse = latestItem?.kind === "message" && latestItem.author === "agent" &&
     latestItem.streaming && latestItem.text.trim() && !waitingForContinuation ? latestItem : undefined;
   const response = final ?? streamingProse;
+  const hideMarkerBody = response != null && response === final &&
+    (response.id === nativeStopMarkerId || (finalIsStopMarker && response.id === finalResponse?.id));
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, response?.text),
+    omitProgressRepeatedByResponse(timelineItems, hideMarkerBody ? undefined : response?.text),
     !terminal && status !== "stopping",
     Boolean(final),
   ));
@@ -514,7 +521,7 @@ export function TaskChatRunnerTurn({
   // Their native first-authored times choose insertion points independently of
   // the current final's completion clock or the order of persistence receipts.
   for (const reply of savedResponses ?? []) {
-    if (reply.id === final?.id) continue;
+    if (reply.id === final?.id || reply.id === savedStopMarkerId) continue;
     const authoredAtMs = reply.authoredAtMs ?? taskChatAuthoredAt(reply);
     const laterIndex = authoredAtMs === undefined ? -1 : parts.findIndex(part =>
       part.authoredAtMs !== undefined && part.authoredAtMs > authoredAtMs);
@@ -556,7 +563,7 @@ export function TaskChatRunnerTurn({
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: "response-shell", answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <TaskChatRunnerReply
       item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent }}
       streaming={!terminal && Boolean(response.streaming)} footer={answerFooter}
-      hideBubble={finalIsStopMarker && personStopped && Boolean(footer)}
+      hideBubble={hideMarkerBody}
       before={<><TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} />
         <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /></>}
     /> });

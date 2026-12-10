@@ -205,6 +205,8 @@ export interface CompletedFinalAgentMessageCandidate {
   sourceEventId: string | null;
   channel: "final" | "unknown";
   replyKey?: string;
+  /** In-memory proof from the persisted native event, not inferred from prose. */
+  stopMarker?: { turnId: string; sourceEventId: string; replyKey: string };
   /** The run log kept only a display preview of this message. */
   bounded?: boolean;
 }
@@ -311,6 +313,8 @@ export function nativeFinalReplyKey(runId: string, itemId: string) {
 export function readCompletedAssistantMessageCandidate(input: {
   seq: number;
   prpEvent: unknown;
+  /** Identity on the stored native event row, independent of its payload. */
+  nativeSource?: { runId: string; sourceEventId: string | null; protocolSchemaVersion: number | null };
   /** Item ids with a recorded proposal; other replies keep their plan text. */
   proposedItemIds?: ReadonlySet<string>;
 }): CompletedFinalAgentMessageCandidate | null {
@@ -335,12 +339,29 @@ export function readCompletedAssistantMessageCandidate(input: {
     typeof payload.text === "string" && proposed ? withoutProposedPlanBlock(payload.text) : payload.text,
   );
   if (!text) return null;
+  const sourceEventId = readCommentText(prpEvent.sourceEventId);
+  const turnId = readCommentText(prpEvent.turnId);
+  const replyKey = itemId && typeof prpEvent.runId === "string" ? nativeFinalReplyKey(prpEvent.runId, itemId) : undefined;
+  // Pi gives its standalone Stop item its own exact id. A partial reply plus
+  // the same suffix still belongs to the original assistant item.
+  const nativeSource = input.nativeSource;
+  const version = nativeSource?.protocolSchemaVersion;
+  const stopMarker = sourceEventId && replyKey && turnId && nativeSource &&
+    nativeSource.sourceEventId === sourceEventId && prpEvent.sourceEventId === sourceEventId &&
+    nativeSource.runId === prpEvent.runId &&
+    (version === 1 || version === 2 || version === 3) && prpEvent.schemaVersion === version &&
+    prpEvent.schema === `paperclip.prp.event.v${version}` &&
+    prpEvent.sourceKind === "runner" && prpEvent.eventType === "item.completed" &&
+    prpEvent.itemId === `${turnId}:stopped` && payload.kind === "agentMessage" &&
+    payload.channel === "final" && !proposed && payload.text === "Stopped."
+      ? { turnId, sourceEventId, replyKey } : undefined;
   return {
     seq: input.seq,
     text,
-    sourceEventId: readCommentText(prpEvent.sourceEventId),
+    sourceEventId,
     channel: payload.channel,
-    ...(itemId && typeof prpEvent.runId === "string" ? { replyKey: nativeFinalReplyKey(prpEvent.runId, itemId) } : {}),
+    ...(replyKey ? { replyKey } : {}),
+    ...(stopMarker ? { stopMarker } : {}),
     ...(isBoundedRunEventText(payload.text) ? { bounded: true } : {}),
   };
 }

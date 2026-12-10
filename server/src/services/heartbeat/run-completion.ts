@@ -14,6 +14,7 @@ import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../nat
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+  runPresentationDecisionSchema,
   withoutSqlStatementText,
 } from "@paperclipai/shared";
 import {
@@ -23,9 +24,11 @@ import {
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
+import { retryNativeChatReviewPresentation } from "../native-runtime/native-chat-review-presentation.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
+import { measureRunTransaction } from "../execution-transaction-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
@@ -450,18 +453,38 @@ function controllerLeaseLossResultJson(signal: AbortSignal) {
     : {};
 }
 
+type RunPresentationWrite = { companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision };
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+async function writeRunPresentationDecision(tx: DbTransaction, input: RunPresentationWrite) {
+  await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.runId, issueId: input.issueId });
+  await tx.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision })}::jsonb
+      || ${typeof input.decision.commentId === "string" ? settledResponsePublicationSql() : sql`'{}'::jsonb`}`,
+    updatedAt: new Date(),
+  }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+}
+
 /** Persist the resolved presentation and wake dependents in its committing transaction. */
-export async function recordRunPresentationDecision(db: Db, input: {
-  companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision;
-}) {
-  await db.transaction(async tx => {
-    await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.runId, issueId: input.issueId });
-    await tx.update(heartbeatRuns).set({
-      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision })}::jsonb
-        || ${typeof input.decision.commentId === "string" ? settledResponsePublicationSql() : sql`'{}'::jsonb`}`,
-      updatedAt: new Date(),
-    }).where(eq(heartbeatRuns.id, input.runId));
-  });
+export async function recordRunPresentationDecision(db: Db, input: RunPresentationWrite) {
+  await db.transaction(tx => writeRunPresentationDecision(tx, input));
+}
+
+function hasConfirmedPiPersonStop(run: Pick<Run, "runtimeMode" | "status" | "runnerProfileJson" | "resultJson">, turnId: string) {
+  const provider = parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider);
+  const stop = parseObject(run.resultJson?.personStop);
+  const interrupt = parseObject(stop.interrupt);
+  return run.runtimeMode === "native" && run.status === "succeeded" && provider.kind === "pi_rpc" &&
+    run.resultJson?.startupCancellation == null && run.resultJson?.[RUN_CONTENT_DELETED_MARKER] == null &&
+    readNonEmptyString(stop.requestedAt) !== null &&
+    // The single-process route has only the press mark; the emitted marker
+    // proves the interrupt landed. Where an attempt is recorded, bind its turn too.
+    (stop.interrupt == null || (interrupt.turnId === turnId &&
+      (interrupt.state === "acknowledged" || (interrupt.state === "pending" && readNonEmptyString(interrupt.dispatchedAt) !== null))));
+}
+
+function reuseExistingReplyInsteadOfStopMarker(decision: RunPresentationDecision, commentId: string | null): RunPresentationDecision {
+  return { ...decision, chosenSource: "existing_issue_comment", sourceEventId: null, commentAction: "reuse", commentId };
 }
 
 export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunCompletionDependencies) {
@@ -1041,8 +1064,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             externalChatPresentationAuthorization ===
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
-        let presentationDecision: RunPresentationDecision =
-          resolved.decision;
+        let presentationDecision = resolved.decision;
+        const candidate = finalAgentMessage?.stopMarker;
+        const stopMarker = candidate && presentationDecision.chosenSource === "final_agent_message" &&
+          presentationDecision.sourceEventId === candidate.sourceEventId &&
+          hasConfirmedPiPersonStop(livenessRun, candidate.turnId) ? candidate : null;
+        let presentationDecisionRecorded = false;
         // A same-run progress note that already says exactly the final answer is that answer: don't post it twice.
         const sameRunAnswer = issueId && presentationDecision.commentAction === "create" && resolved.text
           ? (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, livenessRun.companyId),
@@ -1051,8 +1078,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : null;
         if (sameRunAnswer) presentationDecision = { ...presentationDecision, commentAction: "reuse", commentId: sameRunAnswer.id,
           reasonCodes: [...presentationDecision.reasonCodes, "same_run_comment_is_final_answer"] };
+        if (stopMarker && presentationDecision.commentAction === "reuse") {
+          const prior = runPresentationDecisionSchema.safeParse(livenessRun.resultJson?.presentationDecision);
+          if (prior.success && prior.data.commentAction === "create" && prior.data.chosenSource === "final_agent_message" &&
+            prior.data.sourceEventId === stopMarker.sourceEventId && prior.data.commentId === presentationDecision.commentId &&
+            existingRunComment?.id === prior.data.commentId && existingRunComment.clientRequestId === stopMarker.replyKey) {
+            // Replaying completion must not erase an already committed exact receipt.
+            presentationDecision = prior.data;
+            presentationDecisionRecorded = true;
+          } else {
+            presentationDecision = reuseExistingReplyInsteadOfStopMarker(presentationDecision, presentationDecision.commentId);
+          }
+        }
 
-        if (
+        if (!presentationDecisionRecorded &&
           issueId &&
           !skipRunIssueComment &&
           presentationDecision.commentAction === "create" &&
@@ -1069,27 +1108,56 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               issueId,
               runId: livenessRun.id,
             }));
-          const comment = await measureRunPhase("response.add_comment", () => issuesSvc.addComment(
-            issueId!,
-            resolved.text!,
-            { agentId: agent.id, runId: livenessRun.id },
-            { authorizationReason: presentationAuthorizationReason, completionReply: true },
-          ));
-          await persistValidFencedSchemaBlocksOnComment(
-            db,
-            livenessRun.companyId,
-            comment.id,
-            resolved.text!,
-          );
-          presentationDecision = {
+          const scope = { companyId: livenessRun.companyId, runId: livenessRun.id, issueId };
+          const actor = { agentId: agent.id, runId: livenessRun.id };
+          const options = { authorizationReason: presentationAuthorizationReason, completionReply: true };
+          const body = resolved.text;
+          const materialized = (commentId: string): RunPresentationDecision => ({
             ...presentationDecision,
-            commentId: comment.id,
-            reasonCodes: [
-              ...presentationDecision.reasonCodes,
-              "resolved_response_materialized",
-            ],
-          };
-          await measureRunPhase("response.activity", () => logActivity(db, {
+            commentId,
+            reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"],
+          });
+          const comment = await measureRunPhase("response.add_comment", async () => {
+            if (!stopMarker) return issuesSvc.addComment(issueId, body, actor, options);
+
+            const append = () => measureRunTransaction(db, "response", async tx => {
+              const comment = await issuesSvc.addComment(issueId, body, actor, { ...options, clientRequestId: stopMarker.replyKey }, tx);
+              // addComment owns the issue lock and may return an already delivered
+              // reply. Its text alone cannot give that reply this marker's receipt.
+              const [current] = await tx.select({
+                status: heartbeatRuns.status,
+                runtimeMode: heartbeatRuns.runtimeMode,
+                runnerProfileJson: heartbeatRuns.runnerProfileJson,
+                resultJson: heartbeatRuns.resultJson,
+              }).from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.companyId, scope.companyId)))
+                .for("no key update");
+              if (!current || !hasConfirmedPiPersonStop(current, stopMarker.turnId)) {
+                throw new Error("Pi person Stop is no longer current for run presentation");
+              }
+              const recordedCommentId = readNonEmptyString(parseObject(current.resultJson?.presentationDecision).commentId);
+              if (recordedCommentId && recordedCommentId !== comment.id) {
+                // A competing presentation committed while we waited for the issue lock.
+                throw new Error("Pi person Stop run already has a different recorded presentation");
+              }
+              const exactReply = comment.clientRequestId === stopMarker.replyKey && comment.createdByRunId === scope.runId &&
+                comment.companyId === scope.companyId && comment.issueId === issueId && comment.authorAgentId === actor.agentId;
+              const decision = exactReply
+                ? materialized(comment.id) : reuseExistingReplyInsteadOfStopMarker(presentationDecision, comment.id);
+              await writeRunPresentationDecision(tx, { ...scope, decision });
+              return { comment, decision };
+            });
+            const saved = presentationAuthorizationReason === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
+              ? await retryNativeChatReviewPresentation(append) : await append();
+            presentationDecision = saved.decision;
+            presentationDecisionRecorded = true;
+            return saved.comment;
+          });
+          if (!presentationDecisionRecorded) {
+            await persistValidFencedSchemaBlocksOnComment(db, scope.companyId, comment.id, body);
+            presentationDecision = materialized(comment.id);
+          }
+          if (presentationDecision.commentAction === "create") await measureRunPhase("response.activity", () => logActivity(db, {
             companyId: livenessRun.companyId,
             actorType: "agent",
             actorId: agent.id,
@@ -1109,7 +1177,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               presentationSource: presentationDecision.chosenSource,
             },
           }));
-        } else if (presentationDecision.commentAction === "create") {
+        } else if (!presentationDecisionRecorded && presentationDecision.commentAction === "create") {
           presentationDecision = {
             ...presentationDecision,
             commentAction: "none",
@@ -1122,8 +1190,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           };
         }
 
-        await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
-          runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
+        if (!presentationDecisionRecorded) {
+          await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
+            runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
+        }
         await appendRunEvent(livenessRun, {
           eventType: "run.presentation.resolved",
           stream: "system",
