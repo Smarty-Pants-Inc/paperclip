@@ -1,5 +1,6 @@
-import { and, asc, desc, eq, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, lte, notExists, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { personStopReturnReceipts } from "../person-stop-before-turn.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
@@ -81,6 +82,7 @@ export async function buildNativeSessionHandoff(input: {
   };
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
     isNull(issueComments.conversationSessionGeneration),
+    notExists(personStopReturnReceipts(db, companyId, issueId, issueComments.id)),
     lte(issueComments.createdAt, input.before),
     input.excludeCommentIds?.length ? notInArray(issueComments.id, input.excludeCommentIds) : undefined,
     boundary ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundary.createdAt.toISOString()}::timestamptz, ${boundary.id}::uuid)` : undefined,

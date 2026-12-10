@@ -99,6 +99,7 @@ import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancel
 import { describeInteractionResolutionFailure, interactionResolutionErrorMessage } from "../lib/interaction-resolution-error";
 import { approvalsApi } from "../api/approvals";
 import { activityApi, type RunForIssue } from "../api/activity";
+import { notSentCommentIds, useIssueStopReceipts } from "../hooks/useIssueStopReceipts";
 import {
   fetchRecentIssueActivity,
   fetchRecentIssueRunWindow,
@@ -1373,11 +1374,11 @@ type IssueDetailChatTabProps = {
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
-  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[], availableComments?: readonly IssueDetailComment[]) => Promise<boolean>;
   restoredStoppedCommentIds: ReadonlySet<string>;
   onRestoreReady?: () => void;
   onStopStartingResponse?: () => Promise<void>;
   stopResponsePending?: boolean;
+  recordedPersonStop?: Pick<RunForIssue, "runId" | "resultJson">;
   pauseWorkPending?: boolean;
   pauseWorkScope?: "leaf" | "subtree";
   runFinalizationActions?: readonly IssueChatRunFinalizationAction[];
@@ -1516,11 +1517,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onDeleteComment,
   onPauseWorkRun,
   onStopResponse,
-  onRestoreStoppedMessages,
   restoredStoppedCommentIds,
   onRestoreReady,
   onStopStartingResponse,
   stopResponsePending,
+  recordedPersonStop,
   pauseWorkPending,
   pauseWorkScope,
   runFinalizationActions,
@@ -1711,6 +1712,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     : recentIssueRunWindowQueryKey(issueQueryRef);
   const {
     data: linkedRunHistory,
+    isPlaceholderData: provisionalRunHistory,
     isPending: linkedRunsPending,
     isError: linkedRunsError,
     refetch: refetchLinkedRuns,
@@ -1782,6 +1784,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     () => [...new Map([...(activity ?? []), ...(inputFacts.data ?? [])].map((event) => [event.id, event])).values()],
     [activity, inputFacts.data],
   );
+  const stopHistory = useIssueStopReceipts(issueId, currentUserId, !classicTaskInterfaceEnabled && (!stopResponsePending || !!recordedPersonStop),
+    linkedRunHistory, comments.some(comment => comment.authorType === "user" && !comment.deletedAt), recordedPersonStop);
+  const returnedCommentIds = useMemo(() => notSentCommentIds(
+    Array.isArray(linkedRunHistory) && !provisionalRunHistory ? linkedRunHistory : stopHistory.data ?? [], linkedRuns,
+  ), [linkedRunHistory, provisionalRunHistory, stopHistory.data, linkedRuns]);
   const resolvedLinkedRuns = linkedRuns ?? [];
   useEffect(() => {
     recordIssueDetailReadiness({ activity: !activityPending, "linked-runs": !linkedRunsPending, runtime: runtimeSelectionKnown });
@@ -2328,7 +2335,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ...authoritativeQueuedCommentQueue,
           entries: authoritativeQueuedCommentQueue.entries.filter(
             (entry) =>
-              !consumedQueuedCommentIds.has(entry.comment.id) &&
+              !returnedCommentIds.has(entry.comment.id) && !consumedQueuedCommentIds.has(entry.comment.id) &&
               !discardedQueuedCommentIds.has(entry.comment.id) &&
               !deliveredCommentQueueIds.get(entry.comment.id)?.includes(
                 authoritativeQueuedCommentQueue.queueId ?? "",
@@ -2341,7 +2348,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       : null;
     const pendingComments = commentsWithRunMeta.flatMap((comment) => {
       if (
-        consumedQueuedCommentIds.has(comment.id) ||
+        returnedCommentIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) ||
         deliveredCommentRunIds.has(comment.id) ||
         discardedQueuedCommentIds.has(comment.id) ||
         comment.steeredIntoRunId
@@ -2384,6 +2391,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     assigneeUsesPaperclipRunner,
     locallyQueuedCommentRunIds,
     queuedCommentQueueEnabled,
+    returnedCommentIds,
   ]);
   const [retainedSubmissionId, setRetainedSubmissionId] = useState<string | null>(null);
   // Retain committed rows independently of queue/history refresh order.
@@ -2392,7 +2400,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   // Keep transport entries for auto-steer, without letting either child infer
   // placement from clientStatus. Only this owner retains committed thread rows.
   const { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds } = useMemo(() => {
-    // Stop asks for restoration; only the box's durable receipt hides a row.
     const returnedIds = new Set<string>();
     const deliveredIds = new Set(resolvedLinkedRuns.flatMap(run => Object.keys(run.resultJson?.queuedSteeringAcknowledgements ?? {})));
     const queueEntries = [...(effectiveQueuedCommentQueue?.entries ?? []), ...(effectiveQueuedCommentQueue?.pendingQueue?.entries ?? [])];
@@ -2445,9 +2452,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
   }, [commentsForThread, hiddenThreadCommentIds]);
-  const restoreVisibleStoppedMessages = useCallback((ids: readonly string[], orderedIds: readonly string[]) =>
-    onRestoreStoppedMessages?.(ids, orderedIds, commentsForThread) ?? Promise.resolve(false),
-  [onRestoreStoppedMessages, commentsForThread]);
 
   const storeQueuedCommentQueue = useCallback(
     (value: unknown) => {
@@ -2819,6 +2823,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              returnedCommentIds,
               onFailureNoticeChange,
               onExpandHistory: conversationMode ? undefined : onExpandHistory,
               scrollingHistory,
@@ -2854,7 +2859,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             initialHistoryError={
               initialHistoryError ||
               activityError ||
-              (!historyExpanded && inputFacts.isError) ||
+              (!historyExpanded && (inputFacts.isError || stopHistory.isError)) ||
               linkedRunsError ||
               (conversationMode && commentRuns.isError) ||
               (steeredRunIds.length > 0 && steeredRuns.isError) ||
@@ -2866,13 +2871,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               void refetchActivity();
               if (!historyExpanded && inputCommentIds.length) void inputFacts.refetch();
               void refetchLinkedRuns();
+              if (!historyExpanded && stopHistory.isError) void stopHistory.refetch();
               if (conversationMode && observedRunIds.length) void commentRuns.refetch();
               if (steeredRunIds.length) void steeredRuns.refetch();
               void refetchLiveRuns();
               if (activeRunQueryEnabled) void refetchActiveRun();
             }}
             composerRef={composerRef}
-            onRestoreStoppedMessages={restoreVisibleStoppedMessages}
             composerAccessory={<><WorkspaceRetryControl />{composerAccessory}</>}
             threadHeader={
               !classicTaskInterfaceEnabled &&
@@ -5200,17 +5205,35 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }
     },
   });
+  const [recordedPersonStop, setRecordedPersonStop] = useState<{
+    issueId: string; runId: string; resultJson: RunForIssue["resultJson"];
+  }>();
   const stopResponse = useMutation({
     mutationFn: async (runId: string) => {
       const stoppedRun = await heartbeatsApi.cancel(runId);
       // A queued run stops at once, with no live run left to poll the chat's run window: hand its returned messages over now.
-      if (stoppedRun?.resultJson?.personStop) for (const ref of issueCacheRefs) queryClient.setQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref), window => {
-        if (!window) return window; const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null, prior = window.runs.find(run => run.runId === stoppedRun.id);
-        const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: window.runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: stoppedRun.usageJson }),
-          runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt), resultJson: stoppedRun.resultJson };
-        return { ...window, runs: prior ? window.runs.map(run => run.runId === row.runId ? row : run) : [row, ...window.runs] }; });
+      const observe = (run: typeof stoppedRun) => {
+        const stop = run?.resultJson?.personStop as { returned?: unknown } | undefined;
+        if (!run || !stop) return;
+        for (const ref of issueCacheRefs) queryClient.setQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref), window => {
+          if (!window) return window;
+          const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null;
+          const prior = window.runs.find(row => row.runId === run.id);
+          const row = { ...(prior ?? { agentId: run.agentId, adapterType: window.runs.find(row => row.agentId === run.agentId)?.adapterType ?? "", startedAt: at(run.startedAt), createdAt: at(run.createdAt)!, invocationSource: run.invocationSource, usageJson: run.usageJson }),
+            runId: run.id, status: run.status, finishedAt: at(run.finishedAt), resultJson: run.resultJson };
+          return { ...window, runs: prior ? window.runs.map(r => r.runId === run.id ? row : r) : [row, ...window.runs] };
+        });
+        if (issue && Array.isArray(stop.returned) && stop.returned.length) setRecordedPersonStop({
+          issueId: issue.id, runId, resultJson: { personStop: stop },
+        });
+      };
+      observe(stoppedRun);
       // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
-      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
+      let verified = stoppedRun;
+      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000,
+        getRun: async id => verified = await heartbeatsApi.get(id),
+      });
+      if (verified !== stoppedRun) observe(verified);
     },
     onSettled: () => Promise.all(
       issueCacheRefs.flatMap((ref) => [
@@ -6216,27 +6239,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
-  // Transfer the whole batch before deleting anything. Only the composer's
-  // durable per-comment receipts authorize deletion; text equality and an old
-  // in-memory acknowledgment are not custody of this message.
-  const restoreStoppedMessages = useCallback(async (commentIds: readonly string[], orderedIds: readonly string[], availableComments: readonly IssueDetailComment[] = []) => {
-    const byId = new Map([...availableComments, ...threadComments].map(comment => [comment.id, comment]));
-    const ids = [...new Set(commentIds)];
-    const comments = ids.flatMap(id => {
-      const comment = byId.get(id);
-      return comment && comment.issueId === (issue?.id ?? issueId) && !comment.deletedAt && comment.authorUserId === currentUserId ? [comment] : [];
-    });
-    // Missing text cannot complete a return. The caller retries individual IDs.
-    if (comments.length !== ids.length || !comments.length) return false;
-    const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments, orderedIds) ?? []);
-    acknowledgeRestoredComments(comments.filter(comment => restoredIds.has(comment.id)));
-    // Hide accepted IDs in the same paint as the box. Re-read custody on each
-    // deletion attempt: the UI fence alone is never a durable receipt.
-    const deleted = await Promise.all(comments.map(comment => restoredIds.has(comment.id)
-      ? issuesApi.deleteComment(issueId!, comment.id).then(upsertCommentInCache).then(() => true).catch(() => false)
-      : false));
-    return deleted.every(Boolean);
-  }, [threadComments, issueId, issue?.id, currentUserId, upsertCommentInCache, acknowledgeRestoredComments]);
   const deleteComment = useMutation({
     mutationFn: async ({ commentId }: { commentId: string }) =>
       issuesApi.deleteComment(issueId!, commentId),
@@ -9453,7 +9455,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       .mutateAsync({ commentId })
                       .then(() => undefined)
                   }
-                  onRestoreStoppedMessages={restoreStoppedMessages}
                   restoredStoppedCommentIds={restoredStoppedCommentIds}
                   onRestoreReady={retryCancelledReturns}
                   onStopResponse={canManageTreeControl
@@ -9463,6 +9464,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     ? stopStartingResponse
                     : undefined}
                   stopResponsePending={stopResponse.isPending}
+                  recordedPersonStop={recordedPersonStop?.issueId === issue.id && (!stopResponse.isPending ||
+                    recordedPersonStop.runId === stopResponse.variables) ? recordedPersonStop : undefined}
                   pauseWorkPending={
                     executeTreeControl.isPending &&
                     executeTreeControl.variables?.mode === "pause"

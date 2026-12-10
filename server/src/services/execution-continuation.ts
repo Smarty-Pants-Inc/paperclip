@@ -14,6 +14,7 @@ import {
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
+import { omitPersonStopReturnedInput } from "./person-stop-before-turn.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
@@ -464,6 +465,7 @@ export async function buildExecutionContinuation(input: {
         ? { freshSessionMarker: true as const } : {}),
     };
   });
+  await omitPersonStopReturnedInput(db, companyId, issueId, messages, originCommentIds);
   const previousRun = input.previousContextRunId
     ? (
         await db

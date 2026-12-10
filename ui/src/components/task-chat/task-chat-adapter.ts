@@ -19,6 +19,7 @@ import type { TaskChatAuthorKind, TaskChatItem, TaskChatMessageItem } from "./ta
 const LEGACY_RECOVERY_MARKER_WINDOW_MS = 15 * 60_000;
 
 export interface TaskChatAdapterContext {
+  returnedCommentIds?: ReadonlySet<string>;
   agentMap?: Map<string, Agent>;
   userLabelMap?: ReadonlyMap<string, string> | null;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
@@ -184,6 +185,7 @@ export function commentsToTaskChatItems(
         authorUserId: comment.authorUserId,
         authorAvatarUrl: humanAuthor.avatarUrl,
         isCurrentUser: humanAuthor.isCurrentUser,
+        notSent: ctx.returnedCommentIds?.has(comment.id),
       } : {}),
       ...(actorProfileAttribution ? { actorProfileAttribution } : {}),
       ...(comment.kvLabels && Object.keys(comment.kvLabels).length > 0 ? { kvLabels: comment.kvLabels } : {}),
