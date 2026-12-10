@@ -503,6 +503,13 @@ export interface PersistedHarnessSession {
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
   lastSourceSequence?: number;
+  /**
+   * Set by recovery, never saved by a driver: the transcript's highest source
+   * sequence for this driver, when lastSourceSequence is above it. A driver
+   * whose transport delivers the acknowledged Runner events again restores
+   * itself to that point.
+   */
+  transcriptSourceSequence?: number;
   /** Tagged provider identity used to reject cross-profile recovery. */
   providerIdentity?: PersistedHarnessProviderIdentity;
   /** Harness state directory the driver kept this session's durable state in;

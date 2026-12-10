@@ -672,10 +672,12 @@ The Codex driver maps ahead of the transcript, so its session checkpoint can be
 saved ahead of it. The checkpoint records the source sequence of the result
 proposal and of each turn terminal the driver emitted. When an exact
 reattachment recovers a Codex app-server checkpoint whose cursor is above the
-transcript's highest event for the driver's source, the runtime restores the
-cursor to that event and drops a
-result or terminal emitted above it; that turn is active again, and the Runner
-events delivered again write its events. The driver then numbers new events
+transcript's highest event for the driver's source, and the transport delivers
+the acknowledged Runner events again from the transcript's frontier, the driver
+restores itself to that event: it drops a result or terminal emitted above it
+(that turn is active again), and the Runner events delivered again write its
+events. Without that redelivery the checkpoint is kept as saved, so nothing is
+dropped that no event would write again. The driver then numbers new events
 after the transcript's highest, so a late row of a lost controller collides on
 the unique source sequence instead of landing beside the successor's. A
 collision is never a deduplication: the later writer's append fails with

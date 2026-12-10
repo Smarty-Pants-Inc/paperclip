@@ -2198,6 +2198,9 @@ async function reconcileRecoveryCheckpoint(input: {
   /** The same run reattaching to its live Runner, which delivers again what the transcript lacks. */
   exactReattachment?: boolean;
 }): Promise<PersistedNativeSession> {
+  // The transcript's high water is recomputed at every recovery.
+  const { transcriptSourceSeq: _previous, ...checkpoint } = input.checkpoint;
+  input = { ...input, checkpoint };
   const checkpointHighWater = checkpointCursor(input.checkpoint.cursor);
   let afterSourceSeq = checkpointHighWater;
   let persistedHighWater = checkpointHighWater;
@@ -2262,15 +2265,14 @@ async function reconcileRecoveryCheckpoint(input: {
     && input.exactReattachment === true && input.checkpoint.driverKind === "codex_app_server") {
     // The driver maps ahead of the transcript, so a checkpoint can be saved
     // ahead of it: its cursor, and a result or terminal whose event never
-    // committed. The transcript is the truth. Resume numbering after its
-    // highest event, so a late row of a lost controller collides on the
-    // unique source sequence instead of landing beside this one's, and drop
-    // what was never written, so the Runner events delivered again write it.
-    // An empty transcript keeps the checkpoint: its cursor is then this run's
+    // committed. Record the transcript's highest event; the driver restores
+    // itself to it only when its transport delivers the acknowledged Runner
+    // events again (one decision), which writes what was never written. An
+    // empty transcript keeps the checkpoint: its cursor is then this run's
     // only evidence that it advanced past its start.
     const transcriptHighWater = await transcriptHighWaterAtOrBelow(input, checkpointHighWater);
     if (transcriptHighWater !== null && transcriptHighWater > 0 && transcriptHighWater < checkpointHighWater) {
-      return checkpointAtTranscript(input.checkpoint, transcriptHighWater);
+      return { ...input.checkpoint, transcriptSourceSeq: transcriptHighWater };
     }
   }
   if (
@@ -2305,31 +2307,6 @@ async function transcriptHighWaterAtOrBelow(
     if (afterSourceSeq === 0) return 0;
   }
   return null;
-}
-
-/**
- * The checkpoint as of the transcript's highest event: a result or terminal
- * this driver emitted after it is dropped (its turn is active again), and
- * numbering resumes after it. One the driver did not number itself is kept.
- */
-function checkpointAtTranscript(checkpoint: PersistedNativeSession, highWater: number): PersistedNativeSession {
-  const { semanticResultSourceSeq, ...rest } = checkpoint;
-  const dropResult = checkpoint.semanticResult != null && semanticResultSourceSeq !== undefined
-    && semanticResultSourceSeq > highWater;
-  const terminalTurns = checkpoint.terminalTurns ?? [];
-  const dropped = terminalTurns.filter(terminal => terminal.sourceSeq !== undefined && terminal.sourceSeq > highWater);
-  return {
-    ...rest,
-    cursor: String(highWater),
-    ...(dropResult ? { semanticResult: null }
-      : semanticResultSourceSeq === undefined ? {} : { semanticResultSourceSeq }),
-    ...(dropped.length === 0 ? {} : {
-      terminalTurns: terminalTurns.filter(terminal => !dropped.includes(terminal)),
-      activeTurnId: checkpoint.activeTurnId ?? dropped.at(-1)!.turnId,
-      terminal: null,
-      awaitingProviderTurn: false,
-    }),
-  };
 }
 
 async function replayCheckpointedTurnTerminal(input: {

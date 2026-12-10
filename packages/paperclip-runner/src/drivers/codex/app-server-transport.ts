@@ -78,6 +78,12 @@ export interface CodexAppServerTransport {
   setServerRequestHandler(handler: CodexServerRequestHandler): void;
   /** Establish a fresh owned provider lifetime before reading a retained conversation. */
   prepareConversationResume?(params: Record<string, unknown>): Promise<void>;
+  /**
+   * An exact reattachment that delivers the acknowledged Runner events again
+   * from the run transcript's frontier, so a driver may restore itself to the
+   * transcript and have what it lacks written again.
+   */
+  redeliversAcknowledgedEvents?(): boolean;
   /** One-shot requests authenticated by an adopted live provider, never a saved checkpoint alone. */
   takeRestoredRuntimeRequests?(): CodexRpcServerRequest[];
   /**

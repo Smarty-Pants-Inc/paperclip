@@ -4986,6 +4986,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return this.#queue;
   }
 
+  /** Whether this exact reattachment delivers the acknowledged Runner events again from the transcript's frontier. */
+  redeliversAcknowledgedEvents(): boolean {
+    return this.#redeliveredThroughSourceSeq !== null;
+  }
+
   takeRestoredRuntimeRequests(): CodexRpcServerRequest[] {
     this.#throwIfFailed();
     if (this.#retainsSourceInputs()) return [];
