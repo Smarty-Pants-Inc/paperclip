@@ -528,7 +528,10 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     runRows.push(runLinkRow("Source run", input.sourceRun));
     const failureCode = input.sourceRun.errorCode?.trim();
     if (failureCode) runRows.push(keyValueRow("Failure code", failureCode));
-    const failureSummary = connectionFailure || inputFailure ? null : input.sourceRun.errorSummary?.trim();
+    // The operator summary may contain secret metadata; the task already has a safe repair instruction.
+    const unavailableSecret = failureCode === "configuration_incomplete" &&
+      describeUnavailableCompanySecret(input.sourceRun.resultJson?.configurationIncomplete);
+    const failureSummary = connectionFailure || inputFailure || unavailableSecret ? null : input.sourceRun.errorSummary?.trim();
     if (failureSummary) runRows.push(keyValueRow("Failure summary", failureSummary));
   }
 
