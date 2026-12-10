@@ -94,14 +94,14 @@ export async function getCaseExecutionContext(db: Db, input: {
       .where(and(eq(caseIssueLinks.companyId, input.companyId), eq(caseIssueLinks.caseId, caseRow.case.id),
         await issueReadSqlCondition(db, actor)))
       .orderBy(caseIssueLinks.createdAt, caseIssueLinks.id).limit(21),
-    db.select({ version: caseHandoffs.version, phase: caseHandoffs.phase, state: caseHandoffs.state,
+    db.select({ id: caseHandoffs.id, version: caseHandoffs.version, phase: caseHandoffs.phase, state: caseHandoffs.state,
       fromAgentId: caseHandoffs.fromAgentId, destinationKind: caseHandoffs.destinationKind, toAgentId: caseHandoffs.toAgentId,
       workflowTransition: caseHandoffs.workflowTransition })
       .from(caseHandoffs).where(and(eq(caseHandoffs.companyId, input.companyId), eq(caseHandoffs.caseId, caseRow.case.id)))
       .orderBy(desc(caseHandoffs.version)).limit(6),
   ]);
   const currentOutgoingHandoff = history.find(handoff => handoff.version === caseRow.case.handoffVersion &&
-    handoff.fromAgentId === input.agentId);
+    handoff.fromAgentId === input.agentId && handoff.id !== incoming?.handoff.id);
   const access = authorizationService(db);
   const relatedDecisions = await access.decideReads(actor, related.map(issue => ({
     type: "issue" as const, companyId: input.companyId, issueId: issue.id,
@@ -143,7 +143,7 @@ export async function getCaseExecutionContext(db: Db, input: {
   const facts = { title: caseRow.case.title, summary: caseRow.case.summary, fields: caseRow.case.fields, workflow,
     documents: documentRefs.slice(0, 20), relatedTasks: permittedRelated, workProducts: permittedWorkProducts };
   const rawData = JSON.stringify({ ...facts,
-    recentHandoffs: history.slice(0, 5).map(({ fromAgentId: _fromAgentId, ...handoff }) => handoff) });
+    recentHandoffs: history.slice(0, 5).map(({ id: _id, fromAgentId: _fromAgentId, ...handoff }) => handoff) });
   return {
     id: caseRow.case.id, identifier: caseRow.case.identifier, title: caseRow.case.title,
     phase: caseRow.case.phase, workflow, handoffVersion: caseRow.case.handoffVersion,
