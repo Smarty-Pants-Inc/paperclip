@@ -507,10 +507,21 @@ export function TaskChatComposer({
   }
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
-    restoreStoppedMessages: (comments) => {
+    restoreStoppedMessages: (comments, captureRollback) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
-      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments);
+      const before = bodyRef.current;
+      const restored = restoreStoppedCommentDrafts(draftKey, before, comments);
       if (!restored) return [];
+      const appended = restored.body.slice(before.length);
+      if (appended) captureRollback?.(() => {
+        const current = bodyRef.current;
+        const at = current.startsWith(restored.body) ? before.length : current.indexOf(appended);
+        const next = at >= 0 && (at === before.length || current.lastIndexOf(appended) === at)
+          ? current.slice(0, at) + current.slice(at + appended.length) : current;
+        discardStoppedCommentDrafts(draftKey, restored.commentIds);
+        changeBody(next);
+        saveDraft(draftKey, next);
+      });
       changeBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
