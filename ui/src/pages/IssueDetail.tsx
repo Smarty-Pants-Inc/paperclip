@@ -8928,6 +8928,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
               observedRunPending={observedRunPending}
               observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
+              observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
               canRetry={pageCanRetry && verifiedRetry.state !== "removed"}
