@@ -176,11 +176,13 @@ export class CodexHarnessSession
       this.resultFingerprint = null;
       this.resultCallId = null;
       this.resultTurnId = null;
+      this.resultSourceSeq = null;
       this.dispositionOnlyRecoveryConsumed = false;
       this.dispositionOnlyRecoveryTurnId = null;
       this.restartContinuationTurnId = null;
       this.terminal = false;
       this.terminalTurns.clear();
+      this.terminalTurnSourceSeqs.clear();
       this.turnStarted = false;
       this.protocolFailed = false;
       this.protocolFailureCode = null;
@@ -962,12 +964,13 @@ export class CodexHarnessSession
               fingerprint: this.resultFingerprint,
               callId: this.resultCallId,
               turnId: this.resultTurnId,
+              ...(this.resultSourceSeq === null ? {} : { sourceSeq: this.resultSourceSeq }),
             },
       ...(this.codexUsageBaseline ? { codexUsageBaseline: structuredClone(this.codexUsageBaseline) } : {}),
-      terminalTurns: [...this.terminalTurns].map(([turnId, fingerprint]) => ({
-        turnId,
-        fingerprint,
-      })),
+      terminalTurns: [...this.terminalTurns].map(([turnId, fingerprint]) => {
+        const sourceSeq = this.terminalTurnSourceSeqs.get(turnId);
+        return { turnId, fingerprint, ...(sourceSeq === undefined ? {} : { sourceSeq }) };
+      }),
       dispositionOnlyRecoveryConsumed: this.dispositionOnlyRecoveryConsumed,
       dispositionOnlyRecoveryTurnId: this.dispositionOnlyRecoveryTurnId,
       pendingRuntimeRequests: this.pendingRuntimeRequests(),

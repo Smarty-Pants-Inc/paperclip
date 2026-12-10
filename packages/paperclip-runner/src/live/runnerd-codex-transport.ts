@@ -2152,6 +2152,12 @@ type NotificationQueueEntry =
 
 class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
   #values: NotificationQueueEntry[] = [];
+  #consumed = false;
+
+  /** Whether a driver reads this queue: it has asked for a notification and not stopped. */
+  get consumed(): boolean {
+    return this.#consumed;
+  }
   #waiters: Array<() => void> = [];
   #bytes = 0;
   #closed = false;
@@ -2191,6 +2197,7 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
   [Symbol.asyncIterator](): AsyncIterator<CodexRpcNotification> {
     return {
       next: async () => {
+        this.#consumed = true;
         for (;;) {
           if (this.#error !== null) throw this.#error;
           if (this.#closed) return { value: undefined, done: true };
@@ -2208,6 +2215,11 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
           }
           await new Promise<void>(resolve => this.#waiters.push(resolve));
         }
+      },
+      // A consumer that stops reading no longer maps what it is handed.
+      return: async () => {
+        this.#consumed = false;
+        return { value: undefined, done: true };
       },
     };
   }
@@ -4288,8 +4300,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #redeliveredThroughSourceSeq: number | null = null;
   /** Semantic calls whose outcome the previous controller had already returned when this one reattached. */
   #callsSettledBeforeReattach = new Set<string>();
-  /** A settled call being mapped again: later events wait for it, as the provider waited for its outcome. */
-  #settledCallMapping = false;
+  /**
+   * Runner events at which a finish or block is being mapped: later events
+   * wait for it, as the provider waited for its outcome, so the driver maps
+   * the Runner's events in source order.
+   */
+  #heldAfterSourceSeqs = new Set<number>();
   #threadId = "";
   #observedProviderModel: string | undefined;
   #sessionId: string | null = null;
@@ -8015,7 +8031,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#retainsSourceInputs() || (this.#authorityRunId() !== undefined && call.correlation.runId !== this.#authorityRunId())) return null;
     if (this.#sourceRecoveryIdentity) throw new NativeRunnerSourceReconciliationRequiredError("semantic");
     if (call.operationId === "paperclip_finish" || call.operationId === "paperclip_block") {
-      return this.#startupComplete && this.#handlerInstalled ? this.#handleSemanticToolInput(call) : null;
+      return this.#startupComplete && this.#handlerInstalled ? this.#handleSemanticCallInOrder(call) : null;
     }
     const outcome = await this.options.recoverSemanticToolInput?.(call);
     return outcome ? this.#bindSemanticToolOutcome(call, outcome) : null;
@@ -8023,10 +8039,30 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   async #dispatchSemanticToolInput(call: Parameters<NonNullable<DurablePrpControlPlaneOptions["onSemanticToolInput"]>>[0]) {
     try {
-      return await this.#handleSemanticToolInput(call);
+      return await this.#handleSemanticCallInOrder(call);
     } catch (error) {
       if (error instanceof SemanticToolNotDispatchedError && this.#controllerDetachedForRestart) throw new SemanticToolHandedOffError();
       throw error;
+    }
+  }
+
+  /**
+   * A semantic call in its Runner event's place. A finish or block's
+   * canonical events (its verifications and proposed result) must follow
+   * every earlier Runner event's and precede every later one's, so later
+   * events wait while it is mapped.
+   */
+  async #handleSemanticCallInOrder(call: Parameters<NonNullable<DurablePrpControlPlaneOptions["onSemanticToolInput"]>>[0]) {
+    const sourceSeq = call.sourceEventId
+      ? this.#core?.store.state.committedEvents.findLast(event => event.sourceEventId === call.sourceEventId)?.sourceSeq
+      : undefined;
+    // Provider-started turns keep their own ordering (#deliverNotificationsBefore).
+    const release = sourceSeq !== undefined && isTerminalOperation(call.operationId) && !this.#providerStartedTurns()
+      ? this.#holdEventsAfter(sourceSeq) : () => undefined;
+    try {
+      return await this.#handleSemanticToolInput(call, sourceSeq);
+    } finally {
+      release();
     }
   }
 
@@ -8034,6 +8070,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     call: Parameters<
       NonNullable<DurablePrpControlPlaneOptions["onSemanticToolInput"]>
     >[0],
+    sourceSeq: number | undefined,
   ) {
     if (this.#sourceRecoveryIdentity) throw new NativeRunnerSourceReconciliationRequiredError("semantic");
     try {
@@ -8089,6 +8126,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       call.correlation.turnId !== core.store.state.identity.turnId
     ) {
       throw new SemanticToolNotDispatchedError();
+    }
+    if (!this.#providerStartedTurns() && sourceSeq !== undefined && this.#pumpActive && this.#queue.consumed
+      && this.#deliversContiguouslyTo(sourceSeq)) {
+      // Only while a driver consumes the Runner's events, and only when the
+      // journal holds every event before the call for it to deliver.
+      await this.#mapEventsBefore(sourceSeq);
+      if (this.#closed || core !== this.#core || epoch !== this.#turnStartResponseEpoch || threadId !== this.#threadId) {
+        throw new SemanticToolNotDispatchedError();
+      }
     }
     if (isTerminalOperation(call.operationId)) {
       // A finish or block decided while earlier Paperclip calls of this turn
@@ -8724,6 +8770,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     frontier: RunnerApplicationFrontier | null,
   ): void {
     if (frontier === null || frontier.sourceSeq > this.#eventSourceSeq) return;
+    if (frontier.sourceSeq === 0) {
+      // The transcript applied no Runner event yet: deliver every one again
+      // when the journal still holds them from the first.
+      if (committedEvents[0]?.sourceSeq !== 1) return;
+      this.#diagnostic(`delivering again from Runner event 1: the run transcript applied none; the Runner acknowledged ${this.#eventSourceSeq}`);
+      this.#redeliverFrom(1);
+      return;
+    }
     const applied = committedEvents.find(event => event.sourceSeq === frontier.sourceSeq);
     if (applied === undefined && (committedEvents[0]?.sourceSeq ?? Number.POSITIVE_INFINITY) > frontier.sourceSeq) {
       throw new Error(`PRP provider event window advanced past source sequence ${frontier.sourceSeq}`);
@@ -8744,12 +8798,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
     }
     this.#diagnostic(`delivering again from Runner event ${frontier.sourceSeq}, the last the run transcript applied; the Runner acknowledged ${this.#eventSourceSeq}`);
-    this.#redeliveredThroughSourceSeq = this.#eventSourceSeq;
-    for (const command of this.#core?.store.state.commands ?? []) {
-      const callId = record(command.payload).callId;
-      if (command.type === "semantic_tool.result" && typeof callId === "string") this.#callsSettledBeforeReattach.add(callId);
-    }
-    this.#eventSourceSeq = frontier.sourceSeq - 1;
+    this.#redeliverFrom(frontier.sourceSeq);
     this.#appliedFrontierDelivery = {
       sourceEventId: frontier.sourceEventId,
       sourceSeq: frontier.sourceSeq,
@@ -8762,6 +8811,60 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     sourceEventId: string): { paperclipDelivery?: CodexRunnerDelivery } {
     const event = core.store.state.committedEvents.findLast(candidate => candidate.sourceEventId === sourceEventId);
     return event === undefined ? {} : { paperclipDelivery: this.#runnerDelivery(event) };
+  }
+
+  /** Hold delivery of Runner events after `sourceSeq` until the returned release runs. */
+  #holdEventsAfter(sourceSeq: number): () => void {
+    this.#heldAfterSourceSeqs.add(sourceSeq);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.#heldAfterSourceSeqs.delete(sourceSeq);
+      this.#wakePump();
+    };
+  }
+
+  /** Whether every journaled Runner event between this transport's cursor and `sourceSeq` is held in order. */
+  #deliversContiguouslyTo(sourceSeq: number): boolean {
+    let next = this.#eventSourceSeq + 1;
+    for (const event of this.#core?.store.state.committedEvents ?? []) {
+      if (event.sourceSeq < next) continue;
+      if (event.sourceSeq >= sourceSeq) break;
+      if (event.sourceSeq !== next) return false;
+      next += 1;
+    }
+    return next >= sourceSeq;
+  }
+
+  /**
+   * Wait until the driver has mapped every Runner event before `sourceSeq`, so
+   * a semantic call's canonical events follow those of the events before it.
+   */
+  async #mapEventsBefore(sourceSeq: number): Promise<void> {
+    while (this.#eventSourceSeq < sourceSeq - 1 || this.#deferredTurnStartEvents.some(event => event.sourceSeq < sourceSeq)) {
+      if (this.#closed || this.#failure) throw new SemanticToolNotDispatchedError();
+      this.#pumpEventsSafely();
+      await new Promise<void>(resolveWait => setTimeout(resolveWait, 10));
+    }
+    let mapped!: () => void;
+    const barrier = new Promise<void>(resolveBarrier => { mapped = resolveBarrier; });
+    this.#queue.pushControl({ id: `semantic-call-order:${sourceSeq}`, method: "paperclip/semanticCallOrder", params: {} }, () => mapped());
+    await Promise.race([
+      barrier,
+      this.#failureSignal,
+      this.#closedSignal.then(() => { throw new SemanticToolNotDispatchedError(); }),
+    ]).catch(() => { throw new SemanticToolNotDispatchedError(); });
+  }
+
+  /** Deliver the acknowledged Runner events again from `sourceSeq`, in source order. */
+  #redeliverFrom(sourceSeq: number): void {
+    this.#redeliveredThroughSourceSeq = this.#eventSourceSeq;
+    for (const command of this.#core?.store.state.commands ?? []) {
+      const callId = record(command.payload).callId;
+      if (command.type === "semantic_tool.result" && typeof callId === "string") this.#callsSettledBeforeReattach.add(callId);
+    }
+    this.#eventSourceSeq = sourceSeq - 1;
   }
 
   /** The delivery that names one Runner event to the driver. */
@@ -8799,17 +8902,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Dispatched when the driver reaches it in the queue, so its own handler,
     // installed with its session, maps the call.
     this.#diagnostic(`mapping again the ${operationId} call of Runner event ${event.sourceSeq} for canonical events the transcript lacks`);
-    this.#settledCallMapping = true;
+    const release = this.#holdEventsAfter(event.sourceSeq);
     this.#queue.pushControl(request, () => {
       void (this.#handlerInstalled ? Promise.resolve() : this.#handlerReady).then(() => {
         if (this.#closed || this.#failure || this.#core !== core) return;
         return this.#handler(request);
       }).catch((error) => {
         this.#failTransport(error instanceof Error ? error : new Error(String(error)));
-      }).finally(() => {
-        this.#settledCallMapping = false;
-        this.#pumpEvents();
-      });
+      }).finally(release);
     });
   }
 
@@ -8834,7 +8934,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#flushPendingTraceRehydrations(traceSourceSeq !== this.#traceRefreshSourceSeq);
     this.#traceRefreshSourceSeq = traceSourceSeq;
     for (;;) {
-      if (this.#settledCallMapping) return "held";
       const deferredEvent =
         !this.#recoveryTurnBindingPending &&
         (!this.#turnStartResponsePending || this.#expectedProviderTurnId !== null)
@@ -8847,6 +8946,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         return this.#deferredTurnStartEvents.length > 0 ? "held" : "none";
       }
+      if (this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs)) return "held";
       const fromDeferredQueue = deferredEvent !== undefined;
       if (!fromDeferredQueue && event.sourceSeq > this.#eventSourceSeq + 1) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, Math.min(event.sourceSeq - 1, core.recoveredSourceSeq));

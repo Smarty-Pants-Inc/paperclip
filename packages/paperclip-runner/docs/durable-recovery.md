@@ -664,8 +664,25 @@ reattach reads that frontier and delivers again from the Runner event it
 names, in source order, through the ACK and on. Mapping that event again
 emits only the canonical events the transcript lacks. A `paperclip_finish` or
 `paperclip_block` whose outcome the lost controller had already returned is
-mapped again for its canonical events only; nothing goes back to the Runner. A
-frontier the journal window no longer holds fails the reattach closed.
+mapped again for its canonical events only; nothing goes back to the Runner.
+A frontier that the journal window no longer holds is not delivered again:
+delivery resumes after the ACK, as before.
+
+The Codex driver maps ahead of the transcript, so its session checkpoint can be
+saved ahead of it. The checkpoint records the source sequence of the result
+proposal and of each turn terminal the driver emitted. When it recovers a Codex
+app-server checkpoint whose cursor is above the transcript's highest event for
+the driver's source, the runtime restores the cursor to that event and drops a
+result or terminal emitted above it; that turn is active again, and the Runner
+events delivered again write its events. The driver then numbers new events
+after the transcript's highest, so a late row of a lost controller collides on
+the unique source sequence instead of landing beside the successor's.
+
+The transport hands the driver a Runner event's notifications and requests in
+source order. A semantic tool call starts only after the driver has mapped
+every earlier Runner event, and a `paperclip_finish` or `paperclip_block` holds
+later events until it returns, so its verifications and proposed result fall
+between the canonical events of the Runner events around it.
 
 The controller stages routine priority 1 and 2 event snapshots with asynchronous
 file writes and file fsyncs. Those operations let unrelated HTTP requests run
@@ -684,7 +701,9 @@ authentication, and semantic tool input retain synchronous persistence. The
 lifecycle rule also covers producers that label a terminal event priority 1.
 A terminal suffix remains in the same
 control-loop turn. Semantic tool admission and dispatch cannot yield to a
-replacement connection between those operations.
+replacement connection between those operations. Once dispatched, the call may
+wait for the driver to map earlier Runner events. A successor that finds an
+admitted call without its result dispatches it again.
 Controller replacement must still stop ingress and drain admitted processing
 before a successor reuses the journal. External control routes stop their
 reconnect loop before the controller joins admitted work. An incomplete drain

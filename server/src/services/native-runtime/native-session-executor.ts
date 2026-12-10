@@ -18466,6 +18466,7 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
  * driver source that names the Runner event it was mapped from, and the canonical events the transcript
  * holds for that same Runner event. Reads newest first along heartbeat_run_events_run_source_seq_uq and
  * stops at the first older Runner event, so a reattach reads one or two short pages however long the run.
+ * Source sequence 0 means the transcript holds no named event; null, that it is too long to tell.
  */
 async function runnerApplicationFrontier(db: Db, binding: { companyId: string; runId: string },
   sourceInstanceId: string): Promise<RunnerApplicationFrontier | null> {
@@ -18499,7 +18500,9 @@ async function runnerApplicationFrontier(db: Db, binding: { companyId: string; r
       frontier.committed.push({ eventType: row.eventType, ordinal: Number(row.ordinal),
         ...(row.turnId ? { turnId: row.turnId } : {}), ...(row.itemId ? { itemId: row.itemId } : {}) });
     }
-    if (rows.length < PAGE) return frontier;
+    // No row names a Runner event: the transcript applied none, so every
+    // retained Runner event is delivered again.
+    if (rows.length < PAGE) return frontier ?? { sourceEventId: "", sourceSeq: 0, committed: [] };
     before = rows.at(-1)!.sourceSeq!;
   }
 }

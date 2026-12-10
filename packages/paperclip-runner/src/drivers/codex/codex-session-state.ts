@@ -174,6 +174,10 @@ export abstract class CodexSessionState {
   awaitingProviderTurn = false;
   turnStarted = false;
   readonly terminalTurns = new Map<string, string>();
+  /** Source sequence of the terminal event this driver emitted for each turn. */
+  readonly terminalTurnSourceSeqs = new Map<string, number>();
+  /** Source sequence of the proposal event this driver emitted for the result. */
+  resultSourceSeq: number | null = null;
   /**
    * Turns already terminal in the checkpoint this session was restored from.
    * A replacement runner can re-deliver their committed history as live
@@ -304,6 +308,7 @@ export abstract class CodexSessionState {
       this.resultFingerprint = input.semanticResult.fingerprint;
       this.resultCallId = input.semanticResult.callId ?? null;
       this.resultTurnId = input.semanticResult.turnId;
+      this.resultSourceSeq = input.semanticResult.sourceSeq ?? null;
     }
     for (const terminal of input.terminalTurns ?? []) {
       if (
@@ -316,6 +321,7 @@ export abstract class CodexSessionState {
         );
       }
       this.terminalTurns.set(terminal.turnId, terminal.fingerprint);
+      if (terminal.sourceSeq !== undefined) this.terminalTurnSourceSeqs.set(terminal.turnId, terminal.sourceSeq);
       this.restoredTerminalTurns.add(terminal.turnId);
     }
     if (this.activeTurnId && this.terminalTurns.has(this.activeTurnId)) {
@@ -525,6 +531,7 @@ export abstract class CodexSessionState {
     this.result = null;
     this.resultFingerprint = null;
     this.resultCallId = null;
+    this.resultSourceSeq = null;
     this.resultTurnId = null;
     // Fail the stream before settling pending local RPCs: a synthetic input
     // expiration or terminal event must not turn corruption into a safe wait.

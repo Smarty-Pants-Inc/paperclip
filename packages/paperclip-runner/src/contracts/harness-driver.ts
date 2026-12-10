@@ -449,11 +449,15 @@ export interface PersistedHarnessSemanticResult {
   fingerprint: string;
   callId?: string | null;
   turnId: string;
+  /** Source sequence of the proposal event this driver emitted for it, if it emitted one. */
+  sourceSeq?: number;
 }
 
 export interface PersistedHarnessTurnTerminal {
   turnId: string;
   fingerprint: string;
+  /** Source sequence of the terminal event this driver emitted for it, if it emitted one. */
+  sourceSeq?: number;
 }
 
 export interface AcpxSessionIdentity {
