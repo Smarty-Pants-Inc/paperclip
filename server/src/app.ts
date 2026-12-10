@@ -223,6 +223,7 @@ import {
 import {
   connectionIntentBoardRoutes,
   runtimeConnectionIntentRoutes,
+  stampGitHubCredentialArrival,
 } from "./routes/connection-intents.js";
 import { adapterRoutes } from "./routes/adapters.js";
 import { managedAgentProfileRoutes } from "./routes/managed-agent-profiles.js";
@@ -543,6 +544,8 @@ export async function createApp(
   },
 ) {
   const app = express();
+  // First of all: the GitHub credential broker's time budget includes admission and a slow request body.
+  app.post("/runtime-tools/github/credentials", stampGitHubCredentialArrival);
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
