@@ -34,6 +34,17 @@ const stoppedKey = (draftKey: string, id: string) => `${stoppedPrefix(draftKey)}
 const includedKey = (draftKey: string) => `${draftKey}:included-stopped:v1`;
 const stoppedOrderKey = (draftKey: string) => `${draftKey}:stopped-order:v1`;
 const includedComments = new Map<string, string[]>();
+// The last text this tab loaded or committed; ordinary task drafts have no stored revision.
+const lastTaskDraft = new Map<string, string>();
+
+function rememberTaskDraft(draftKey: string, storage: Storage, body: string) {
+  if (storage === localStorage) lastTaskDraft.set(draftKey, body);
+}
+
+function draftIsUnchanged(draftKey: string): boolean {
+  const storage = draftStorage(draftKey);
+  return storage !== localStorage || (storage.getItem(draftKey) ?? "") === (lastTaskDraft.get(draftKey) ?? "");
+}
 
 function readStoppedOrder(draftKey: string): string[] {
   try {
@@ -95,19 +106,32 @@ export function restoreStoppedCommentDrafts(
   try {
     // Do not replace a send whose delivery is still uncertain. Read directly so
     // unavailable storage cannot masquerade as an absent submission fence.
-    if (draftStorage(draftKey).getItem(`${draftKey}:submission:v1`) !== null) return null;
+    const storage = draftStorage(draftKey);
+    if (storage.getItem(`${draftKey}:submission:v1`) !== null) return null;
     if (comments.some(comment => !comment.id || !comment.body)) return null;
+    if (!draftIsUnchanged(draftKey)) {
+      // Run history can request this return again after reload. Remember the
+      // refusal in the existing per-comment record, with no recoverable body
+      // and no receipt to hide or delete the source. Never replace a real copy.
+      for (const { id } of comments) {
+        const key = stoppedKey(draftKey, id);
+        if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify({ id, deferred: true }));
+      }
+      return null;
+    }
     const included = includedComments.get(draftKey) ?? [];
     const added = new Map<string, string>();
-    for (const comment of comments) {
-      const key = stoppedKey(draftKey, comment.id);
-      const value = JSON.stringify({ id: comment.id, body: comment.body });
+    const copies = comments.map(({ id, body }) => [stoppedKey(draftKey, id), JSON.stringify({ id, body })] as const);
+    // Preflight the whole batch: a deferred or different copy is not custody.
+    if (copies.some(([key, value]) => {
       const previous = localStorage.getItem(key);
-      if (previous !== null && previous !== value) return null;
+      return previous !== null && previous !== value;
+    })) return null;
+    for (const [key, value] of copies) {
       localStorage.setItem(key, value);
       if (localStorage.getItem(key) !== value) return null;
-      added.set(comment.id, comment.body);
     }
+    for (const { id, body } of comments) added.set(id, body);
     // The full receipt also orders copies already acknowledged by another tab.
     const durable = [...new Set([...orderedIds, ...added.keys()])].filter(id => {
       const text = added.get(id) ?? readStoppedBody(draftKey, id);
@@ -121,7 +145,8 @@ export function restoreStoppedCommentDrafts(
     if (localStorage.getItem(stoppedOrderKey(draftKey)) !== storedOrder) return null;
     const ids = mergeStoppedOrder(included, durable);
     const next = mergeStoppedDraft(draftKey, body, included, ids, added);
-    draftStorage(draftKey).setItem(draftKey, next);
+    storage.setItem(draftKey, next);
+    rememberTaskDraft(draftKey, storage, next);
     saveIncludedComments(draftKey, next, ids);
     includedComments.set(draftKey, ids);
     return { body: next, commentIds: comments.map((comment) => comment.id) };
@@ -177,7 +202,9 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
   includedComments.set(draftKey, included);
   if (body !== null) {
     try {
-      draftStorage(draftKey).setItem(draftKey, body);
+      const storage = draftStorage(draftKey);
+      storage.setItem(draftKey, body);
+      rememberTaskDraft(draftKey, storage, body);
       saveIncludedComments(draftKey, body);
     } catch { /* The per-message copies remain recoverable. */ }
   }
@@ -221,17 +248,27 @@ function mayWriteDraft(draftKey: string, attemptId?: string) {
   return !pending || pending.attemptId === attemptId;
 }
 
+// The composer can debounce or flush the same stale editor after a refused return.
+export function saveDraftIfUnchanged(draftKey: string, value: string) {
+  try {
+    if (draftIsUnchanged(draftKey)) saveDraft(draftKey, value);
+  } catch { /* Storage unavailable. */ }
+}
+
 export function saveDraft(draftKey: string, value: string, attemptId?: string) {
   try {
     if (!mayWriteDraft(draftKey, attemptId)) return;
+    const storage = draftStorage(draftKey);
     if (value.trim()) {
-      draftStorage(draftKey).setItem(draftKey, value);
+      storage.setItem(draftKey, value);
+      rememberTaskDraft(draftKey, storage, value);
       saveIncludedComments(draftKey, value);
       if (localStorage.getItem(restoredKey(draftKey)) !== null) localStorage.setItem(restoredKey(draftKey), value);
     } else {
-      draftStorage(draftKey).removeItem(draftKey);
+      storage.removeItem(draftKey);
+      rememberTaskDraft(draftKey, storage, "");
       localStorage.removeItem(restoredKey(draftKey));
-      draftStorage(draftKey).removeItem(includedKey(draftKey));
+      storage.removeItem(includedKey(draftKey));
     }
     syncDraftRecoveryMarker(draftKey);
   } catch {
@@ -242,9 +279,11 @@ export function saveDraft(draftKey: string, value: string, attemptId?: string) {
 export function clearDraft(draftKey: string, attemptId?: string) {
   try {
     if (!mayWriteDraft(draftKey, attemptId)) return;
-    draftStorage(draftKey).removeItem(draftKey);
-    draftStorage(draftKey).removeItem(`${draftKey}:attachments:v1`);
-    draftStorage(draftKey).removeItem(`${draftKey}:submission:v1`);
+    const storage = draftStorage(draftKey);
+    storage.removeItem(draftKey);
+    rememberTaskDraft(draftKey, storage, "");
+    storage.removeItem(`${draftKey}:attachments:v1`);
+    storage.removeItem(`${draftKey}:submission:v1`);
     localStorage.removeItem(restoredKey(draftKey));
     draftStorage(draftKey).removeItem(includedKey(draftKey));
     syncDraftRecoveryMarker(draftKey);
@@ -404,6 +443,7 @@ export function settleDraftSubmission(draftKey: string, attemptId: string, nextD
     const storage = draftStorage(draftKey);
     if (body) storage.setItem(draftKey, body);
     else storage.removeItem(draftKey);
+    rememberTaskDraft(draftKey, storage, body);
     storage.removeItem(`${draftKey}:submission:v1`);
   } catch { return false; }
   discardStoppedCommentDrafts(draftKey, submission.stoppedCommentIds ?? []);

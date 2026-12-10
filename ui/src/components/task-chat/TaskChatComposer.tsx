@@ -30,6 +30,7 @@ import {
   loadDraft,
   loadDraftAttachments,
   saveDraft,
+  saveDraftIfUnchanged,
   saveRestoredDraft,
   restoreStoppedCommentDrafts,
   discardStoppedCommentDrafts,
@@ -643,7 +644,7 @@ export function TaskChatComposer({
     }
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(() => {
-      saveDraft(draftKey, body);
+      saveDraftIfUnchanged(draftKey, body);
     }, DRAFT_DEBOUNCE_MS);
   }, [body, draftKey, queuedEdit, submitting]);
 
@@ -651,7 +652,7 @@ export function TaskChatComposer({
     return () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
       if (draftKey && !queuedEditRef.current && !submittingRef.current)
-        saveDraft(draftKey, bodyRef.current);
+        saveDraftIfUnchanged(draftKey, bodyRef.current);
     };
   }, [draftKey]);
 
@@ -659,7 +660,7 @@ export function TaskChatComposer({
     if (!draftKey) return;
     const flushDraft = () => {
       if (!queuedEditRef.current && !submittingRef.current)
-        saveDraft(draftKey, bodyRef.current);
+        saveDraftIfUnchanged(draftKey, bodyRef.current);
     };
     window.addEventListener("beforeunload", flushDraft);
     return () => window.removeEventListener("beforeunload", flushDraft);

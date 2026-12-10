@@ -6268,9 +6268,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     if (signal.aborted || comments.some((comment, i) => comment.id !== ids[i] || comment.issueId !== issue.id ||
       comment.deletedAt || comment.authorUserId !== currentUserId)) return false;
     const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments, orderedIds) ?? []);
+    if (!restoredIds.size) return false;
+    // Only a durable composer receipt can hide the source or authorize deletion.
     acknowledgeRestoredComments(comments.filter(comment => restoredIds.has(comment.id)));
-    // Hide accepted IDs in the same paint as the box. Re-read custody on each
-    // deletion attempt: the UI fence alone is never a durable receipt.
     const deleted = await Promise.all(comments.map(comment => restoredIds.has(comment.id)
       ? issuesApi.deleteComment(issueId!, comment.id).then(upsertCommentInCache).then(() => true).catch(() => false)
       : false));
