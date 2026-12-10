@@ -377,7 +377,7 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
               .then((rows) => rows[0] ?? null)
           : null;
 
-        if (crossProcessWorkEnabled() && input.commentId && nativeSteeringReserved(activeRunRow?.resultJson, wakeRow.id, input.commentId)) {
+        if (input.commentId && nativeSteeringReserved(activeRunRow?.resultJson, wakeRow.id, input.commentId)) {
           throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
         }
         const transaction = buildTransaction(tx, companyId, input.issue.id, deps, wakeRow.agentId, input.actor);
