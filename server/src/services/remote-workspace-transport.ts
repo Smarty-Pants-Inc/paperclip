@@ -873,27 +873,35 @@ async function captureSandboxWorkspaceArchive(input: {
   }
 }
 
-/** Copies only the archive's header and manifest out of the sandbox, and checks the manifest's digest. */
+/**
+ * Copies only the archive's header and manifest out of the sandbox, and checks the manifest's digest.
+ * Each immutable capture publishes one manifest copy at a fixed path, so a retried save reuses it.
+ */
 async function transferCapturedManifest(target: RemoteWorkspaceTarget, operationId: string, directory: string,
   sandboxArchive: string, manifestDigest: string) {
+  const manifestPath = path.posix.join(directory, `manifest-${manifestDigest}`, "workspace.pcws");
   const extract = String.raw`const fs=require('node:fs/promises'),path=require('node:path');(async()=>{
-   const [archive,directory]=process.argv.slice(1),handle=await fs.open(archive,'r');
+   const [archive,file]=process.argv.slice(1),handle=await fs.open(archive,'r');let temp;
    try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||head.subarray(0,6).toString()!=='PCWS1\n')throw Error('invalid');
     const size=head.readUInt32BE(6);if(size>67108864)throw Error('too_large');
-    const manifest=Buffer.alloc(size);if((await handle.read(manifest,0,size,10)).bytesRead!==size)throw Error('truncated');
-    const out=await fs.mkdtemp(path.join(directory,'manifest-')),file=path.join(out,'workspace.pcws');
-    await fs.writeFile(file,Buffer.concat([head,manifest]),{mode:0o600,flag:'wx'});
-    process.stdout.write(JSON.stringify({path:file,byteSize:10+size}));}finally{await handle.close();}
+    await fs.mkdir(path.dirname(file),{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});
+    const dir=await fs.lstat(path.dirname(file)),existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});
+    if(!dir.isDirectory()||dir.isSymbolicLink())throw Error('unsafe');
+    if(!existing?.isFile()||existing.size!==10+size){
+     const manifest=Buffer.alloc(size);if((await handle.read(manifest,0,size,10)).bytesRead!==size)throw Error('truncated');
+     temp=file+'.'+require('node:crypto').randomUUID()+'.tmp';
+     await fs.writeFile(temp,Buffer.concat([head,manifest]),{mode:0o600,flag:'wx'});await fs.rename(temp,file);temp=undefined;}
+    process.stdout.write(JSON.stringify({byteSize:10+size}));
+   }finally{await handle.close();if(temp)await fs.rm(temp,{force:true}).catch(()=>{});}
   })().catch(()=>{process.stderr.write('remote_workspace_manifest_capture_failed');process.exitCode=1});`;
-  const copied = JSON.parse(await command(target, "capture", ["-e", extract, sandboxArchive, directory])) as { path: string; byteSize: number };
-  if (typeof copied.path !== "string" || path.posix.dirname(path.posix.dirname(copied.path)) !== directory
-    || !Number.isSafeInteger(copied.byteSize) || copied.byteSize < 10 || copied.byteSize > 10 + 64 * 1024 * 1024) {
+  const copied = JSON.parse(await command(target, "capture", ["-e", extract, sandboxArchive, manifestPath])) as { byteSize: number };
+  if (!Number.isSafeInteger(copied.byteSize) || copied.byteSize < 10 || copied.byteSize > 10 + 64 * 1024 * 1024) {
     throw new Error("remote_workspace_manifest_capture_invalid");
   }
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-manifest-"));
   const archivePath = path.join(root, "workspace.pcws");
   try {
-    await transferArchive(target, "syncOut", [{ operationId, files: [{ kind: "file", sourcePath: copied.path, targetPath: archivePath }] }],
+    await transferArchive(target, "syncOut", [{ operationId, files: [{ kind: "file", sourcePath: manifestPath, targetPath: archivePath }] }],
       copied.byteSize);
     const bytes = await readFile(archivePath);
     if (bytes.length !== copied.byteSize || bytes.subarray(0, 6).toString() !== "PCWS1\n" || bytes.readUInt32BE(6) !== bytes.length - 10
