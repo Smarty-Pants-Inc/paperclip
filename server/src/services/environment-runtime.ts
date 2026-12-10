@@ -4258,14 +4258,18 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,
-  lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "metadata">,
-  failureReason: string, condition?: ReturnType<typeof and>): Promise<boolean> {
+  lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId">,
+  failureReason: string, options: { condition?: ReturnType<typeof and>; ownedClaimAttemptId?: string } = {}): Promise<boolean> {
   // Decide on the current row: a warm close just before this destroy may have stamped a backup.
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
   if (!row || !(await warmSessionBackupOwed(db, row))) return false;
+  // The stop is written only while the run holding the lease is not live again,
+  // in the same statement, as the destroy claim checks it.
+  const runNotLive = sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
+    AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running'))`;
   const stopping = await prepareOwedWarmSandboxStop(db, row, {
-    claimAttemptId: lease.metadata?.pendingCleanupAttemptId, condition });
+    claimAttemptId: options.ownedClaimAttemptId, condition: and(options.condition, runNotLive) });
   logger.warn({ leaseId: row.id, runId: row.heartbeatRunId, providerLeaseId: row.providerLeaseId, failureReason,
     stopAndKeep: Boolean(stopping) }, "refused to destroy a sandbox whose warm session has no backup newer than its run");
   return true;
@@ -4412,7 +4416,7 @@ export function environmentRuntimeService(
     releasesKeptSandbox?: boolean;
   }): Promise<EnvironmentLease | null> {
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
-    if (await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, input.scopeCondition)) return null;
+    if (await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, { condition: input.scopeCondition })) return null;
     if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.leaseRow))) return null;
     const now = new Date();
     const attemptId = randomUUID();
@@ -5405,7 +5409,11 @@ export function environmentRuntimeService(
 
     async destroyRunLease(input: EnvironmentDriverLeaseInput): Promise<EnvironmentLease | null> {
       if (await nativeWorkspaceExportPendingForLease(db, input.lease)) return null;
-      if (await keepSandboxForUnsavedWarmSession(db, input.lease, input.failureReason ?? "destroy_run_lease")) return null;
+      // Its caller (the pending-cleanup retry) holds this lease's in-flight destroy claim.
+      const ownedClaimAttemptId = input.lease.status === "pending_cleanup" && input.lease.metadata?.pendingCleanupInFlight === true
+        ? readString(input.lease.metadata?.pendingCleanupAttemptId) ?? undefined : undefined;
+      if (await keepSandboxForUnsavedWarmSession(db, input.lease, input.failureReason ?? "destroy_run_lease",
+        { ownedClaimAttemptId })) return null;
       if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
       if (input.lease.metadata?.legacyShutdownWorkspaceSettlement) {
         if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.lease))) return null;
