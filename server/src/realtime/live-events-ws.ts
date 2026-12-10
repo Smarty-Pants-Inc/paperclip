@@ -401,22 +401,33 @@ export function setupLiveEventsWebSocketServer(
       if (issueId) {
         readBindings.push({ companyId: event.companyId, scopeKind: "issue", issueId });
       }
+      const readRunBinding = async (id: string) => (await db.select({
+        companyId: heartbeatRuns.companyId,
+        scopeKind: heartbeatRuns.scopeKind,
+        issueId: heartbeatRuns.issueId,
+        // Reuse this narrow binding for navigation hints after authorization.
+        parentId: issues.parentId,
+      }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
+        .where(and(eq(heartbeatRuns.id, id), eq(heartbeatRuns.companyId, event.companyId))))[0];
       if (runId) {
-        const run = await eventRead(reads, event, null, `run:${runId}`, async () => (await db.select({
-          companyId: heartbeatRuns.companyId,
-          scopeKind: heartbeatRuns.scopeKind,
-          issueId: heartbeatRuns.issueId,
-          // Reuse this narrow binding for navigation hints after authorization.
-          parentId: issues.parentId,
-        }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
-          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, event.companyId))))[0]);
+        const run = await eventRead(reads, event, null, `run:${runId}`, () => readRunBinding(runId));
         if (!run) return null;
         readBindings.push(run);
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
-      if (!(await eventRead(reads, event, viewer, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
-        (await getHeartbeatRunReadDecisions(db, access, context!.actor, readBindings,
-          useSessionReads ? { verifiedCompanyScopeReadId: event.companyId } : undefined)).every(Boolean)))) return null;
+      if (!(await eventRead(reads, event, viewer, `read:${issueId ?? ""}:${runId ?? ""}`, async () => {
+        let bindings = readBindings;
+        if (useSessionReads) {
+          // A shared decision does not trust the company check and run binding read before it: it reads both
+          // again itself, after the last socket joined it.
+          if (!(await canReadCompany(event.companyId))) return false;
+          const run = runId ? await readRunBinding(runId) : undefined;
+          if (runId && !run) return false;
+          if (run) bindings = [...readBindings.slice(0, -1), run];
+        }
+        return (await getHeartbeatRunReadDecisions(db, access, context!.actor, bindings,
+          useSessionReads ? { verifiedCompanyScopeReadId: event.companyId } : undefined)).every(Boolean);
+      }))) return null;
       if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
         try {
           const skills = skillAccessService(db, context!.actor);
