@@ -17143,9 +17143,6 @@ export function issueRoutes(
             "Cancelled because the issue was set to cancelled",
             {
               errorCode: "issue_cancelled",
-              ...(actor.actorType === "agent" && actor.agentId ? {
-                resultJson: { cancelledByActorType: "agent", cancelledByAgentId: actor.agentId },
-              } : {}),
               eventMessage: "run cancelled because the issue was set to cancelled",
               eventPayload: { issueId: existing.id },
             },
