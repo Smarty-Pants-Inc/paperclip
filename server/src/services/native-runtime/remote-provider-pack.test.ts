@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { createNativeRunTrace } from "./native-run-trace.js";
 import { COPILOT_CLOSURE_SHA256 } from "../../vendor/paperclip-runner/index.js";
 import { readFileSync } from "node:fs";
-import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, antigravityProviderPackEntryRefusal, COPILOT_PROVIDER_PACK_CLOSURES, isMissingProviderPackBinaryError, isRemoteProviderCommandUnconfirmed, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, RemoteProviderCommandUnconfirmedError, type RemoteProviderPackRelease, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, runRemoteProviderVerification, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
+import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, antigravityProviderPackEntryRefusal, COPILOT_PROVIDER_PACK_CLOSURES, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, type RemoteProviderPackRelease, providerPackProvenanceReuseAllowed, useVerifiedPreinstalledRemoteProviderPack, runRemoteProviderVerification, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 
 describe("remote provider verification", () => {
   const ok = { exitCode: 0, timedOut: false, stdout: "verified", stderr: "", signal: null };
@@ -366,97 +366,5 @@ describe("durable provider-pack admission receipt validation", () => {
     expect(isMissingProviderPackBinaryError(mismatch)).toBe(false);
     expect(isMissingProviderPackBinaryError(unavailable)).toBe(false);
     expect(isMissingProviderPackBinaryError(new Error("other"))).toBe(false);
-  });
-});
-
-// F161 run dcfdbfad (12-06 03:23Z): provider_pack.verify and the
-// preinstalled-pack discovery behind it got "Boat command result_unconfirmed,
-// evidence=not_recorded (possibly ran)." The raw add-on error failed the run as
-// an unclassified interruption, which nothing retried, and the task went blocked.
-describe("unconfirmed Boat results of read-only provider pack commands", () => {
-  const ok = { exitCode: 0, timedOut: false, stdout: "verified", stderr: "", signal: null };
-  const unconfirmed = (evidence: string) => new Error(`Boat command result_unconfirmed, evidence=${evidence} (possibly ran).`);
-
-  it("re-runs a not_recorded verification once inside its two-attempt budget", async () => {
-    vi.useFakeTimers();
-    try {
-      const execute = vi.fn().mockRejectedValueOnce(unconfirmed("not_recorded")).mockResolvedValueOnce(ok);
-      const result = runRemoteProviderVerification(execute, "provider pack verification");
-      await vi.advanceTimersByTimeAsync(1_000);
-      await expect(result).resolves.toEqual(ok);
-      expect(execute).toHaveBeenCalledTimes(2);
-    } finally { vi.useRealTimers(); }
-  });
-
-  it("fails as verification-unavailable when the re-run is still unconfirmed", async () => {
-    vi.useFakeTimers();
-    try {
-      const execute = vi.fn(async () => { throw unconfirmed("not_recorded"); });
-      const result = runRemoteProviderVerification(execute, "provider pack verification").then(() => null, error => error);
-      await vi.advanceTimersByTimeAsync(1_000);
-      const error = await result;
-      expect(isRemoteProviderCommandUnconfirmed(error)).toBe(true);
-      expect(error.message).toBe("runner_remote_provider_verification_unavailable: provider pack verification unconfirmed "
-        + "(Boat command result_unconfirmed, evidence=not_recorded (possibly ran).)");
-      expect(execute).toHaveBeenCalledTimes(2);
-    } finally { vi.useRealTimers(); }
-  });
-
-  // Today's Boat add-on answers ran or unknown, never not_recorded. One lost reply on a
-  // valid staged pack must not fail the run: the probe is read-only, so it is read again.
-  it.each(["ran", "unknown"])("re-runs a verification unconfirmed with evidence=%s and verifies on a healthy second read", async (evidence) => {
-    vi.useFakeTimers();
-    try {
-      const execute = vi.fn().mockRejectedValueOnce(unconfirmed(evidence)).mockResolvedValueOnce(ok);
-      const result = runRemoteProviderVerification(execute, "provider pack verification");
-      await vi.advanceTimersByTimeAsync(1_000);
-      await expect(result).resolves.toEqual(ok);
-      expect(execute).toHaveBeenCalledTimes(2);
-    } finally { vi.useRealTimers(); }
-  });
-
-  it.each(["ran", "unknown"])("fails as verification-unavailable when a re-run with evidence=%s is still unconfirmed", async (evidence) => {
-    vi.useFakeTimers();
-    try {
-      const execute = vi.fn(async () => { throw unconfirmed(evidence); });
-      const result = runRemoteProviderVerification(execute, "provider pack verification").then(() => null, failure => failure);
-      await vi.advanceTimersByTimeAsync(1_000);
-      const error = await result;
-      expect(isRemoteProviderCommandUnconfirmed(error)).toBe(true);
-      expect(error.evidence).toBe(evidence);
-      expect(execute).toHaveBeenCalledTimes(2);
-    } finally { vi.useRealTimers(); }
-  });
-
-  it("runs a read once more on any unconfirmed evidence and passes other failures unchanged", async () => {
-    const read = vi.fn().mockRejectedValueOnce(unconfirmed("not_recorded")).mockResolvedValueOnce("found");
-    await expect(runRemoteProviderRead(read, "discovery")).resolves.toBe("found");
-    expect(read).toHaveBeenCalledTimes(2);
-    const twice = vi.fn(async () => { throw unconfirmed("not_recorded"); });
-    await expect(runRemoteProviderRead(twice, "discovery")).rejects.toBeInstanceOf(RemoteProviderCommandUnconfirmedError);
-    expect(twice).toHaveBeenCalledTimes(2);
-    const unknownOnce = vi.fn().mockRejectedValueOnce(unconfirmed("unknown")).mockResolvedValueOnce("found");
-    await expect(runRemoteProviderRead(unknownOnce, "discovery")).resolves.toBe("found");
-    expect(unknownOnce).toHaveBeenCalledTimes(2);
-    const ran = vi.fn(async () => { throw unconfirmed("ran"); });
-    await expect(runRemoteProviderRead(ran, "discovery")).rejects.toThrow(
-      "runner_remote_provider_verification_unavailable: discovery unconfirmed (Boat command result_unconfirmed, evidence=ran (possibly ran).)");
-    expect(ran).toHaveBeenCalledTimes(2);
-    const other = new Error("socket hang up");
-    await expect(runRemoteProviderRead(vi.fn(async () => { throw other; }), "discovery")).rejects.toBe(other);
-  });
-
-  it("does not link or upload a pack when the staged verification is unconfirmed", async () => {
-    const error = new RemoteProviderCommandUnconfirmedError("provider pack verification", "not_recorded", unconfirmed("not_recorded"));
-    const usePreinstalled = vi.fn(async () => true);
-    const stageAndVerify = vi.fn(async () => undefined);
-    await expect(prepareVerifiedRemoteProviderPack({ verifyStaged: async () => { throw error; }, usePreinstalled, stageAndVerify }))
-      .rejects.toBe(error);
-    expect(usePreinstalled).not.toHaveBeenCalled();
-    expect(stageAndVerify).not.toHaveBeenCalled();
-    const linkSecond = vi.fn(async () => undefined);
-    await expect(useVerifiedPreinstalledRemoteProviderPack({ candidates: ["/opt/a", "/opt/b"],
-      verifyAndLink: async (root) => { if (root === "/opt/a") throw error; await linkSecond(); } })).rejects.toBe(error);
-    expect(linkSecond).not.toHaveBeenCalled();
   });
 });

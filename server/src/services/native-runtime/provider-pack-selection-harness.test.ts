@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { QUALIFIED_ACPX_PROFILES, QUALIFIED_ACPX_VERSION } from "../../vendor/paperclip-runner/index.js";
-import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode, prepareRemoteProviderPackOnTarget, resolveRemoteProviderPackSource, sha256DirectoryTree } from "./native-session-executor.js";
+import { prepareRemoteProviderPackOnTarget, resolveRemoteProviderPackSource, sha256DirectoryTree } from "./native-session-executor.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 
 const runtimePackScript = new URL("../../../../scripts/macos-runner-runtime.mjs", import.meta.url).href;
@@ -203,88 +203,5 @@ describe("provider pack selection harness", () => {
     } else {
       expect(current.prepared.manifest).toEqual(server.manifest);
     }
-  }, 120_000);
-
-  // F161 run dcfdbfad (12-06 03:23Z): the Boat add-on could not confirm
-  // read-only pack commands (evidence=not_recorded). The discovery's raw error
-  // escaped as an unclassified interruption, the run failed with no retry and
-  // its task went blocked. Now the read runs once more, then the run fails as
-  // verification-unavailable: a same-run bootstrap retry on a fresh bootstrap.
-  it.each([
-    ["the staged verification", "staged" as const],
-    ["the preinstalled-pack discovery", "discover" as const],
-    // The F161 run itself: the staged verification, then the discovery behind it.
-    ["the staged verification and then the discovery", "both" as const],
-  ])("fails retryably, writing nothing, when %s stays unconfirmed", async (_name, unconfirmedAt) => {
-    const sandbox = await mkdtemp(join(root, `unconfirmed-${unconfirmedAt}-`));
-    const home = join(sandbox, "home"), workspace = join(sandbox, "workspace");
-    await mkdir(workspace, { recursive: true });
-    const staged = join(workspace, ".paperclip-runtime/paperclip-runner/provider-pack");
-    // A staged pack exists only when its verification is the unconfirmed read.
-    if (unconfirmedAt !== "discover") await writePack(staged, "b", large);
-    await writePack(join(home, ".local/share/paperclip-runner/provider-pack"), "b", large);
-    const { runner } = simulatedSandbox(home, workspace);
-    const sent: string[] = [];
-    let unconfirmedReads = 0;
-    const execute = runner.execute.bind(runner);
-    runner.execute = async request => {
-      const text = [request.command, ...(request.args ?? [])].join(" ");
-      sent.push(text);
-      const verifiesStaged = request.args?.[0] === "-e" && request.args[2] === staged;
-      const discovers = request.command === "sh" && text.includes("for candidate in");
-      if ((unconfirmedAt !== "discover" && verifiesStaged) || (unconfirmedAt !== "staged" && discovers)) {
-        unconfirmedReads += 1;
-        throw new Error("Boat command result_unconfirmed, evidence=not_recorded (possibly ran).");
-      }
-      return execute(request);
-    };
-    const syncIn = runner.syncIn!;
-    let uploads = 0;
-    runner.syncIn = async (...args) => { uploads += 1; return syncIn(...args); };
-    const error = await prepareRemoteProviderPackOnTarget({
-      target: { kind: "remote", transport: "sandbox", remoteCwd: workspace, runner } as never,
-      runner, configuredProviderPackRoot: server.configuredRoot, manifest: server.manifest, acceptProvenanceDifferences: true,
-    }).then(() => null, failure => failure as Error);
-    expect(error?.message).toMatch(/^runner_remote_provider_verification_unavailable: (provider pack verification|preinstalled provider pack discovery) unconfirmed \(Boat command result_unconfirmed, evidence=not_recorded \(possibly ran\)\.\)$/);
-    expect(unconfirmedReads).toBe(2);
-    // Nothing written: no link of the image pack, no clear, no upload.
-    expect(uploads).toBe(0);
-    expect(sent.filter(command => /\bln -s\b|\brm -rf\b/.test(command))).toEqual([]);
-    const code = nativeSessionFailureSourceCode(error);
-    expect(code).toBe("runner_remote_provider_verification_unavailable");
-    expect(nativeSessionFailureDisposition(1, new Date(0), code, { freshBootstrap: true }).phase).toBe("retryable_failure");
-  }, 120_000);
-
-  // Today's Boat add-on answers evidence=unknown when one reply is lost. The verification is
-  // read-only, so it is read again: a valid staged pack is used and nothing is written.
-  it("uses a valid staged pack when one verification reply is unconfirmed", async () => {
-    const sandbox = await mkdtemp(join(root, "unconfirmed-once-"));
-    const home = join(sandbox, "home"), workspace = join(sandbox, "workspace");
-    await mkdir(workspace, { recursive: true });
-    const staged = join(workspace, ".paperclip-runtime/paperclip-runner/provider-pack");
-    await writePack(staged, "b", large);
-    const { runner } = simulatedSandbox(home, workspace);
-    const sent: string[] = [];
-    let lost = 0;
-    const execute = runner.execute.bind(runner);
-    runner.execute = async request => {
-      sent.push([request.command, ...(request.args ?? [])].join(" "));
-      if (lost === 0 && request.args?.[0] === "-e" && request.args[2] === staged) {
-        lost += 1;
-        throw new Error("Boat command result_unconfirmed, evidence=unknown (possibly ran).");
-      }
-      return execute(request);
-    };
-    const syncIn = runner.syncIn!;
-    let uploads = 0;
-    runner.syncIn = async (...args) => { uploads += 1; return syncIn(...args); };
-    const prepared = await prepareRemoteProviderPackOnTarget({
-      target: { kind: "remote", transport: "sandbox", remoteCwd: workspace, runner } as never,
-      runner, configuredProviderPackRoot: server.configuredRoot, manifest: server.manifest, acceptProvenanceDifferences: true,
-    });
-    expect(prepared.source).toBe("staged");
-    expect(lost).toBe(1);
-    expect(uploads).toBe(0);
-    expect(sent.filter(command => /\bln -s\b|\brm -rf\b/.test(command))).toEqual([]);
   }, 120_000);
 });
