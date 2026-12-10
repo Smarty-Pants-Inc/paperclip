@@ -1313,6 +1313,39 @@ suite("fresh-continuation fallback", () => {
     expect(saved[0]!.runId).toBe(runs[0]!.id);
   }, 60_000);
 
+  it.each(["release promotion", "resolved recovery wait"] as const)("continues a chat from the person's saved message in a fresh session that carries the cut-off run's unanswered message (%s)", async path => {
+    // Order 1: the run handed message A fails at boot, B is saved, and the fallback hands the task to B's saved message.
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted" });
+    await db.update(issues).set({ conversationUserId: userId, conversationAgentId: agentId, conversationState: "active" })
+      .where(eq(issues.id, f.issueId));
+    const say = async (body: string) => (await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: userId, body } as typeof issueComments.$inferInsert).returning())[0]!;
+    const a = await say("Reply with A");
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented", wakeCommentId: a.id,
+      wakeCommentIds: [a.id] } }).where(eq(heartbeatRuns.id, f.runId));
+    const b = await say("Reply with B");
+    const heartbeat = heartbeatService(db);
+    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: b.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: b.id, wakeCommentId: b.id,
+        source: "issue.comment", wakeReason: "issue_commented" } });
+    // A message saved behind the execution-recovery wait resumes through ordinary admission once its hold resolves.
+    if (path === "resolved recovery wait") await db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload},
+      '{executionWait,reason}', '"execution_recovery"')` }).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: "saved_input" });
+    await occupySlot();
+    await deliver();
+    await heartbeat.resumeQueuedRuns();
+    const runs = await db.select().from(heartbeatRuns).where(and(
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`));
+    expect(runs).toHaveLength(1);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, runs[0]!.wakeupRequestId!));
+    expect(wake!.reason).toBe(path === "release promotion" ? "issue_execution_promoted" : "issue_commented");
+    expect(runs[0]!.contextSnapshot).toMatchObject({ forceFreshSession: true, previousRunId: f.runId,
+      wakeCommentIds: [a.id, b.id], carriedQuestionCommentIds: [a.id] });
+  }, 60_000);
+
   it.each([
     { title: "a pending approval", setup: "approval" as const, errorCode: "native_continuation_requires_reconciliation" },
     { title: "a credential the person has not shared", setup: "none" as const, errorCode: "configuration_incomplete" },

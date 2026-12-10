@@ -10,7 +10,8 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { taskHistoryReadsForRun } from "./queued-comment-delivery.js";
 import { undeliveredLegacyUserCommentIds } from "./explicit-native-continuation.js";
-import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
@@ -138,6 +139,53 @@ type Input = {
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** Context key on the saved message a `saved_input` continuation hands the task to. */
+export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as const;
+
+/** The saved message that continues the task takes this decision into ordinary admission, as an explicit continuation
+ * would: a fresh session (never the failed run's warm one) and the failed run's still-owed messages ahead of its own.
+ * Its holds are resolved here, so admission finds no explicit continuation to take them from. Marks the receipt the
+ * resolved-wait promotion sends first: the person's earliest with undelivered input. Caller holds the task lock. */
+async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }) {
+  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, actorId: agentWakeupRequests.requestedByActorId })
+    .from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+      sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+    )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).for("update");
+  const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx, input.companyId, input.issueId, input.agentId,
+    saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
+  const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+  if (!head) return;
+  const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
+  const owed = head.actorId ? await personRetryOwedQuestionIds(tx, { companyId: input.companyId, issueId: input.issueId,
+    agentId: input.agentId, sourceRunId: input.sourceRunId, userId: head.actorId, unstopped: true }) ?? [] : [];
+  const { inSavedOrder } = await import("./conversation-owed-input.js");
+  const own = queuedCommentIdsFromWakePayload(head.payload);
+  const payload = owed.length ? withQueuedCommentIdsInWakePayload(head.payload, await inSavedOrder(tx, input.companyId, input.issueId,
+    [...owed, ...own])) : object(head.payload);
+  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), forceFreshSession: true, previousRunId: input.sourceRunId,
+    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId },
+    ...(owed.length ? { carriedQuestionCommentIds: owed } : {}) };
+  await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
+    .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
+}
+
+/** The failed run a person's saved message continues after a `saved_input` continuation, proved by that continuation's
+ * own record on the task, so the message takes over the run's still-owed messages. Null for any other wake. */
+export async function savedInputContinuationSource(db: Db, input: { companyId: string; issueId: string; context: Record<string, unknown> })
+  : Promise<string | null> {
+  const sourceRunId = object(input.context[SAVED_INPUT_CONTINUATION_KEY]).sourceRunId;
+  if (typeof sourceRunId !== "string" || input.context.previousRunId !== sourceRunId) return null;
+  const [record] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${sourceRunId}`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'saved_input'`)).limit(1);
+  return record ? sourceRunId : null;
+}
 
 function holdRunId(evidence: Record<string, unknown>): string | null {
   const value = evidence.runId ?? evidence.sourceRunId;
@@ -651,7 +699,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
-  if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
+  if (delivery === "saved_input") {
+    await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
+    await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
+  }
 
   let primaryId: string;
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
