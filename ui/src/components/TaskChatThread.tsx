@@ -2323,19 +2323,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [linkedRuns, steeringSlotByQuestionId, steeringSlotsByRun, nativeReplyKeysByCommentId, transcriptByRun, projectedComments,
     comments, commentsById, linkedRunMetaById, runs, requestCommentByRun, openingInputsByRun]);
 
-  // Execution time belongs to the run, not to any message or steering segment.
-  const runClocksById = useMemo(() => new Map(runs.flatMap(run => {
-    const meta = linkedRunMetaById.get(run.id);
-    const active = activeRun?.id === run.id ? activeRun : undefined;
-    const live = liveRuns?.find(candidate => candidate.id === run.id);
-    const startedAtMs = toMs(active?.startedAt ?? live?.startedAt ?? meta?.startedAt) ||
-      (settlingRun?.id === run.id ? settlingRun.startedAtMs : null);
-    if (startedAtMs == null || startedAtMs <= 0) return [];
-    const finishedAtMs = toMs(meta?.finishedAt ?? active?.finishedAt ?? live?.finishedAt);
-    return [[run.id, { startedAtMs, finishedAtMs: finishedAtMs >= startedAtMs ? finishedAtMs : null }] as const];
-  })), [runs, linkedRunMetaById, activeRun, liveRuns, settlingRun]);
-
-  // Each answer still has its own send and completion for status and placement.
+  // One answer-clock projection for the dock, live tail and saved segments.
+  // READ still places work, but each answer counts from its own person's send.
   const answerClocksByRun = useMemo(() => new Map(runs.map(run => {
     const meta = linkedRunMetaById.get(run.id);
     const startedAt = (activeRun?.id === run.id ? activeRun.startedAt : undefined) ??
@@ -3298,12 +3287,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               ? savedReplyEndMs(source.id, source.status, projectedComments.find(comment => comment.id === sourcePresentationCommentId))
               : isTerminalRunStatus(source.status) ? finishedAtMs : undefined
             : finishedAtMs;
+          const durationMs =
+            startedAtMs > 0 && replyEndMs !== undefined && replyEndMs > 0
+              ? Math.max(0, replyEndMs - startedAtMs)
+              : undefined;
           const failed = !sourcePendingWait && (source.status !== "succeeded" || isUserStop(source.id));
-          const finalRunClock = sourceIsPaperclipRunner && source.status === "succeeded" && !isUserStop(source.id) && !sourceWaitLabel
-            ? runClocksById.get(source.id) : undefined;
-          const durationMs = replyEndMs !== undefined && replyEndMs > 0 && startedAtMs > 0
-            ? Math.max(0, (finalRunClock?.finishedAtMs ?? replyEndMs) - (finalRunClock?.startedAtMs ?? startedAtMs))
-            : undefined;
           const turnId = isNativePaperclipRunnerRun(source) ? `${source.id}:turn:0` : `${source.id}:turn`;
           turnMergeMetaById.set(turnId, {
             chainId: runChainIdsById.get(source.id)?.[0] ?? source.id,
@@ -3690,9 +3678,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           pendingWaitLabel: sourcePendingWait,
           startedAtMs: Number.isFinite(answerStartMs) ? answerStartMs : null,
           finishedAtMs: Number.isFinite(segmentFinishedMs) ? segmentFinishedMs : null,
-          // Earlier answers keep their own clocks, even after the run ends.
-          finalRunClock: segmentIndex === activeSegmentIndex && !failed && !personStopped && !sourceWaitLabel
-            ? runClocksById.get(source.id) : undefined,
           continuedAfterSteering,
           allowSummaryFallback: sourceAllowSummaryFallback,
           awaitingContinuation: sourceYielded,
@@ -3948,7 +3933,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     steeringAnchorByCommentId,
     steeringSlotsByRun,
     answerClocksByRun,
-    runClocksById,
     openingInputsByRun,
     runnerSegmentId,
     continuousReplyPlacements,
@@ -4373,9 +4357,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       statusLineRun?.startedAt ? toMs(statusLineRun.startedAt) : null,
       statusLineSegmentIndex == null ? null : answerClocksByRun.get(statusLineRun!.id)?.[statusLineSegmentIndex]?.finishedAtMs)
     : statusLineRun ? answerClocksByRun.get(statusLineRun.id)?.[0] : undefined;
-  // A send can change the status label without restarting an already-started run.
-  const statusLineStartedAt = (statusLineRun ? runClocksById.get(statusLineRun.id)?.startedAtMs : undefined) ??
-    statusLineClock?.startedAtMs ?? null;
+  const statusLineStartedAt = statusLineClock?.startedAtMs ?? null;
   // Status may use a legacy ACK as delivery, but never as a placement read.
   // Input-aware streams must identify this question's own session input.
   const statusLineTranscript = statusLineRun ? transcriptByRun.get(statusLineRun.id) ?? [] : [];
@@ -4463,7 +4445,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [tailItems, tailStatus],
   );
   const pendingRuntimeRequest = latestPendingRuntimeRequest(tailItems);
-  const useTailRunClock = !stoppingReply && pendingRuntimeRequest?.runId !== tailRunId;
   const handleRuntimeRequestDecision = useCallback(
     async (
       item: TaskChatRuntimeRequestItem,
@@ -4556,7 +4537,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
       continuationLabel: tailContinuationLabel,
       pendingWaitLabel: tailPendingWait ?? segment.pendingWaitLabel,
-      finalRunClock: useTailRunClock ? segment.finalRunClock : undefined,
     } : segment;
     const retryMarker = item.footerRetryMarker;
     const receiptRetry = item.footerNotice?.kind === "message" ? renderMessageActions(item.footerNotice) : null;
@@ -5626,7 +5606,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       }
                                       startedAtMs={tailStartedAtMs}
                                       finishedAtMs={tailFinishedAtMs}
-                                      finalRunClock={tailStatus === "succeeded" && useTailRunClock ? runClocksById.get(tailRunId) : undefined}
                                       activityUnavailable={tailActivityUnavailable}
                                       awaitingContinuation={
                                         paperclipRunnerTailAwaitingContinuation
