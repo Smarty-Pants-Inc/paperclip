@@ -3856,11 +3856,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const interruptionRunId = issue?.executionBlocker?.workspaceRepairRequired
     ? issue.executionBlocker.runId ?? issue.interruption?.observedRunId
     : issue?.interruption?.observedRunId;
-  const { data: interruptionRun } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
+  const { data: windowInterruptionRun, isSuccess: runWindowRead } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
     queryKey: historyExpanded ? queryKeys.issues.runs(issueId ?? "") : recentIssueRunWindowQueryKey(issueId ?? ""),
     enabled: false, // Observe the thread's existing run window; do not add another poll.
     select: history => (Array.isArray(history) ? history : history.runs).find(run => run.runId === interruptionRunId),
   });
+  // The compact window keeps the newest run and those seen while the task is
+  // open. The verdict can name an older attempt (a later continuation was
+  // cancelled before it started). Read that one run by id, once per ending the
+  // verdict names, so its ending, Stop mark and agent are still checked.
+  const { data: namedInterruptionRun } = useQuery({
+    queryKey: [...queryKeys.issues.runs(issueId ?? ""), "named", interruptionRunId, issue?.interruption?.observedRunStatus],
+    queryFn: () => activityApi.runsByIdsForIssue(issueId!, [interruptionRunId!]).then(runs => runs.find(run => run.runId === interruptionRunId) ?? null),
+    enabled: !!issueId && !!interruptionRunId && runWindowRead && !windowInterruptionRun,
+  });
+  const interruptionRun = windowInterruptionRun ?? namedInterruptionRun ?? undefined;
   const resolvedAfterSuccess =
     issue?.interruption?.state === "resolved" && issue.interruption.observedRunStatus === "succeeded";
   // The board's own pending decision stays theirs to take once the run it follows
