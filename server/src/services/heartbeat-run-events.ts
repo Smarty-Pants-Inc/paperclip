@@ -15,6 +15,7 @@ import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { trackRunIntake } from "./run-intake-stall-watch.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
+import { runAttemptOwner } from "./run-attempt-owner.js";
 
 export const RETRY_EXHAUSTION_MESSAGE_PREFIX = "Bounded retry exhausted";
 
@@ -154,10 +155,17 @@ function runEventWakes(input: AppendHeartbeatRunEventInput): RunEventWakes {
   };
 }
 
+/** A write made inside an attempt that claimed the run carries that attempt's owner. */
+function withAttemptOwner(input: AppendHeartbeatRunEventInput): AppendHeartbeatRunEventInput {
+  const owner = input.owner ? undefined : runAttemptOwner(input.runId);
+  return owner ? { ...input, owner } : input;
+}
+
 export async function appendHeartbeatRunEvent(
   db: Db,
   input: AppendHeartbeatRunEventInput,
 ): Promise<AppendHeartbeatRunEventResult> {
+  input = withAttemptOwner(input);
   return trackRunIntake(input.runId, "write", input.eventType,
     () => retryRunEventAppend(db, () => appendRunEvent(db, input)));
 }
@@ -197,7 +205,7 @@ async function appendRunEvent(
         update heartbeat_runs
         set next_event_seq = next_event_seq + 1,
             updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}
-        where id = ${input.runId} and company_id = ${input.companyId} and agent_id = ${input.agentId}
+        where id = ${input.runId} and company_id = ${input.companyId} and agent_id = ${input.agentId}${ownerHeldSql(input)}
         returning company_id, id as run_id, agent_id, next_event_seq - 1 as seq
       )
       insert into heartbeat_run_events
@@ -209,6 +217,7 @@ async function appendRunEvent(
       from allocated_run_event
       returning *
     `);
+    if (!appended && input.owner) await ownerLost(db, input);
     if (!appended) throw new Error("heartbeat_run_event_binding_mismatch");
     return { row: decodeRunEventRow(appended), disposition: "committed", highestContiguousSourceSeq: 0 };
   }
@@ -247,6 +256,7 @@ export async function appendHeartbeatRunEventBatch(
   inputs: readonly AppendHeartbeatRunEventInput[],
   assertWritable?: () => void,
 ): Promise<AppendHeartbeatRunEventResult[]> {
+  inputs = inputs.map(withAttemptOwner);
   const first = inputs[0];
   if (!first) return [];
   return trackRunIntake(first.runId, "write", `${first.eventType} x${inputs.length}`,
@@ -263,6 +273,7 @@ async function appendRunEventBatch(
   if (!source) {
     if (inputs.some(input => input.nativeSource || input.runUpdate || input.retryExhaustion || input.assertWritable
       || input.companyId !== first.companyId || input.runId !== first.runId || input.agentId !== first.agentId
+      || input.owner !== first.owner
       || Object.values(runEventWakes(input)).some(Boolean))) throw new Error("heartbeat_run_event_batch_unsupported");
     assertWritable?.();
     const rows = JSON.stringify(inputs.map(input => ({
@@ -274,7 +285,7 @@ async function appendRunEventBatch(
         update heartbeat_runs
         set next_event_seq = next_event_seq + ${inputs.length}::integer,
             updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}
-        where id = ${first.runId} and company_id = ${first.companyId} and agent_id = ${first.agentId}
+        where id = ${first.runId} and company_id = ${first.companyId} and agent_id = ${first.agentId}${ownerHeldSql(first)}
         returning company_id, id as run_id, agent_id, next_event_seq - ${inputs.length}::integer as first_seq
       )
       insert into heartbeat_run_events
@@ -286,6 +297,7 @@ async function appendRunEventBatch(
       order by event.ordinal
       returning *
     `);
+    if (inserted.length === 0 && first.owner) await ownerLost(db, first);
     if (inserted.length !== inputs.length) throw new Error("heartbeat_run_event_binding_mismatch");
     assertWritable?.();
     return inserted.map(decodeRunEventRow).sort((a, b) => a.seq - b.seq)
@@ -678,7 +690,7 @@ async function appendLockedEvent(
       ...(wakes.progress || wakes.response || wakes.reassessment ? { runtimeMode: heartbeatRuns.runtimeMode } : {}),
       ...(wakes.progress ? { issueId: boundRunIssueIdSql() } : {}) })
     .from(heartbeatRuns)
-    .where(eq(heartbeatRuns.id, input.runId))
+    .where(input.owner ? sql`${heartbeatRuns.id} = ${input.runId}${ownerHeldSql(input)}` : eq(heartbeatRuns.id, input.runId))
     // Appenders, Stop, recovery and deletion still serialize on this row.
     // The append never changes key columns, so it must not block foreign
     // key checks (FOR KEY SHARE) of child rows, such as controller
@@ -686,6 +698,7 @@ async function appendLockedEvent(
     .for("no key update")
     .limit(1)
     .then((rows) => rows[0] ?? null);
+  if (!run && input.owner) await ownerLost(tx, input);
   if (!run || run.companyId !== input.companyId || run.agentId !== input.agentId) {
     throw new Error("heartbeat_run_event_binding_mismatch");
   }
