@@ -5573,6 +5573,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     ["the next pass saves", "saves"],
     ["the close never saves, until the hold ends", "never"],
     ["the person cancels the held follow-up", "cancel"],
+    ["the predecessor was interrupted, and the next pass saves", "interrupted"],
   ] as const)("holds a same-task follow-up at the queue claim while a failed warm close keeps its finished predecessor's sandbox: %s", async (_name, mode) => {
     // The chat path: the predecessor's executor has settled, and its warm close failed once, so a
     // later deferred release pass owns the sandbox; the task's next message must wait for that pass.
@@ -5595,7 +5596,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(Date.now() - 60 * 60_000) })
       .where(and(eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.id} <> ${f.predecessorRunId}`));
     // The predecessor was cancelled; its executor is still settling (its release runs below).
-    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), runtimeMode: "native",
+    await db.update(heartbeatRuns).set({ status: mode === "interrupted" ? "interrupted" : "cancelled", finishedAt: new Date(), runtimeMode: "native",
       nativeIssueId: issue.id, issueId: issue.id, contextSnapshot: { issueId: issue.id, taskId: issue.id } })
       .where(eq(heartbeatRuns.id, f.predecessorRunId));
     await db.update(environmentLeases).set({ issueId: issue.id }).where(eq(environmentLeases.id, f.predecessor.lease.id));

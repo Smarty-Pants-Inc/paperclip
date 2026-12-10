@@ -1,5 +1,6 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/recovery.js";
 
 /**
  * Lease metadata, written once, before a release that stops and keeps a sandbox closes
@@ -42,7 +43,7 @@ export async function runOwingWarmClose(db: Db, input: {
       sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
       sql`${environmentLeases.metadata}->${WARM_CLOSE_OWED_KEY}->>'leaseId' = ${environmentLeases.id}::text`,
       ne(environmentLeases.heartbeatRunId, input.runId),
-      inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
+      inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
     )).limit(1);
   return owing?.runId ?? null;
 }
