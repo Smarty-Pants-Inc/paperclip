@@ -182,8 +182,12 @@ function formatProvisionFailureDetail(result: {
  * and acquisition resumes it as usual. A stop that is still unconfirmed leaves
  * the lease, and acquisition, as before. An older pending stop is left to the
  * sweep: the sandbox of the scope's last run is the one to resume, and a
- * confirmation would rank the older sandbox above it.
+ * confirmation would rank the older sandbox above it. A stop attempt that is
+ * still running (often the run's own run-end stop, which a follow-up can be
+ * admitted beside) is waited for first, for at most the stop call's 60 s.
  */
+const PREDECESSOR_STOP_IN_FLIGHT_WAIT_MS = 65_000;
+
 export async function confirmPredecessorSandboxStops(
   db: Db,
   environmentRuntime: Pick<EnvironmentRuntimeService, "releaseRunLeases">,
@@ -197,7 +201,7 @@ export async function confirmPredecessorSandboxStops(
   },
 ): Promise<void> {
   if (!input.executionWorkspaceId && !input.issueId) return;
-  const [newest] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata,
+  const [found] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata,
     runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
       eq(heartbeatRuns.companyId, environmentLeases.companyId)))
@@ -213,10 +217,19 @@ export async function confirmPredecessorSandboxStops(
     ))
     .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.createdAt))
     .limit(1);
+  let newest = found;
   const runId = newest?.runId;
-  if (!runId || newest.status !== "pending_cleanup" || !Object.hasOwn(newest.metadata ?? {}, SANDBOX_STOP_AND_RETAIN_KEY)
-    || newest.metadata?.pendingCleanupInFlight === true
-    || !["succeeded", "failed", "cancelled", "timed_out"].includes(newest.runStatus)) return;
+  const pendingStop = () => newest.status === "pending_cleanup" && Object.hasOwn(newest.metadata ?? {}, SANDBOX_STOP_AND_RETAIN_KEY);
+  if (!runId || !pendingStop() || !["succeeded", "failed", "cancelled", "timed_out"].includes(newest.runStatus)) return;
+  const deadline = Date.now() + PREDECESSOR_STOP_IN_FLIGHT_WAIT_MS;
+  while (newest.metadata?.pendingCleanupInFlight === true && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const [row] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
+      .from(environmentLeases).where(eq(environmentLeases.id, newest.id));
+    if (!row) return;
+    newest = { ...newest, ...row };
+  }
+  if (!pendingStop() || newest.metadata?.pendingCleanupInFlight === true) return;
   // The run-end release acts on every lease the run still holds. Leave a run
   // with an active lease to its own release.
   const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
