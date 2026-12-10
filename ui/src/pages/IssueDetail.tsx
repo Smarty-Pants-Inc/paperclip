@@ -3839,6 +3839,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     : issue?.interruption?.observedRunId;
   const { data: interruptionRun } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
     queryKey: historyExpanded ? queryKeys.issues.runs(issueId ?? "") : recentIssueRunWindowQueryKey(issueId ?? ""),
+    // The chat tab's history query owns this key. Carry its function: the query keeps the options of whichever observer
+    // rendered last, and a query without a function is never refetched, so an invalidation would not read the history.
+    queryFn: () => historyExpanded
+      ? activityApi.runsForIssue(issueId ?? "")
+      : fetchRecentIssueRunWindow(queryClient, issueId ?? "", { conversationMode: !!issue?.conversationAgentId }),
     enabled: false, // Observe the thread's existing run window; do not add another poll.
     select: history => (Array.isArray(history) ? history : history.runs).find(run => run.runId === interruptionRunId),
   });
