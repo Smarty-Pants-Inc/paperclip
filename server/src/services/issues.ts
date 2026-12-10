@@ -34,7 +34,7 @@ import { insertIssueComment } from "./issue-comment-writes.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
-import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
+import { assertNoCaseHandoffMutation, bindTerminalCaseHandoffToReviewEntry, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
@@ -12317,6 +12317,13 @@ export function issueService(db: Db) {
             keepTerminalIntentFromAgentId: enteringReview && (stageHandOver || !assigneeChanged) ? receiptExisting.assigneeAgentId : undefined,
             dropTerminalIntentFromAgentId: stageHandOver && !enteringReview ? receiptExisting.assigneeAgentId : undefined,
             publications: activityPublications });
+          // Bound only for the locked holder's own submission: a writer that names
+          // its acting agent must name that holder.
+          if (stageHandOver && enteringReview && receiptExisting.assigneeAgentId &&
+              (actorAgentId == null || actorAgentId === receiptExisting.assigneeAgentId)) {
+            await bindTerminalCaseHandoffToReviewEntry(tx, { companyId: receiptExisting.companyId, issueId: id,
+              fromAgentId: receiptExisting.assigneeAgentId, statusVersion: receiptExisting.statusVersion });
+          }
         }
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;

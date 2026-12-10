@@ -174,6 +174,19 @@ export async function cancelCaseHandoffsForIssue(db: Db, input: {
 }
 
 /**
+ * The caller holds the task lock. When the task's holder submits its own work
+ * into review, its open finish request is bound to that submission by the task
+ * version of the entry. Only a bound request may settle for another holder.
+ */
+export async function bindTerminalCaseHandoffToReviewEntry(db: Db, input: {
+  companyId: string; issueId: string; fromAgentId: string; statusVersion: number;
+}) {
+  await db.update(caseHandoffs).set({ appliedIssueStatusVersion: input.statusVersion, updatedAt: new Date() }).where(and(
+    eq(caseHandoffs.companyId, input.companyId), eq(caseHandoffs.issueId, input.issueId), eq(caseHandoffs.destinationKind, "done"),
+    eq(caseHandoffs.state, "awaiting_completion"), eq(caseHandoffs.fromAgentId, input.fromAgentId)));
+}
+
+/**
  * The caller holds the task lock in its transaction. This records the consequence
  * of an already accepted Done; it neither decides completion nor bypasses its
  * review/evidence gates. Task, case, intent and audit commit or roll back together.
@@ -208,7 +221,7 @@ export async function completeTerminalCaseHandoffsForIssue(db: Db, input: {
   const stages = approval ? normalizeIssueExecutionPolicy(issue.executionPolicy ?? null)?.stages ?? [] : [];
   const final = stages.every((stage) => reviewed?.completedStageIds.includes(stage.id));
   let heldByRequester = final && issue.assigneeAgentId === row.fromAgentId && !issue.assigneeUserId;
-  if (!heldByRequester && final && approval && stages.length > 0 && row.fromAgentId) {
+  if (!heldByRequester && final && approval && stages.length > 0 && row.fromAgentId && row.appliedIssueStatusVersion != null) {
     // A native reviewer can save its verdict before its finish report. Reuse
     // only the approval from that exact finishing run, never an old verdict.
     heldByRequester = approval !== input.priorReviewDecisionId ||
