@@ -1,9 +1,9 @@
 import { nativeQuestionSourceCommentId } from "./native-question-source.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
-import { heartbeatRuns, issueThreadInteractions } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issueThreadInteractions } from "@paperclipai/db";
 import type {
   AskUserQuestionsInteraction,
   RespondIssueThreadInteraction,
@@ -26,6 +26,11 @@ import type { NativeRunStoreBinding } from "./native-run-coordinator-store.js";
 import { parseQuestionInteractionAnswers, parseSavedQuestionInteractionAnswers } from "../question-interaction-answers.js";
 
 const QUESTION_KEY_PREFIX = "paperclip-runner-question:";
+
+/** The idempotency key of the card a run's runtime question is projected to. */
+export function nativeQuestionInteractionKey(runId: string, requestId: string): string {
+  return `${QUESTION_KEY_PREFIX}${runId}:${requestId}`;
+}
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 export const NATIVE_QUESTION_CANCELLATION_CONTEXT_KEY = "nativeQuestionCancellation";
 
@@ -176,7 +181,7 @@ export async function projectNativeRuntimeRequest(input: {
     // bounded regex dialect rather than exposing the server to catastrophic backtracking.
     throw new Error("native_runtime_question_pattern_unsupported");
   }
-  const idempotencyKey = `${QUESTION_KEY_PREFIX}${input.binding.runId}:${request.requestId}`;
+  const idempotencyKey = nativeQuestionInteractionKey(input.binding.runId, request.requestId);
   const existing = await input.db.select({ id: issueThreadInteractions.id, sourceCommentId: issueThreadInteractions.sourceCommentId })
     .from(issueThreadInteractions)
     .where(and(
@@ -225,6 +230,44 @@ export async function projectNativeRuntimeRequest(input: {
     await deliverNativeQuestionResponseDurably(input.db, interaction);
   }
   return interaction;
+}
+
+/**
+ * Project every question of the run that is still pending in its transcript.
+ * A question's card is created after its row commits; a controller lost in
+ * between leaves the row without a card, so the next controller projects it
+ * when it attaches. Projection is keyed by request id, so a card that already
+ * exists is kept.
+ */
+export async function projectPendingNativeRuntimeRequests(input: {
+  db: Db;
+  binding: Parameters<typeof projectNativeRuntimeRequest>[0]["binding"];
+}): Promise<void> {
+  const rows = await input.db.select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
+    .from(heartbeatRunEvents)
+    .where(and(
+      eq(heartbeatRunEvents.companyId, input.binding.companyId),
+      eq(heartbeatRunEvents.runId, input.binding.runId),
+      inArray(heartbeatRunEvents.eventType, [
+        "runtime_request.created", "runtime_request.resolved", "runtime_request.cancelled", "runtime_request.expired",
+      ]),
+    ))
+    .orderBy(asc(heartbeatRunEvents.seq));
+  const latest = new Map<string, { eventType: string; event: Record<string, unknown> }>();
+  for (const row of rows) {
+    const event = record(record(row.payload)?.prpEvent);
+    const payload = record(event?.payload);
+    const requestId = record(payload?.request)?.requestId ?? payload?.requestId;
+    if (event && typeof requestId === "string") latest.set(requestId, { eventType: row.eventType, event });
+  }
+  for (const { eventType, event } of latest.values()) {
+    if (eventType !== "runtime_request.created" || record(record(event.payload)?.request)?.type !== "input") continue;
+    try {
+      await projectNativeRuntimeRequest({ db: input.db, binding: input.binding, event: event as unknown as PrpEvent });
+    } catch (error) {
+      logger.warn({ err: error, runId: input.binding.runId }, "pending native question could not be projected");
+    }
+  }
 }
 
 /** Validate untrusted board input before the existing interaction service persists it. */

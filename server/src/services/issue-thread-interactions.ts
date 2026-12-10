@@ -240,6 +240,8 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
 type CreateInteractionOptions = {
   /** Keep independently owned pending cards actionable. Internal runtime bridges use this. */
   supersedePendingSiblingInteractions?: boolean;
+  /** Supersede only the pending sibling cards with these idempotency keys: the card replaces exactly those, and the agent's other cards stay actionable. */
+  supersedePendingSiblingIdempotencyKeys?: readonly string[];
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
   /** Runs once, in the insert transaction, only when this call created the card (never on an idempotent replay). */
@@ -5787,6 +5789,9 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.createdByAgentId, actor.agentId),
             eq(issueThreadInteractions.status, "pending"),
             ne(issueThreadInteractions.id, row.id),
+            options.supersedePendingSiblingIdempotencyKeys === undefined ? undefined
+              : options.supersedePendingSiblingIdempotencyKeys.length === 0 ? sql`false`
+              : inArray(issueThreadInteractions.idempotencyKey, [...options.supersedePendingSiblingIdempotencyKeys]),
             sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,
             sql`not coalesce(${issueThreadInteractions.payload}->'target'->>'type' = 'custom'
               and ${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review', false)`,
