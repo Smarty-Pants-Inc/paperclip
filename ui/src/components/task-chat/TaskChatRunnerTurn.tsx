@@ -210,8 +210,9 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   </TaskChatAnswerIdentity>;
 }
 
-function TaskChatRunnerReply({ item, streaming, before, footer }: {
+function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer }: {
   item: TaskChatMessageItem;
+  commentAnchorId?: string;
   streaming: boolean;
   before: ReactNode;
   footer: ReactNode;
@@ -240,7 +241,7 @@ function TaskChatRunnerReply({ item, streaming, before, footer }: {
   return (
     <div className="w-full" data-testid="task-chat-final-response">
       {before}
-      <div ref={reply}>
+      <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined}>
         <MarkdownWordStreaming.Provider value={streaming}>
           <TaskChatBubble
             item={{ ...item, timestamp: item.timestamp ?? formatTaskChatTimestamp(item.atMs) }}
@@ -261,6 +262,7 @@ export function TaskChatRunnerTurn({
   agent,
   items,
   finalResponse,
+  finalCommentAnchorId,
   savedResponses,
   readReceipt,
   status,
@@ -294,6 +296,8 @@ export function TaskChatRunnerTurn({
   items: readonly TaskChatItem[];
   /** Thread-owned final; null leaves saved replies in their own bubbles. */
   finalResponse?: TaskChatMessageItem | null;
+  /** Saved-comment permalink whose standalone wrapper was removed. */
+  finalCommentAnchorId?: string;
   /** Every durable answer owned by this segment, in addition to its final. */
   savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
@@ -549,6 +553,7 @@ export function TaskChatRunnerTurn({
       part.authoredAtMs !== undefined && part.authoredAtMs > finalAuthoredAt);
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: "response-shell", answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <TaskChatRunnerReply
       item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent }}
+      commentAnchorId={finalId === finalCommentAnchorId ? finalCommentAnchorId : undefined}
       streaming={!terminal && Boolean(response.streaming)} footer={answerFooter}
       before={<><TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} />
         <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /></>}
