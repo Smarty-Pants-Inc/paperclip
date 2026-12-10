@@ -7,7 +7,7 @@ import { harnessRuntimeRequestOutcome } from "../../contracts/harness-driver.js"
 import { isNativeRestartInterruption, NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
 import { isPrpAuthCredentialsUpdated, validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
 import type { CodexRpcNotification, CodexTraceInterpretation } from "./app-server-transport.js";
-import { redactCodexDiagnostic } from "./app-server-transport.js";
+import { redactCodexDiagnostic, runnerDeliveryOf } from "./app-server-transport.js";
 import { boundedCodexPayload as boundedPayload, boundedCodexValue, isRetainableCodexPayload, redactCodexValue } from "./codex-boundaries.js";
 import { runtimeRequestProtocolPayload, runtimeRequestResponse } from "./codex-question-adapter.js";
 import {
@@ -17,7 +17,7 @@ import {
   parseCodexThreadGoal as parseThreadGoal,
   safeCodexRequestResponse as safeRequestResponse,
 } from "./codex-thread-normalization.js";
-import type { CodexSessionState } from "./codex-session-state.js";
+import { withinRunnerDelivery, type CodexSessionState } from "./codex-session-state.js";
 import {
   admitResult,
   captureResultFromItem,
@@ -132,7 +132,7 @@ async function mapNotification(state: CodexSessionState, notification: CodexRpcN
     const sourceSequenceBefore = state.sourceSequence;
     let rejected = false;
     try {
-      await mapNotificationBody(state, notification);
+      await withinRunnerDelivery(state, runnerDeliveryOf(notification), () => mapNotificationBody(state, notification));
     } catch (error) {
       rejected = true;
       throw error;

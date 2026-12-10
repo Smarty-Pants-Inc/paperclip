@@ -449,11 +449,15 @@ export interface PersistedHarnessSemanticResult {
   fingerprint: string;
   callId?: string | null;
   turnId: string;
+  /** Source sequence of the proposal event this driver emitted for it, if it emitted one. */
+  sourceSeq?: number;
 }
 
 export interface PersistedHarnessTurnTerminal {
   turnId: string;
   fingerprint: string;
+  /** Source sequence of the terminal event this driver emitted for it, if it emitted one. */
+  sourceSeq?: number;
 }
 
 export interface AcpxSessionIdentity {
@@ -499,6 +503,13 @@ export interface PersistedHarnessSession {
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
   lastSourceSequence?: number;
+  /**
+   * Set by recovery, never saved by a driver: the transcript's highest source
+   * sequence for this driver, when lastSourceSequence is above it. A driver
+   * whose transport delivers the acknowledged Runner events again restores
+   * itself to that point.
+   */
+  transcriptSourceSequence?: number;
   /** Tagged provider identity used to reject cross-profile recovery. */
   providerIdentity?: PersistedHarnessProviderIdentity;
   /** Harness state directory the driver kept this session's durable state in;

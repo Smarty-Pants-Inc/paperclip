@@ -149,6 +149,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
               result: snapshot.semanticResult,
               fingerprint: canonicalJson(snapshot.semanticResult),
               turnId: semanticTurnId ?? "recovered",
+              ...(snapshot.semanticResultSourceSeq === undefined ? {} : { sourceSeq: snapshot.semanticResultSourceSeq }),
             },
           }),
       terminalTurns: snapshot.terminalTurns ?? [],
@@ -160,6 +161,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
       ...(snapshot.awaitingProviderTurn === true ? { awaitingProviderTurn: true } : {}),
+      ...(snapshot.transcriptSourceSeq === undefined ? {} : { transcriptSourceSequence: snapshot.transcriptSourceSeq }),
     };
     const recoveryOptions: HarnessSessionRecoveryOptions = {
       signal: options.signal,
@@ -197,12 +199,18 @@ export class HarnessDriverBackend implements NativeSessionBackend {
         .catch(() => undefined);
       throw error;
     }
+    // A driver restored to the transcript dropped a result or terminal that
+    // was never written; the Runner events delivered again settle the turn.
+    const restored = persisted.transcriptSourceSequence === undefined ? null : await recovered.session.snapshot();
+    const restoredToTranscript = restored !== null && (
+      (persisted.semanticResult != null && restored.semanticResult == null)
+      || (restored.terminalTurns?.length ?? 0) < (persisted.terminalTurns?.length ?? 0));
     return {
       recovered: true,
       session: new HarnessNativeSession(
         { identity: snapshot.identity },
         recovered.session,
-        recoveredTerminal,
+        restoredToTranscript ? null : recoveredTerminal,
         (await this.#driver.descriptor()).capabilities.steering,
         this.terminalDrainTimeoutMs,
       ),
@@ -935,6 +943,8 @@ class HarnessNativeSession implements NativeSession {
       semanticResult: this.#explicitlyCancelled
         ? null
         : (snapshot.semanticResult?.result ?? null),
+      ...(this.#explicitlyCancelled || snapshot.semanticResult?.sourceSeq === undefined
+        ? {} : { semanticResultSourceSeq: snapshot.semanticResult.sourceSeq }),
       terminal: this.#terminal,
       // Harness snapshots use an explicit null to record a settled turn. Keep
       // the semantic-result fallback solely for legacy snapshots that omitted

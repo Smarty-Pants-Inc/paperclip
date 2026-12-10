@@ -81,10 +81,12 @@ export function admitResult(
         },
       );
     });
+    const sourceSequenceBefore = state.sourceSequence;
     state.emit("run.result.proposed", result, {
       turnId: turnId || state.activeTurnId || undefined,
       itemId: itemId || undefined,
     });
+    if (state.sourceSequence > sourceSequenceBefore) state.resultSourceSeq = state.sourceSequence;
     return "committed";
   }
 
@@ -229,8 +231,10 @@ export function mapTerminalTurn(
       payload.status = status;
       payload.error = { ...record(payload.error), providerFailure };
     }
+    const sourceSequenceBefore = state.sourceSequence;
     state.emit(eventType, payload, { turnId });
     const terminalSourceSeq = state.sourceSequence;
+    if (terminalSourceSeq > sourceSequenceBefore) state.terminalTurnSourceSeqs.set(turnId, terminalSourceSeq);
     finalize(state, status);
     if (status === "failed" && isNativeRestartInterruption(turn.error) && state.result === null &&
         (!state.dispositionOnlyRecoveryConsumed || state.dispositionOnlyRecoveryTurnId === turnId)) {

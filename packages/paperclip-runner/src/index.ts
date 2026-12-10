@@ -123,6 +123,7 @@ export {
   type RetainedRunnerdMaintenanceEpochReceipt,
   type RunnerdCodexTransport,
   type RunnerdCodexTransportOptions,
+  type RunnerApplicationFrontier,
   type RunnerdStartupStep,
 } from "./live/runnerd-codex-transport.js";
 export * from "./live/workspace-file-reference.js";
