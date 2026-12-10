@@ -23,6 +23,16 @@ These permission keys have no blanket grant for new standard agents: `agents:cre
 
 `tasks:retry` lets one agent press a task's Retry (`POST /api/issues/{id}/retry`) for the board user who granted it. Only a grant saved by a board user without a scope counts. The agent's own key scope, trust boundary and company policy still apply. The Retry runs with that person's authority and gates, so the agent can press it only where the person could. Chat tasks stay with their conversation owner. Each agent can request at most 3 Retries per task in a rolling day, and each request is logged as `issue.retry_requested_by_agent` with the agent and the granting user.
 
+### The agent that hired another agent
+
+The agent that hired a target (the server-written `agent.hire_created` or `agent.created` record names it), while the target still reports directly to it, may pause and terminate the target, set its monthly agent budget and change its permission grants. It needs no grant for this. A report it took back from a hire it terminated counts too. Limits:
+
+- A terminate is refused with `409 agent_holds_open_work {issueIds, reportIds}` while the target holds open tasks or reports. Move each task (`PATCH /api/issues/{id}`) and re-point each report (`PATCH /api/agents/{id}`) first.
+- The budget may not exceed the agent's own active monthly budget, and may not be 0 (no limit) while it has one.
+- It may enable only a permission it holds itself with no scope. It may revoke any grant.
+
+The audit rows name the agent and its run. Scoped test and task-bridge keys get none of this.
+
 The new direct grants do not grant company administration, user permission management, blanket tool administration, or cross-company access. The responsible user's permissions, route checks, and the normal approval gates still apply.
 
 Agent-authenticated callers cannot set process adapter configuration or switch an existing agent onto the process adapter. For local adapters, they cannot change host command, argument, working-directory, arbitrary environment, or filesystem sandbox command settings. Provider credential secret references on known environment keys remain allowed so agents can hire peers with their own credentials. When a caller uses an AI connection pool, a new peer can use a plain provider authentication override on the small allowlist of supported keys. Arbitrary environment keys remain blocked. The same limits apply to creation, hiring, adapter switches, and configuration rollback. They also cannot restore host-executed workspace commands through a configuration revision. This keeps host-executed commands under board control while standard agents configure other supported agent settings.
