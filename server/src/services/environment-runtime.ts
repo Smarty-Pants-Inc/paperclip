@@ -1585,7 +1585,10 @@ function createSandboxEnvironmentDriver(
       const metadata = { ...lease.metadata, failedCreateCleanup: observed };
       // A failed write must stop here; no destructive call is permitted until
       // the provider identity can survive a host or worker restart.
-      if (!await environmentsSvc.updateLeaseMetadata(lease.id, metadata)) throw error;
+      // A successor can claim the lease after the read above. Write only while the lease still
+      // carries the attempt read there; otherwise this attempt lost and must not destroy again.
+      if (!await environmentsSvc.updateLeaseMetadata(lease.id, metadata,
+        { pendingCleanupAttemptId: readString(lease.metadata?.pendingCleanupAttemptId) })) throw error;
       return await input.teardown(metadata);
     }
   };
@@ -3957,7 +3960,18 @@ function createPluginEnvironmentDriver(
     },
 
     async destroyRunLease(input) {
-      await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"pluginLeaseCleanupMethod":"destroy"}'::jsonb` }).where(and(eq(environmentLeases.id, input.lease.id), eq(environmentLeases.companyId, input.lease.companyId)));
+      // The method stamp steers whichever attempt tears the sandbox down next, so it lands only
+      // while this caller's cleanup attempt still holds the lease. Otherwise this attempt lost.
+      const attemptId = readString(input.lease.metadata?.pendingCleanupAttemptId);
+      const stamped = await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"pluginLeaseCleanupMethod":"destroy"}'::jsonb` }).where(and(eq(environmentLeases.id, input.lease.id), eq(environmentLeases.companyId, input.lease.companyId),
+        attemptId ? and(eq(environmentLeases.status, "pending_cleanup"),
+          sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attemptId}`,
+          sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+          sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+            then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric > extract(epoch from clock_timestamp()) * 1000
+            else false end`)
+          : undefined)).returning({ id: environmentLeases.id });
+      if (attemptId && stamped.length === 0) throw new Error("Plugin lease cleanup ownership changed");
       const taskStopped = await settleDispatchedEnvironmentTask(db, workerManager, input.lease) ||
         (input.lease.metadata?.runnerTaskLease === true && input.lease.metadata?.runnerTaskDispatched !== true && !input.lease.metadata?.runnerTaskStartup && !input.lease.metadata?.runnerTaskStartupCleanup);
       const { pluginKey, driverKey, driverConfig } = await resolvePluginDriverForRelease(input);
@@ -4574,10 +4588,13 @@ export function environmentRuntimeService(
             // finished: keep the entry's trace identity, not the run.
             const parent = runExecParentByLeaseId.get(leaseRow.id);
             if (parent !== undefined) runExecParentByLeaseId.set(leaseRow.id, detachExecParent(parent));
+            // Release only the lease state selected above. A claim that moved the lease
+            // on since (a stop or a destroy) wins, and this release changes nothing.
             const lease = await environmentsSvc.releaseLease(
               leaseRow.id,
               "retained",
-              { cleanupStatus: "success" },
+              { cleanupStatus: "success", expectedState: { status: leaseRow.status,
+                pendingCleanupAttemptId: readString(leaseRow.metadata?.pendingCleanupAttemptId) } },
             );
             if (lease) {
               released.push({
