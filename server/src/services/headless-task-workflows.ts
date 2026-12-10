@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import {
   activityLog,
   channels,
+  companies,
   issueComments,
   issues,
 } from "@paperclipai/db";
@@ -366,6 +367,11 @@ export async function handoffTask(
   const committed = await db.transaction(async (tx) => {
     // Lock the destination agent before the issue, the order issue update uses,
     // so this serializes with a manager's retirement and refuses a retired agent.
+    // A handoff that may create a channel takes the company lock first, as a
+    // batch does before it creates one, so the two cannot deadlock.
+    if (input.channel !== undefined) {
+      await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, actor.companyId)).for("no key update");
+    }
     const destinationAgentId = !input.unassign && typeof input.assignee === "string"
       ? await resolveAssigneeAgent(tx, actor.companyId, { for: input.assignee })
       : null;
