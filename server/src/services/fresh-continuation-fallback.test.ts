@@ -1464,6 +1464,57 @@ suite("fresh-continuation fallback", () => {
     expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)).toHaveLength(0);
   }, 60_000);
 
+  it("counts a continuation once when its own run carries the restored-files retry tag", async () => {
+    // A continuation of a run whose files were put back first is created with
+    // scheduledRetryReason "transient_failure" (it keeps the run's retry budget).
+    // Its fresh-continuation record already counts it against the hourly cap.
+    async function continuedEarlier(issueId: string, count: number) {
+      const firstAt = Date.now() - 50 * 60_000;
+      for (let index = 0; index < count; index++) {
+        const at = new Date(firstAt + index * 5 * 60_000);
+        const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId,
+          runtimeMode: "legacy", status: "succeeded", startedAt: at, finishedAt: at, createdAt: new Date(at.getTime() + 200),
+          scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure",
+          contextSnapshot: { issueId, wakeReason: "issue_recovery_action_restored" } }).returning();
+        await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved",
+          outcome: "restored", ownerType: "system", cause: "fresh_continuation", fingerprint: `fresh-continuation:${randomUUID()}`,
+          nextAction: "continued", evidence: { runId: randomUUID(), continuationDelivery: "delivered", continuationRunId: run!.id,
+            freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: randomUUID(), recordedAt: at.toISOString() } } });
+      }
+      return new Date(firstAt);
+    }
+    // Three earlier continuations count three, and a scheduler retry no continuation names still counts.
+    const fourth = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    await continuedEarlier(fourth.issueId, 3);
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: fourth.issueId, runtimeMode: "legacy",
+      status: "failed", errorCode: "adapter_failed", startedAt: new Date(Date.now() - 20 * 60_000), finishedAt: new Date(Date.now() - 20 * 60_000),
+      createdAt: new Date(Date.now() - 20 * 60_000), scheduledRetryReason: "transient_failure",
+      contextSnapshot: { issueId: fourth.issueId, wakeReason: "transient_failure_retry" } });
+    expect(await sharedContinuationAttempts(db, companyId, fourth.issueId, new Date())).toHaveLength(4);
+    expect((await taskAutomaticAttempts(db, companyId, fourth.issueId, new Date())).started).toHaveLength(4);
+    // So the fourth failure inside the hour continues.
+    expect(await ensureFreshContinuation(db, { companyId, runId: fourth.runId, trigger: "recovery_refused" })).toMatchObject({ kind: "continued" });
+    // A continuation whose record has left the window still counts once while its later-delivered run is in it.
+    const late = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    const [lateRun] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: late.issueId,
+      runtimeMode: "legacy", status: "succeeded", startedAt: new Date(Date.now() - 50 * 60_000), finishedAt: new Date(Date.now() - 50 * 60_000),
+      createdAt: new Date(Date.now() - 50 * 60_000), scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure",
+      contextSnapshot: { issueId: late.issueId, wakeReason: "issue_recovery_action_restored" } }).returning();
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: late.issueId, kind: "active_run_watchdog", status: "resolved",
+      outcome: "restored", ownerType: "system", cause: "fresh_continuation", fingerprint: `fresh-continuation:${randomUUID()}`,
+      nextAction: "continued", evidence: { runId: randomUUID(), continuationDelivery: "delivered", continuationRunId: lateRun!.id,
+        freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: randomUUID(), recordedAt: new Date(Date.now() - 61 * 60_000).toISOString() } } });
+    expect(await sharedContinuationAttempts(db, companyId, late.issueId, new Date())).toHaveLength(1);
+    expect((await taskAutomaticAttempts(db, companyId, late.issueId, new Date())).started).toHaveLength(1);
+    // Six earlier continuations reach the cap: the seventh waits until the first is an hour old.
+    const seventh = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    const firstAt = await continuedEarlier(seventh.issueId, 6);
+    expect(await sharedContinuationAttempts(db, companyId, seventh.issueId, new Date())).toHaveLength(FRESH_CONTINUATIONS_PER_HOUR);
+    const result = await ensureFreshContinuation(db, { companyId, runId: seventh.runId, trigger: "recovery_refused" });
+    expect(result).toMatchObject({ kind: "backoff" });
+    expect((result as { retryAt: Date }).retryAt.getTime()).toBe(firstAt.getTime() + FRESH_CONTINUATION_WINDOW_MS);
+  }, 60_000);
+
   async function heldByOlderRun(options: { endedAgoMs?: number; recovery?: "exhausted" | "running"; humanGate?: boolean } = {}) {
     const f = await unfinishedRun({ runtime: "legacy", errorCode: "process_lost" });
     const endedAt = new Date(Date.now() - (options.endedAgoMs ?? 60_000));

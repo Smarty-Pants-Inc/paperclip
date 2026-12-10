@@ -8,6 +8,7 @@ import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { withoutCleanupVerification } from "./cleanup-verification-proof.js";
 import { withEnvironmentLeaseController } from "./environment-lease-controller.js";
+import { takeLeaseReadState, type LeaseReadState } from "./lease-metadata-read-state.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { randomUUID } from "node:crypto";
 
@@ -1913,14 +1914,22 @@ export function environmentService(db: Db) {
 
     updateLeaseMetadata: async (
       id: string,
-      metadata: Record<string, unknown> | null,
+      copy: Record<string, unknown> | null,
       // A writer that read a cleanup attempt writes only while that attempt still holds the lease.
-      expected?: { pendingCleanupAttemptId: string | null },
+      expectedAttempt?: { pendingCleanupAttemptId: string | null },
     ): Promise<EnvironmentLease | null> => {
+      // A copy that carries its read state (withLeaseReadState) writes only while the lease still has
+      // that status, cleanup attempt and lease controller. A malformed read state writes nothing.
+      const { state, metadata, refuse } = takeLeaseReadState(copy);
+      if (refuse) return null;
+      const expected: LeaseReadState | undefined = state ?? expectedAttempt;
       const row = await db.transaction(async tx => {
         const [lease] = await tx.select({ companyId: environmentLeases.companyId, heartbeatRunId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
           .from(environmentLeases).where(expected
-            ? and(eq(environmentLeases.id, id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${expected.pendingCleanupAttemptId}`)
+            ? and(eq(environmentLeases.id, id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${expected.pendingCleanupAttemptId}`,
+              expected.status === undefined ? undefined : sql`${environmentLeases.status} = ${expected.status}`,
+              expected.leaseController === undefined ? undefined
+                : sql`coalesce(${environmentLeases.metadata}->'leaseController', 'null'::jsonb) = ${JSON.stringify(expected.leaseController ?? null)}::jsonb`)
             : eq(environmentLeases.id, id)).for("update");
         if (!lease) return null;
         await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });

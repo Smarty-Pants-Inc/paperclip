@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { isConversationReset } from "../../../services/agent-conversations.js";
@@ -10,7 +11,9 @@ import type { createDeliveryWorkCoordinator } from "../../../services/delivery-w
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeSteeringSession, enqueueNativeSteering, lockNativeSteeringOwner,
   nativeSteeringAttemptPending, readRemoteSteeringDisposition, registerNativeSteeringDelivery, reserveNativeSteering,
-  steeringMessageDigest, waitForNativeSteering, type NativeSteeringCommand, type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
+  steeringMessageDigest, waitForNativeSteering, automaticSteeringSends, type AutomaticSteeringSend, type NativeSteeringCommand,
+  type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
+import { currentNativeControllerIdentity } from "../../../services/native-runtime/native-restart-recovery.js";
 import type { NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
@@ -31,7 +34,8 @@ import {
 import { closeHeldNativeTurn, getNativeSessionSteeringState, NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import type { QueuedCommentActor, QueuedCommentSteeringPort, QueuedCommentSteeringTransaction, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
-import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMutationForbiddenError, readSteeringTarget } from "../application/queued-comment-use-cases.js";
+import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMutationForbiddenError, readSteeringTarget,
+  type SteerQueuedCommentResult } from "../application/queued-comment-use-cases.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 
@@ -471,8 +475,10 @@ async function assertSteeringAccess(tx: IssueQueueTx, issue: IssueRow, authority
 }
 
 export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQueueHead?: boolean; command?: NativeSteeringCommand;
-  owner?: NativeCommandOwner } = {}) {
+  owner?: NativeCommandOwner; noSessionRead?: true } = {}) {
   const { command, owner } = options;
+  // A receipt or replay that holds the task, wake and run never asks the live session (THE RULE (d)).
+  const lockedDisposition = command || options.noSessionRead ? "temporarily_unavailable" as const : undefined;
   return {
     async reserveIdentity({ issue, queueId, commentId, targetRunId }) {
       const [wake] = await db.select({ agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload })
@@ -511,6 +517,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
           previousAcknowledgement: parseObject(previousAcknowledgements[commentId]),
           readReplayQueue: () => readBoardQueuedComments({
             executor: tx, issue, actor, activeRun: run?.status === "running" ? run : null,
+            ...(lockedDisposition ? { steeringDisposition: lockedDisposition } : {}),
           }),
           async readPendingQueue() {
             const { queue } = await readLockedBoardQueue({ ...input, tx, issue }, wake, run);
@@ -592,7 +599,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
             return readBoardQueuedComments({
               executor: tx, issue, actor, activeRun: acknowledgedRun,
               queueState: nextWake ? { wake: nextWake, state: "deferred", queueRun: null } : null,
-              steeringDisposition: command ? "temporarily_unavailable" : undefined,
+              steeringDisposition: lockedDisposition,
             });
           },
         };
@@ -602,6 +609,82 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
       return result;
     },
   } satisfies QueuedCommentSteeringPort<RunIdentityContext>;
+}
+
+/** Automatic steering. With cross-process work it takes THE RULE's three steps, as the routed Steer does:
+ * a transaction records this send (its own id, this controller, the exact queue entry) before it, so a
+ * Discard or a Stop's hand-back leaves the message alone; the send, with no transaction open; then the
+ * receipt for that send only, which asks the live session nothing. An uncertain send stays recorded
+ * and pending: it is never sent again, and the end of the run or the provider's stored acknowledgement
+ * settles it. This process is the only sender of such a record (the owner's steering worker reads only
+ * the routed commands). */
+export function createAutomaticQueuedCommentSteering(db: Db) {
+  const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: true, noSessionRead: true });
+  if (!crossProcessWorkEnabled()) return createSteerQueuedComment(createQueuedCommentSteeringAdapter(db, { requireQueueHead: true }));
+  return async (input: SteerQueuedCommentInput): Promise<SteerQueuedCommentResult> => {
+    const runScope = and(eq(heartbeatRuns.id, input.targetRunId), eq(heartbeatRuns.companyId, input.issue.companyId));
+    const replay = async (locked: LockedSteeringTarget) => {
+      const prior = locked.previousAcknowledgement;
+      return prior.status === "acknowledged" && prior.queueId === input.queueId ? { queue: await locked.readReplayQueue(),
+        duplicate: true, turnId: typeof prior.turnId === "string" ? prior.turnId : null } : null;
+    };
+    // Change this send's record under the run lock (after the issue and wake: the order).
+    const recordSend = async (tx: IssueQueueTx, change: (sends: AutomaticSteeringSend[]) => AutomaticSteeringSend[] | null) => {
+      const [run] = await tx.select({ result: heartbeatRuns.resultJson, status: heartbeatRuns.status }).from(heartbeatRuns)
+        .where(runScope).for("no key update");
+      const result = parseObject(run?.result);
+      const next = change(automaticSteeringSends(result));
+      if (next) await tx.update(heartbeatRuns).set({ resultJson: { ...result, automaticSteeringSends: next } }).where(runScope);
+      return run;
+    };
+    const controller = await currentNativeControllerIdentity();
+    const identity = await adapter.reserveIdentity(input);
+    let attempted = false;
+    const attemptId = randomUUID();
+    try {
+      const selected = await adapter.withLockedTarget(input, async (locked, tx) => {
+        const duplicate = await replay(locked);
+        if (duplicate) return duplicate;
+        const message = await readSteeringTarget(locked, input);
+        let inFlight = false as boolean;
+        const run = await recordSend(tx, sends => {
+          inFlight = sends.some(send => send.state === "pending" && send.queueId === input.queueId && send.commentId === input.commentId);
+          return inFlight ? null : [...sends, { attemptId, queueId: input.queueId, commentId: input.commentId,
+            ownerBootId: controller.bootId, state: "pending", recordedAt: new Date().toISOString() }];
+        });
+        if (run?.status !== "running" || parseObject(run.result).personStop) {
+          throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
+        }
+        // An earlier send of this entry has an unknown outcome: never send it again.
+        if (inFlight) throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
+        return { message };
+      });
+      if (!("message" in selected)) return selected;
+      attempted = true;
+      const { turnId } = await deliverSteeredMessage(db, { companyId: input.issue.companyId, runId: input.targetRunId,
+        messageId: input.commentId, message: selected.message, identity });
+      return await adapter.withLockedTarget(input, async (locked, tx, wake) => {
+        const duplicate = await replay(locked);
+        if (duplicate) {
+          await recordSend(tx, sends => sends.map(send => send.attemptId === attemptId ? { ...send, state: "acknowledged" } : send));
+          return duplicate;
+        }
+        const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
+        const queue = await locked.acceptAcknowledgement({ identity, turnId, remainingIds });
+        if (!queue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
+        await recordSend(tx, sends => sends.map(send => send.attemptId === attemptId ? { ...send, state: "acknowledged", turnId } : send));
+        return { queue, turnId, duplicate: false };
+      });
+    } catch (error) {
+      const uncertain = adapter.isDeliveryUncertain(error, attempted);
+      // A send that did not happen, or was refused, releases its record; an uncertain one keeps it.
+      if (attempted && !uncertain) await adapter.withLockedTarget(input, async (_locked, tx) => {
+        await recordSend(tx, sends => sends.map(send => send.attemptId === attemptId && send.state === "pending" ? { ...send, state: "rejected" } : send));
+      }).catch(() => undefined);
+      if (identity && !uncertain) await adapter.rejectIdentity(identity);
+      throw error;
+    }
+  };
 }
 
 export function createBoardQueuedCommentSteering(db: Db) {

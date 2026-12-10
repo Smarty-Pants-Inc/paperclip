@@ -7605,6 +7605,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       if (environmentPrepared) {
         runAttachTemplate.provider = environmentPrepared.provider;
+      } else if (preparesProviderLaunch && provider === "pi_rpc" && this.options.piRpcModel !== undefined) {
+        // Pi selects the model at thread open, from this cloned successor profile.
+        const profile = record(runAttachTemplate.provider);
+        if (profile.kind === "pi_rpc" && profile.provider === "pi_rpc") profile.model = this.options.piRpcModel;
       }
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
       if (sourceAttachmentTarget) {

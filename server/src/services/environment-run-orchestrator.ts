@@ -44,6 +44,7 @@ import {
   resolveWarmRunnerIdleTimeoutMsForRun,
 } from "./runner-environment-lifecycle.js";
 import { assertEnvironmentCompanyBinding, environmentService, toEnvironmentLease } from "./environments.js";
+import { withLeaseReadState, type LeaseReadState } from "./lease-metadata-read-state.js";
 import {
   environmentRuntimeService,
   buildEnvironmentLeaseContext,
@@ -174,6 +175,13 @@ function formatProvisionFailureDetail(result: {
 // ---------------------------------------------------------------------------
 // Service factory
 // ---------------------------------------------------------------------------
+
+/** The lease state a whole-metadata write from this copy may replace: status, cleanup attempt and lease controller. */
+function readLeaseState(lease: EnvironmentLease): LeaseReadState {
+  const attempt = lease.metadata?.pendingCleanupAttemptId;
+  return { status: lease.status, pendingCleanupAttemptId: typeof attempt === "string" && attempt.length > 0 ? attempt : null,
+    leaseController: lease.metadata?.leaseController ?? null };
+}
 
 export function environmentRunOrchestrator(
   db: Db,
@@ -617,9 +625,9 @@ export function environmentRunOrchestrator(
             projectId: repository.projectId ?? null, projectWorkspaceId: repository.projectWorkspaceId ?? null,
             repoUrl: repository.repoUrl, repoRef: repository.ref })),
       };
-      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, {
+      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, withLeaseReadState({
         ...lease.metadata, remoteCwd: prepared.remoteRoot, workspaceRealization,
-      });
+      }, readLeaseState(lease)));
       if (!updatedLease) throw new Error("Remote workspace lease disappeared during preparation");
       lease = updatedLease;
       persistedExecutionWorkspace = await executionWorkspacesSvc.getStoredById(companyId, prepared.workspace.id);
@@ -640,14 +648,16 @@ export function environmentRunOrchestrator(
       if (environment.driver !== "plugin" || adapterType !== "paperclip_runner" || lease.metadata?.pluginId !== binding.pluginId || !await environmentRuntime.supportsTasks({ lease })) {
         throw new EnvironmentRunError("workspace_realization_failed", "The execution plugin cannot access this managed workspace.", { environmentId: environment.id });
       }
-      const updated = await environmentsSvc.updateLeaseMetadata(lease.id, { ...lease.metadata, workspaceProvider: binding });
+      const updated = await environmentsSvc.updateLeaseMetadata(lease.id,
+        withLeaseReadState({ ...lease.metadata, workspaceProvider: binding }, readLeaseState(lease)));
       if (!updated) throw new Error("Workspace execution lease disappeared");
       lease = updated;
     }
     const freshWorkspace = freshWorkspaceSchema.safeParse(persistedExecutionWorkspace?.metadata?.workspaceProviderFresh ??
       persistedExecutionWorkspace?.metadata?.runnerTaskFreshWorkspace);
     if (environment.driver === "plugin" && freshWorkspace.success) {
-      const updated = await environmentsSvc.updateLeaseMetadata(lease.id, { ...lease.metadata, freshWorkspace: freshWorkspace.data });
+      const updated = await environmentsSvc.updateLeaseMetadata(lease.id,
+        withLeaseReadState({ ...lease.metadata, freshWorkspace: freshWorkspace.data }, readLeaseState(lease)));
       if (!updated) throw new Error("Workspace execution lease disappeared");
       lease = updated;
     }
@@ -777,7 +787,9 @@ export function environmentRunOrchestrator(
         ...(lease.metadata ?? {}),
         workspaceRealization,
       };
-      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, nextLeaseMetadata);
+      // Writes only while the lease is still in the state this copy was read in. If another controller
+      // moved it on (a destroy claim, a reacquisition), nothing is written over that claim.
+      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, withLeaseReadState(nextLeaseMetadata, readLeaseState(lease)));
       if (updatedLease) {
         lease = updatedLease;
       }

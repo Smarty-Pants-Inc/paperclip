@@ -325,8 +325,10 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
       commandPrepEnv.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(commandPrepEnv.ANTHROPIC_CUSTOM_HEADERS);
     }
   }
-  if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)) {
-    env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS);
+  // The controller's own provider settings are a fallback only for a local target.
+  const providerFallbackEnv: NodeJS.ProcessEnv = executionTargetIsRemote ? {} : process.env;
+  if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? providerFallbackEnv.ANTHROPIC_BASE_URL)) {
+    env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? providerFallbackEnv.ANTHROPIC_CUSTOM_HEADERS);
   }
   if (authToken) {
     env.PAPERCLIP_API_KEY = authToken;

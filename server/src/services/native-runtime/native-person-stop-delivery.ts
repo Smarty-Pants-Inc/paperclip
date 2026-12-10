@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { returnQueuedStopInput, settleStartupStop } from "../person-stop-before-turn.js";
+import { lockQueuedStopWakes, returnQueuedStopInput, settleStartupStop } from "../person-stop-before-turn.js";
 import { logActivity } from "../activity-log.js";
 import type { heartbeatService } from "../heartbeat.js";
 import { logger } from "../../middleware/logger.js";
@@ -131,6 +131,8 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
   return db.transaction(async (tx): Promise<PersonStopAdmission> => {
     if (typeof issueId === "string") await tx.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update");
+    // Issue, then its queued wakes, then the run: a hand-back below never waits for a wake while it holds the run.
+    const lockedWakeIds = typeof issueId === "string" ? await lockQueuedStopWakes(tx, { companyId: existing.companyId, agentId: existing.agentId, issueId }) : [];
     const [run] = await tx.select().from(heartbeatRuns).where(scope(existing.companyId, existing.id)).for("no key update");
     if (!run || run.status !== "running") return { kind: "no_op" };
     const records = readRecords(run.resultJson, run.id), presses = records.presses;
@@ -146,6 +148,10 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       const attempt: Attempt = joined ?? { companyId: run.companyId, turnId, attemptId: randomUUID(), state: "pending" };
       if (!joined) attempts = [...attempts, attempt];
       await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark, attempts, presses: [...presses, { ...press, target: "turn", attemptId: attempt.attemptId }] });
+      // The receipt of an acknowledged attempt has already handed back the queued messages of the presses
+      // it had; a press that joins it later hands back its own here, up to its own press time.
+      if (joined?.state === "acknowledged" && typeof issueId === "string" && input.userId) await returnQueuedStopInput(tx, { id: run.id,
+        companyId: run.companyId, agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt }, { cutoff: "press", lockedWakeIds });
       return { kind: "turn", pressId: press.pressId, attemptId: attempt.attemptId, turnId, state: attempt.state };
     }
     const [ended] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id),
@@ -154,12 +160,12 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       .where(eq(nativeRunFinalizations.runId, run.id)).limit(1);
     if (!ended && !finishing?.resultId) {
       // Before the first provider turn, Stop returns the prompt instead of delivering it.
-      const settled = await settleStartupStop(tx as unknown as Db, run, { pressedAt: input.pressedAt, userId: input.userId });
+      const settled = await settleStartupStop(tx as unknown as Db, run, { pressedAt: input.pressedAt, userId: input.userId }, lockedWakeIds);
       if (settled) {
         await writeRecords(tx, run.companyId, run.id, settled.resultJson, { mark: readRecords(settled.resultJson, run.id).mark, attempts,
           presses: [...presses, { ...press, target: "startup", attemptId: null }] });
         if (typeof issueId === "string" && input.userId) await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId,
-          agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt });
+          agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt }, { lockedWakeIds });
         return { kind: "startup", run: settled };
       }
       // Dispatch is reserved and no turn is published yet: hold for the first turn.
@@ -209,12 +215,14 @@ export async function answerPersonStop(db: Db, companyId: string, runId: string,
  * the named attempt in its expected state. Refused, it writes nothing and the attempt stays as it is.
  * A step whose `settled` fact holds on the locked run, a fact that cannot change back, needs no lease. */
 async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expected: (attempt: Attempt) => boolean,
-  change: (attempt: Attempt, presses: Press[]) => Attempt, after?: (tx: Tx, run: Run, presses: Press[]) => Promise<void>,
-  settled?: (run: Run) => boolean) {
+  change: (attempt: Attempt, presses: Press[]) => Attempt, after?: (tx: Tx, run: Run, presses: Press[], lockedWakeIds: string[]) => Promise<void>,
+  settled?: (run: Run) => boolean, lockWakes?: true) {
+  const refused = new Error("person_stop_owner_refused");
   return db.transaction(async tx => {
     const owned = await lockNativeCommandOwner(tx, target);
     if (!owned && !settled) return null;
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, target.issueId), eq(issues.companyId, target.companyId))).for("no key update");
+    const lockedWakeIds = lockWakes ? await lockQueuedStopWakes(tx, target) : [];
     const [run] = await tx.select().from(heartbeatRuns).where(scope(target.companyId, target.runId)).for("no key update");
     if (!run || !(settled?.(run) || owned && await nativeCommandOwnerLive(tx, target))) return null;
     const records = readRecords(run.resultJson, target.runId);
@@ -223,9 +231,11 @@ async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expe
     const own = records.presses.filter(press => press.attemptId === attemptId), changed = change(current, own);
     await writeRecords(tx, target.companyId, target.runId, run.resultJson,
       { ...records, attempts: records.attempts.map(attempt => attempt === current ? changed : attempt) });
-    await after?.(tx, run, own);
+    await after?.(tx, run, own, lockedWakeIds);
+    // The callback can wait for more locks (a wake another writer holds): the lease again after them.
+    if (after && !settled?.(run) && !await nativeCommandOwnerLive(tx, target)) throw refused;
     return changed;
-  });
+  }).catch(error => { if (error === refused) return null; throw error; });
 }
 
 async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, state: Attempt["state"]) {
@@ -237,11 +247,11 @@ async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, 
     return { ...saved, state, ownerBootId: owner.bootId, ownerGeneration: owner.generation, settledAt: now(),
       ...(state === "unconfirmed" ? { fallback: "cancel_run" as const,
         cancel: { requestId: canonical?.requestId ?? randomUUID(), userId: canonical?.userId ?? null } } : {}) };
-  }, state !== "acknowledged" ? undefined : async (tx, run, presses) => {
+  }, state !== "acknowledged" ? undefined : async (tx, run, presses, lockedWakeIds) => {
     // Each press hands back its own person's queued messages, up to its own press time.
     for (const press of presses) if (press.userId) await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId,
-      agentId: run.agentId, issueId: target.issueId }, { userId: press.userId, pressedAt: press.pressedAt }, { cutoff: "press" });
-  });
+      agentId: run.agentId, issueId: target.issueId }, { userId: press.userId, pressedAt: press.pressedAt }, { cutoff: "press", lockedWakeIds });
+  }, undefined, state === "acknowledged" ? true : undefined);
 }
 
 /** The owner carries out the owed cancellation as the route's Stop does. The cancel is admitted by

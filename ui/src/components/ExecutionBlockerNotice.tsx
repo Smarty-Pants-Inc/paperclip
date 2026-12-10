@@ -218,7 +218,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   retainingSlowStatus?: boolean;
@@ -232,6 +232,11 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   conversationMode?: boolean;
   observedResultJson?: Record<string, unknown> | null;
   observedErrorCode?: string | null;
+  /** The caller reads the observed run's record, and its copy does not yet show the ending the verdict names. */
+  observedRunPending?: boolean;
+  /** The observed run's agent, from its record, and the task's current assignee. */
+  observedAgentId?: string | null;
+  assigneeAgentId?: string | null;
   blocker?: ExecutionBlocker | null;
   companyId?: string;
   blockers?: IssueRelationIssueSummary[];
@@ -308,7 +313,13 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   }
   // Capabilities own permission; server prose is displayed, never parsed.
   const messageContinues = blocker?.canContinue === true;
-  const recoveryRetryAllowed = canRetry && presentation?.canRetry === true && blocker?.canRetry !== false;
+  // The task's verdict decides the recovery Retry; a hold's own canRetry does
+  // not veto it. A person's Stop is never a Retry, and only the run's own record
+  // carries the Stop mark: a caller that reads that record holds the offer until
+  // its copy shows the ending the verdict names. The server refuses a Retry of a
+  // run whose agent no longer has the task.
+  const observedRunOwned = !observedAgentId || !assigneeAgentId || observedAgentId === assigneeAgentId;
+  const recoveryRetryAllowed = canRetry && presentation?.canRetry === true && !observedRunPending && observedRunOwned && !personStopped;
   const cannotContinue = blocker?.canContinue === false && blocker.canRetry === false && !messageContinues;
   const newSession = !retryRefused && !messageContinues && !cannotContinue && conversationMode && presentation?.state === "failed" && !(canRetry && presentation.canRetry)
     ? <> Send <code>/new</code> to start a fresh session, then send your message again.</> : null;
