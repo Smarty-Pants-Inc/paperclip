@@ -320,7 +320,7 @@ export async function readBoardQueuedComments(input: {
     queuedCommentCount: comments.length,
   });
   const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
-    input.issue.conversationAgentId && (process.env.PAPERCLIP_AGENT_CHAT_STEERING !== "true" || comments.some(({ body }) => isConversationReset(body)))
+    input.issue.conversationAgentId && (process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false" || comments.some(({ body }) => isConversationReset(body)))
       ? "unsupported" : steering.kind !== "probe"
       ? steering.kind
       : input.steeringDisposition
