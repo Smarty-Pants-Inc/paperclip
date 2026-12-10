@@ -146,6 +146,10 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       const attempt: Attempt = joined ?? { companyId: run.companyId, turnId, attemptId: randomUUID(), state: "pending" };
       if (!joined) attempts = [...attempts, attempt];
       await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark, attempts, presses: [...presses, { ...press, target: "turn", attemptId: attempt.attemptId }] });
+      // The receipt of an acknowledged attempt has already handed back the queued messages of the presses
+      // it had; a press that joins it later hands back its own here, up to its own press time.
+      if (joined?.state === "acknowledged" && typeof issueId === "string" && input.userId) await returnQueuedStopInput(tx, { id: run.id,
+        companyId: run.companyId, agentId: run.agentId, issueId }, { userId: input.userId, pressedAt: input.pressedAt }, { cutoff: "press" });
       return { kind: "turn", pressId: press.pressId, attemptId: attempt.attemptId, turnId, state: attempt.state };
     }
     const [ended] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id),
