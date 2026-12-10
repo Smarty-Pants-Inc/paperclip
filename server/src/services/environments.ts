@@ -1909,10 +1909,14 @@ export function environmentService(db: Db) {
     updateLeaseMetadata: async (
       id: string,
       metadata: Record<string, unknown> | null,
+      // A writer that read a cleanup attempt writes only while that attempt still holds the lease.
+      expected?: { pendingCleanupAttemptId: string | null },
     ): Promise<EnvironmentLease | null> => {
       const row = await db.transaction(async tx => {
         const [lease] = await tx.select({ companyId: environmentLeases.companyId, heartbeatRunId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
-          .from(environmentLeases).where(eq(environmentLeases.id, id)).for("update");
+          .from(environmentLeases).where(expected
+            ? and(eq(environmentLeases.id, id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${expected.pendingCleanupAttemptId}`)
+            : eq(environmentLeases.id, id)).for("update");
         if (!lease) return null;
         await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });
         return tx.update(environmentLeases)

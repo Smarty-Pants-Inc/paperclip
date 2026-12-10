@@ -1585,7 +1585,10 @@ function createSandboxEnvironmentDriver(
       const metadata = { ...lease.metadata, failedCreateCleanup: observed };
       // A failed write must stop here; no destructive call is permitted until
       // the provider identity can survive a host or worker restart.
-      if (!await environmentsSvc.updateLeaseMetadata(lease.id, metadata)) throw error;
+      // A successor can claim the lease after the read above. Write only while the lease still
+      // carries the attempt read there; otherwise this attempt lost and must not destroy again.
+      if (!await environmentsSvc.updateLeaseMetadata(lease.id, metadata,
+        { pendingCleanupAttemptId: readString(lease.metadata?.pendingCleanupAttemptId) })) throw error;
       return await input.teardown(metadata);
     }
   };
