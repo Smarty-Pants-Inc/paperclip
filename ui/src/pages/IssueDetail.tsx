@@ -1377,7 +1377,7 @@ type IssueDetailChatTabProps = {
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
-  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[], availableComments?: readonly IssueDetailComment[]) => Promise<boolean>;
+  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[]) => Promise<boolean>;
   restoredStoppedCommentIds: ReadonlySet<string>;
   onRestoreReady?: () => void;
   onStopStartingResponse?: () => Promise<void>;
@@ -2457,9 +2457,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
   }, [commentsForThread, hiddenThreadCommentIds]);
-  const restoreVisibleStoppedMessages = useCallback((ids: readonly string[], orderedIds: readonly string[]) =>
-    onRestoreStoppedMessages?.(ids, orderedIds, commentsForThread) ?? Promise.resolve(false),
-  [onRestoreStoppedMessages, commentsForThread]);
 
   const storeQueuedCommentQueue = useCallback(
     (value: unknown) => {
@@ -2886,7 +2883,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               if (activeRunQueryEnabled) void refetchActiveRun();
             }}
             composerRef={composerRef}
-            onRestoreStoppedMessages={restoreVisibleStoppedMessages}
+            onRestoreStoppedMessages={onRestoreStoppedMessages}
             composerAccessory={<><WorkspaceRetryControl />{composerAccessory}</>}
             threadHeader={
               !classicTaskInterfaceEnabled &&
@@ -6254,18 +6251,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
-  // Transfer the whole batch before deleting anything. Only the composer's
-  // durable per-comment receipts authorize deletion; text equality and an old
-  // in-memory acknowledgment are not custody of this message.
-  const restoreStoppedMessages = useCallback(async (commentIds: readonly string[], orderedIds: readonly string[], availableComments: readonly IssueDetailComment[] = []) => {
-    const byId = new Map([...availableComments, ...threadComments].map(comment => [comment.id, comment]));
+  // A late read must not transfer text into a different task's or person's composer.
+  const stopCommentReads = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => {
+    stopCommentReads.current?.abort();
+    stopCommentReads.current = null;
+  }, [issue?.id, currentUserId]);
+
+  // The Stop receipt names the messages and their order. Read their current bodies
+  // from the comment rows, not a thread window that may predate another session's edit.
+  const restoreStoppedMessages = useCallback(async (commentIds: readonly string[], orderedIds: readonly string[]) => {
+    if (!issue?.id || !currentUserId || !commentIds.length) return false;
     const ids = [...new Set(commentIds)];
-    const comments = ids.flatMap(id => {
-      const comment = byId.get(id);
-      return comment && comment.issueId === (issue?.id ?? issueId) && !comment.deletedAt && comment.authorUserId === currentUserId ? [comment] : [];
-    });
-    // Missing text cannot complete a return. The caller retries individual IDs.
-    if (comments.length !== ids.length || !comments.length) return false;
+    const signal = (stopCommentReads.current ??= new AbortController()).signal;
+    const comments = await Promise.all(ids.map(id => issuesApi.getComment(issue.id, id, { fresh: true, cache: "no-store", signal })));
+    if (signal.aborted || comments.some((comment, i) => comment.id !== ids[i] || comment.issueId !== issue.id ||
+      comment.deletedAt || comment.authorUserId !== currentUserId)) return false;
     const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments, orderedIds) ?? []);
     acknowledgeRestoredComments(comments.filter(comment => restoredIds.has(comment.id)));
     // Hide accepted IDs in the same paint as the box. Re-read custody on each
@@ -6274,7 +6275,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       ? issuesApi.deleteComment(issueId!, comment.id).then(upsertCommentInCache).then(() => true).catch(() => false)
       : false));
     return deleted.every(Boolean);
-  }, [threadComments, issueId, issue?.id, currentUserId, upsertCommentInCache, acknowledgeRestoredComments]);
+  }, [issueId, issue?.id, currentUserId, upsertCommentInCache, acknowledgeRestoredComments]);
   const deleteComment = useMutation({
     mutationFn: async ({ commentId }: { commentId: string }) =>
       issuesApi.deleteComment(issueId!, commentId),
