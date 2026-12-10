@@ -35,6 +35,7 @@ export function useTaskRetry(issue: Issue | undefined) {
   const [requestError, setRequestError] = useState<{ error: Error; key: string; replyKey?: string } | null>(null);
   const [optimistic, setOptimistic] = useState(false);
   const [takingLonger, setTakingLonger] = useState(false);
+  const [requestKey, setRequestKey] = useState<string | null>(null);
   const [reconcile, setReconcile] = useState<{ refs: string[]; sourceRunId: string | null } | null>(null);
   const mutation = useMutation({
     mutationFn: ({ issueId, identifier: _identifier, ...body }: RetryRequest) =>
@@ -50,7 +51,8 @@ export function useTaskRetry(issue: Issue | undefined) {
           replyKey: projectionKey(requestIssue.current, result.presentation) } : null);
       }
       {
-        for (const ref of refs) queryClient.setQueryData<Issue>(queryKeys.issues.detail(ref), current =>
+        // A late reply to a replaced request does not overwrite the task's newer state; the reads below refresh it.
+        if (isCurrent) for (const ref of refs) queryClient.setQueryData<Issue>(queryKeys.issues.detail(ref), current =>
           current ? { ...current, interruption: result.presentation } : current);
         // Retry can queue retained-file recovery; refresh its inspected state too.
         await Promise.all(refs.flatMap(ref => [queryKeys.issues.detail(ref), queryKeys.issues.runs(ref),
@@ -96,7 +98,7 @@ export function useTaskRetry(issue: Issue | undefined) {
       if (request.current) mutation.mutate(request.current);
     }, 10_000);
     return () => window.clearTimeout(timer);
-  }, [optimistic]);
+  }, [optimistic, requestKey]);
   useEffect(() => {
     request.current = null;
     setOptimistic(false);
@@ -110,11 +112,15 @@ export function useTaskRetry(issue: Issue | undefined) {
     if (!issue) return;
     setReconcile(null);
     setRequestError(null);
+    const observedRunId = verifiedRunId ?? issue.interruption?.observedRunId ?? issue.executionBlocker?.runId ?? null;
+    const retryAction = issue.interruption?.retryAction === "move_forward" ? "move_forward" as const : undefined;
+    // An unanswered request is resent with its key only for the same run and action; another run gets its own request.
+    if (request.current?.observedRunId !== observedRunId || request.current?.retryAction !== retryAction) request.current = null;
     if (!request.current) requestIssue.current = issue;
     mutation.reset();
-    request.current ??= { issueId: issue.id, identifier: issue.identifier, idempotencyKey: createUuid(),
-      observedRunId: verifiedRunId ?? issue.interruption?.observedRunId ?? issue.executionBlocker?.runId ?? null,
-      ...(issue.interruption?.retryAction === "move_forward" ? { retryAction: "move_forward" as const } : {}) };
+    request.current ??= { issueId: issue.id, identifier: issue.identifier, idempotencyKey: createUuid(), observedRunId,
+      ...(retryAction ? { retryAction } : {}) };
+    setRequestKey(request.current.idempotencyKey);
     setOptimistic(true);
     setTakingLonger(false);
     mutation.mutate(request.current);
