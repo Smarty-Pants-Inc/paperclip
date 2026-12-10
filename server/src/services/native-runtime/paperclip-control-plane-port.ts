@@ -121,6 +121,11 @@ function assertTerminal(value: unknown): asserts value is PrpTerminalState {
   }
 }
 
+/** The coordinator no longer names this checkpoint owner's boot and generation. */
+class CheckpointOwnerTakenError extends Error {
+  constructor() { super("native_runner_checkpoint_owner_lost"); }
+}
+
 /** Production implementation of the runner package's deliberately narrow persistence port. */
 export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #db: Db;
@@ -139,7 +144,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #taskSessionPublication?: NativeTaskSessionPublicationContext;
   readonly #taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
   readonly #resultOwner?: NativeRunnerCheckpointOwner;
-  readonly #onEventOwnerLost?: () => void;
+  readonly #onOwnerLost?: () => void;
   readonly #deferredEventObservers = new Map<string, Promise<void>>();
   #deferredObserverFailure: { error: unknown } | null = null;
   /**
@@ -182,8 +187,11 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
       /** With cross-process work, the local claim whose lease a result must still hold. */
       resultOwner?: NativeRunnerCheckpointOwner;
-      /** Called, before the append fails, when the run's coordinator refuses an owned event: another controller holds the run. */
-      onEventOwnerLost?: () => void;
+      /**
+       * Called, before the write fails, when the run's coordinator refuses this owner: an owned event
+       * append, or with cross-process work a remote checkpoint. Another controller holds the run.
+       */
+      onOwnerLost?: () => void;
       /** How long a text delta that is not the first after another event may wait for its batch. */
       streamingBatchMs?: number;
     } = {},
@@ -202,11 +210,12 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#taskSessionPublication = options.taskSessionPublication ? structuredClone(options.taskSessionPublication) : undefined;
     this.#taskSessionPublicationOwner = options.taskSessionPublicationOwner;
     this.#resultOwner = options.resultOwner;
-    this.#onEventOwnerLost = options.onEventOwnerLost;
+    this.#onOwnerLost = options.onOwnerLost;
   }
 
   #noticeOwnerLost(error: unknown): void {
-    if (error instanceof RunEventOwnerLostError) this.#onEventOwnerLost?.();
+    if (error instanceof RunEventOwnerLostError
+      || (error instanceof CheckpointOwnerTakenError && this.#nativeRecovery && crossProcessWorkEnabled())) this.#onOwnerLost?.();
   }
 
   #assertActive(options?: { signal: AbortSignal }): void {
@@ -387,7 +396,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         .then((rows) => rows[0] ?? null);
       const run = selected?.run;
       this.#assertActive(options);
-      if (owner && !selected) throw new Error("native_runner_checkpoint_owner_lost");
+      if (owner && !selected) throw new CheckpointOwnerTakenError();
       if (!run || !this.#matchesPersistedBinding(run)) {
         throw new Error("native_session_checkpoint_binding_mismatch");
       }
@@ -429,7 +438,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         updatedAt: new Date(),
       }).where(eq(heartbeatRuns.id, this.#binding.runId));
       this.#assertActive(options);
-    });
+    }).catch((error: unknown) => { this.#noticeOwnerLost(error); throw error; });
   }
 
   async appendEvent(value: NativeRunEvent | PrpEvent, options?: { signal: AbortSignal; deferPostCommitObservers?: true; streaming?: true }) {

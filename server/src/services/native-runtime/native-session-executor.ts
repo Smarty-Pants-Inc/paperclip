@@ -12931,8 +12931,8 @@ async function executePaperclipNativeSessionAttempt(
       } : undefined,
       resultOwner: crossProcessWorkEnabled() ? { ...input.execution.binding, authorityRunId: input.execution.binding.runId,
         bootId: controller.bootId, leaseOwner, generation: controllerGeneration } : undefined,
-      // Only a remote run's owned append (cross-process work) is refused this way.
-      onEventOwnerLost: () => {
+      // Only a remote run's owner is refused this way, and with cross-process work.
+      onOwnerLost: () => {
         const startup = nativeSessionStartups.get(input.execution.binding.runId);
         if (startup) void loseRemoteRun(startup).catch(() => undefined);
       },
