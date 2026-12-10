@@ -233,7 +233,7 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string }> {
+}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -283,7 +283,8 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
-  return { remoteCwd: recordedCwd };
+  return { remoteCwd: recordedCwd,
+    admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower" : "committed_result" };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards
