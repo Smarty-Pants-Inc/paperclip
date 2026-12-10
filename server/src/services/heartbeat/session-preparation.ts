@@ -15,9 +15,10 @@ import {
 } from "./run-state.js";
 import {
   buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams,
-  readConfiguredModelFromAdapterConfig, resolveTaskSessionConfigFreshness,
+  readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
   stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
+import { canSwitchPiSessionModel, isQualifiedPiSessionModel } from "./session-fingerprint-inputs.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
@@ -88,7 +89,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     agent.companyId,
     agent.id,
   );
+  const piSession = agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc";
+  const piModelSelection = piSession && agent.adapterConfig.provider === "pi_rpc";
   const sessionConfigMetadataInput = {
+      retainPiModel: !piModelSelection,
       agentIdentityKeyId: agentIdentity?.keyId,
       adapterType: agent.adapterType,
       effectiveAdapterConfig: runtimeConfig,
@@ -157,6 +161,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     };
   const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
+  const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
   const storedFingerprintDiffers = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
   const compatibleInputs: SessionMetadataInput[] = [];
   const importedManagedInstructions = Boolean(storedFingerprintDiffers && sessionConfigMetadataInput.managedInstructions?.contentHash);
@@ -183,10 +188,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
-  const previousPiInputs = storedConfig && storedFingerprintDiffers && storedConfig.version === sessionConfigMetadata.version &&
-      agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc"
+  const previousPiInputs = piSession && storedConfig && storedFingerprintDiffers && storedConfig.version === sessionConfigMetadata.version
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({
-        ...candidate, previousPiFingerprint: { fingerprint: storedConfig.fingerprint, agentConfig: agent.adapterConfig },
+        ...candidate,
+        previousPiFingerprint: {
+          fingerprint: storedConfig.fingerprint,
+          agentConfig: agent.adapterConfig,
+          configuredModel: piModelSelection ? storedModel : null,
+        },
       })) : [];
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     [...compatibleInputs, ...legacyInputs, ...previousPiInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
@@ -199,9 +208,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (!canRefresh) context.forceFreshSession = true;
   }
   const wakeSessionResetReason = describeSessionResetReason(context);
+  const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
+    && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
+    && canSwitchPiSessionModel(runtimeConfig, issueAssigneeOverrides);
   const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
     hasTaskSession: taskSession != null,
-    configuredModel,
+    // The complete fingerprint still gates continuation. Keep the exact model for the writer.
+    configuredModel: piModelMaySwitch ? null : configuredModel,
     taskSessionParams:
       taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
     configMetadata: sessionConfigMetadata,

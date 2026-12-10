@@ -36,7 +36,7 @@ export const AGENT_REVISION_FIELD_SESSION_INPUTS = {
 
 export const PAPERCLIP_RUNNER_ADAPTER_CONFIG_SESSION_INPUTS = {
   provider: kept("Selects the harness."),
-  model: kept("Selects the model."),
+  model: kept("Selects the model; excluded from admitted native Pi session compatibility, not live process identity."),
   acpxAgent: kept("Selects the ACP agent."),
   acpxSessionMode: kept("Cursor session mode."),
   codexPermissionMode: kept("Codex approval policy, when Codex is the provider; dropped for another provider."),
@@ -172,23 +172,40 @@ function readPiOverrideConfig(overrides: unknown): Record<string, unknown> | nul
 function withPiTaskConfig(overrides: unknown, config: Record<string, unknown>) {
   const original = isRecord(overrides) ? overrides : { useProjectWorkspace: null };
   const hasConfig = Object.keys(config).length > 0;
-  // Mirror the parsed override shape. False and any other non-level key remain binding.
+  // Mirror the parsed override shape. False and any other non-selection key remain binding.
   if (!hasConfig && Object.entries(original).every(([key, value]) =>
     key === "adapterConfig" || (key === "useProjectWorkspace" && value === null))) return null;
   return { ...original, adapterConfig: hasConfig ? config : null };
 }
 
-/** The Pi driver applies the level when a new process opens the saved session.
- * The level does not identify the conversation; process reuse still compares it. */
-export function sessionPiTurnSettings(adapterConfig: Record<string, unknown>, issueOverrides: unknown) {
-  const overrideConfig = readPiOverrideConfig(issueOverrides);
-  if (!overrideConfig || !hasLegalPiLevels(adapterConfig) || !hasLegalPiLevels(overrideConfig)) {
+export function isQualifiedPiSessionModel(value: unknown): value is string {
+  // Same provider/model shape as Pi admission, including namespaced model IDs.
+  return typeof value === "string" && /^[^/\s]+\/\S+$/.test(value);
+}
+
+function hasPiModelSelection(adapterConfig: Record<string, unknown>, overrides: Record<string, unknown>): boolean {
+  return isQualifiedPiSessionModel(adapterConfig.model)
+    && (!Object.hasOwn(overrides, "model") || isQualifiedPiSessionModel(overrides.model));
+}
+
+export function canSwitchPiSessionModel(adapterConfig: Record<string, unknown>, issueOverrides: unknown): boolean {
+  const overrides = readPiOverrideConfig(issueOverrides);
+  return overrides !== null && hasPiModelSelection(adapterConfig, overrides)
+    && hasLegalPiLevels(adapterConfig) && hasLegalPiLevels(overrides);
+}
+
+/** Pi applies model and level when opening the saved session in a new process. */
+export function sessionPiTurnSettings(adapterConfig: Record<string, unknown>, issueOverrides: unknown, retainModel = false) {
+  const overrides = readPiOverrideConfig(issueOverrides);
+  if (!overrides || !hasLegalPiLevels(adapterConfig) || !hasLegalPiLevels(overrides)) {
     return { adapterConfig, issueOverrides };
   }
+  const projectModel = !retainModel && hasPiModelSelection(adapterConfig, overrides);
+  const keys = projectModel ? ["model", ...PI_TASK_LEVEL_KEYS] : PI_TASK_LEVEL_KEYS;
   return {
-    adapterConfig: omitKeys(adapterConfig, PI_TASK_LEVEL_KEYS),
-    issueOverrides: PI_TASK_LEVEL_KEYS.some(key => Object.hasOwn(overrideConfig, key))
-      ? withPiTaskConfig(issueOverrides, omitKeys(overrideConfig, PI_TASK_LEVEL_KEYS)) : issueOverrides,
+    adapterConfig: omitKeys(adapterConfig, keys),
+    issueOverrides: (projectModel || keys.some(key => Object.hasOwn(overrides, key)))
+      ? withPiTaskConfig(issueOverrides, omitKeys(overrides, keys)) : issueOverrides,
   };
 }
 
@@ -259,6 +276,30 @@ export function* previousPiSessionLevelInputs(adapterConfig: Record<string, unkn
         }
       }
     }
+  }
+}
+
+/** Replay both previous writer shapes; the caller must match the entire saved fingerprint. */
+export function* previousPiSessionInputs(
+  adapterConfig: Record<string, unknown>,
+  issueOverrides: unknown,
+  agentConfig: Record<string, unknown>,
+  configuredModel: string | null,
+) {
+  const variants = [];
+  if (!configuredModel || configuredModel === adapterConfig.model) variants.push({ adapterConfig, issueOverrides });
+  const overrides = readPiOverrideConfig(issueOverrides);
+  if (overrides && isQualifiedPiSessionModel(configuredModel) && canSwitchPiSessionModel(adapterConfig, issueOverrides)) {
+    const inherited = omitKeys(overrides, ["model"]);
+    for (const taskConfig of [inherited, { ...inherited, model: configuredModel }]) {
+      variants.push({ adapterConfig: { ...adapterConfig, model: configuredModel }, issueOverrides: withPiTaskConfig(issueOverrides, taskConfig) });
+    }
+  }
+  for (const variant of variants) {
+    // The level redo already omitted levels. Earlier writers kept both settings.
+    yield sessionPiTurnSettings(variant.adapterConfig, variant.issueOverrides, true);
+    yield variant;
+    yield* previousPiSessionLevelInputs(variant.adapterConfig, variant.issueOverrides, agentConfig);
   }
 }
 
