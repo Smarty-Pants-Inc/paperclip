@@ -8,7 +8,7 @@ import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hoo
 import { taskChatHashAnchor } from "@/components/task-chat/scroll-navigation";
 import { AgentChatReadProvider } from "@/hooks/useAgentChatRead";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { agentChatOwnerId, useAgentChatViewer } from "@/hooks/useAgentChatOwnership";
+import { agentChatOwnerId, useAgentChatViewer, type AgentChatViewer } from "@/hooks/useAgentChatOwnership";
 import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
@@ -1320,6 +1320,7 @@ type IssueDetailChatTabProps = {
   mentions: MentionOption[];
   conversationMode?: boolean;
   conversationUserId?: string | null;
+  chatViewer: AgentChatViewer;
   onboardingAnalyticsUserId?: string;
   composerPause?: TaskComposerPause | null;
   composerAvailability?: { available: boolean; reason?: string };
@@ -1474,6 +1475,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   mentions,
   conversationMode,
   conversationUserId,
+  chatViewer,
   onboardingAnalyticsUserId,
   composerPause,
   composerAvailability,
@@ -1519,13 +1521,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   externalReferences,
   linkCaseReferences,
 }: IssueDetailChatTabProps) {
-  const chatViewer = useAgentChatViewer(conversationUserId);
   const canReadConversationDetails = chatViewer === "owner";
   const conversationReadOnlyNotice = chatViewer === "checking"
     ? "Checking access to this chat…"
-    : chatViewer === "other"
-      ? `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
-      : null;
+    : chatViewer === "unknown"
+      ? "Couldn’t verify the owner of this chat. Ask your own Smarty to message them."
+      : chatViewer === "other"
+        ? `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
+        : null;
   const welcome = useContext(OnboardingWelcomeContext);
   const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
   const firstUserComment = welcome ? comments.find(comment =>
@@ -3563,6 +3566,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     value instanceof ApiError && [401, 403, 404].includes(value.status),
   );
   const issue = accessError ? undefined : queriedIssue ?? coreIssueQuery.data ?? conversation?.issue ?? draftIssue;
+  const chatViewer = useAgentChatViewer(agentChatOwnerId(issue));
   const loadingTitleOwner = issue?.id;
   const handleLoadingTitleEditingChange = useCallback((editing: boolean) => {
     if (!loadingTitleOwner) return;
@@ -8704,7 +8708,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
-              canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
+              canRetry={canResolveBoardRecoveryAction && chatViewer === "owner" && !(issue.executionBlocker?.workspaceRepairRequired
                 && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} /></TaskStatusBoundary>
           )}
@@ -9207,7 +9211,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  conversationUserId={agentChatOwnerId(issue)}
+                  conversationUserId={issue.conversationUserId ?? null}
+                  chatViewer={chatViewer}
                   onboardingAnalyticsUserId={conversation && session?.browserAnalytics && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
                   composerPause={activePauseHold ? {
@@ -9315,7 +9320,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }
                   resumeAssigneePending={resumeAssigneeAgent.isPending}
                   onTryAgainNoLiveExecutionPath={
-                    issue.status === "blocked" && issue.activeRecoveryAction && (!issue.interruption || boardDecisionAfterSuccess)
+                    chatViewer === "owner" && issue.status === "blocked" && issue.activeRecoveryAction && (!issue.interruption || boardDecisionAfterSuccess)
                       ? handleTryAgainNoLiveExecutionPath
                       : undefined
                   }
