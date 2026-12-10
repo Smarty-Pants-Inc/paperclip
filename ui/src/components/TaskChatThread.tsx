@@ -2483,6 +2483,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       const item = commentItems[index];
       if (!item || (queuedCommentIds.has(comment.id) && (returnedCommentIds.has(comment.id) || !steeringAnchorByCommentId.has(comment.id)))) return;
+      // The generation stamp can arrive before the consuming run. Never draw that divider at send time.
+      if (conversationMode && item.kind === "marker" && item.variant === "session_start" &&
+        comment.authorType === "user" && !comment.conversationAnchorAt) return;
       const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
       const useSavedAnchor = (item.kind === "marker" && item.variant === "session_start") ||
         (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
