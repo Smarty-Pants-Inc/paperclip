@@ -1742,11 +1742,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const polled = byId.get(run.runId);
       if (!polled) byId.set(run.runId, run);
       else if (isTerminalRunStatus(run.status) && !isTerminalRunStatus(polled.status)) {
-        byId.set(run.runId, {
-          ...polled,
-          status: run.status,
-          finishedAt: run.finishedAt,
-        });
+        byId.set(run.runId, { ...polled, ...run });
       }
     }
     return [...byId.values()];
