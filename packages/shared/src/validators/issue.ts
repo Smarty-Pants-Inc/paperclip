@@ -1315,7 +1315,6 @@ export const addIssueCommentSchema = z.object({
    * `/name` (parseLeadingUserCommand). Only "swarm" (Google Antigravity) exists.
    */
   nativeCommand: z.literal("swarm").optional(),
-  /** Explicit only. Omission retains the default steerable Send behavior. */
   chatDelivery: chatDeliveryChoiceSchema.optional(),
 });
 

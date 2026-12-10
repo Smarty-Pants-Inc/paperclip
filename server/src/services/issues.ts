@@ -13756,7 +13756,6 @@ export function issueService(db: Db) {
         kvLabels?: Record<string, string>;
         schemaBlocks?: SchemaBlock[];
         authorizationReason?: string | null;
-        /** Server-generated chat delivery intent, inserted atomically with the comment request receipt. */
         chatDeliveryIntent?: IssueCommentChatDeliveryIntent | null;
         /** Server-only final assistant response, never a tool/progress comment. */
         completionReply?: boolean;

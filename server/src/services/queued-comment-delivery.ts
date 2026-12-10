@@ -92,7 +92,6 @@ function replacedSwarmRequestSql(companyId: string) {
         and ${recordedSwarmRequestSql(companyId, newer)}))`;
 }
 
-/** The live Pi turn's sourced user input is a receiver receipt even if its sender ACK was lost. */
 function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string) {
   return sql`exists (select 1 from ${heartbeatRuns} steered_run
     join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id

@@ -16,8 +16,6 @@ function steeringScopeKey(scope: SteeringScope): string {
   return `${scope.companyId}:${scope.issueId}:${scope.agentId}`;
 }
 
-/** Schedule one FIFO reconsideration loop per active run. Send/admission never
- * waits for provider ACK; a commit during the current pass requests another read. */
 export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): Promise<void> {
   const key = steeringScopeKey(scope);
   const current = drains.get(key);
@@ -37,8 +35,6 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
     } while (state.requested);
   })();
   void state.promise.catch(error => {
-    // A failed or uncertain provider delivery stays pending for the next
-    // committed message/readiness trigger; the durable reservation owns replay.
     console.warn("automatic queued-comment steering left input pending", { issueId: scope.issueId, error });
   }).finally(() => {
     if (drains.get(key) !== state) return;
@@ -48,9 +44,6 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
   return state.promise;
 }
 
-/** Steer the oldest eligible queued message for this run, not just the wake
- * that happened to trigger reconsideration. The same lock-time head check is
- * repeated by the shared steering adapter. */
 export async function steerCommittedQueuedComment(
   db: Db,
   scope: SteeringScope & { commentId?: string },
@@ -86,9 +79,6 @@ export async function steerCommittedQueuedComment(
   if (board.state !== "deferred" || board.steeringDisposition !== "available" || board.queueId !== head.queueId ||
       board.targetRunId !== row.run.id || !board.entries.some(entry => entry.comment.id === head.commentId) ||
       board.entries.some(({ comment: item }) => isConversationReset(item.body))) return;
-  // The opt-in countdown belongs to the originating browser. Do not race its
-  // Edit/Cancel window with server-side steering; explicit Steer still uses
-  // the shared adapter and cancelled messages remain queued for turn-end admission.
   if (comment.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
   const accepted = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })({
     issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId,

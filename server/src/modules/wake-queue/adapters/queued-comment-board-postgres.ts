@@ -204,14 +204,10 @@ export async function findAutomaticSteeringHead(
     const ordered = ids.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
     if (ordered.some(comment => comment.chatDeliveryIntent?.state === "pending" &&
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
-    // An older wake-level Interrupt receipt predates per-message intents. It
-    // still owns the current handoff and must not be overtaken by a drain.
     if (wake.payload?.queuedCommentInterrupt) return null;
     for (const comment of ordered) {
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       const intent = comment.chatDeliveryIntent;
-      // Explicit Queue stays in the deferred FIFO for ordinary admission. An
-      // explicit Interrupt is never silently downgraded to same-turn steering.
       if (intent?.mode === "queue" || intent?.mode === "interrupt") continue;
       return { queueId: wake.id, commentId: comment.id };
     }
@@ -762,7 +758,6 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
       return { queue, turnId: acknowledgement.turnId, duplicate: false };
     } catch (error) {
       if (reservation && !steeringDeliveryIsUncertain(error, attempted)) await clearLocalSteeringReservation(db, input, reservation);
-      // A refused retry must not reject the pending identity of the original dispatch.
       if (identity && !alreadyDispatching && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
       throw error;
     }
