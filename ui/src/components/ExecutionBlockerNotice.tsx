@@ -185,6 +185,7 @@ function isWaitingCopy(text: string) {
 }
 
 const retryAlternative = "Or press Retry to try again now.";
+const sandboxStopUnconfirmedText = "This reply failed. Paperclip can’t confirm that the agent’s sandbox stopped, so it has not continued the work. It keeps checking.";
 const hasRetryInstruction = (text: string) => /\bretry\s+to\b|\b(?:press|click|choose|select)\s+retry\b/i.test(text);
 const hasOtherContinuation = (text: string) => /\bsend\s+(?:a\s+(?:new\s+)?|your\s+|another\s+|new\s+)(?:chat\s+)?message\b|\/new\b/i.test(text);
 
@@ -218,7 +219,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   retainingSlowStatus?: boolean;
@@ -237,6 +238,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   /** The observed run's agent, from its record, and the task's current assignee. */
   observedAgentId?: string | null;
   assigneeAgentId?: string | null;
+  /** The observed run's sandbox was asked to stop and has not confirmed it. */
+  observedSandboxStopPending?: boolean;
   blocker?: ExecutionBlocker | null;
   companyId?: string;
   blockers?: IssueRelationIssueSummary[];
@@ -275,6 +278,11 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     || !repairStatus && (isWaitingCopy(repairText)
       || presentation?.responsibility === "system" && (presentation.state === "working" && Boolean(presentation.recoveryStep)
         || presentation.state === "retry_scheduled" && Boolean(presentation.nextRetryAt))));
+  // The reply's run failed and a recheck is already scheduled because its sandbox has
+  // not confirmed a stop. Saved-work recovery cannot begin until it does: say that.
+  const sandboxStopUnconfirmed = observedSandboxStopPending && presentation?.state === "retry_scheduled"
+    && (repairStatus === "queued" || repairStatus === "recovering") && blocker?.workspaceRecovery?.stage === "verifying_stop"
+    && ["failed", "timed_out"].includes(blocker.runStatus ?? "");
   const personStopped = isPersonStoppedRun({ resultJson: observedResultJson, errorCode: observedErrorCode });
   const heldMessageCount = blocker?.savedMessageCount ?? 0;
   // Stop is not a failure, but it does not resolve any hold on saved messages.
@@ -400,7 +408,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     </div>);
   }
   if (takingLonger) return statusCopy(`Taking longer than usual…${canRetry ? ` ${retryAlternative}` : ""}`, <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}><span>Taking longer than usual…{canRetry ? ` ${retryAlternative}` : ""}</span>{canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>);
-  const visibleRepairText = retryInstructionText(repairText, canRetry);
+  const visibleRepairText = retryInstructionText(sandboxStopUnconfirmed ? sandboxStopUnconfirmedText : repairText, canRetry);
   const repairInstruction = repairRecovering
     ? canRetry ? ` ${retryAlternative}` : ""
     : canRetry && !hasRetryInstruction(repairText)
