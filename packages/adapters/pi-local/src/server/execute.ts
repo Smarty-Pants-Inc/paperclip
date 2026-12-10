@@ -282,6 +282,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   // Build environment
   const envConfig = parseObject(config.env);
+  // Track the caller binding before workspace defaults are merged.
+  const hasConfiguredAgentHome = Object.prototype.propertyIsEnumerable.call(envConfig, "AGENT_HOME") &&
+    typeof envConfig.AGENT_HOME === "string";
   const env: Record<string, string> = {
     ...buildPaperclipEnv(agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
@@ -343,7 +346,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const localAgentConfigDir = preparedRuntimeConfig.agentConfigDir ?? "";
   // Snapshot guest command prep before adding the controller's Pi config asset path.
   const commandPrepEnv = executionTargetIsRemote ? { ...env } : env;
-  if (executionTargetIsRemote && agentHome && commandPrepEnv.AGENT_HOME === agentHome) {
+  if (executionTargetIsRemote && !hasConfiguredAgentHome) {
     delete commandPrepEnv.AGENT_HOME;
   }
   if (localAgentConfigDir) {

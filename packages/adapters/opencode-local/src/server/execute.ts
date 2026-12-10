@@ -274,6 +274,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 
   const envConfig = parseObject(config.env);
+  // Track the caller binding before workspace defaults are merged.
+  const hasConfiguredAgentHome = Object.prototype.propertyIsEnumerable.call(envConfig, "AGENT_HOME") &&
+    typeof envConfig.AGENT_HOME === "string";
   const env: Record<string, string> = {
     ...buildPaperclipEnv(agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
@@ -353,9 +356,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const graceSec = asNumber(config.graceSec, 20);
     const commandPrepEnv = { ...preparedRuntimeConfig.env };
     if (executionTargetIsRemote) {
-      // Command prep precedes remote asset staging; neither path is a guest home.
+      // Omit unstaged controller paths without dropping a caller's guest binding.
       if (localRuntimeConfigHome) delete commandPrepEnv.XDG_CONFIG_HOME;
-      if (agentHome && commandPrepEnv.AGENT_HOME === agentHome) delete commandPrepEnv.AGENT_HOME;
+      if (!hasConfiguredAgentHome) delete commandPrepEnv.AGENT_HOME;
     }
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,

@@ -274,6 +274,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 
   const envConfig = parseObject(config.env);
+  // Track the caller binding before workspace defaults are merged.
+  const hasConfiguredAgentHome = Object.prototype.propertyIsEnumerable.call(envConfig, "AGENT_HOME") &&
+    typeof envConfig.AGENT_HOME === "string";
   const env: Record<string, string> = {
     ...buildPaperclipEnv(agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
@@ -330,8 +333,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     env.PAPERCLIP_API_KEY = authToken;
   }
   const guestEnv = buildGeminiHeadlessEnv(env);
-  // The controller-side agent home is not staged as a guest identity.
-  if (executionTargetIsRemote && guestEnv.AGENT_HOME === agentHome) delete guestEnv.AGENT_HOME;
+  // Only a caller-configured AGENT_HOME belongs in remote command prep.
+  if (executionTargetIsRemote && !hasConfiguredAgentHome) delete guestEnv.AGENT_HOME;
   const runtimeEnv = buildGeminiRuntimeEnv(env);
   const billingType = resolveGeminiBillingType(runtimeEnv);
   const timeoutSec = resolveAdapterExecutionTargetTimeoutSec(
