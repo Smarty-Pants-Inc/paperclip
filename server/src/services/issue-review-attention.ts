@@ -884,8 +884,9 @@ export async function listIssueReviewAttentionMap(
       openRecoveryIssues: recoveryPaths,
       now: new Date(),
     };
+    // Only each finding's reason is read below: skip the owner recommendations.
     const findingsByIssueId = new Map(
-      classifyIssueGraphLiveness(livenessInput).map((finding) => [
+      classifyIssueGraphLiveness(livenessInput, { skipOwnerRecommendations: true }).map((finding) => [
         finding.issueId,
         finding,
       ]),
