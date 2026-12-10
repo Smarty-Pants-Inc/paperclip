@@ -77,19 +77,26 @@ export async function retireNativeRunnerIncarnation(db: Db, owner: NativeRunnerR
   return retired.length === 1;
 }
 
-/** An owner's retirement that no successor has yet proven stopped. */
+/** An owner's retirement of the run's current Runner incarnation. A recorded
+ * exit stays with it until a new incarnation is bound to the run. */
 export type NativeRetiredRunner = {
   commandId: string;
   runnerInstanceId: string;
   incarnation: Omit<NativeRunnerIncarnation, "runnerInstanceId"> | null;
+  /** A successor already proved this incarnation exited; nothing is stopped again. */
+  stopEvidence?: NativeRetiredRunnerStopEvidence;
 };
 
-/** Reads an open retirement of this Runner instance from a coordinator row. */
-export function openNativeRunnerRetirement(value: unknown, runnerInstanceId: string | null | undefined): NativeRetiredRunner | null {
+/** Reads the retirement of this Runner instance from a coordinator row, with its recorded exit if any. */
+export function readNativeRunnerRetirement(value: unknown, runnerInstanceId: string | null | undefined): NativeRetiredRunner | null {
   const retirement = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
   if (!retirement || retirement.schema !== NATIVE_RUNNER_RETIREMENT_SCHEMA || retirement.disposition !== "retire"
-    || retirement.stoppedAt != null || typeof retirement.commandId !== "string"
+    || typeof retirement.commandId !== "string"
     || typeof retirement.runnerInstanceId !== "string" || retirement.runnerInstanceId !== runnerInstanceId) return null;
+  // A stop time without readable evidence proves nothing: that incarnation is stopped again.
+  const stopEvidence = retirement.stoppedAt != null && retirement.stopEvidence && typeof retirement.stopEvidence === "object"
+    && typeof (retirement.stopEvidence as Record<string, unknown>).kind === "string"
+    ? retirement.stopEvidence as NativeRetiredRunnerStopEvidence : undefined;
   const incarnation = retirement.incarnation && typeof retirement.incarnation === "object"
     ? retirement.incarnation as Record<string, unknown> : null;
   return {
@@ -100,6 +107,7 @@ export function openNativeRunnerRetirement(value: unknown, runnerInstanceId: str
         nonce: incarnation.nonce, pid: incarnation.pid as number, markerPath: incarnation.markerPath,
         processStartFingerprint: typeof incarnation.processStartFingerprint === "string" ? incarnation.processStartFingerprint : null,
       } : null,
+    ...(stopEvidence ? { stopEvidence } : {}),
   };
 }
 
@@ -190,6 +198,24 @@ export async function stopRetiredRemoteRunner(input: {
   const observed = result?.stdout.trim();
   if (result?.exitCode !== 0 || result.timedOut || (observed !== "not_running" && observed !== "stopped")) return null;
   return { kind: "process_exit", observed, nonce: incarnation.nonce, pid: incarnation.pid };
+}
+
+/** A new incarnation is bound to the run: the retirement of the old one has served its purpose.
+ * Ends only that exact, exit-proven retirement under the current claim. */
+export async function supersedeNativeRunnerRetirement(db: Db, owner: Omit<NativeRunnerRetirementOwner, "authorityRunId"> & { runId: string },
+  commandId: string): Promise<boolean> {
+  const cleared = await db.update(nativeRunFinalizations).set({ runnerRetirement: null }).where(and(
+    eq(nativeRunFinalizations.companyId, owner.companyId),
+    eq(nativeRunFinalizations.issueId, owner.issueId),
+    eq(nativeRunFinalizations.runId, owner.runId),
+    eq(nativeRunFinalizations.controllerBootId, owner.bootId),
+    eq(nativeRunFinalizations.controllerGeneration, owner.generation),
+    eq(nativeRunFinalizations.leaseOwner, owner.leaseOwner),
+    gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
+    sql`${nativeRunFinalizations.runnerRetirement}->>'commandId' = ${commandId}`,
+    sql`${nativeRunFinalizations.runnerRetirement}->'stoppedAt' is not null`,
+  )).returning({ runId: nativeRunFinalizations.runId });
+  return cleared.length === 1;
 }
 
 /** The successor records the exit under its own claim; zero rows means it lost the run. */

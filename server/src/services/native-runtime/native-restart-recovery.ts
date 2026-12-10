@@ -61,7 +61,7 @@ import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS } from "../fresh-continuation-fallback.js";
 import { requestNativeStartupCleanup, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-startup-cleanup.js";
-import { openNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
+import { readNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt,
   SystemRecoveryFailure, type SystemRecoveryState } from "../system-recovery-state.js";
 
@@ -2130,9 +2130,10 @@ export async function claimNativeRestartRecoveries(input: {
         : row.coordinator.attempt;
       const generation = row.coordinator.controllerGeneration + 1;
       const leaseOwner = `${controller.bootId}:${generation}:${randomUUID()}`;
-      // Read under this claim's coordinator lock; it stays until a successor records the exit.
+      // Read under this claim's coordinator lock. It stays, with any recorded exit, until a new
+      // incarnation is bound to the run, so a claim after a successor that died mid-recovery still sees it.
       const retiredRunner = claimKind === "reattach_remote_runner" && !pluginTask
-        ? openNativeRunnerRetirement(row.coordinator.runnerRetirement, row.run.runnerInstanceId) : null;
+        ? readNativeRunnerRetirement(row.coordinator.runnerRetirement, row.run.runnerInstanceId) : null;
       const event = historyEntry({
         now,
         restartKind: input.restartKind,

@@ -417,7 +417,7 @@ import {
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
 import { recordNativeRunnerRetirementStopped, rememberNativeRunnerIncarnation, stopRetiredRemoteRunner,
-  type NativeRetiredRunner } from "./native-runner-retirement.js";
+  supersedeNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
 
 type ActiveNativeSession = {
   session: NativeSession;
@@ -12042,6 +12042,11 @@ class NativeRetiredRunnerStopPendingError extends NativeControllerRecoveryWaitin
  */
 async function completeRetiredRemoteRunnerStop(input: Parameters<typeof executePaperclipNativeSession>[0],
   claim: Extract<NativeRestartRecoveryClaim, { kind: "reattach_remote_runner" }>, retired: NativeRetiredRunner): Promise<void> {
+  if (retired.stopEvidence) {
+    // A successor recorded this exit and ended before resuming; the proof carries over.
+    await input.onLog?.("stderr", `[paperclip-runner] retired runner exit already recorded (${retired.stopEvidence.kind})\n`).catch(() => undefined);
+    return;
+  }
   const target = input.runnerExecutionTarget;
   const sandbox = target?.kind === "remote" && target.transport === "sandbox" ? target : null;
   const evidence = await stopRetiredRemoteRunner({ runner: sandbox && !sandbox.runnerTask ? sandbox.runner : undefined, retired,
@@ -12087,11 +12092,27 @@ async function executePaperclipNativeSessionAttempt(
   // A retired incarnation is never adopted, not even by a Stop cleanup. Under
   // the restart claim's lease the exact process is stopped and its exit
   // recorded first; the dead-Runner path below then resumes as after a reboot.
-  if (input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.retiredRunner) {
-    await completeRetiredRemoteRunnerStop(input, input.restartRecovery, input.restartRecovery.retiredRunner);
+  // Staging rebuilds the input from the claim, so this is applied again after it.
+  let retiredRunnerExitProven = false;
+  const leaveRetiredRunner = async () => {
+    const claim = input.restartRecovery;
+    if (claim?.kind !== "reattach_remote_runner" || !claim.retiredRunner) return;
+    const retired = claim.retiredRunner;
+    if (!retiredRunnerExitProven) await completeRetiredRemoteRunnerStop(input, claim, retired);
+    retiredRunnerExitProven = true;
     if (cleanupOnly) throw new NativeCancellationPendingRecoveryError();
-    input = { ...input, restartRecovery: { ...input.restartRecovery, kind: "resume_dead_runner" } };
-  }
+    const onSpawn = input.onSpawn;
+    const binding = input.execution.binding;
+    input = { ...input, restartRecovery: { ...claim, kind: "resume_dead_runner" },
+      // The replacement incarnation is now bound to the run: the old retirement has done its work.
+      onSpawn: async meta => {
+        await onSpawn?.(meta);
+        await supersedeNativeRunnerRetirement(input.db, { companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId,
+          bootId: (await currentNativeControllerIdentity()).bootId, generation: claim.controllerGeneration, leaseOwner: claim.leaseOwner },
+        retired.commandId).catch(error => logger.warn({ err: error, runId: binding.runId }, "Retired Runner record was not cleared"));
+      } };
+  };
+  await leaveRetiredRunner();
   // Keep the exact checkpoint, but a reboot receipt proves the old process
   // cannot be reattached. The stock dead-runner path preserves session identity.
   if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget) && !cleanupOnly) {
@@ -12762,6 +12783,7 @@ async function executePaperclipNativeSessionAttempt(
     claimedStartupContext?.assertOpen();
     if (prepareAfterClaim) {
       input = await prepareAfterClaim();
+      await leaveRetiredRunner();
       if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget) && !cleanupOnly) {
         input = { ...input, restartRecovery: { ...input.restartRecovery, kind: "resume_dead_runner" } };
       }
