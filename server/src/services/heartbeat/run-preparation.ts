@@ -189,7 +189,7 @@ type RuntimeConfigSecretResolver = Pick<
   | "collectMissingAdapterConfigRuntimeBindings"
 >;
 
-function formatMissingBindingForOperator(
+function formatMissingBindingDetail(
   missing: MissingRuntimeBinding,
 ): string {
   if (missing.bindingType === "user_secret_ref") {
@@ -206,8 +206,24 @@ function formatMissingBindingForOperator(
   const secretLabel = missing.secretName
     ? `"${missing.secretName}"`
     : (missing.secretId ?? "unknown");
-  const problem = missing.errorCode === "secret_inactive" ? "not active" : "not bound";
-  return `secret ${secretLabel} ${problem} at ${missing.consumerType} ${missing.configPath}`;
+  return `secret ${secretLabel} not bound at ${missing.consumerType} ${missing.configPath}`;
+}
+
+function formatMissingBindingsFailureMessage(
+  missingBindings: MissingRuntimeBinding[],
+  remediation?: string,
+): string {
+  // Run errors are logged and shown to participants. For a disabled company
+  // secret, keep all binding details in the structured diagnostics only.
+  if (missingBindings.some((binding) =>
+    binding.bindingType === "secret_ref" && binding.errorCode === "secret_inactive"
+  )) {
+    return "configuration incomplete: a company secret is disabled";
+  }
+  const detail = missingBindings.map(formatMissingBindingDetail).join("; ");
+  return remediation === undefined
+    ? `configuration incomplete: ${detail}`
+    : `configuration incomplete: ${remediation}; ${detail}`;
 }
 
 function isConfiguredEnvBindingValue(binding: unknown) {
@@ -434,11 +450,8 @@ export async function resolveExecutionRunAdapterConfig(input: {
           requiredEnvKeys.has(binding.envKey),
       );
       if (requiredMissingBindings.length > 0) {
-        const detail = requiredMissingBindings
-          .map(formatMissingBindingForOperator)
-          .join("; ");
         throw new ConfigurationIncompleteFailure(
-          `configuration incomplete: ${requiredScopedEnvBinding.remediation}; ${detail}`,
+          formatMissingBindingsFailureMessage(requiredMissingBindings, requiredScopedEnvBinding.remediation),
           {
             configurationIncomplete: {
               reason: requiredScopedEnvBinding.reason,
@@ -456,11 +469,8 @@ export async function resolveExecutionRunAdapterConfig(input: {
       }
     }
     if (missingBindings.length > 0) {
-      const detail = missingBindings
-        .map(formatMissingBindingForOperator)
-        .join("; ");
       throw new ConfigurationIncompleteFailure(
-        `configuration incomplete: ${detail}`,
+        formatMissingBindingsFailureMessage(missingBindings),
         {
           configurationIncomplete: {
             reason: "secret_binding_missing",
