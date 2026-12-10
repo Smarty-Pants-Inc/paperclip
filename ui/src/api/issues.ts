@@ -652,8 +652,8 @@ export const issuesApi = {
           data ?? {},
         ),
     ),
-  resumeReview: (id: string, interactionId: string) =>
-    api.post<{ wakeId: string }>(`/issues/${id}/interactions/${interactionId}/resume_review`, {}),
+  resumeReview: (id: string, interactionId: string, offer: string) =>
+    api.post<{ wakeId: string }>(`/issues/${id}/interactions/${interactionId}/resume_review`, { offer }),
   rejectInteraction: (id: string, interactionId: string, reason?: string) =>
     resolveInteractionOnce(
       id,

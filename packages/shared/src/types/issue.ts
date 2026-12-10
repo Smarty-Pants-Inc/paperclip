@@ -1885,6 +1885,7 @@ export interface RequestConfirmationInteraction extends IssueThreadInteractionBa
   kind: "request_confirmation";
   /** Actor-scoped read projection; POST revalidates the same pending review under locks. */
   canResumeReview?: boolean;
+  resumeReviewOffer?: string | null;
   payload: RequestConfirmationPayload;
   result?: RequestConfirmationResult | null;
 }

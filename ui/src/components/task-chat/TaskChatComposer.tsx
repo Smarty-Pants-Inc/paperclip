@@ -112,6 +112,7 @@ export interface TaskChatComposerTakeover {
   content: ReactNode;
   /** Hides the takeover without resolving it; the pending indicator can reopen it. */
   onDismiss: () => void;
+  openRequests?: number;
   onSkip: () => Promise<void> | void;
   onShowNext?: () => void;
   /** Places Skip inside a structured question form's action row. */
@@ -545,6 +546,7 @@ export function TaskChatComposer({
     setTakeoverError(null);
     setTakeoverCollapsed(false);
   }, [takeover?.id]);
+  useEffect(() => setTakeoverCollapsed(false), [takeover?.openRequests]);
 
   useEffect(() => {
     const previousId = previousQueuedEditIdRef.current;

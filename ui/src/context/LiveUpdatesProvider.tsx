@@ -2068,6 +2068,9 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state", ref] });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
         }
+        if (action === "issue.review_resumed") {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
+        }
         if (action && ISSUE_DOCUMENT_ACTIVITY_ACTIONS.has(action)) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
           const documentKey = readString(details?.key);

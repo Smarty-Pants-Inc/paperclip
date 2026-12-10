@@ -45,7 +45,7 @@ import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
 import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
-import { canResumeNativeReview, resumeNativeReview } from "../services/native-runtime/resume-native-review.js";
+import { nativeReviewResumeOffer, resumeNativeReview } from "../services/native-runtime/resume-native-review.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import {
   childCreatedByRequest,
@@ -19129,9 +19129,10 @@ export function issueRoutes(
       const target = interaction.payload.target;
       if (target?.type !== "custom" || target.key !== "native_completion_review") return interaction;
       const allowed = await personCanActOnResumeReview(req, issue, interaction);
-      return { ...interaction, canResumeReview: allowed && await canResumeNativeReview(db, {
+      const resumeReviewOffer = allowed ? await nativeReviewResumeOffer(db, {
         companyId: issue.companyId, issueId: issue.id, interactionId: interaction.id,
-      }) };
+      }) : null;
+      return { ...interaction, canResumeReview: resumeReviewOffer !== null, resumeReviewOffer };
     }));
   }
 
@@ -19141,8 +19142,13 @@ export function issueRoutes(
     if (!issue) return;
     const authorization = await getIssueThreadInteractionResolutionAuthorization(req, res, issue, req.params.interactionId as string);
     if (!authorization) return;
+    const offer: unknown = req.body?.offer;
+    if (offer !== undefined && typeof offer !== "string") {
+      res.status(400).json({ error: "offer must be a string" });
+      return;
+    }
     const result = await resumeNativeReview(db, {
-      companyId: issue.companyId, issueId: issue.id, interactionId: authorization.current.id,
+      companyId: issue.companyId, issueId: issue.id, interactionId: authorization.current.id, offer,
       // Re-read audience/conversation authority while the issue and card are locked.
       authorize: current => personCanActOnResumeReview(req, current.issue, current.interaction),
     });
