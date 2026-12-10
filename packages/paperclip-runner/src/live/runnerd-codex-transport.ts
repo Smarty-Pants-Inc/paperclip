@@ -1911,6 +1911,12 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Provider turn recorded by the owner checkpoint when restoring an active run. */
   resumeActiveTurnId?: string | null;
   /**
+   * Exact reattach only: the item ids of one provider turn that the run's own
+   * transcript already holds. The Runner's ACK can be ahead of that transcript
+   * when the previous controller was lost before its append committed.
+   */
+  recordedTurnItemIds?: (providerTurnId: string) => Promise<readonly string[]>;
+  /**
    * Exact provider identity from the database checkpoint. A verified adopted
    * runner may use this when its original identity event has left the bounded
    * PRP replay window. Recovery remains blocked until an authenticated live
@@ -4263,6 +4269,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #warmRecoveryCompletionInFlight: Promise<void> | null = null;
   #deferredTurnStartEvents: DurableRecoveryCommittedEvent[] = [];
   #recoveryTurnBindingPending = false;
+  /** The Runner ACK an exact reattach resumed after, until thread/read binds its turn. */
+  #reattachedThroughSourceSeq: number | null = null;
   #threadId = "";
   #observedProviderModel: string | undefined;
   #sessionId: string | null = null;
@@ -4823,6 +4831,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         activeProviderTurnId === null
           ? []
           : [{ id: activeProviderTurnId, status: "inProgress" }];
+      let endedProviderTurnId: string | null = null;
       if (activeProviderTurnId === null && this.#turnId.length > 0) {
         const recoveryDeadline = Date.now() + 5_000;
         let terminal: RunnerdRecoveredTurnTerminal | null = null;
@@ -4838,6 +4847,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }
         if (terminal !== null) {
           recoveredTurns.push({ id: this.#turnId, ...terminal });
+          endedProviderTurnId = this.#turnId;
         }
       }
       if (restoreRuntimeRequests && activeProviderTurnId !== null) {
@@ -4856,6 +4866,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const priorTerminals = runnerdPriorTurnTerminals(
         this.#core?.store.state.committedEvents ?? [], this.#core?.store.state.identity.runId, this.#turnId);
       recoveredTurns.unshift(...priorTerminals.values());
+      await this.#redeliverUnrecordedTurnItems(activeProviderTurnId ?? endedProviderTurnId);
       this.#recoveryTurnBindingPending = false;
       this.#pumpEvents();
       const prepared = this.#preparedThreadWorkingDirectory();
@@ -7558,6 +7569,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
           1
         : core.store.state.ackedSourceSeq;
+    this.#reattachedThroughSourceSeq =
+      warmRecovery === null && exactAuthority && runAttachment === null &&
+      !sourceAttachmentTarget && this.options.recordedTurnItemIds
+        ? this.#eventSourceSeq
+        : null;
     const adoptedProviderIdentityIndex =
       latestProviderIdentityEventIndex(committedEvents);
     if (
@@ -8674,6 +8690,40 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#pendingDriverTraceInterpretations.length > 0,
       remaining === "held" ? PUMP_HELD_RETRY_MS : TRACE_CORRELATION_RETRY_MS,
     );
+  }
+
+  /**
+   * An exact reattach resumes delivery after the Runner's ACK. The previous
+   * controller can have journaled and acknowledged an item completion whose
+   * append to the run's transcript never committed. Queue the reattached turn's
+   * completions up to that ACK that the transcript lacks, whether the turn is
+   * live or has just ended, ahead of later events and in source order, so they
+   * take the normal delivery path to this run once.
+   */
+  async #redeliverUnrecordedTurnItems(providerTurnId: string | null): Promise<void> {
+    const through = this.#reattachedThroughSourceSeq;
+    this.#reattachedThroughSourceSeq = null;
+    const core = this.#core;
+    const recorded = this.options.recordedTurnItemIds;
+    if (through === null || providerTurnId === null || !core || !recorded) return;
+    const runId = core.store.state.identity.runId;
+    const completions = new Map<string, DurableRecoveryCommittedEvent>();
+    let observedTurn = "";
+    for (const event of core.store.state.committedEvents) {
+      if (event.sourceSeq > through) break;
+      if (event.envelope.runId !== runId) continue;
+      const payload = record(record(event.envelope.payload).payload);
+      if (event.eventType === "turn.started") observedTurn = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
+      if (event.eventType !== "item.completed" || observedTurn !== providerTurnId) continue;
+      const itemId = record(rehydrateRunnerdItemNotification(payload, this.#threadId, observedTurn).item).id;
+      if (typeof itemId === "string" && itemId.length > 0) completions.set(itemId, event);
+    }
+    if (completions.size === 0) return;
+    for (const itemId of await recorded(providerTurnId)) completions.delete(itemId);
+    if (completions.size === 0) return;
+    const missing = [...completions.values()].sort((a, b) => a.sourceSeq - b.sourceSeq);
+    this.#deferredTurnStartEvents.unshift(...missing.map(event => structuredClone(event)));
+    this.#diagnostic(`redelivering ${missing.length} acknowledged item completion(s) missing from the run transcript after reattach`);
   }
 
   /**
