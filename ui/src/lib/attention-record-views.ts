@@ -52,6 +52,28 @@ export function invalidateAttentionRecordViews(queryClient: QueryClient, company
 }
 
 /**
+ * The names an interaction's task is cached under. A task page keys its reads
+ * by the route's reference (identifier or UUID) while a card only knows the
+ * UUID, so the other names come from the cache: the key of any interactions
+ * list that holds the interaction, and the key and identifier of any cached
+ * copy of a task already named.
+ */
+export function issueCacheNames(queryClient: QueryClient, interaction: Pick<IssueThreadInteraction, "id" | "issueId">): Set<unknown> {
+  const names = new Set<unknown>([interaction.issueId]);
+  for (const [key, rows] of queryClient.getQueriesData<IssueThreadInteraction[]>({ queryKey: ["issues", "interactions"] })) {
+    if (typeof key[2] === "string" && Array.isArray(rows) && rows.some(entry => entry.id === interaction.id)) names.add(key[2]);
+  }
+  for (const [key, issue] of queryClient.getQueriesData<{ id?: string; identifier?: string | null }>({ queryKey: ["issues", "detail"] })) {
+    if (!issue || typeof key[2] !== "string") continue;
+    if (!names.has(key[2]) && !(issue.id && names.has(issue.id)) && !(issue.identifier && names.has(issue.identifier))) continue;
+    names.add(key[2]);
+    if (issue.id) names.add(issue.id);
+    if (issue.identifier) names.add(issue.identifier);
+  }
+  return names;
+}
+
+/**
  * One record, many views, in every direction (PAP-775, UX2). After a person
  * answers, accepts, rejects or withdraws an interaction in Needs You, the
  * agent's chat or task detail, every open view of it refetches in this tab:
@@ -72,9 +94,37 @@ export function invalidateInteractionRecordViews(
   // they cannot restore a question that has already been answered. Off-surface
   // background socket events opt out of cancelling `attention` so they never
   // abort an in-flight sidebar summary read.
-  for (const queryKey of keys) {
-    if (!cancelAttention && queryKey === attentionKey) continue;
-    void queryClient.cancelQueries({ queryKey });
+  if (interaction) {
+    // The answered task is known, and only its reads can predate the write, so
+    // only they are cancelled. Another task's first read has no cached copy to
+    // fall back to: cancelling it would throw away a good answer.
+    const names = issueCacheNames(queryClient, interaction);
+    // A read still in flight under a name not yet known to be this task's is
+    // left to finish: it may be another task's. If it lands holding this
+    // interaction as it was before the write, it is this task's list: give it
+    // the receipt and read it again. A row changed after the receipt is kept.
+    const receiptAt = new Date(interaction.updatedAt).getTime();
+    for (const query of queryClient.getQueryCache().findAll({ queryKey: ["issues", "interactions"], fetchStatus: "fetching" })) {
+      if (names.has(query.queryKey[2])) continue;
+      void query.promise?.then((rows) => {
+        const landed = Array.isArray(rows) ? rows.find(entry => entry?.id === interaction.id) : undefined;
+        if (!landed || new Date(landed.updatedAt).getTime() > receiptAt) return;
+        const late = { queryKey: query.queryKey, exact: true };
+        queryClient.setQueriesData<IssueThreadInteraction[]>(late, current => current?.map(entry => entry.id === interaction.id ? interaction : entry));
+        void queryClient.invalidateQueries(late);
+      }, () => undefined);
+    }
+    if (cancelAttention) void queryClient.cancelQueries({ queryKey: attentionKey });
+    for (const name of names) {
+      for (const view of ["interactions", "pending-questions", "decision-receipts"]) {
+        void queryClient.cancelQueries({ queryKey: ["issues", view, name] });
+      }
+    }
+  } else {
+    for (const queryKey of keys) {
+      if (!cancelAttention && queryKey === attentionKey) continue;
+      void queryClient.cancelQueries({ queryKey });
+    }
   }
   if (interaction) {
     // UUID and identifier routes can both be mounted. Give every cached copy
