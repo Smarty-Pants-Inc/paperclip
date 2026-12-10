@@ -167,6 +167,8 @@ export async function testEnvironment(
     if (config.managedAiConnection && targetIsRemote) {
       try {
         const hostHome = env.GROK_HOME;
+        // This is a staging source, not a guest home, even if staging fails.
+        delete env.GROK_HOME;
         stagedHome = await stageGrokHomeForSync(hostHome, { runId });
         // `cwd` is the remote target path here, never a host directory, so the
         // runtime gets an empty host workspace to stage from and the remote
@@ -204,7 +206,7 @@ export async function testEnvironment(
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
 
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, env, { localEnv: runtimeEnv });
     checks.push({
       code: "grok_command_resolvable",
       level: "info",

@@ -351,18 +351,25 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     );
     const timeoutSec = adapterExecutionTimeout.timeoutSec;
     const graceSec = asNumber(config.graceSec, 20);
+    const commandPrepEnv = { ...preparedRuntimeConfig.env };
+    if (executionTargetIsRemote) {
+      // Command prep precedes remote asset staging; neither path is a guest home.
+      if (localRuntimeConfigHome) delete commandPrepEnv.XDG_CONFIG_HOME;
+      if (agentHome && commandPrepEnv.AGENT_HOME === agentHome) delete commandPrepEnv.AGENT_HOME;
+    }
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,
       target: executionTarget,
       installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env: runtimeEnv,
+      env: commandPrepEnv,
       timeoutSec,
       graceSec,
       onLog,
     });
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandPrepEnv, {
+      localEnv: runtimeEnv,
       installCommand: SANDBOX_INSTALL_COMMAND,
       timeoutSec,
     });

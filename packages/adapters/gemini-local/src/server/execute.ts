@@ -329,6 +329,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (authToken) {
     env.PAPERCLIP_API_KEY = authToken;
   }
+  const guestEnv = buildGeminiHeadlessEnv(env);
+  // The controller-side agent home is not staged as a guest identity.
+  if (executionTargetIsRemote && guestEnv.AGENT_HOME === agentHome) delete guestEnv.AGENT_HOME;
   const runtimeEnv = buildGeminiRuntimeEnv(env);
   const billingType = resolveGeminiBillingType(runtimeEnv);
   const timeoutSec = resolveAdapterExecutionTargetTimeoutSec(
@@ -342,12 +345,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
     cwd,
-    env: runtimeEnv,
+    env: guestEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, guestEnv, {
+    localEnv: runtimeEnv,
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });
