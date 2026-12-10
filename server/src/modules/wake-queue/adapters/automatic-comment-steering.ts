@@ -3,31 +3,43 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } fr
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { isConversationReset } from "../../../services/agent-conversations.js";
 import { logActivity } from "../../../services/activity-log.js";
-import { createAutomaticQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
+import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
 
-const drains = new Map<string, Promise<void>>();
+type SteeringDrain = { requested: boolean; promise: Promise<void> };
+const drains = new Map<string, SteeringDrain>();
 
 /** Schedule one FIFO reconsideration loop per active run. Send/admission never
- * waits for provider ACK; another commit merely observes the existing drain. */
-export function reconsiderQueuedCommentSteering(db: Db, scope: { companyId: string; issueId: string; agentId: string }) {
+ * waits for provider ACK; a commit during the current pass requests another read. */
+export function reconsiderQueuedCommentSteering(db: Db, scope: { companyId: string; issueId: string; agentId: string }): Promise<void> {
   const key = `${scope.companyId}:${scope.issueId}:${scope.agentId}`;
-  if (drains.has(key)) return;
-  const drain = (async () => {
-    for (;;) {
-      const accepted = await steerCommittedQueuedComment(db, scope);
-      if (!accepted) return;
-    }
+  const current = drains.get(key);
+  if (current) {
+    current.requested = true;
+    return current.promise;
+  }
+  const state: SteeringDrain = { requested: true, promise: Promise.resolve() };
+  drains.set(key, state);
+  state.promise = (async () => {
+    do {
+      state.requested = false;
+      for (;;) {
+        const accepted = await steerCommittedQueuedComment(db, scope);
+        if (!accepted) break;
+      }
+    } while (state.requested);
   })();
-  drains.set(key, drain);
-  void drain.catch(error => {
+  void state.promise.catch(error => {
     // A failed or uncertain provider delivery stays pending for the next
     // committed message/readiness trigger; the durable reservation owns replay.
     console.warn("automatic queued-comment steering left input pending", { issueId: scope.issueId, error });
   }).finally(() => {
-    if (drains.get(key) === drain) drains.delete(key);
+    if (drains.get(key) !== state) return;
+    drains.delete(key);
+    if (state.requested) void reconsiderQueuedCommentSteering(db, scope);
   });
+  return state.promise;
 }
 
 /** Steer the oldest eligible queued message for this run, not just the wake
@@ -53,6 +65,8 @@ export async function steerCommittedQueuedComment(
     eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt),
   ));
   if (!wake || !comment || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext))) return;
+  if (!comment.authorAgentId && (!row.issue.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING !== "true")) return;
+  if (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn") return;
   if (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn") return;
   if (comment.body.trim() === "/new" || isConversationReset(comment.body)) return;
   const actor = comment.authorAgentId
@@ -67,7 +81,7 @@ export async function steerCommittedQueuedComment(
   if (board.state !== "deferred" || board.steeringDisposition !== "available" || board.queueId !== head.queueId ||
       board.targetRunId !== row.run.id || !board.entries.some(entry => entry.comment.id === head.commentId) ||
       board.entries.some(({ comment: item }) => isConversationReset(item.body))) return;
-  const accepted = await createAutomaticQueuedCommentSteering(db)({
+  const accepted = await createBoardQueuedCommentSteering(db)({
     issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId,
   });
   await logActivity(db, { companyId: scope.companyId, ...actor, action: "issue.queued_comment_steered",

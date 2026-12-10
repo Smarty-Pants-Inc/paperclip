@@ -1279,6 +1279,7 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentChatDeliveryIntent,
   IssueRecentComments,
   IssueChatBootstrap,
   IssueChatBootstrapItem,
