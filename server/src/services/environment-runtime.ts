@@ -3803,7 +3803,7 @@ function createPluginEnvironmentDriver(
     } catch (error) {
       await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",
         failureReason: "release_cleanup_failed", releasedAt: new Date(), updatedAt: new Date(),
-      }).where(and(scope, inArray(environmentLeases.status, ["active", "retained"]),
+      }).where(and(scope, inArray(environmentLeases.status, ["active", "retained"]), selectedLeaseStateSql(selected),
         eq(environmentLeases.providerLeaseId, input.lease.providerLeaseId!))),
       { companyId: input.lease.companyId, runId: input.lease.heartbeatRunId ?? undefined });
       throw error;
