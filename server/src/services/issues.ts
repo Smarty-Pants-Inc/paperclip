@@ -12307,15 +12307,15 @@ export function issueService(db: Db) {
         const stageHandOver = reviewer?.type === "agent" ? reviewer.agentId === nextAgentId && !nextUserId
           : reviewer?.type === "user" ? reviewer.userId === nextUserId && !nextAgentId : false;
         // Entering review keeps only the outgoing holder's own request, also when
-        // the holder stays. A later stage keeps what entry kept, except a request
-        // the outgoing reviewer made for itself.
+        // the holder stays. A later stage keeps only a request that an entry bound
+        // to its holder's submission.
         const enteringReview = nextStage?.status === "pending" && parseIssueExecutionState(receiptExisting.executionState)?.status !== "pending";
         if (assigneeChanged || enteringReview) {
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
             reason: "Task assignment changed", exceptId: caseHandoffId,
             agentTransfersOnly: stageHandOver || !assigneeChanged, terminalIntentsOnly: !assigneeChanged,
             keepTerminalIntentFromAgentId: enteringReview && (stageHandOver || !assigneeChanged) ? receiptExisting.assigneeAgentId : undefined,
-            dropTerminalIntentFromAgentId: stageHandOver && !enteringReview ? receiptExisting.assigneeAgentId : undefined,
+            dropUnboundTerminalIntents: stageHandOver && !enteringReview,
             publications: activityPublications });
           // Bound only for the locked holder's own submission: a writer that names
           // its acting agent must name that holder.
