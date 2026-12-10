@@ -70,6 +70,7 @@ const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: strin
   ["services/native-runtime/native-run-finalizer.ts", "const terminalState = applyNativeAcceptedOutcome(acceptedOutcome, terminal).runTerminalState;", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-provider-failure-evidence.ts", "terminal.turnTerminalState !== \"failed\" || terminal.runTerminalState !== \"failed\") return null;", "reads the committed turn failure itself, which decides the accepted outcome"],
   ["services/heartbeat/run-completion.ts", "adapterResult.nativeFinalization.terminal.runTerminalState;", "adapter result terminal, already effective (the executor applies the accepted outcome)"],
+  ["services/tool-access/connections/content-cleaning.ts", "\"prpRunTerminalState\", \"prpTurnTerminalState\", \"prpReportedWorkDisposition\", \"finalResponseRecorded\", \"finalResponseDisposition\",", "key names a connection-data deletion keeps on a settled run; it keeps the saved value unchanged and reads no outcome"],
 ];
 
 function sourceFiles(dir: string): string[] {

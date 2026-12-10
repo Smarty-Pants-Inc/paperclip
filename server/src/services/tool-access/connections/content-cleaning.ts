@@ -83,13 +83,46 @@ export const RUN_RESULT_KEPT_KEYS: ReadonlySet<string> = new Set([
   "queuedCommentInterruptQueueId", "queuedSteeringAcknowledgements", "continuousReplies", "replacedProviderLeaseIds", "nativeStartupCleanup",
   "executionBeforeRestore", "remoteWorkspaceRestore", "workspaceRestorePath", "externalWorkspaceInspection", "environmentProvider",
   "claudeCodeEngine", "savedPlanRevisionId", "instructionSave",
+  // Committed tool receipts, reduced to RECEIPT_KEPT_FIELDS: owed-question, publication-proof and monitor reads need them.
+  "semanticToolReceipts",
 ]);
 
-/** Keeps only RUN_RESULT_KEPT_KEYS at the top level of a run's result_json. */
+/**
+ * Fields of a semantic tool receipt (at any depth) that a deletion keeps: the operation, its disposition, ids, sizes and
+ * hashes. Settled-run reads use exactly these: a progress post's commentId (an owed question stays owed), a document's
+ * id and revision and a file's attachment, size and hash (publication proof), and a monitor's task, status and time.
+ * The tool's arguments and results otherwise go. A filename is the attachment's own name, which the deletion keeps.
+ */
+export const RECEIPT_KEPT_FIELDS: ReadonlySet<string> = new Set([
+  "operationId", "input", "result", "disposition", "status", "commandId", "source", "entityRefs", "id",
+  "commentId", "sourceCommentId", "document", "latestRevisionId", "attachmentId", "prepared", "filename", "byteSize", "sha256",
+  "uploadId", "workSessionId", "taskId", "monitor", "nextCheckAt", "interaction", "sourceRunId",
+]);
+
+function receiptMetadata(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(receiptMetadata);
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => RECEIPT_KEPT_FIELDS.has(key))
+    .map(([key, entry]) => [key, receiptMetadata(entry)]));
+}
+
+/** Kept keys whose value still holds text: each is reduced to its non-text fields. */
+const KEPT_KEY_CLEANERS: Readonly<Record<string, (value: unknown) => unknown>> = {
+  semanticToolReceipts: (receipts) => isRecord(receipts)
+    ? Object.fromEntries(Object.entries(receipts).map(([key, receipt]) => [key, receiptMetadata(receipt)]))
+    : receipts,
+  // The repaired run's former error column: keep its schema, code and time, not its text.
+  recoveredExecutionFailure: (failure) => isRecord(failure)
+    ? Object.fromEntries(Object.entries(failure).filter(([key]) => key !== "error"))
+    : failure,
+};
+
+/** Keeps only RUN_RESULT_KEPT_KEYS at the top level of a run's result_json, with KEPT_KEY_CLEANERS applied. */
 export function withOnlyKeptRunKeys(value: Record<string, unknown> | null): { value: Record<string, unknown> | null; changed: boolean } {
   if (!isRecord(value)) return { value, changed: false };
-  const kept = Object.fromEntries(Object.entries(value).filter(([key]) => RUN_RESULT_KEPT_KEYS.has(key)));
-  const changed = Object.keys(kept).length !== Object.keys(value).length;
+  const kept = Object.fromEntries(Object.entries(value).filter(([key]) => RUN_RESULT_KEPT_KEYS.has(key))
+    .map(([key, entry]) => [key, KEPT_KEY_CLEANERS[key]?.(entry) ?? entry]));
+  const changed = canonicalNativeJson(kept) !== canonicalNativeJson(value);
   return { value: changed ? kept : value, changed };
 }
 
