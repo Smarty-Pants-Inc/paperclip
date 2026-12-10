@@ -95,6 +95,7 @@ import { agentRouteRef } from "../lib/utils";
 import { markdownToPlainText } from "../lib/markdown-plain-text";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
+import { invalidateAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
 
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
@@ -715,13 +716,13 @@ function invalidateVisibleIssueRunQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(issueRef) });
     // Steering capability follows the runner's turn, not only message changes:
     // a waiting message can become steerable when the turn starts running.
-    queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(issueRef) });
+    void invalidateAfterInFlightRead(queryClient, queryKeys.issues.queuedComments(issueRef));
     if (status && TERMINAL_RUN_STATUSES.has(status)) {
       // A final comment can race the last in-flight history fetch. Reconcile
       // persisted messages after the turn settles.
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueRef) });
       // A confirmation waits for its source run's workspace to finalize.
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(issueRef) });
+      void invalidateAfterInFlightRead(queryClient, queryKeys.issues.interactions(issueRef));
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(issueRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(issueRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProductPullRequestRefresh(issueRef) });
@@ -2573,7 +2574,7 @@ function handleLiveEvent(
     const issueId = readString(payload.issueId);
     if (issueId) {
       for (const ref of resolveIssueQueryRefs(queryClient, expectedCompanyId, issueId, payload)) {
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
+        void invalidateAfterInFlightRead(queryClient, queryKeys.issues.queuedComments(ref));
       }
     }
     return;

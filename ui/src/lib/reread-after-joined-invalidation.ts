@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { hashKey, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 
 /**
  * An invalidation that lands while a read is in flight joins that read
@@ -29,4 +29,31 @@ export function useRereadAfterJoinedInvalidation(
       }
     });
   }, [queryClient, hash, enabled]);
+}
+
+const rereadAfterInFlight = new WeakSet<Query>();
+
+/**
+ * A live change can arrive while a read of the same key is already in flight and
+ * already invalidated (for example by the first healthy socket open). That
+ * invalidation is then no state change, and the read, or the identical GET the API
+ * client shares with it, can predate the change. Invalidate now, and read once more
+ * after each such in-flight read settles.
+ */
+export function invalidateAfterInFlightRead(queryClient: QueryClient, queryKey: QueryKey): Promise<void> {
+  const cache = queryClient.getQueryCache();
+  for (const query of cache.findAll({ queryKey })) {
+    if (query.state.fetchStatus !== "fetching" || rereadAfterInFlight.has(query)) continue;
+    rereadAfterInFlight.add(query);
+    const unsubscribe = cache.subscribe((event) => {
+      if (event.query !== query) return;
+      const settled = event.type === "removed" ||
+        (event.type === "updated" && (event.action.type === "success" || event.action.type === "error"));
+      if (!settled) return;
+      unsubscribe();
+      rereadAfterInFlight.delete(query);
+      if (event.type !== "removed") void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+    });
+  }
+  return queryClient.invalidateQueries({ queryKey });
 }
