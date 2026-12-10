@@ -25,7 +25,7 @@ These permission keys have no blanket grant for new standard agents: `agents:cre
 
 ### The agent that hired another agent
 
-The agent that hired a target (the server-written `agent.hire_created` or `agent.created` record names it), while the target still reports directly to it, may pause and terminate the target, set its monthly agent budget and change its permission grants. It needs no grant for this. A report it took back from a hire that it terminated itself counts too. Limits:
+The agent that hired a target (the server-written `agent.hire_created` or `agent.created` record names it), while the target still reports directly to it, may pause and terminate the target, set its monthly agent budget and change its permission grants. It needs no grant for this. A report it took back from a hire that it terminated itself counts too, and so on through each such hand-back (the agent that retired a hirer takes over its reports). Hiring under, re-pointing to, or assigning work to a retired agent is refused. Limits:
 
 - A terminate is refused with `409 agent_holds_open_work {issueIds, reportIds}` while the target holds open tasks or reports. Move each task (`PATCH /api/issues/{id}`) and re-point each report (`PATCH /api/agents/{id}`) first. The check runs in the terminate's transaction, serialized with new assignments and reports.
 - The budget may not exceed the agent's own active monthly budget, and may not be 0 (no limit) while it has one.

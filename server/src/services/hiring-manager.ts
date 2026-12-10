@@ -20,27 +20,29 @@ async function hirersOf(db: Db, companyId: string, agentIds: string[]) {
 
 /**
  * The server-written hire record (actor = the hiring agent, which agents cannot
- * edit) names the manager as the target's hirer. When the target's hirer was
- * terminated by this manager, the hirer's own hire record is followed, so a
- * manager keeps authority over the reports it took back from a hire it retired.
- * A hirer retired by anyone else ends the walk.
+ * edit) names the manager as the target's hirer. Authority over a report also
+ * passes to the agent that retired the report's hirer, because that agent takes
+ * the report back; it passes on at each such hand-back. A hirer retired by a
+ * person (or not retired) ends the walk.
  */
 async function hiredBy(db: Db, companyId: string, managerId: string, targetId: string) {
-  let frontier = [targetId];
-  const seen = new Set(frontier);
-  for (let depth = 0; depth < MAX_RETIRED_HIRER_DEPTH && frontier.length > 0; depth++) {
-    const hirerIds = (await hirersOf(db, companyId, frontier)).filter((id) => !seen.has(id));
-    if (hirerIds.includes(managerId)) return true;
-    if (hirerIds.length === 0) return false;
-    hirerIds.forEach((id) => seen.add(id));
-    const retiredByManager = await db.selectDistinct({ id: activityLog.entityId }).from(activityLog).where(and(
-      eq(activityLog.companyId, companyId), eq(activityLog.entityType, "agent"), inArray(activityLog.entityId, hirerIds),
-      eq(activityLog.action, "agent.terminated"), eq(activityLog.actorType, "agent"), eq(activityLog.actorId, managerId),
+  const seen = new Set([targetId]);
+  let frontier = await hirersOf(db, companyId, [targetId]);
+  for (let depth = 0; depth < MAX_RETIRED_HIRER_DEPTH; depth++) {
+    frontier = frontier.filter((id) => !seen.has(id));
+    if (frontier.includes(managerId)) return true;
+    if (frontier.length === 0) return false;
+    frontier.forEach((id) => seen.add(id));
+    const retired = await db.select({ id: agents.id }).from(agents).where(and(
+      eq(agents.companyId, companyId), inArray(agents.id, frontier), eq(agents.status, "terminated"),
     ));
-    const retired = retiredByManager.length === 0 ? [] : await db.select({ id: agents.id }).from(agents).where(and(
-      eq(agents.companyId, companyId), inArray(agents.id, retiredByManager.map((row) => row.id)), eq(agents.status, "terminated"),
+    if (retired.length === 0) return false;
+    const receivers = await db.selectDistinct({ id: activityLog.actorId }).from(activityLog).where(and(
+      eq(activityLog.companyId, companyId), eq(activityLog.entityType, "agent"),
+      inArray(activityLog.entityId, retired.map((row) => row.id)), eq(activityLog.action, "agent.terminated"),
+      eq(activityLog.actorType, "agent"),
     ));
-    frontier = retired.map((row) => row.id);
+    frontier = receivers.map((row) => row.id);
   }
   return false;
 }
