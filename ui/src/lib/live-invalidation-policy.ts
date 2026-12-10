@@ -739,7 +739,11 @@ export function shouldReconcileOnInitialHealthyOpen(
       return false;
     }
   }
-  if (query.state.fetchStatus === "fetching") return false;
+  // A task's cards have no other refresh: a read that started before the first
+  // subscription can miss a card created in that gap, so reconcile it after it settles.
+  if (query.state.fetchStatus === "fetching") {
+    return startsWithQueryKey(queryKey, ["issues", "interactions"]);
+  }
   const updatedAt = query.state.dataUpdatedAt;
   if (
     isInitialOpenFreshSkippableQuery(companyId, queryKey, options?.onAttentionSurface ?? false) &&

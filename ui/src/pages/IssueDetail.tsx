@@ -1,4 +1,5 @@
 import { createUuid } from "@/lib/uuid";
+import { useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
@@ -3822,6 +3823,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issueId ?? "pending",
     ),
   });
+  useRereadAfterJoinedInvalidation(queryClient, queryKeys.issues.interactions(issueId ?? "pending"), !!issueId);
 
   const {
     data: attachments,
@@ -3912,7 +3914,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const boardDecisionAfterSuccess = resolvedAfterSuccess && issue?.activeRecoveryAction?.ownerType === "board";
   const { data: queuedMessageWait } = useQuery<IssueQueuedCommentQueue, Error, IssueQueuedCommentQueue["executionWait"]>({
     queryKey: queryKeys.issues.queuedComments(issue?.id ?? issueId ?? ""),
-    queryFn: () => issuesApi.getQueuedComments(issue?.id ?? issueId!),
+    // Same read as the composer's: a live refresh may run whichever observer's queryFn.
+    queryFn: async () => normalizeIssueQueuedCommentQueue(
+      await issuesApi.getQueuedComments(issue?.id ?? issueId!),
+      issue?.id ?? issueId!,
+    ),
     enabled: false, // Observe the composer's queue; do not add another read or poll.
     select: queue => queue.entries.length ? queue.executionWait : null,
   });
