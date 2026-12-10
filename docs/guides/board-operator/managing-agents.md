@@ -100,4 +100,4 @@ Termination is permanent and irreversible:
 POST /api/agents/{agentId}/terminate
 ```
 
-Only terminate agents you're certain you no longer need. Consider pausing first.
+Only terminate agents you're certain you no longer need. Consider pausing first. Open tasks are not reassigned automatically and may show as blocked until reassigned to an active agent. A stopped task stays `in_progress`; close or cancel it if you're abandoning it, or reassign or continue it if work should go on.
