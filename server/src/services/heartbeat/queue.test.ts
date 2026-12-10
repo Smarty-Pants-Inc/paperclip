@@ -272,7 +272,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
         resultJson: scenario === "stopped" ? { personStop: { requestedAt: new Date().toISOString() } } : {},
       }).returning();
       await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issue.id));
-      if (scenario === "agent" || scenario === "closing" || scenario === "chat-default") {
+      if (scenario === "agent" || scenario === "person" || scenario === "closing" || scenario === "chat-default") {
         await appendHeartbeatRunEvent(db, { companyId: f.company.id, runId: run.id, agentId: recipient.id,
           eventType: "turn.started", payload: { prpEvent: { turnId: "automatic-comment-turn" } } });
       }
@@ -299,7 +299,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
           contextSnapshot: { issueId: f.issue.id, wakeCommentId: comment.id, wakeCommentIds: [comment.id],
             ...(scenario === "fresh" ? { forceFreshSession: true } : {}) },
         });
-        const expected = scenario === "agent" || scenario === "chat-default";
+        const expected = scenario === "agent" || scenario === "person" || scenario === "chat-default";
         const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
         const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, recipient.id));
         expect(automaticSteering.sent).toEqual(expected ? [comment.id] : []);
@@ -312,7 +312,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
           expect(wakes.filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
           expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, recipient.id))).toHaveLength(1);
           const activities = await db.select().from(activityLog).where(eq(activityLog.action, "issue.queued_comment_steered"));
-          expect(activities).toEqual([expect.objectContaining({ actorType: "agent", actorId })]);
+          expect(activities).toEqual([expect.objectContaining({ actorType: person ? "user" : "agent", actorId })]);
           expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.issue.id))).toHaveLength(1);
         } else expect(saved.resultJson?.queuedSteeringAcknowledgements).toBeUndefined();
         process.stdout.write(`AUTO_STEER_PG ${JSON.stringify({ scenario, runId: run.id, commentId: comment.id,
