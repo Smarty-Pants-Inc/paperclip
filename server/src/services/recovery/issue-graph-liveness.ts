@@ -556,9 +556,20 @@ function finding(input: {
   };
 }
 
-export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): IssueLivenessFinding[] {
+/**
+ * `skipOwnerRecommendations` is for a caller that reads only each finding's
+ * state and reason: its findings recommend no owner, and it does not pay for
+ * the owner pass, which checks every agent of the company.
+ */
+export function classifyIssueGraphLiveness(
+  input: IssueGraphLivenessInput,
+  options: { skipOwnerRecommendations?: boolean } = {},
+): IssueLivenessFinding[] {
   const index = createIssueGraphLivenessIndex(input);
   const { nowMs, agentsById } = index;
+  const ownerCandidatesFor = (issue: IssueLivenessIssueInput): IssueLivenessOwnerCandidate[] => options.skipOwnerRecommendations
+    ? []
+    : ownerCandidatesForRecoveryIssue(issue, index, { includeStalledAssignee: true });
   const issuesById = new Map(input.issues.map((issue) => [issue.id, issue]));
   const blockersByBlockedIssueId = new Map<string, IssueLivenessRelationInput[]>();
   const unresolvedBlockers = new Set<string>();
@@ -612,9 +623,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     if (reviewIssue.status !== "in_review") return null;
     if (reviewPaths(index, reviewIssue).length > 0) return null;
 
-    const ownerCandidates = ownerCandidatesForRecoveryIssue(reviewIssue, index, {
-      includeStalledAssignee: true,
-    });
+    const ownerCandidates = ownerCandidatesFor(reviewIssue);
 
     const hasPendingExecutionState = reviewIssue.executionState?.status === "pending";
     const participant = hasPendingExecutionState
@@ -678,9 +687,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     blocker: IssueLivenessIssueInput,
     dependencyPath: IssueLivenessIssueInput[],
   ): IssueLivenessFinding | null {
-    const ownerCandidates = ownerCandidatesForRecoveryIssue(blocker, index, {
-      includeStalledAssignee: true,
-    });
+    const ownerCandidates = ownerCandidatesFor(blocker);
 
     if (blocker.status === "cancelled") {
       return finding({
