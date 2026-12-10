@@ -82,6 +82,7 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
+      - -check-failure = review
     merge_conditions: []
 priority_rules:
   - name: revert
