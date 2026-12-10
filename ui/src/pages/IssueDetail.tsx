@@ -1716,6 +1716,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     queryKey: [...queryKeys.issues.runs(issueQueryRef), "steered", steeredRunIds],
     queryFn: () => activityApi.runsByIdsForIssue(issueQueryRef, steeredRunIds),
     enabled: !!issueId && steeredRunIds.length > 0,
+    // A widened request keeps the rows already read for steers still on the page.
+    placeholderData: previous => previous?.filter(run => steeredRunIds.includes(run.runId)),
   });
   const linkedRuns = useMemo(() => {
     const history = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
@@ -2798,7 +2800,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityPending ||
               linkedRunsPending ||
               (conversationMode && observedRunIds.length > 0 && commentRuns.isPending) ||
-              (steeredRunIds.length > 0 && steeredRuns.isPending) ||
+              (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
             }
