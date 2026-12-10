@@ -45,7 +45,7 @@ export { hasRetainedExternalChatRetry } from "./domain/context.js";
 export { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringComment, isAutomaticSteeringWake } from "./domain/policy.js";
 export { closeConversationResetHold, readBoardQueuedComments };
 export { createQueuedCommentSteeringAdapter, registerBoardQueuedCommentSteering } from "./adapters/queued-comment-board-postgres.js";
-export { steerCommittedQueuedComment } from "./adapters/automatic-comment-steering.js";
+export { reconsiderQueuedCommentSteering, steerCommittedQueuedComment } from "./adapters/automatic-comment-steering.js";
 export { QUEUED_MESSAGE_DISCARD_REASON } from "./domain/values.js";
 export type {
   IssueSnapshot,

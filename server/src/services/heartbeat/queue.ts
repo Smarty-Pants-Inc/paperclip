@@ -5654,14 +5654,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // executing these effects; comment creation has already committed.
             // Never steer under admission's issue lock: this use case owns it.
             if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot)) {
-              try {
-                const { steerCommittedQueuedComment } = await import("../../modules/wake-queue/index.js");
-                await steerCommittedQueuedComment(db, { companyId: agent.companyId, issueId: issueId!, agentId, commentId: wakeCommentId });
-              } catch (err) {
-                // Closing/Stop/configuration and delivery races retain the exact
-                // durable wake, just as a failed page steer does.
-                logger.warn({ err, issueId, commentId: wakeCommentId }, "automatic comment steering left message queued");
-              }
+              // This admission has committed. Drain oldest steerable input in
+              // the background; a Send must never wait for the provider ACK.
+              void import("../../modules/wake-queue/index.js").then(({ reconsiderQueuedCommentSteering }) =>
+                reconsiderQueuedCommentSteering(db, { companyId: agent.companyId, issueId: issueId!, agentId }),
+              ).catch(err => logger.warn({ err, issueId, commentId: wakeCommentId },
+                "automatic comment steering left message queued"));
             }
             if (!oldestPersonWake) return;
             // The newer receipt is committed before retrying the oldest. Normal

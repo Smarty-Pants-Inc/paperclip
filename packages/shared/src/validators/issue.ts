@@ -1290,6 +1290,11 @@ export const sendChatMessageSchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(240),
 }).strict();
 
+export const chatDeliveryChoiceSchema = z.object({
+  mode: z.enum(["queue", "interrupt"]),
+  runId: z.uuid().nullable(),
+}).strict();
+
 export const markIssueReadSchema = z.object({ throughCommentId: z.uuid().optional() }).strict();
 
 export const addIssueCommentSchema = z.object({
@@ -1310,6 +1315,8 @@ export const addIssueCommentSchema = z.object({
    * `/name` (parseLeadingUserCommand). Only "swarm" (Google Antigravity) exists.
    */
   nativeCommand: z.literal("swarm").optional(),
+  /** Explicit only. Omission retains the default steerable Send behavior. */
+  chatDelivery: chatDeliveryChoiceSchema.optional(),
 });
 
 export type AddIssueComment = z.infer<typeof addIssueCommentSchema>;
