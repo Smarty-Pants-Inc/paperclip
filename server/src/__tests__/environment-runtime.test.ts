@@ -11,7 +11,7 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   buildSshEnvLabFixtureConfig,
   getSshEnvLabSupport,
@@ -20,6 +20,9 @@ import {
 } from "@paperclipai/adapter-utils/ssh";
 import {
   activityLog,
+  agentWakeupRequests,
+  authUsers,
+  companyMemberships,
   workspaceOperations,
   costEvents,
   agents,
@@ -253,6 +256,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     await db.delete(issues);
     await db.delete(costEvents);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(agents);
     await db.delete(environments);
     await db.delete(executionWorkspaces);
@@ -260,6 +264,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     await db.delete(companySecretVersions);
     await db.delete(companySecrets);
     await db.delete(projects);
+    await db.delete(companyMemberships);
     await db.delete(companies);
     await db.$client.end({ timeout: 1 });
   });
@@ -5481,6 +5486,86 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       expect(f.call.mock.calls.filter(call => call[1] === "environmentDestroyLease")).toHaveLength(0);
     } finally { busy.forget(); }
   });
+
+  it("holds a same-task follow-up at the queue claim while its predecessor's warm close is owed, then resumes the same sandbox", async () => {
+    // The chat path, not a direct acquire: a comment's queued run, the real queue claim, and the
+    // predecessor's release with its warm session's close held open (a slow save).
+    const { createHeartbeatQueue } = await import("../services/heartbeat/queue.js");
+    const { createHeartbeatQueueTestDependencies } = await import("./helpers/heartbeat-queue.js");
+    const { warmNativeSessionsForTests } = await import("../services/native-runtime/native-session-executor.js");
+    const f = await seedSettlingWarmLease(new Date(), "succeeded");
+    const { companyId, agentId } = f.input;
+    const userId = `warm-follow-up-${randomUUID()}`;
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@paperclip.test`,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
+      status: "active", membershipRole: "operator" });
+    await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
+    const [agent] = await db.update(agents).set({ adapterType: "paperclip_runner", status: "idle" })
+      .where(eq(agents.id, agentId)).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Warm follow-up", status: "in_progress",
+      assigneeAgentId: agentId }).returning();
+    // The agent's other runs from the seed are long finished.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(Date.now() - 60 * 60_000) })
+      .where(and(eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.id} <> ${f.predecessorRunId}`));
+    // The predecessor was cancelled; its executor is still settling (its release runs below).
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), runtimeMode: "native",
+      nativeIssueId: issue.id, issueId: issue.id, contextSnapshot: { issueId: issue.id, taskId: issue.id } })
+      .where(eq(heartbeatRuns.id, f.predecessorRunId));
+    await db.update(environmentLeases).set({ issueId: issue.id }).where(eq(environmentLeases.id, f.predecessor.lease.id));
+    const closing = Promise.withResolvers<void>(), closeStarted = Promise.withResolvers<void>();
+    const key = randomUUID();
+    warmNativeSessionsForTests.set(key, { runId: f.predecessorRunId, companyId, agentId, issueId: issue.id,
+      environmentId: f.input.environment.id, providerLeaseId: f.predecessor.lease.providerLeaseId!, busy: false,
+      idleTimer: null, lastActivityAt: new Date().toISOString(), sandboxLeaseDb: db, onReleased: () => {},
+      session: { close: async () => { closeStarted.resolve(); await closing.promise; } } } as never);
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockResolvedValue(agent);
+    deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    deps.activeRunExecutions.add(f.predecessorRunId);
+    const queue = createHeartbeatQueue(db, deps);
+    const info = vi.spyOn(logger, "info");
+    let release: Promise<unknown> | null = null;
+    try {
+      release = f.runtime.releaseRunLeases(f.predecessorRunId, "expired", undefined, "stop_and_retain");
+      await closeStarted.promise;
+      const owing = (await environmentService(db).getLeaseById(f.predecessor.lease.id))!;
+      expect(owing.status).toBe("active");
+      expect((owing.metadata?.warmCloseOwed as { leaseId: string }).leaseId).toBe(owing.id);
+      // The next chat message on the task.
+      await queue.enqueueWakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: issue.id }, requestedByActorType: "system", requestedByActorId: null,
+        contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_commented" } });
+      await Promise.allSettled([...deps.activeRunExecutionPromises]);
+      await queue.startNextQueuedRunForAgent(agentId);
+      await Promise.allSettled([...deps.activeRunExecutionPromises]);
+      // The claim declined the follow-up for its predecessor, by upstream's own gate.
+      const declines = info.mock.calls.map(([fields]) => fields as unknown as Record<string, unknown>)
+        .filter(fields => typeof fields?.runId === "string" && fields.predecessorRunId === f.predecessorRunId);
+      expect(declines.length).toBeGreaterThan(0);
+      const [followUp] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, declines[0]!.runId as string));
+      expect(followUp?.status).toBe("queued");
+      expect(deps.executeRun).not.toHaveBeenCalled();
+
+      // The save finishes; the release stops and keeps the sandbox; the executor settles.
+      closing.resolve();
+      await release;
+      expect(await remoteExecutionHasStopped(db, companyId, f.predecessorRunId)).toBe(true);
+      deps.activeRunExecutions.delete(f.predecessorRunId);
+      await queue.startNextQueuedRunForAgent(agentId);
+      await Promise.allSettled([...deps.activeRunExecutionPromises]);
+      expect(deps.executeRun.mock.calls.map(([runId]) => runId)).toEqual([followUp!.id]);
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, followUp!.id));
+      const resumed = await f.runtime.acquireRunLease({ ...f.input, issueId: issue.id, heartbeatRunId: followUp!.id });
+      expect(resumed.lease.providerLeaseId).toBe(f.predecessor.lease.providerLeaseId);
+      expect(f.call.mock.calls.filter(call => call[1] === "environmentAcquireLease")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(call => call[1] === "environmentDestroyLease")).toHaveLength(0);
+    } finally {
+      closing.resolve();
+      await release?.catch(() => undefined);
+      warmNativeSessionsForTests.delete(key);
+    }
+  }, 60_000);
 
   it("owes no close for a mark that a provider echoed from an earlier lease of the same sandbox", async () => {
     const f = await seedSettlingWarmLease(new Date(), "succeeded");
