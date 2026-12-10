@@ -116,6 +116,7 @@ describe("permission events through the actual transport handler", () => {
       opened: { threadId: "thread-1" }, activeTurnId: "", terminal: false, protocolFailed: false,
       pendingRuntimeRequestMap: pending, transport: bundle.transport,
       failProtocol: vi.fn((code: string) => { throw new Error(code); }),
+      withinRunnerDelivery: (_delivery: unknown, map: () => Promise<unknown>) => map(),
       emit(type: string, payload: { request?: HarnessRuntimeRequest }) {
         this.sourceSequence++;
         if (type === "runtime_request.created") {

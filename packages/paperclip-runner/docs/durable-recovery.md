@@ -654,6 +654,19 @@ The ACK means that every source event through sequence 9 is committed or
 deduplicated. The runner rejects an ACK that moves backward or beyond its
 produced source cursor. It removes only events at or below a valid ACK.
 
+The ACK records the controller's journal, not the run's transcript. A
+controller can be lost after its journal saved an event and before the
+transcript committed what the driver made of it. Each canonical event a driver
+makes of a Runner event names that event (`runnerDelivery`: its source event
+ID and sequence, and the canonical event's position among them), so the
+transcript records how far it has applied the Runner's events. An exact
+reattach reads that frontier and delivers again from the Runner event it
+names, in source order, through the ACK and on. Mapping that event again
+emits only the canonical events the transcript lacks. A `paperclip_finish` or
+`paperclip_block` whose outcome the lost controller had already returned is
+mapped again for its canonical events only; nothing goes back to the Runner. A
+frontier the journal window no longer holds fails the reattach closed.
+
 The controller stages routine priority 1 and 2 event snapshots with asynchronous
 file writes and file fsyncs. Those operations let unrelated HTTP requests run
 while the volume is slow. Rename and directory fsync remain synchronous. The

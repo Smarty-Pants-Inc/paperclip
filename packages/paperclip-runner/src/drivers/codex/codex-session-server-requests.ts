@@ -37,7 +37,8 @@ export async function handleServerRequest(
     const sourceSequenceBefore = state.sourceSequence;
     let rejected = false;
     try {
-      const response = await handleServerRequestBody(state, request, options.restored === true);
+      const response = await state.withinRunnerDelivery(request.paperclipDelivery,
+        () => handleServerRequestBody(state, request, options.restored === true));
       rejected = response.success === false;
       return response;
     } catch (error) {

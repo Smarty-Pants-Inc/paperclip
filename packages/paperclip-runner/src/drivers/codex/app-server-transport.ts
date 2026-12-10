@@ -17,6 +17,33 @@ export interface CodexRpcNotification {
     sourceEventId: string;
     sourceEventType: string;
   };
+  /** Internal-only: the Runner event this notification was rehydrated from. */
+  paperclipDelivery?: CodexRunnerDelivery;
+}
+
+/** The canonical identity of one event the run's transcript holds. */
+export interface CodexCommittedOutput {
+  eventType: string;
+  turnId?: string;
+  itemId?: string;
+  /** Its position among the canonical events the driver made of its Runner event. */
+  ordinal: number;
+}
+
+/**
+ * One Runner event as delivered to the driver. Every notification and request
+ * rehydrated from that event shares this object, and each canonical event the
+ * driver emits while mapping them names it, so the run's transcript records
+ * how far it has applied the Runner's events.
+ */
+export interface CodexRunnerDelivery {
+  sourceEventId: string;
+  sourceSeq: number;
+  /**
+   * Delivered again after a reattach: the canonical events the transcript
+   * already holds for it. Mapping it again emits only the others.
+   */
+  committed?: CodexCommittedOutput[];
 }
 
 export interface CodexTraceInterpretation {

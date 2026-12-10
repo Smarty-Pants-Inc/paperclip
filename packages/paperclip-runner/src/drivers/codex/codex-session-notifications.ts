@@ -132,7 +132,7 @@ async function mapNotification(state: CodexSessionState, notification: CodexRpcN
     const sourceSequenceBefore = state.sourceSequence;
     let rejected = false;
     try {
-      await mapNotificationBody(state, notification);
+      await state.withinRunnerDelivery(notification.paperclipDelivery, () => mapNotificationBody(state, notification));
     } catch (error) {
       rejected = true;
       throw error;

@@ -52,8 +52,10 @@ import { fileURLToPath } from "node:url";
 
 import type {
   CodexAppServerTransport,
+  CodexCommittedOutput,
   CodexRpcNotification,
   CodexRpcServerRequest,
+  CodexRunnerDelivery,
   CodexServerRequestHandler,
   CodexTraceInterpretation,
   CodexTransportProcessInfo,
@@ -1736,6 +1738,16 @@ export function bridgedCodexQuestionParams(
   };
 }
 
+/**
+ * How far a run's transcript has applied its Runner's events: the last Runner
+ * event it holds canonical events for, and those events.
+ */
+export interface RunnerApplicationFrontier {
+  sourceEventId: string;
+  sourceSeq: number;
+  committed: CodexCommittedOutput[];
+}
+
 export interface CapabilityRunnerdProcessEvidence {
   runnerPid: number | null;
   runnerProcessGroupId: number | null;
@@ -1911,12 +1923,12 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Provider turn recorded by the owner checkpoint when restoring an active run. */
   resumeActiveTurnId?: string | null;
   /**
-   * Exact reattach only: which of the given agent message item ids of one
-   * provider turn the run's own transcript already holds any completion record
-   * for. The Runner's ACK can be ahead of that transcript when the previous
-   * controller was lost before its append committed.
+   * Exact reattach only: the last Runner event the run's own transcript holds
+   * canonical events for, and those events. The Runner's ACK says only that
+   * the previous controller's journal saved an event; that controller can be
+   * lost before the transcript commits what the driver made of it.
    */
-  recordedTurnItemIds?: (providerTurnId: string, itemIds: readonly string[]) => Promise<readonly string[]>;
+  applicationFrontier?: () => Promise<RunnerApplicationFrontier | null>;
   /**
    * Exact provider identity from the database checkpoint. A verified adopted
    * runner may use this when its original identity event has left the bounded
@@ -4270,8 +4282,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #warmRecoveryCompletionInFlight: Promise<void> | null = null;
   #deferredTurnStartEvents: DurableRecoveryCommittedEvent[] = [];
   #recoveryTurnBindingPending = false;
-  /** The Runner ACK an exact reattach resumed after, until thread/read binds its turn. */
-  #reattachedThroughSourceSeq: number | null = null;
+  /** The Runner event an exact reattach resumed at, with what the transcript holds of it. */
+  #appliedFrontierDelivery: CodexRunnerDelivery | null = null;
+  /** The Runner's ACK when an exact reattach resumed before it: the events through it are delivered again. */
+  #redeliveredThroughSourceSeq: number | null = null;
+  /** Semantic calls whose outcome the previous controller had already returned when this one reattached. */
+  #callsSettledBeforeReattach = new Set<string>();
+  /** A settled call being mapped again: later events wait for it, as the provider waited for its outcome. */
+  #settledCallMapping = false;
   #threadId = "";
   #observedProviderModel: string | undefined;
   #sessionId: string | null = null;
@@ -4832,7 +4850,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         activeProviderTurnId === null
           ? []
           : [{ id: activeProviderTurnId, status: "inProgress" }];
-      let endedProviderTurnId: string | null = null;
       if (activeProviderTurnId === null && this.#turnId.length > 0) {
         const recoveryDeadline = Date.now() + 5_000;
         let terminal: RunnerdRecoveredTurnTerminal | null = null;
@@ -4848,7 +4865,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }
         if (terminal !== null) {
           recoveredTurns.push({ id: this.#turnId, ...terminal });
-          endedProviderTurnId = this.#turnId;
         }
       }
       if (restoreRuntimeRequests && activeProviderTurnId !== null) {
@@ -4867,11 +4883,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const priorTerminals = runnerdPriorTurnTerminals(
         this.#core?.store.state.committedEvents ?? [], this.#core?.store.state.identity.runId, this.#turnId);
       recoveredTurns.unshift(...priorTerminals.values());
-      // Only the turn this controller's checkpoint names, live or just ended.
-      // A different live turn has not been accepted by the driver yet.
-      const reattachedTurnId = activeProviderTurnId ?? endedProviderTurnId;
-      await this.#redeliverUnrecordedTurnItems(
-        reattachedTurnId !== null && reattachedTurnId === this.options.resumeActiveTurnId ? reattachedTurnId : null);
       this.#recoveryTurnBindingPending = false;
       this.#pumpEvents();
       const prepared = this.#preparedThreadWorkingDirectory();
@@ -7574,11 +7585,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
           1
         : core.store.state.ackedSourceSeq;
-    this.#reattachedThroughSourceSeq =
-      warmRecovery === null && exactAuthority && runAttachment === null &&
-      !sourceAttachmentTarget && this.options.recordedTurnItemIds
-        ? this.#eventSourceSeq
-        : null;
+    if (warmRecovery === null && exactAuthority && runAttachment === null &&
+      !sourceAttachmentTarget && this.options.applicationFrontier) {
+      this.#resumeFromApplicationFrontier(committedEvents, await this.options.applicationFrontier());
+    }
     const adoptedProviderIdentityIndex =
       latestProviderIdentityEventIndex(committedEvents);
     if (
@@ -8111,6 +8121,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           tool: call.operationId,
           arguments: call.input,
         },
+        ...(call.sourceEventId ? this.#semanticCallDelivery(core, call.sourceEventId) : {}),
         ...(call.sourceEventId && call.sourceEventType
           ? {
               paperclipTrace: {
@@ -8698,39 +8709,108 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   /**
-   * An exact reattach resumes delivery after the Runner's ACK. The previous
-   * controller can have journaled and acknowledged an agent message whose
-   * completion never reached the run's transcript. Queue the reattached turn's
-   * agent message completions up to that ACK for which the transcript holds no
-   * completion record at all, whether the turn is live or has just ended, ahead
-   * of later events and in source order, so they take the normal delivery path
-   * to this run once. Other items are not delivered again: their completion
-   * can leave several records, and a partly saved one must not repeat any.
+   * An exact reattach resumes delivery at the Runner event the run's
+   * transcript last applied, not after the Runner's ACK: the previous
+   * controller can be lost after its journal saved and acknowledged events
+   * and before the transcript committed what the driver made of them. That
+   * event is delivered again, in source order, so a driver whose canonical
+   * events for it were only partly committed emits the rest, and every later
+   * acknowledged event follows. A transcript frontier this journal does not
+   * hold, or holds under another event, came from another journal: resume
+   * after the ACK. One the journal no longer retains fails closed.
    */
-  async #redeliverUnrecordedTurnItems(providerTurnId: string | null): Promise<void> {
-    const through = this.#reattachedThroughSourceSeq;
-    this.#reattachedThroughSourceSeq = null;
-    const core = this.#core;
-    const recorded = this.options.recordedTurnItemIds;
-    if (through === null || providerTurnId === null || !core || !recorded) return;
-    const runId = core.store.state.identity.runId;
-    const completions = new Map<string, DurableRecoveryCommittedEvent>();
-    let observedTurn = "";
-    for (const event of core.store.state.committedEvents) {
-      if (event.sourceSeq > through) break;
-      if (event.envelope.runId !== runId) continue;
-      const payload = record(record(event.envelope.payload).payload);
-      if (event.eventType === "turn.started") observedTurn = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
-      if (event.eventType !== "item.completed" || observedTurn !== providerTurnId) continue;
-      const item = record(rehydrateRunnerdItemNotification(payload, this.#threadId, observedTurn).item);
-      if (item.type === "agentMessage" && typeof item.id === "string" && item.id.length > 0) completions.set(item.id, event);
+  #resumeFromApplicationFrontier(
+    committedEvents: readonly DurableRecoveryCommittedEvent[],
+    frontier: RunnerApplicationFrontier | null,
+  ): void {
+    if (frontier === null || frontier.sourceSeq > this.#eventSourceSeq) return;
+    const applied = committedEvents.find(event => event.sourceSeq === frontier.sourceSeq);
+    if (applied === undefined && (committedEvents[0]?.sourceSeq ?? Number.POSITIVE_INFINITY) > frontier.sourceSeq) {
+      throw new Error(`PRP provider event window advanced past source sequence ${frontier.sourceSeq}`);
     }
-    if (completions.size === 0) return;
-    for (const itemId of await recorded(providerTurnId, [...completions.keys()])) completions.delete(itemId);
-    if (completions.size === 0) return;
-    const missing = [...completions.values()].sort((a, b) => a.sourceSeq - b.sourceSeq);
-    this.#deferredTurnStartEvents.unshift(...missing.map(event => structuredClone(event)));
-    this.#diagnostic(`redelivering ${missing.length} acknowledged item completion(s) missing from the run transcript after reattach`);
+    if (applied?.sourceEventId !== frontier.sourceEventId) return;
+    // The events delivered again belong to the provider turn the Runner last
+    // started before them, which the transcript already holds. A checkpoint
+    // saved before that start does not name it; bind it as its start did.
+    if (this.#turnId.length === 0) {
+      const runId = this.#core?.store.state.identity.runId;
+      const start = committedEvents.findLast(event => event.sourceSeq < frontier.sourceSeq
+        && event.eventType === "turn.started" && event.envelope.runId === runId);
+      const payload = record(record(start?.envelope.payload).payload);
+      const turnId = payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id;
+      if (typeof turnId === "string" && turnId.length > 0) {
+        this.#turnId = turnId;
+        this.#deliveredProviderTurnStarts.add(turnId);
+      }
+    }
+    this.#diagnostic(`delivering again from Runner event ${frontier.sourceSeq}, the last the run transcript applied; the Runner acknowledged ${this.#eventSourceSeq}`);
+    this.#redeliveredThroughSourceSeq = this.#eventSourceSeq;
+    for (const command of this.#core?.store.state.commands ?? []) {
+      const callId = record(command.payload).callId;
+      if (command.type === "semantic_tool.result" && typeof callId === "string") this.#callsSettledBeforeReattach.add(callId);
+    }
+    this.#eventSourceSeq = frontier.sourceSeq - 1;
+    this.#appliedFrontierDelivery = {
+      sourceEventId: frontier.sourceEventId,
+      sourceSeq: frontier.sourceSeq,
+      committed: frontier.committed.map(output => ({ ...output })),
+    };
+  }
+
+  /** The delivery of the Runner event that carried a semantic call, when the journal still holds it. */
+  #semanticCallDelivery(core: { store: { state: { committedEvents: readonly DurableRecoveryCommittedEvent[] } } },
+    sourceEventId: string): { paperclipDelivery?: CodexRunnerDelivery } {
+    const event = core.store.state.committedEvents.findLast(candidate => candidate.sourceEventId === sourceEventId);
+    return event === undefined ? {} : { paperclipDelivery: this.#runnerDelivery(event) };
+  }
+
+  /** The delivery that names one Runner event to the driver. */
+  #runnerDelivery(event: { sourceEventId: string; sourceSeq: number }): CodexRunnerDelivery {
+    const applied = this.#appliedFrontierDelivery;
+    if (applied !== null && applied.sourceSeq === event.sourceSeq && applied.sourceEventId === event.sourceEventId) {
+      return applied;
+    }
+    return { sourceEventId: event.sourceEventId, sourceSeq: event.sourceSeq };
+  }
+
+  /**
+   * A paperclip_finish or paperclip_block delivered again after a reattach,
+   * whose outcome the previous controller already returned to the Runner. Its
+   * canonical events (the verifications and the proposed result) may never
+   * have reached the transcript, and the Runner will not ask again. Map the
+   * call once more for those events only: the handler's response is
+   * discarded, and nothing goes to the Runner or the provider. Other tools
+   * are not repeated: their outcome is an effect outside this run.
+   */
+  #redeliverSettledTerminalCall(event: DurableRecoveryCommittedEvent, paperclipDelivery: CodexRunnerDelivery): void {
+    const core = this.#core;
+    if (core === null || this.#redeliveredThroughSourceSeq === null || event.sourceSeq > this.#redeliveredThroughSourceSeq
+      || event.envelope.runId !== core.store.state.identity.runId) return;
+    const semantic = record(record(record(event.envelope.payload).payload).semantic_tool);
+    const callId = semantic.callId, operationId = semantic.operationId;
+    if (typeof callId !== "string" || typeof operationId !== "string" || !isTerminalOperation(operationId)
+      || !this.#callsSettledBeforeReattach.delete(callId)) return;
+    const request: CodexRpcServerRequest = {
+      id: callId,
+      method: "item/tool/call",
+      params: { threadId: this.#threadId, turnId: this.#turnId, callId, tool: operationId, arguments: semantic.input },
+      paperclipDelivery,
+    };
+    // Dispatched when the driver reaches it in the queue, so its own handler,
+    // installed with its session, maps the call.
+    this.#diagnostic(`mapping again the ${operationId} call of Runner event ${event.sourceSeq} for canonical events the transcript lacks`);
+    this.#settledCallMapping = true;
+    this.#queue.pushControl(request, () => {
+      void (this.#handlerInstalled ? Promise.resolve() : this.#handlerReady).then(() => {
+        if (this.#closed || this.#failure || this.#core !== core) return;
+        return this.#handler(request);
+      }).catch((error) => {
+        this.#failTransport(error instanceof Error ? error : new Error(String(error)));
+      }).finally(() => {
+        this.#settledCallMapping = false;
+        this.#pumpEvents();
+      });
+    });
   }
 
   /**
@@ -8754,6 +8834,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#flushPendingTraceRehydrations(traceSourceSeq !== this.#traceRefreshSourceSeq);
     this.#traceRefreshSourceSeq = traceSourceSeq;
     for (;;) {
+      if (this.#settledCallMapping) return "held";
       const deferredEvent =
         !this.#recoveryTurnBindingPending &&
         (!this.#turnStartResponsePending || this.#expectedProviderTurnId !== null)
@@ -8847,6 +8928,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // full, new events replace its prefix without increasing its length.
       if (fromDeferredQueue) this.#deferredTurnStartEvents.shift();
       else this.#eventSourceSeq = event.sourceSeq;
+      const paperclipDelivery = this.#runnerDelivery(event);
+      if (event.eventType === "semantic_tool.input") this.#redeliverSettledTerminalCall(event, paperclipDelivery);
       if (event.eventType === "runner.attachment.settled") continue;
       if (event.eventType === "auth.credentials.updated" && this.options.onCredentialsUpdated) continue;
       if (event.eventType === "runtime.activity.recorded") {
@@ -8854,7 +8937,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           [RUNNERD_RUNTIME_ACTIVITY]: true,
           runId: event.envelope.runId,
           payload: eventPayload,
-        } });
+        }, paperclipDelivery });
         continue;
       }
       if (
@@ -8932,6 +9015,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               sourceEventId: event.sourceEventId,
               sourceEventType: event.eventType,
             },
+            paperclipDelivery,
           };
           const threadId = this.#threadId, turnId = this.#turnId, handler = this.#handler;
           const runId = core.store.state.identity.runId;
@@ -8967,7 +9051,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#bridgedRuntimeInputs.delete(requestId);
         // Operator resolution/Stop keep their existing acknowledgement path.
         const expiry = runnerdRuntimeRequestExpiryNotification(event.eventType, record(eventPayload), this.#threadId, this.#turnId);
-        if (expiry) this.#queue.push({ ...expiry,
+        if (expiry) this.#queue.push({ ...expiry, paperclipDelivery,
           ...(this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH ? { paperclipTrace: {
             sourceEventId: event.sourceEventId, sourceEventType: event.eventType,
           } } : {}),
@@ -8975,7 +9059,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         continue;
       }
       if (event.eventType === "run.terminal" && this.#providerStartedTurns()) {
-        this.#queue.push({ method: "paperclip/runTerminal", params: { [RUNNERD_RUN_TERMINAL]: true, threadId: this.#threadId } });
+        this.#queue.push({ method: "paperclip/runTerminal", params: { [RUNNERD_RUN_TERMINAL]: true, threadId: this.#threadId },
+          paperclipDelivery });
       }
       const sessionUpdatePayload = record(eventPayload);
       const canonicalMethod = runnerdCanonicalNotificationMethod(
@@ -9125,6 +9210,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#queue.push({
           method,
           params,
+          paperclipDelivery,
           ...(this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH
             ? {
                 paperclipTrace: {
