@@ -3,7 +3,6 @@ import type { Db } from "@paperclipai/db";
 import {
   activityLog,
   channels,
-  companies,
   issueComments,
   issues,
 } from "@paperclipai/db";
@@ -37,7 +36,6 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
-import { lockAgentWork } from "./hiring-manager.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 
 function hasActiveWork(issue: {
@@ -152,15 +150,6 @@ export async function assignTask(
   }
 
   const committed = await db.transaction(async (tx) => {
-    // Lock the destination agent before the issue, the order issue update uses,
-    // so this serializes with a manager's retirement and refuses a retired agent.
-    const resolvedAgentId = wantsUnassign
-      ? null
-      : await resolveAssigneeAgent(tx, actor.companyId, {
-          ...(input.assigneeAgentId ? { assigneeAgentId: input.assigneeAgentId } : {}),
-          ...(input.assignee ? { for: input.assignee } : {}),
-        });
-    if (resolvedAgentId) await lockAgentWork(tx as unknown as Db, actor.companyId, resolvedAgentId);
     await tx.execute(
       sql`SELECT id FROM issues WHERE id = ${issueId} AND company_id = ${actor.companyId} FOR UPDATE`,
     );
@@ -188,6 +177,13 @@ export async function assignTask(
         },
       );
     }
+
+    const resolvedAgentId = wantsUnassign
+      ? null
+      : await resolveAssigneeAgent(tx, issue.companyId, {
+          ...(input.assigneeAgentId ? { assigneeAgentId: input.assigneeAgentId } : {}),
+          ...(input.assignee ? { for: input.assignee } : {}),
+        });
 
     if (opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, resolvedAgentId);
@@ -365,17 +361,6 @@ export async function handoffTask(
   }
 
   const committed = await db.transaction(async (tx) => {
-    // Lock the destination agent before the issue, the order issue update uses,
-    // so this serializes with a manager's retirement and refuses a retired agent.
-    // A handoff that may create a channel takes the company lock first, as a
-    // batch does before it creates one, so the two cannot deadlock.
-    if (input.channel !== undefined) {
-      await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, actor.companyId)).for("no key update");
-    }
-    const destinationAgentId = !input.unassign && typeof input.assignee === "string"
-      ? await resolveAssigneeAgent(tx, actor.companyId, { for: input.assignee })
-      : null;
-    if (destinationAgentId) await lockAgentWork(tx as unknown as Db, actor.companyId, destinationAgentId);
     await tx.execute(
       sql`SELECT id FROM issues WHERE id = ${issueId} AND company_id = ${actor.companyId} FOR UPDATE`,
     );
@@ -466,7 +451,9 @@ export async function handoffTask(
       nextAssigneeUserId = null;
       assigneeChanging = true;
     } else if (input.assignee !== undefined) {
-      nextAssigneeAgentId = destinationAgentId;
+      nextAssigneeAgentId = await resolveAssigneeAgent(tx, issue.companyId, {
+        for: input.assignee,
+      });
       nextAssigneeUserId = null;
       assigneeChanging = true;
     }

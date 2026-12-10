@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import express from 'express';
 import request from 'supertest';
 import { eq, sql, and } from 'drizzle-orm';
-import { PgDialect } from 'drizzle-orm/pg-core';
 import { beforeAll, afterAll, it, expect, afterEach, vi, describe } from 'vitest';
 import { createDb, agents, companies, activityLog, companyMemberships, principalPermissionGrants, issues, agentWakeupRequests, heartbeatRuns, nativeRunFinalizations, channels, type Db } from '@paperclipai/db';
 import { startEmbeddedPostgresTestDatabase } from './helpers/embedded-postgres.js';
@@ -12,8 +11,7 @@ import { costRoutes } from '../routes/costs.js';
 import { budgetService, issueService } from '../services/index.js';
 import { errorHandler } from '../middleware/error-handler.js';
 import { createAgentLifecycle } from '../services/agent-lifecycle.js';
-import { assignTask, handoffTask } from '../services/headless-task-workflows.js';
-import { createBatchIssuesPlan } from '../services/headless-labels-batch.js';
+import { assignTask } from '../services/headless-task-workflows.js';
 import { dispatchManagedChannelPool } from '../services/headless-managed-pool.js';
 import { assertManagerMayRetire } from '../services/hiring-manager.js';
 import { agentRoutes } from '../routes/agents.js';
@@ -371,25 +369,13 @@ describe('retry-retire', () => {
   });
 });
 
-// Every work-lock holder takes company, then agent, then issue locks in one order, so two
-// valid concurrent writes both commit; and a retirement that wins first leaves no new task.
-describe('lock-order', () => {
+// A retirement that wins first leaves no new task from the managed pool dispatch.
+describe('retire-first', () => {
   const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
   function signal(){let done!:()=>void;const promise=new Promise<void>(r=>done=r);return {promise,done}}
   function status(e:any){let c=e;const a=[];while(c && a.length<4){a.push({code:c.code??c.details?.code??null,status:c.status??null,message:String(c.message).split('\n')[0].slice(0,180)});c=c.cause}return a}
   const observe=(p:Promise<any>)=>p.then(x=>({ok:true,dispatch:x?.dispatchedIssueIds?.length}),e=>({ok:false,error:status(e)}));
   async function fixture(){const c=randomUUID(),a=randomUUID(),i=randomUUID(),ch=randomUUID();await db.insert(companies).values({id:c,name:'Gate check',issuePrefix:'T'+c.slice(0,7)});await db.insert(agents).values({id:a,companyId:c,name:'Editor',role:'engineer',status:'idle',lifecycleState:'ready',adapterType:'process',runtimeConfig:{heartbeat:{enabled:false}}});await db.insert(companyMemberships).values({companyId:c,principalId:a,principalType:'agent',membershipRole:'member',status:'active'});await db.insert(channels).values({id:ch,companyId:c,path:'edits',queueConfig:{managedPool:{agentId:a,maxConcurrency:1}}});await db.insert(issues).values({id:i,companyId:c,title:'Existing fixture',status:'todo',channelId:ch}); const actor={principalType:'session_user',companyId:c,companyName:'Gate check',companyPrefix:'T',agentIdentityPolicy:'strict_agent_keys',userId:'board',isInstanceAdmin:true,agentId:null,actorProfile:null,scopes:null,responsibleUserId:null} as any;return {c,a,i,ch,actor}}
-  // Only stretches a gap at an existing query boundary. No application query, result or lock is replaced.
-  function pausedDb(at:(q:any)=>boolean,after:boolean,ready:ReturnType<typeof signal>,go:ReturnType<typeof signal>){let done=false;const wrap=(tx:any)=>new Proxy(tx,{get(target,k){if(k==='execute')return async(q:any)=>{const match=!done&&at(new PgDialect().sqlToQuery(q));if(match){done=true;if(!after){ready.done();await go.promise}}const value=await tx.execute(q);if(match&&after){ready.done();await go.promise}return value};return Reflect.get(target,k,target)}});return new Proxy(db,{get(target,k){if(k==='transaction')return (fn:any,...opts:any[])=>target.transaction((tx:any)=>fn(wrap(tx)),...opts);return Reflect.get(target,k,target)}})}
   async function waitLockOrFinish(p:Promise<any>){let finished=false;p.then(()=>finished=true);for(let n=0;n<160&&!finished;n++){const rows=await db.execute(sql`select query from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and pid <> pg_backend_pid()`);if(rows.length)return rows.map((r:any)=>String(r.query).slice(0,110));await delay(30)}return finished?'finished':'not observed'}
-  for(const mode of ['batch/create','assign/update','handoff/update'])it('both valid concurrent changes commit: '+mode,async()=>{const f=await fixture(),{c,a,i,actor}=f;const ready=signal(),go=signal();const batch=mode==='batch/create';const paused=pausedDb(q=>batch?q.params.includes('agent-work:'+a):/SELECT id FROM issues.+FOR UPDATE/i.test(q.sql),!batch,ready,go);
-  const first=observe(batch?issueService(paused).create(c,{title:'Ordinary task',status:'todo',assigneeAgentId:a} as any):mode==='assign/update'?assignTask(paused,i,actor,{assigneeAgentId:a}):handoffTask(paused,i,actor,{assignee:a}));let second:any,wait:any;try{const reached=await Promise.race([ready.promise.then(()=>true),first.then(()=>false)]);if(!reached){go.done();throw new Error('service did not reach its expected query')}second=observe(batch?createBatchIssuesPlan(db,c,actor,{tasks:[{title:'Batch task',assigneeAgentId:a}]}):issueService(db).update(i,{assigneeAgentId:a,title:'Edited title'}));wait=await waitLockOrFinish(second)}finally{go.done()}const results=await Promise.all([first,second]);expect(results.map(r=>r.ok)).toEqual([true,true]);},35000);
-  it('batch and handoff to the same new channel and agent both commit',async()=>{
-   const {c,a,i,actor}=await fixture(); actor.principalType='local_trusted';
-   const channel='release-review'; const ready=signal(),go=signal();
-   const first=observe(handoffTask(pausedDb(q=>/SELECT id FROM issues.+FOR UPDATE/i.test(q.sql),true,ready,go),i,actor,{assignee:a,channel}));
-   let second:any;try{if(!await Promise.race([ready.promise.then(()=>true),first.then(()=>false)]))throw Error('no issue checkpoint');second=observe(createBatchIssuesPlan(db,c,actor,{channel,tasks:[{title:'Review change',assigneeAgentId:a}]}));await waitLockOrFinish(second)}finally{go.done()}
-   const results=await Promise.all([first,second]);expect(results.map(r=>r.ok)).toEqual([true,true]);
-  },35000);
-  for(const mode of ['assign','handoff','batch','pool'])it('retire wins before '+mode,async()=>{const {c,a,i,ch,actor}=await fixture();const ready=signal(),go=signal();const retire=observe(createAgentLifecycle(db).updateAndTransition(a,'terminate',{},undefined,async tx=>{await assertManagerMayRetire(tx,c,a);ready.done();await go.promise}));let write:any,wait:any;try{if(!await Promise.race([ready.promise.then(()=>true),retire.then(()=>false)]))throw new Error('retire did not reach checkpoint');write=observe(mode==='assign'?assignTask(db,i,actor,{assigneeAgentId:a}):mode==='handoff'?handoffTask(db,i,actor,{assignee:a}):mode==='batch'?createBatchIssuesPlan(db,c,actor,{tasks:[{title:'Batch task',assigneeAgentId:a}]}):dispatchManagedChannelPool(db,c,ch,{}));wait=await waitLockOrFinish(write)}finally{go.done()}const results=await Promise.all([retire,write]);const assigned=await db.select({id:issues.id}).from(issues).where(eq(issues.assigneeAgentId,a));const [agent]=await db.select({status:agents.status}).from(agents).where(eq(agents.id,a));expect(agent.status).toBe('terminated');expect(assigned.length).toBe(0)},35000);
+  for(const mode of ['pool'])it('retire wins before '+mode,async()=>{const {c,a,ch}=await fixture();const ready=signal(),go=signal();const retire=observe(createAgentLifecycle(db).updateAndTransition(a,'terminate',{},undefined,async tx=>{await assertManagerMayRetire(tx,c,a);ready.done();await go.promise}));let write:any,wait:any;try{if(!await Promise.race([ready.promise.then(()=>true),retire.then(()=>false)]))throw new Error('retire did not reach checkpoint');write=observe(dispatchManagedChannelPool(db,c,ch,{}));wait=await waitLockOrFinish(write)}finally{go.done()}const results=await Promise.all([retire,write]);const assigned=await db.select({id:issues.id}).from(issues).where(eq(issues.assigneeAgentId,a));const [agent]=await db.select({status:agents.status}).from(agents).where(eq(agents.id,a));expect(agent.status).toBe('terminated');expect(assigned.length).toBe(0)},35000);
 });

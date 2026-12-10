@@ -51,7 +51,6 @@ import {
   formatBlocksAsFencedJson,
   validateSchemaBlocks,
 } from "./headless-schemas.js";
-import { lockAgentWork } from "./hiring-manager.js";
 
 function canonicalizeValue(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -279,9 +278,6 @@ export async function createBatchIssuesPlan(
       }
     }
 
-    // The company lock comes before the channel and the agents: the order a
-    // handoff that creates a channel and issue create use.
-    await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
     const channel = plan.channel
       ? await ensureChannel(tx, companyId, actor, { path: plan.channel })
       : null;
@@ -348,13 +344,6 @@ export async function createBatchIssuesPlan(
         resultSchemaRef,
       });
     }
-
-    // Serialize with a manager's retirement of each assignee and refuse a retired
-    // one. The company lock (taken before the channel) comes first, then the
-    // sorted agents: the order issue create uses.
-    const assigneeIds = [...new Set(resolvedTaskConfigs.map((c) => c.assigneeAgentId)
-      .filter((id): id is string => Boolean(id)))].sort();
-    for (const agentId of assigneeIds) await lockAgentWork(tx as unknown as Db, companyId, agentId);
 
     const referencedProjectIds = Array.from(
       new Set(
