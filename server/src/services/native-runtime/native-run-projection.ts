@@ -1,6 +1,6 @@
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
-import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
+import { promoteDeferredWorkIntents, promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
@@ -131,8 +131,11 @@ export async function projectCommittedRun(input: {
   skipLockedRun?: boolean;
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "finishedAt" | "runtimeMode" | "nativePhase" | "nativeIssueId" | "contextSnapshot">;
   coordinator: Pick<typeof nativeRunFinalizations.$inferSelect, "resultId" | "issueId">;
-}) {
-  if (!input.coordinator.resultId) return;
+  /** input.db is an outer transaction: the caller runs promoteDeferredWorkIntentsAfterCommit after it
+   * commits when this returns true. */
+  deferPromotion?: true;
+}): Promise<boolean> {
+  if (!input.coordinator.resultId) return false;
   const resultRow = await input.db
     .select({ terminalState: nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson) })
     .from(nativeRunResults)
@@ -161,6 +164,10 @@ export async function projectCommittedRun(input: {
       input.onlyWhenEffectsSettled ? not(pendingNativeStatusEffectsCondition(input.db)) : undefined,
     ))));
   const now = new Date();
+  // Under the run lock the promotion takes only the queued wakes free now (it never waits for one: a
+  // queue route holds the wake and then waits for this run); a wake it met held is promoted after commit.
+  let promotionHeld = false as boolean;
+  const promotion = { companyId: input.run.companyId, trigger: "lock_released" as const, issueId: input.coordinator.issueId };
   const projected = await input.db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const [before] = await tx.select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
@@ -210,10 +217,11 @@ export async function projectCommittedRun(input: {
       .returning();
     if (after) {
       await settleNativeTerminalWake(tx, after);
-      await promoteDeferredWorkIntents(tx, { companyId: input.run.companyId, trigger: "lock_released", issueId: input.coordinator.issueId });
+      promotionHeld = await promoteDeferredWorkIntents(tx, { ...promotion, underRunLock: true });
     }
     return after ? { before, after } : null;
   });
+  if (promotionHeld && !input.deferPromotion) await promoteDeferredWorkIntentsAfterCommit(input.db, promotion);
 
 
 
@@ -224,4 +232,5 @@ export async function projectCommittedRun(input: {
     void emitAgentTaskRun(input.db, projected.after);
     void reportRunFailure(input.db, projected.after);
   }
+  return promotionHeld;
 }

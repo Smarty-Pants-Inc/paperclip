@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, budgetPolicies, issueComments, issues, type Db } from "@paperclipai/db";
 import { isAntigravityAgent } from "./antigravity-swarm-refusal.js";
 import { notifyDeferredExecutionEligibility, notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
@@ -7,6 +7,7 @@ import { deliveredQueuedCommentIds, recordedSwarmRequestSql } from "./queued-com
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
 /**
  * Work-intent outbox (durable ownership plan, section E; invariant 4).
@@ -67,7 +68,11 @@ const DEFERRED_RETRY_BACKOFF = sql`interval '30 seconds'`;
  */
 export async function promoteDeferredWorkIntents(tx: object, input: {
   companyId: string; trigger: WorkIntentHoldTrigger; issueId?: string | null; runId?: string | null;
-}) {
+  /** The caller holds a run row and no task lock: never wait for a queued wake here. The return value
+   * says whether a due wake was held by another transaction; then the caller promotes again after it
+   * commits (promoteDeferredWorkIntentsAfterCommit). */
+  underRunLock?: true;
+}): Promise<boolean> {
   const hardStop = input.trigger === "accounting_settled" && input.runId ? (await (tx as Pick<Db, "select">)
     .select({ id: budgetPolicies.id }).from(budgetPolicies).where(and(eq(budgetPolicies.companyId, input.companyId),
       eq(budgetPolicies.isActive, true), eq(budgetPolicies.hardStopEnabled, true))).limit(1)).length > 0 : true;
@@ -81,16 +86,38 @@ export async function promoteDeferredWorkIntents(tx: object, input: {
   await notifyDeferredExecutionEligibility(tx, { companyId: input.companyId });
   if (!scope) await notifyIssueRecovery(tx, { companyId: input.companyId, everyTask: liftsHold });
   if (input.issueId) await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: input.issueId });
-  const db = tx as Pick<Db, "update">;
-  await db.update(agentWakeupRequests).set({
-    updatedAt: sql`least(${agentWakeupRequests.updatedAt}, now() - ${DEFERRED_RETRY_BACKOFF})`,
-  }).where(and(
+  const db = tx as Pick<Db, "select" | "update">;
+  const due = and(
     eq(agentWakeupRequests.companyId, input.companyId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
     sql`${agentWakeupRequests.updatedAt} > now() - ${DEFERRED_RETRY_BACKOFF}`,
     input.issueId ? sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}` : undefined,
-  ));
+  );
+  const promote = (where: SQL | undefined) => db.update(agentWakeupRequests).set({
+    updatedAt: sql`least(${agentWakeupRequests.updatedAt}, now() - ${DEFERRED_RETRY_BACKOFF})`,
+  }).where(where);
+  // One set, locked by id, written by id: a wake that starts to match later belongs to a later
+  // transaction. Under a run lock, only the wakes free now; the rest wait for the pass after commit.
+  if (input.underRunLock || crossProcessWorkEnabled()) {
+    const locked = (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(due)
+      .orderBy(agentWakeupRequests.id).for("update", input.underRunLock ? { skipLocked: true } : undefined)).map(row => row.id);
+    if (locked.length) await promote(and(inArray(agentWakeupRequests.id, locked), due));
+    if (!input.underRunLock) return false;
+    const [held] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(and(due, locked.length ? notInArray(agentWakeupRequests.id, locked) : undefined)).limit(1);
+    return Boolean(held);
+  }
+  await promote(due);
+  return false;
+}
+
+/** The pass after a run-locked promotion that met a held wake: in a transaction of its own, which
+ * holds nothing else, so it may wait for that wake. */
+export async function promoteDeferredWorkIntentsAfterCommit(db: Db, input: {
+  companyId: string; trigger: WorkIntentHoldTrigger; issueId?: string | null; runId?: string | null;
+}) {
+  await db.transaction(tx => promoteDeferredWorkIntents(tx, input));
 }
 
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
