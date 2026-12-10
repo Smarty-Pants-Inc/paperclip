@@ -111,6 +111,12 @@ const TERMINAL_RUN_STATUSES = new Set([
   "cancelled",
   "timed_out",
 ]);
+const INTERACTION_RESOLUTION_ACTIONS = new Set([
+  "issue.thread_interaction_accepted",
+  "issue.thread_interaction_answered",
+  "issue.thread_interaction_rejected",
+  "issue.thread_interaction_resolved",
+]);
 
 type LiveUpdatesSocketLike = {
   readyState: number;
@@ -713,10 +719,15 @@ function invalidateVisibleIssueRunQueries(
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(issueRef) });
     }
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(issueRef) });
+    // Steering capability follows the runner's turn, not only message changes:
+    // a waiting message can become steerable when the turn starts running.
+    queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(issueRef) });
     if (status && TERMINAL_RUN_STATUSES.has(status)) {
       // A final comment can race the last in-flight history fetch. Reconcile
       // persisted messages after the turn settles.
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueRef) });
+      // A confirmation waits for its source run's workspace to finalize.
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(issueRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(issueRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(issueRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProductPullRequestRefresh(issueRef) });
@@ -2055,7 +2066,9 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
         }
         // A server hold on a message (or its release) reaches the open page now, not on a reload.
-        if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment")) {
+        // A saved answer or decision can queue its continuation message for the assignee.
+        if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment") ||
+          (!!action && INTERACTION_RESOLUTION_ACTIONS.has(action))) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
         if (action?.startsWith("issue.attachment_") || action?.startsWith("issue.work_product_")) {
