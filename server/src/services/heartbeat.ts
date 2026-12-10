@@ -5125,6 +5125,7 @@ export function heartbeatService(
     drainRunningRunsForShutdown,
     handOffNativeRunsForShutdown,
     drainActiveRunExecutions,
+    handleIssueReviewPathDisposition,
     scheduleNativeSessionResumeDispatch,
     startTaskDrain,
     stopTaskDrain,
