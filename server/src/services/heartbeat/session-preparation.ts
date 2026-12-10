@@ -183,12 +183,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
-  // A Pi session saved while its reasoning level was still hashed stays compatible at that same level.
-  const piTurnLevelInputs = storedFingerprintDiffers && agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc"
-    ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, retainPiTurnLevel: true }))
-    : [];
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
-    [...compatibleInputs, ...legacyInputs, ...piTurnLevelInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
+    [...compatibleInputs, ...legacyInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);

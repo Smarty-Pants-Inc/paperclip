@@ -30,8 +30,6 @@ function assertManifest(manifest: ProviderPackIdentity): void {
 export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentity>(input: {
   stateDirectory: string;
   binding: ProviderPackBinding;
-  /** Other provider digests a saved authority may carry for this same binding. */
-  compatibleProviderDigests?: readonly string[];
   reattach: boolean;
   retainProviderPack?: boolean;
   current: () => T;
@@ -51,8 +49,7 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
       const stat = fstatSync(fd);
       if (!stat.isFile() || stat.size > maximumBytes) throw new Error("invalid authority file");
       const saved = JSON.parse(readFileSync(fd, "utf8"));
-      if (saved.schema !== schema || ![input.binding.providerDigest, ...(input.compatibleProviderDigests ?? [])].some(providerDigest =>
-        canonicalProviderPackJson(saved.binding) === canonicalProviderPackJson({ ...input.binding, providerDigest }))) {
+      if (saved.schema !== schema || canonicalProviderPackJson(saved.binding) !== canonicalProviderPackJson(input.binding)) {
         throw new Error("authority binding mismatch");
       }
       assertManifest(saved.manifest);
