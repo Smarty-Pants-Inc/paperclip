@@ -3,17 +3,23 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } fr
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { isConversationReset } from "../../../services/agent-conversations.js";
 import { logActivity } from "../../../services/activity-log.js";
+import { instanceSettingsService } from "../../../services/instance-settings.js";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
 
+type SteeringScope = { companyId: string; issueId: string; agentId: string };
 type SteeringDrain = { requested: boolean; promise: Promise<void> };
 const drains = new Map<string, SteeringDrain>();
 
+function steeringScopeKey(scope: SteeringScope): string {
+  return `${scope.companyId}:${scope.issueId}:${scope.agentId}`;
+}
+
 /** Schedule one FIFO reconsideration loop per active run. Send/admission never
  * waits for provider ACK; a commit during the current pass requests another read. */
-export function reconsiderQueuedCommentSteering(db: Db, scope: { companyId: string; issueId: string; agentId: string }): Promise<void> {
-  const key = `${scope.companyId}:${scope.issueId}:${scope.agentId}`;
+export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): Promise<void> {
+  const key = steeringScopeKey(scope);
   const current = drains.get(key);
   if (current) {
     current.requested = true;
@@ -47,7 +53,7 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: { companyId: stri
  * repeated by the shared steering adapter. */
 export async function steerCommittedQueuedComment(
   db: Db,
-  scope: { companyId: string; issueId: string; agentId: string; commentId?: string },
+  scope: SteeringScope & { commentId?: string },
 ) {
   const [row] = await db.select({ issue: issues, run: heartbeatRuns }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId),
@@ -64,9 +70,8 @@ export async function steerCommittedQueuedComment(
     eq(issueComments.id, head.commentId), eq(issueComments.issueId, scope.issueId),
     eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt),
   ));
-  if (!wake || !comment || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext))) return;
+  if (!wake || !comment || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
   if (!comment.authorAgentId && (!row.issue.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING !== "true")) return;
-  if (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn") return;
   if (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn") return;
   if (comment.body.trim() === "/new" || isConversationReset(comment.body)) return;
   const actor = comment.authorAgentId
@@ -81,6 +86,10 @@ export async function steerCommittedQueuedComment(
   if (board.state !== "deferred" || board.steeringDisposition !== "available" || board.queueId !== head.queueId ||
       board.targetRunId !== row.run.id || !board.entries.some(entry => entry.comment.id === head.commentId) ||
       board.entries.some(({ comment: item }) => isConversationReset(item.body))) return;
+  // The opt-in countdown belongs to the originating browser. Do not race its
+  // Edit/Cancel window with server-side steering; explicit Steer still uses
+  // the shared adapter and cancelled messages remain queued for turn-end admission.
+  if (comment.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
   const accepted = await createBoardQueuedCommentSteering(db)({
     issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId,
   });
