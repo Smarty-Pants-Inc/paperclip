@@ -4916,28 +4916,6 @@ export function environmentRuntimeService(
           ? await environmentsSvc.getById(leaseRow.environmentId)
           : null;
         if (!environment) continue;
-        // A settled warm turn leaves its runner idle on this sandbox, and its
-        // close is what saves the session. Close it before teardown; keep the
-        // sandbox when the close is busy or fails, as the run-release road does.
-        if (leaseRow.providerLeaseId) {
-          const failureReason = input.failureReason ?? "reusable_lease_destroyed";
-          const warmSessions = await (await import("./native-runtime/native-session-executor.js"))
-            .closeWarmNativeSessionsForEnvironment({
-              environmentId: environment.id,
-              providerLeaseId: leaseRow.providerLeaseId,
-              ...(leaseRow.heartbeatRunId ? { runId: leaseRow.heartbeatRunId } : {}),
-              reason: failureReason,
-            })
-            .catch((err) => {
-              logger.warn({ err, leaseId: leaseRow.id }, "failed to close warm native sessions before reusable lease destruction");
-              return { closed: 0, busy: 0, failed: 1, failures: [] };
-            });
-          if (warmSessions.busy > 0 || warmSessions.failed > 0) {
-            logger.warn({ leaseId: leaseRow.id, failureReason, warmNativeSessions: warmSessions },
-              "kept reusable sandbox lease until its warm native session closes");
-            continue;
-          }
-        }
         const lease = await destroyClaimedSandboxLease({
           environment,
           leaseRow,
