@@ -4687,6 +4687,27 @@ export function environmentRuntimeService(
           }
           if (providerResourceDisposition === "stop_and_retain" && !hasStopOnlyCleanup(leaseSnapshot)
             && getLeaseDriverKey(leaseSnapshot, environment) === "sandbox") {
+            // An idle warm session on this sandbox (this run's, or the predecessor's on a
+            // borrowed box) saves only when it closes. Close it before the stop, as the
+            // destroy roads do; a busy close keeps the lease for the deferred release retry.
+            if (environment && leaseSnapshot.providerLeaseId) {
+              const warmSessions = await (await import("./native-runtime/native-session-executor.js"))
+                .closeWarmNativeSessionsForEnvironment({
+                  environmentId: environment.id,
+                  providerLeaseId: leaseSnapshot.providerLeaseId,
+                  reason: "sandbox stopped and kept after its run",
+                  forceStopUnsettled: false,
+                })
+                .catch((err) => {
+                  logger.warn({ err, leaseId: leaseRow.id }, "failed to close warm native sessions before sandbox stop");
+                  return { closed: 0, busy: 0, failed: 1, failures: [] };
+                });
+              if (warmSessions.busy > 0) {
+                logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, warmNativeSessions: warmSessions },
+                  "kept sandbox running until its warm native session closes");
+                continue;
+              }
+            }
             const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot);
             if (!prepared) continue;
             leaseSnapshot = toEnvironmentLeaseSnapshot(prepared);
