@@ -4,7 +4,6 @@ import { notifyAttentionRetentionWork } from "../retention-work-notifications.js
 import { enqueueTerminalIssueInteractionChatPublications } from "../chat-interaction-publications.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
-import { canonicalizeStoredResolverPolicy } from "../issue-thread-interaction-resolution.js";
 import { persistActivity, type ActivityPublication } from "../activity-log.js";
 import { ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX, SYSTEM_ISSUE_DOCUMENT_KEYS } from "@paperclipai/shared";
 import type { NativeStatusDecision, NativeStatusEffect } from "./status-arbiter.js";
@@ -55,8 +54,8 @@ export async function pinNativeReviewSubmission(tx: Db, input: { companyId: stri
       submission: await workerSubmissionPin(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId }) } });
 }
 
-// A later in-review decision by the assigned worker that names its own pending
-// agent-addressed completion review card as the gate. Built on the renewal core
+// A later in-review decision by the assigned worker that names a pending
+// completion review card of its own round as the gate. Built on the renewal core
 // of paperclipai/paperclip#21044 (head 6c86930), with one rule in front of it:
 //  - KEEP, only when nothing is new: the card is still bound to the task's last
 //    decision, the worker's submission is as the asking decision pinned it (the
@@ -68,13 +67,12 @@ export async function pinNativeReviewSubmission(tx: Db, input: { companyId: stri
 //    since the pin, or a report of the worker's own); or the card is no longer
 //    bound (the task left review and came back, or an earlier decision moved
 //    past it) and this run asks for the review again. The new round asks every
-//    reviewer still in the old round and everyone the new report asks for, a
-//    person included, with the new report only. Every pending card of the old
+//    reviewer still in the old round (a person's card included) and everyone
+//    the new report asks for, with the new report only, one card per reviewer. Every pending card of the old
 //    round is retired, and old verdicts close nothing. A reviewer whose card a
 //    person dismissed or anyone withdrew has left and is never asked again; a
 //    person's stop of a review run ends that run only.
-// A round with any person-addressed card, and a card that is no longer bound with
-// nothing new and no new ask, are left as they are.
+// A card that is no longer bound, with nothing new and no new ask, is left as it is.
 export async function prepareNativeReviewRenewal(tx: Db, input: {
   companyId: string; issueId: string; runId: string; agentId: string | null; assessmentId: string;
   issueStatus: string; issueStatusVersion: number; issueLastStatusDecisionId: string | null; assigneeAgentId: string | null;
@@ -111,8 +109,6 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
       sql`${issueThreadInteractions.payload}->'target'->>'revisionId' = ${source.id}::text`))
     .orderBy(asc(issueThreadInteractions.id)).for("update", { of: issueThreadInteractions });
   if (!rows.some(row => row.interaction.id === gate.id)) return null;
-  if (rows.some(({ interaction }) => !interaction.addresseeAgentId || interaction.addresseeUserId ||
-      canonicalizeStoredResolverPolicy(interaction.effectiveResolverPolicy, interaction.resolverPolicyProvenance) === "human_only")) return null;
   const [assessed] = await tx.select({ assessment: workAssessments.assessmentJson }).from(workAssessments).where(and(
     eq(workAssessments.id, input.assessmentId), eq(workAssessments.companyId, input.companyId), eq(workAssessments.issueId, input.issueId)));
   const assessment = record(assessed?.assessment);
@@ -151,26 +147,33 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
   // where the committer binds reviewers. Old verdicts close nothing; every pending card of the old round is retired.
   const asked = rows.map(row => row.interaction).filter(interaction => !interaction.dismissedAt &&
     (interaction.status === "accepted" || interaction.status === "rejected" || interaction.status === "pending"));
+  // "renew" re-asks the same submission and inherits its spent repair; "resubmit" is a new submission.
   const kind = recorded || newReport ? "resubmit" : "renew";
-  const reviewers: NativeStatusEffect[] = asked.map(interaction => {
-    const request = requests.find(candidate => candidate.ownerClass === "agent" && candidate.targetAgentId === interaction.addresseeAgentId);
-    return {
-      // "renew" re-asks the same submission and inherits its spent repair; "resubmit" is a new submission.
-      kind: "bind_reviewer", requestKey: `${kind}:${interaction.id}`,
-      prompt: typeof request?.summary === "string" && request.summary.trim()
-        ? request.summary.slice(0, 1_000) : "Review the latest submitted work on this task.",
-      detailsMarkdown: report?.slice(0, 20_000) ?? null,
-      ownerAgentId: interaction.addresseeAgentId, ownerUserId: null,
-    };
-  });
+  // One card per reviewer: every question the new report asks a reviewer goes on that reviewer's one card, and every
+  // request for a person goes on the round's one person card (which keeps its addressee).
+  const target = (agentId: unknown) => typeof agentId === "string" && agentId ? `agent:${agentId}` : "person";
+  const questions = new Map<string, { index: number; texts: string[] }>();
   requests.forEach((request, index) => {
-    const agentId = request.ownerClass === "agent" && typeof request.targetAgentId === "string" ? request.targetAgentId : null;
-    if (agentId && asked.some(interaction => interaction.addresseeAgentId === agentId)) return;
-    if (request.ownerClass === "agent" && !agentId) return;
-    reviewers.push({ kind: "bind_reviewer", requestKey: `${kind}:ask-${index}`,
-      prompt: typeof request.summary === "string" && request.summary.trim() ? request.summary.slice(0, 1_000) : "Review the latest submitted work on this task.",
-      detailsMarkdown: report?.slice(0, 20_000) ?? null, ownerAgentId: agentId, ownerUserId: null });
+    if (request.ownerClass === "agent" && target(request.targetAgentId) === "person") return;
+    const entry = questions.get(target(request.ownerClass === "agent" ? request.targetAgentId : null)) ?? { index, texts: [] };
+    if (typeof request.summary === "string" && request.summary.trim()) entry.texts.push(request.summary.trim());
+    questions.set(target(request.ownerClass === "agent" ? request.targetAgentId : null), entry);
   });
+  const bind = (key: string, requestKey: string, ownerAgentId: string | null, ownerUserId: string | null): NativeStatusEffect => ({
+    kind: "bind_reviewer", requestKey, detailsMarkdown: report?.slice(0, 20_000) ?? null, ownerAgentId, ownerUserId,
+    prompt: (questions.get(key)?.texts.join("\n") || "Review the latest submitted work on this task.").slice(0, 1_000),
+  });
+  const carried = new Set<string>();
+  const reviewers: NativeStatusEffect[] = asked.flatMap(interaction => {
+    const key = target(interaction.addresseeAgentId);
+    if (carried.has(key)) return [];
+    carried.add(key);
+    return [bind(key, `${kind}:${interaction.id}`, interaction.addresseeAgentId ?? null,
+      interaction.addresseeAgentId ? null : interaction.addresseeUserId ?? null)];
+  });
+  for (const [key, { index }] of questions) {
+    if (!carried.has(key)) reviewers.push(bind(key, `${kind}:ask-${index}`, key.startsWith("agent:") ? key.slice(6) : null, null));
+  }
   return { interactions: rows.map(row => row.interaction), decision: { ...input.decision,
     effects: effects.flatMap(candidate => candidate === effect ? reviewers : [candidate]) } };
 }
