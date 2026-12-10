@@ -4266,6 +4266,10 @@ export function environmentRuntimeService(
     // the startup sweep proves it exited and retries now instead of waiting
     // out the 15-minute ownership fence.
     const controller = { ...await currentControllerProcess(), attemptId };
+    // A plug-in lease records the destroy with the claim itself. If this claim lapses before the
+    // driver's own guarded stamp, recovery still tears the sandbox down by destroy, not by release.
+    const pluginDestroy = getLeaseDriverKey(input.leaseRow, input.environment) === "plugin"
+      ? { pluginLeaseCleanupMethod: "destroy" } : {};
     // Persist recovery ownership before any provider work. Re-check scope and
     // run liveness in this write: the earlier selection cannot fence a resume.
     // The in-flight lease also excludes concurrent closures and cleanup sweeps.
@@ -4280,7 +4284,8 @@ export function environmentRuntimeService(
         then ${environmentLeases.metadata} else '{}'::jsonb end - 'remoteExecutionTermination'
         - ${input.releasesKeptSandbox ? REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY : ""}::text)
         || ${JSON.stringify({ pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true,
-          pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: controller })}::jsonb`,
+          pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: controller,
+          ...pluginDestroy })}::jsonb`,
     }).where(and(
       eq(environmentLeases.id, input.leaseRow.id),
       eq(environmentLeases.companyId, input.leaseRow.companyId),
