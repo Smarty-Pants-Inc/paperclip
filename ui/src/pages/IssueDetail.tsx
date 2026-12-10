@@ -302,7 +302,7 @@ import {
   TaskTreeControlDialog,
   TaskTreeControlMenuItems,
 } from "../components/TaskTreeControls";
-import { STOPPED_STATUSES, waitForStoppedRuns } from "../lib/wait-for-stopped-runs";
+import { waitForStoppedRuns } from "../lib/wait-for-stopped-runs";
 import { useIssueExternalObjects } from "../hooks/useIssueExternalObjects";
 import { IssueGalleryContext } from "../context/IssueGalleryContext";
 import { useIssuePlanDocument } from "../hooks/useIssuePlanDocument";
@@ -5134,12 +5134,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     mutationFn: async (runId: string) => {
       const stoppedRun = await heartbeatsApi.cancel(runId);
       // A queued run stops at once, with no live run left to poll the chat's run history: hand its returned messages over now.
-      // A live run's reply is still running: its later history read carries the final receipt, so leave history to that read.
-      if (stoppedRun?.resultJson?.personStop && STOPPED_STATUSES.has(stoppedRun.status)) for (const ref of issueCacheRefs) {
+      if (stoppedRun?.resultJson?.personStop) for (const ref of issueCacheRefs) {
         const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null;
         const merge = (runs: RunForIssue[]) => { const prior = runs.find(run => run.runId === stoppedRun.id);
-          // A read that already shows the run stopped with its receipt is the server's later word: keep its state and returned messages.
-          if (prior && STOPPED_STATUSES.has(prior.status) && prior.resultJson?.personStop) return runs;
           const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: null }),
             runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt),
             // History holds server summaries. Only the Stop receipt belongs here before the next history read.
