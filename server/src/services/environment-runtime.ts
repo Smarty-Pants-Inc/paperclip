@@ -4581,10 +4581,13 @@ export function environmentRuntimeService(
             // finished: keep the entry's trace identity, not the run.
             const parent = runExecParentByLeaseId.get(leaseRow.id);
             if (parent !== undefined) runExecParentByLeaseId.set(leaseRow.id, detachExecParent(parent));
+            // Release only the lease state selected above. A claim that moved the lease
+            // on since (a stop or a destroy) wins, and this release changes nothing.
             const lease = await environmentsSvc.releaseLease(
               leaseRow.id,
               "retained",
-              { cleanupStatus: "success" },
+              { cleanupStatus: "success", expectedState: { status: leaseRow.status,
+                pendingCleanupAttemptId: readString(leaseRow.metadata?.pendingCleanupAttemptId) } },
             );
             if (lease) {
               released.push({
