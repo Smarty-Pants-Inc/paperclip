@@ -3486,6 +3486,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .limit(1);
       return Boolean(latest);
     };
+    const publishQueuedCommentsUpdated = (issueId: string) => {
+      publishLiveEvent({ companyId: agent.companyId, type: "issue.queued_comments.updated", payload: { issueId } });
+    };
     const saveDeferredMessage = async (refusal: string, message: string, details: Record<string, unknown> = {}) => {
       const savedIssueId = issueId!;
       const condition = deferredWorkIntentWait(refusal, `${message} Your message is saved.`, details);
@@ -3503,6 +3506,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           idempotencyKey: opts.idempotencyKey ?? null,
         });
       });
+      publishQueuedCommentsUpdated(savedIssueId);
       return new PersistedExecutionWaitRefusal(message, details);
     };
 
@@ -5660,6 +5664,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           saved: () => admission?.saved(),
           publishIssueActivity() {
             for (const publication of issueActivityPublications) publishActivity(publication);
+          },
+          publishQueuedComments() {
+            if (issueId) publishQueuedCommentsUpdated(issueId);
           },
           async executeIssueActions() {
             await executeIssuePostCommitActions(db, issuePostCommitActions);
