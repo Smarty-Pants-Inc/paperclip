@@ -90,6 +90,11 @@ export interface BuildNativeExecutionInput {
    * that legacy adapters place in their provider prompt.
    */
   wakePayload?: unknown;
+  /**
+   * The admitted, trust-sanitized and secret-redacted comment that woke this
+   * run, with its whole body. The wake payload carries only its bounded start.
+   */
+  wakeComment?: unknown;
   /** Additive source ownership emitted by the server task/wake builders. */
   turnContext?: unknown;
   /** Skill keys selected from the admitted, manager-authored GitHub configuration. */
@@ -276,7 +281,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const externalChatSkillDescription = configuredGitHubSkills.length > 0
     ? `Configured GitHub instruction skills:\n${configuredGitHubSkills.map((skill) => `/${skill.runtimeName}`).join("\n")}`
     : null;
-  const taskPrompt = caseProjectionBootstrapPrefix(input.caseContext) + [
+  const promptSections = [
     wakePrompt,
     // Durable task questions must survive the current provider turn.
     // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
@@ -285,7 +290,13 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       ? NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE
       : "",
     taskContextNote,
-  ]
+  ];
+  // A Pi turn gets the comment that woke it whole, in what the prompt budget has left.
+  if (input.provider === "pi_rpc") {
+    promptSections.splice(1, 0, completeWakeCommentSection(wake, input.wakeComment, input.issue.id,
+      RUNNER_TURN_PROMPT_MAX_BYTES - runnerCommandBytes(promptSections) - runnerCommandBytes(interactionResponses)));
+  }
+  const taskPrompt = caseProjectionBootstrapPrefix(input.caseContext) + promptSections
     .filter((section) => section.length > 0)
     .join("\n\n");
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
@@ -467,6 +478,36 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
     session: { ...prepared.session, driverKind: input.provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } }
   } : prepared) as NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10;
+}
+
+/**
+ * The wake payload cuts a long comment and leaves the rest to a read by the
+ * agent. Whether the agent reads it is the model's choice: a Pi turn in a chat
+ * with earlier long messages skipped the read and answered from the cut text.
+ * The comment that woke the run therefore travels whole in the prompt when it
+ * fits the turn's byte budget. When it does not fit, the prompt says so and by
+ * how much, and makes the read an instruction: the agent must never answer the
+ * start of a message as if it were the whole message.
+ */
+function completeWakeCommentSection(wake: Record<string, unknown> | null, comment: unknown, issueId: string, budgetBytes: number): string {
+  const whole = comment && typeof comment === "object" ? comment as { id?: unknown; body?: unknown } : null;
+  const listed = (Array.isArray(wake?.comments) ? wake.comments as Array<{ id?: unknown; body?: unknown; bodyTruncated?: unknown } | null> : [])
+    .find((entry) => entry?.id === whole?.id && entry?.bodyTruncated === true);
+  if (typeof whole?.id !== "string" || typeof whole.body !== "string" || typeof listed?.body !== "string"
+    || whole.body.length <= listed.body.length) return "";
+  const longestBacktickRun = whole.body.match(/`+/g)?.reduce((max, run) => Math.max(max, run.length), 0) ?? 0;
+  const fence = "`".repeat(Math.max(3, longestBacktickRun + 1));
+  const section = [
+    `## Complete text of comment ${whole.id}`,
+    `The wake payload above shows only the first ${listed.body.length} of this comment's ${whole.body.length} characters. Its complete text follows; use it in place of the cut copy. There is nothing more to fetch for this comment.`,
+    `${fence}text\n${whole.body}\n${fence}`,
+  ].join("\n");
+  if (runnerCommandBytes(section) <= budgetBytes) return section;
+  return [
+    `## Comment ${whole.id} is longer than this turn can carry`,
+    `This comment is ${whole.body.length} characters long. This turn carries only its first ${listed.body.length} characters, in the wake payload above; the other ${whole.body.length - listed.body.length} are not in this prompt.`,
+    `Before you answer, read the full comment with get_task_history or GET /api/issues/${issueId}/comments/${whole.id}. If you cannot read it, tell the user plainly that their message was too long to arrive whole and how much of it you received. Never answer as if you had read all of it.`,
+  ].join("\n");
 }
 
 /** Verify source identities and revisions, never guess provenance from requirement text. */
