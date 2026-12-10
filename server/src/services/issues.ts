@@ -236,6 +236,8 @@ import {
 } from "./issue-execution-policy.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { sandboxProviderForAssignee } from "./agent-runner-selection.js";
+import { resolvePluginSandboxProviderConfigSchema } from "./plugin-environment-driver.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { redactSensitiveText } from "../redaction.js";
 import {
@@ -10533,6 +10535,8 @@ export function issueService(db: Db) {
         runIds: [actorRunId, issueData.originRunId],
       });
       issueData.title = resolvedTitle;
+      const { sandboxSize, ...workspaceSettings } = issueData.executionWorkspaceSettings ?? {};
+      if (sandboxSize !== undefined) issueData.executionWorkspaceSettings = Object.keys(workspaceSettings).length ? workspaceSettings : undefined;
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
@@ -10670,6 +10674,13 @@ export function issueService(db: Db) {
         }
         // Internal callers only, as assertCanCreateIssue: a keyed replay above skips it.
         if (!existingIssue && typeof assertNewIssueAllowed === "function") await assertNewIssueAllowed();
+        if (!existingIssue && sandboxSize !== undefined) {
+          if (workspaceSelectionActor?.type !== "board") throw forbidden("Only board users can choose a sandbox size.");
+          const provider = issueData.assigneeAgentId && await sandboxProviderForAssignee(tx as unknown as Db, companyId, issueData.assigneeAgentId);
+          const schema = provider ? await resolvePluginSandboxProviderConfigSchema({ db: tx as unknown as Db, driverKey: provider }) : null;
+          const declared = schema?.["x-paperclip-task-sandbox-sizes"];
+          if (!Array.isArray(declared) || !declared.includes(sandboxSize)) throw unprocessable("The selected sandbox size isn't offered by this task's provider.");
+        }
         if (!existingIssue && deduplicateByTitle) {
           [existingIssue] = await tx
             .select()
@@ -11141,7 +11152,7 @@ export function issueService(db: Db) {
           projectWorkspaceId,
           executionWorkspaceId,
           executionWorkspacePreference,
-          executionWorkspaceSettings,
+          executionWorkspaceSettings: sandboxSize === undefined ? executionWorkspaceSettings : { ...executionWorkspaceSettings, sandboxSize },
           companyId,
           issueNumber,
           identifier,

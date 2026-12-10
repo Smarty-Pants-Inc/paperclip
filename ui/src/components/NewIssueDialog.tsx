@@ -12,6 +12,7 @@ import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { issuesApi } from "../api/issues";
 import { MissingUserSecretsBanner } from "../pages/secrets/MissingUserSecretsBanner";
 import { instanceSettingsApi } from "../api/instanceSettings";
+import { environmentsApi } from "../api/environments";
 import { agentsApi } from "../api/agents";
 import { accessApi } from "../api/access";
 import { authApi } from "../api/auth";
@@ -488,6 +489,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const [selectedExecutionWorkspaceId, setSelectedExecutionWorkspaceId] = useState("");
   const [workMode, setWorkMode] = useState<IssueWorkMode>("standard");
   const [isPrivate, setIsPrivate] = useState(false);
+  const [sandboxSize, setSandboxSize] = useState<string>();
   const { isMobile } = useSidebar();
   const [composerSettings, setComposerSettings] = useState<ComposerRunSettings | null>(null);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -604,6 +606,13 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
 
   const selectedAssignee = useMemo(() => parseAssigneeValue(assigneeValue), [assigneeValue]);
   const selectedAssigneeAgentId = selectedAssignee.assigneeAgentId;
+  const { data: environmentCapabilities } = useQuery({
+    queryKey: [...queryKeys.environments.capabilities(effectiveCompanyId!), selectedAssigneeAgentId],
+    queryFn: () => environmentsApi.capabilities(effectiveCompanyId!, selectedAssigneeAgentId!),
+    enabled: Boolean(newIssueOpen && effectiveCompanyId && selectedAssigneeAgentId),
+  });
+  const declaredSizes = environmentCapabilities?.sandboxProviders[environmentCapabilities.sandboxProvider ?? ""]?.configSchema?.["x-paperclip-task-sandbox-sizes"];
+  const sandboxSizes = Array.isArray(declaredSizes) ? declaredSizes.filter((size): size is string => typeof size === "string" && size.length > 0) : [];
   const selectedAssigneeUserId = selectedAssignee.assigneeUserId;
 
   const selectedAssigneeAgent = useMemo(
@@ -1038,6 +1047,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     defaultAssigneePendingRef.current = !newIssueDefaults.assigneeAgentId && !newIssueDefaults.assigneeUserId;
     setComposerSettings(null);
     setIsPrivate(false);
+    setSandboxSize(undefined);
     createIssue.reset();
     if (newIssueDefaults.parentId) {
       const nextWorkMode = isIssueWorkMode(newIssueDefaults.workMode) ? newIssueDefaults.workMode : "standard";
@@ -1189,8 +1199,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       executionWorkspaceMode === "reuse_existing"
         ? issueExecutionWorkspaceModeForExistingWorkspace(selectedReusableExecutionWorkspace?.mode)
         : executionWorkspaceMode;
-    const executionWorkspaceSettings = executionWorkspacePolicy?.enabled
-      ? { mode: requestedExecutionWorkspaceMode }
+    const executionWorkspaceSettings = executionWorkspacePolicy?.enabled || sandboxSize
+      ? { ...(executionWorkspacePolicy?.enabled && { mode: requestedExecutionWorkspaceMode }), ...(sandboxSize && { sandboxSize }) }
       : null;
     const workspaceLaunch = savedLaunch ?? newIssueDefaults;
     const requestedProjectWorkspaceId = !workspaceIsolationControlsVisible
@@ -1556,6 +1566,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
               onPendingAssigneeChange={(value) => {
                 if (value === null) return;
                 defaultAssigneePendingRef.current = false;
+                if (value !== assigneeValue) setSandboxSize(undefined);
                 setAssigneeValue(value);
                 setComposerSettings(null);
                 setAssigneeModelLane("primary");
@@ -1568,6 +1579,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                 value: description,
                 onChange: handleDescriptionChange,
                 onSubmit: handleSubmit,
+                sandbox: sandboxSizes.length ? { options: sandboxSizes, value: sandboxSize, onChange: setSandboxSize } : undefined,
                 privacy: parentPrivacyUnresolved ? undefined : {
                   private: effectivePrivate,
                   inherited: inheritedPrivacyReason,

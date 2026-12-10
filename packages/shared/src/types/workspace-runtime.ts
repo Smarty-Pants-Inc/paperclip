@@ -192,6 +192,7 @@ export interface IssueExecutionWorkspaceSettings {
   environmentId?: string | null;
   workspaceStrategy?: ExecutionWorkspaceStrategy | null;
   workspaceRuntime?: Record<string, unknown> | null;
+  sandboxSize?: string;
   networkEgress?: {
     allowFqdns?: string[];
     allowCidrs?: string[];
