@@ -410,6 +410,7 @@ import { conflict, HttpError, notFound } from "../errors.js";
 
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
+import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 
 import {
   queuedCommentIdsFromRunContext,
@@ -2541,19 +2542,77 @@ export function heartbeatService(
           agentId: agent.id,
         })
       ) {
-        try {
-          await timePreparation("issue_checkout", () => issuesSvc.checkout(
-            issueId,
-            agent.id,
-            typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
-            run.id,
-          ));
-          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
-        } catch (error) {
-          if (!isCheckoutConflictError(error)) throw error;
-          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+        const skipRedundantConversationCheckout =
+          agent.adapterType === "paperclip_runner" &&
+          preparedConversation.conversation === true &&
+          context.source === "issue.comment" &&
+          context.conversationMode === true &&
+          context.wakeReason === "issue_commented" &&
+          context.wakeSource === "on_demand" &&
+          context.wakeTriggerDetail === "manual" &&
+          issueContext.status === "in_progress" &&
+          issueContext.assigneeAgentId === agent.id &&
+          issueContext.parentId === null &&
+          issueContext.executionRunId === run.id &&
+          (issueContext.checkoutRunId === null || issueContext.checkoutRunId === run.id);
+        // Empty checkout locks still need adopting so the Runner prompt can
+        // keep its checked-out marker without the full checkout repair path.
+        let checkedOutOnFastPath = false;
+        if (
+          skipRedundantConversationCheckout &&
+          issueContext.checkoutRunId === null
+        ) {
+          const [adopted] = await db.transaction(async (tx) => {
+            await notifyStatusCardIssueChange(tx, agent.companyId);
+            return tx
+              .update(issues)
+              .set({
+                checkoutRunId: run.id,
+                executionRunId: run.id,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(issues.id, issueId),
+                  eq(issues.companyId, agent.companyId),
+                  eq(issues.status, "in_progress"),
+                  eq(issues.assigneeAgentId, agent.id),
+                  isNull(issues.checkoutRunId),
+                  or(
+                    isNull(issues.executionRunId),
+                    eq(issues.executionRunId, run.id),
+                  ),
+                ),
+              )
+              .returning({ id: issues.id });
+          });
+          checkedOutOnFastPath = adopted !== undefined;
+          if (checkedOutOnFastPath) {
+            issueContext.checkoutRunId = run.id;
+            issueContext.executionRunId = run.id;
+          }
         }
-        issueContext = await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
+
+        if (
+          skipRedundantConversationCheckout &&
+          (checkedOutOnFastPath || issueContext.checkoutRunId === run.id)
+        ) {
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+        } else {
+          try {
+            await timePreparation("issue_checkout", () => issuesSvc.checkout(
+              issueId,
+              agent.id,
+              typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
+              run.id,
+            ));
+            context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+          } catch (error) {
+            if (!isCheckoutConflictError(error)) throw error;
+            context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+          }
+          issueContext = await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
+        }
       }
       if (
         issueId &&
