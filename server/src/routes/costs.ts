@@ -430,13 +430,17 @@ export function costRoutes(
     if (manager) {
       // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
       await assertAgentInteraction(db, { companyId: agent.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: agent.id });
-      const [own] = await db.select({ amount: budgetPolicies.amount }).from(budgetPolicies).where(and(
+      // A manager never lifts a limit: no 0 (no limit), no raise of the hire's current
+      // cap beyond its own active budget, and never above its own budget.
+      const cap = async (agentId: string) => (await db.select({ amount: budgetPolicies.amount }).from(budgetPolicies).where(and(
         eq(budgetPolicies.companyId, agent.companyId), eq(budgetPolicies.scopeType, "agent"),
-        eq(budgetPolicies.scopeId, manager.actorId), eq(budgetPolicies.metric, "billed_cents"),
-        eq(budgetPolicies.windowKind, "calendar_month_utc"), eq(budgetPolicies.isActive, true)));
+        eq(budgetPolicies.scopeId, agentId), eq(budgetPolicies.metric, "billed_cents"),
+        eq(budgetPolicies.windowKind, "calendar_month_utc"), eq(budgetPolicies.isActive, true))))[0]?.amount || null;
+      const [own, current] = [await cap(manager.actorId), await cap(agent.id)];
       const amount = req.body.budgetMonthlyCents;
-      if (own && own.amount > 0 && (amount <= 0 || amount > own.amount)) {
-        throw forbidden(`A manager can set its hire's monthly budget only up to its own (${own.amount} cents), and not to 0 (no limit).`);
+      if (amount <= 0 || (own !== null && amount > own) || (current !== null && amount > current && own === null)) {
+        throw forbidden("A manager may set its hire's monthly budget to a positive amount that does not raise the hire's "
+          + `current cap (${current ?? "none"} cents) beyond the manager's own budget (${own ?? "none"} cents); 0 (no limit) is not allowed.`);
       }
     }
 
