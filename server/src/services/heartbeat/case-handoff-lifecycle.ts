@@ -200,24 +200,24 @@ export async function completeTerminalCaseHandoffsForIssue(db: Db, input: {
     eq(caseHandoffs.state, "awaiting_completion"), eq(caseHandoffs.destinationKind, "done"))).for("update");
   if (!row) return 0;
   let invalidReason: string | null = null;
-  let heldByRequester = issue.assigneeAgentId === row.fromAgentId && !issue.assigneeUserId;
-  if (!heldByRequester && row.fromAgentId && input.priorReviewDecisionId !== undefined) {
-    const reviewed = parseIssueExecutionState(issue.executionState);
-    // The approval is final only while it covers every stage of the policy as
-    // it is now: a stage added after the verdict leaves the case open.
-    const stages = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null)?.stages ?? [];
-    if (reviewed?.status === "completed" && reviewed.lastDecisionOutcome === "approved" && reviewed.lastDecisionId &&
-        stages.length > 0 && stages.every((stage) => reviewed.completedStageIds.includes(stage.id))) {
-      // A native reviewer can save its verdict before its finish report. Reuse
-      // only the approval from that exact finishing run, never an old verdict.
-      heldByRequester = reviewed.lastDecisionId !== input.priorReviewDecisionId ||
-        Boolean(input.nativeFinalizingRunId && issue.assigneeAgentId && await db.select({ id: issueExecutionDecisions.id })
-          .from(issueExecutionDecisions).where(and(eq(issueExecutionDecisions.id, reviewed.lastDecisionId),
-            eq(issueExecutionDecisions.issueId, issue.id), eq(issueExecutionDecisions.companyId, issue.companyId),
-            eq(issueExecutionDecisions.outcome, "approved"), eq(issueExecutionDecisions.actorAgentId, issue.assigneeAgentId),
-            eq(issueExecutionDecisions.createdByRunId, input.nativeFinalizingRunId),
-          )).limit(1).then(([decision]) => decision));
-    }
+  // Out of an approved review, the approval is final only while it covers
+  // every stage of the policy as it is now: a stage added after the verdict
+  // leaves the case open, whoever holds the task.
+  const reviewed = input.priorReviewDecisionId !== undefined ? parseIssueExecutionState(issue.executionState) : null;
+  const approval = reviewed?.status === "completed" && reviewed.lastDecisionOutcome === "approved" ? reviewed.lastDecisionId : null;
+  const stages = approval ? normalizeIssueExecutionPolicy(issue.executionPolicy ?? null)?.stages ?? [] : [];
+  const final = stages.every((stage) => reviewed?.completedStageIds.includes(stage.id));
+  let heldByRequester = final && issue.assigneeAgentId === row.fromAgentId && !issue.assigneeUserId;
+  if (!heldByRequester && final && approval && stages.length > 0 && row.fromAgentId) {
+    // A native reviewer can save its verdict before its finish report. Reuse
+    // only the approval from that exact finishing run, never an old verdict.
+    heldByRequester = approval !== input.priorReviewDecisionId ||
+      Boolean(input.nativeFinalizingRunId && issue.assigneeAgentId && await db.select({ id: issueExecutionDecisions.id })
+        .from(issueExecutionDecisions).where(and(eq(issueExecutionDecisions.id, approval),
+          eq(issueExecutionDecisions.issueId, issue.id), eq(issueExecutionDecisions.companyId, issue.companyId),
+          eq(issueExecutionDecisions.outcome, "approved"), eq(issueExecutionDecisions.actorAgentId, issue.assigneeAgentId),
+          eq(issueExecutionDecisions.createdByRunId, input.nativeFinalizingRunId),
+        )).limit(1).then(([decision]) => decision));
   }
   if (!caseRow || caseRow.workIssueId !== issue.id || caseRow.handoffVersion !== row.version ||
       !heldByRequester || issue.responsibleUserId !== row.responsibleUserId ||
