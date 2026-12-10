@@ -646,7 +646,7 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
     let send: AutomaticSteeringSend | undefined;
     try {
       const selected = await adapter.withLockedTarget(input, async (locked, tx): Promise<SteerQueuedCommentResult
-        | { send: AutomaticSteeringSend; message: string }> => {
+        | { settle: AutomaticSteeringSend } | { send: AutomaticSteeringSend; message: string }> => {
         const duplicate = await replay(locked);
         if (duplicate) return duplicate;
         const message = await readSteeringTarget(locked, input);
@@ -655,9 +655,15 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
         if (run?.status !== "running" || result.personStop) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
         }
-        // An earlier send of this entry has an unknown outcome: never send it again.
-        if (pendingAutomaticSteeringSend(result, input.queueId, input.commentId)) {
-          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
+        const pending = pendingAutomaticSteeringSend(result, input.queueId, input.commentId);
+        if (pending) {
+          // An earlier send of this entry has an unknown outcome: never send it again. The receiver's own
+          // record of it, for the turn it targeted, settles that attempt in the receipt below.
+          const receipt = await storedSteeringAcknowledgement(tx, { companyId, runId: input.targetRunId, messageId: input.commentId });
+          if (receipt?.turnId !== pending.turnId) {
+            throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
+          }
+          return { settle: pending };
         }
         const turnId = await readActiveNativeTurn(tx, companyId, input.targetRunId);
         if (!turnId) throw new NativeSessionSteeringError("steering_temporarily_unavailable", "The target turn is not active.");
@@ -670,8 +676,8 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
       });
       if ("queue" in selected) return selected;
       attempted = true;
-      send = selected.send;
-      const { turnId } = await deliverSteeredMessage(db, { companyId, runId: input.targetRunId,
+      send = "settle" in selected ? selected.settle : selected.send;
+      const { turnId } = "settle" in selected ? send : await deliverSteeredMessage(db, { companyId, runId: input.targetRunId,
         messageId: input.commentId, message: selected.message, identity, expectedTurnId: send.turnId });
       const receipt = createQueuedCommentSteeringAdapter(db, { noSessionRead: true, owner, automaticSend: send });
       return await receipt.withLockedTarget(input, async (locked, _tx, wake) => {
