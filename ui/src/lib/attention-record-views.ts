@@ -51,13 +51,6 @@ export function invalidateAttentionRecordViews(queryClient: QueryClient, company
   }
 }
 
-/**
- * The names an interaction's task is cached under. A task page keys its reads
- * by the route's reference (identifier or UUID) while a card only knows the
- * UUID, so the other names come from the cache: the key of any interactions
- * list that holds the interaction, and the key and identifier of any cached
- * copy of a task already named.
- */
 export function issueCacheNames(queryClient: QueryClient, interaction: Pick<IssueThreadInteraction, "id" | "issueId">): Set<unknown> {
   const names = new Set<unknown>([interaction.issueId]);
   for (const [key, rows] of queryClient.getQueriesData<IssueThreadInteraction[]>({ queryKey: ["issues", "interactions"] })) {
@@ -95,14 +88,7 @@ export function invalidateInteractionRecordViews(
   // background socket events opt out of cancelling `attention` so they never
   // abort an in-flight sidebar summary read.
   if (interaction) {
-    // The answered task is known, and only its reads can predate the write, so
-    // only they are cancelled. Another task's first read has no cached copy to
-    // fall back to: cancelling it would throw away a good answer.
     const names = issueCacheNames(queryClient, interaction);
-    // A read still in flight under a name not yet known to be this task's is
-    // left to finish: it may be another task's. If it lands holding this
-    // interaction as it was before the write, it is this task's list: give it
-    // the receipt and read it again. A row changed after the receipt is kept.
     const receiptAt = new Date(interaction.updatedAt).getTime();
     for (const query of queryClient.getQueryCache().findAll({ queryKey: ["issues", "interactions"], fetchStatus: "fetching" })) {
       if (names.has(query.queryKey[2])) continue;
@@ -118,10 +104,6 @@ export function invalidateInteractionRecordViews(
   }
   for (const queryKey of keys) {
     if (!cancelAttention && queryKey === attentionKey) continue;
-    // With the answered interaction known, its task's lists were cancelled just
-    // above and no other task's are. The chat's pending question and receipts
-    // are keyed by the conversation that shows them, which is not known here,
-    // so those reads are cancelled for every conversation, as before.
     if (interaction && queryKey === keys[0]) continue;
     void queryClient.cancelQueries({ queryKey });
   }
