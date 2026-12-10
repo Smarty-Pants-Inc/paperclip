@@ -1700,6 +1700,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       hasLiveRuns || issueStatus === "in_progress" ? 1000 : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
+  // Polling stops once the task leaves in_progress, so this window can keep a
+  // run's record from before it ended. When the task names that run's ending,
+  // read the record once: its ending and any Stop mark decide what the page offers.
+  const endedRunStatus = interruption?.observedRunStatus && isTerminalRunStatus(interruption.observedRunStatus) ? interruption.observedRunStatus : null;
+  const endedRunRead = (Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs)?.find(run => run.runId === interruption?.observedRunId)?.status;
+  useEffect(() => {
+    if (endedRunStatus && !linkedRunsPending && endedRunRead !== endedRunStatus) void refetchLinkedRuns();
+  }, [endedRunStatus, endedRunRead, linkedRunsPending, refetchLinkedRuns]);
   const observedRunIds = useMemo(() => [...new Set([
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
     ...(inputFacts.data ?? []).flatMap(event => [event.runId, event.details?.targetRunId]),
