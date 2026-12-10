@@ -19122,7 +19122,6 @@ export function issueRoutes(
     if (!issue) return;
     const authorization = await getIssueThreadInteractionResolutionAuthorization(req, res, issue, req.params.interactionId as string);
     if (!authorization) return;
-    // The offer the page pressed, when it names one; the service admits only that offer.
     const offer: unknown = req.body?.offer;
     if (offer !== undefined && typeof offer !== "string") {
       res.status(400).json({ error: "offer must be a string" });

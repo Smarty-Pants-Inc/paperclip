@@ -2081,8 +2081,6 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state", ref] });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
         }
-        // A resumed completion review withdraws Resume from every open page,
-        // not only from the page that pressed it.
         if (action === "issue.review_resumed") {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
         }

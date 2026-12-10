@@ -38,10 +38,6 @@ function AllowedResumeReviewAction({ interaction, disabled }: {
 function useResumeReview(interaction: RequestConfirmationInteraction, disabled: boolean, onPress?: () => void) {
   const client = useQueryClient();
   const card = ["resume-review", interaction.companyId, interaction.issueId, interaction.id];
-  // The server names each offer: the stopped run and which resume of the review it would be. A
-  // request is sent with, and recorded under, the name of the offer it uses, so the page can tell
-  // a used offer from the next one whichever read carries it, and the server admits only the offer
-  // that was pressed. Nothing else is remembered; no read is stopped or rewritten.
   const name = interaction.status === "pending" && interaction.canResumeReview === true
     ? interaction.resumeReviewOffer ?? null : null;
   const mutationKey = [...card, name];
@@ -53,16 +49,12 @@ function useResumeReview(interaction: RequestConfirmationInteraction, disabled: 
     select: () => true }).length > 0;
   const resume = useAccountBoundMutation({
     mutationKey,
-    // Kept for as long as the page is open: these records are what says an offer was used.
     gcTime: Infinity,
     mutationFn: (offer: string) => issuesApi.resumeReview(interaction.issueId, interaction.id, offer),
     onSuccess: () => void client.invalidateQueries({ queryKey: ["issues"] }),
-    // A refused Resume means this page's answer is old: read the cards again.
     onError: () => void client.invalidateQueries({ queryKey: ["issues", "interactions"] }),
   });
   const open = name !== null && !used;
-  // An offer this document only has from its saved reads is drawn but grants nothing until a read
-  // made here has answered.
   const unconfirmed = useSyncExternalStore(
     useCallback((onChange: () => void) => client.getQueryCache().subscribe(onChange), [client]),
     () => onlyFromSavedReads(client, interaction.id, name),
@@ -77,7 +69,6 @@ function useResumeReview(interaction: RequestConfirmationInteraction, disabled: 
   return { pending, offered: interaction.status === "pending" && (open || pending), unconfirmed, resume, press };
 }
 
-/** True when every cached list that carries this offer was restored from saved reads and not yet read again. */
 function onlyFromSavedReads(client: QueryClient, interactionId: string, name: string | null) {
   if (name === null) return false;
   const lists = client.getQueriesData<RequestConfirmationInteraction[]>({ queryKey: ["issues", "interactions"] })
@@ -85,16 +76,12 @@ function onlyFromSavedReads(client: QueryClient, interactionId: string, name: st
   return lists.length > 0 && lists.every(([key]) => isRestoredSavedRead(client, key));
 }
 
-/** A pending native completion review has one action footer, and Resume owns its leading cell. */
 export function hasResumeReviewCell(interaction: RequestConfirmationInteraction): boolean {
   const target = interaction.payload.target;
   return interaction.status === "pending" && (interaction.canResumeReview === true
     || (target?.type === "custom" && target.key === "native_completion_review"));
 }
 
-/** Narrow: the leading cell and the first action share a row at equal width, and the last action
- * spans the row below. Wide: one row from the right edge. Either way the actions' places follow
- * the footer's width alone, not what the leading cell holds. */
 export function ResumeReviewFooter({ leading, children }: { leading: ReactNode; children: ReactNode }) {
   return <div className="@container mt-3" data-review-actions>
     <div className="grid grid-cols-2 gap-2 @lg:flex @lg:justify-end [&>:last-child]:col-span-2">
@@ -105,7 +92,6 @@ export function ResumeReviewFooter({ leading, children }: { leading: ReactNode; 
 
 const LeadingCell = createContext<ReactNode>(null);
 
-/** Hands the Resume cell to the action row drawn inside it, so the card's own row is written as it always was. */
 export function ResumeReviewRow({ leading, children }: { leading: ReactNode; children: ReactNode }) {
   return <LeadingCell.Provider value={leading}>{children}</LeadingCell.Provider>;
 }
@@ -114,7 +100,6 @@ export function useResumeReviewLeading(): ReactNode {
   return useContext(LeadingCell);
 }
 
-/** Resume's own refusal, drawn where the card draws a decision's: only one of the two is ever shown. */
 export function ResumeReviewError({ message }: { message: string | null }) {
   return <div aria-live="assertive" data-testid="resume-review-error">
     {message
@@ -123,8 +108,6 @@ export function ResumeReviewError({ message }: { message: string | null }) {
   </div>;
 }
 
-/** The cell is drawn whether or not Resume is offered, so the decisions beside it never move.
- * What it shows follows the server's answer, the request in flight, and which offers were used. */
 export function useResumeReviewCell(interaction: RequestConfirmationInteraction, disabled: boolean, onPress?: () => void) {
   const { pending, offered, unconfirmed, resume, press } = useResumeReview(interaction, disabled, onPress);
   return {

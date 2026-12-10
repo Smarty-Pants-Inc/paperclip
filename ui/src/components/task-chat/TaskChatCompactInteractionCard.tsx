@@ -938,7 +938,6 @@ function ConfirmationCard({
   const setRejecting = (revising: boolean) => revising ? updateDraft({ revising }) : clearReviseDraft(sharedKey);
   const setReason = (value: string) => updateDraft({ reason: value });
   const [actionError, setActionError] = useState<string | null>(null);
-  // The error region belongs to the latest action: a Resume press clears a decision's error, and a decision clears Resume's.
   const resumeReview = useResumeReviewCell(interaction, working !== null, () => setActionError(null));
   const [revisionUploading, setRevisionUploading] = useState(false);
   const isPlanConfirmation =
