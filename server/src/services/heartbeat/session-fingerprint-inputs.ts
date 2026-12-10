@@ -1,4 +1,6 @@
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
+import { PI_SESSION_THINKING_LEVELS } from "../native-runtime/native-session-resume.js";
+import { PI_TASK_LEVEL_KEYS } from "../native-runtime/provider-profile.js";
 import {
   isPaperclipRunnerProvider,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
@@ -149,6 +151,59 @@ export function paperclipRunnerSessionAdapterConfig(config: Record<string, unkno
     .flatMap(capability => capability.configurable ? [capability.configKey] : [])
     .filter(key => key !== activeKey);
   return omitKeys(result, [...inactivePermissionKeys, ...(provider === "codex" ? [] : CODEX_ONLY_KEYS)]);
+}
+
+function hasLegalPiLevels(config: Record<string, unknown>) {
+  return PI_TASK_LEVEL_KEYS.every(key => config[key] === undefined || PI_SESSION_THINKING_LEVELS.some(level => level === config[key]));
+}
+
+function readPiOverrideConfig(overrides: unknown): Record<string, unknown> | null {
+  if (overrides == null) return {};
+  if (!isRecord(overrides)) return null;
+  return overrides.adapterConfig == null ? {} : isRecord(overrides.adapterConfig) ? overrides.adapterConfig : null;
+}
+
+function withPiTaskConfig(overrides: unknown, config: Record<string, unknown>) {
+  const original = isRecord(overrides) ? overrides : { useProjectWorkspace: null };
+  const hasConfig = Object.keys(config).length > 0;
+  // Mirror the parsed override shape. False and any other non-level key remain binding.
+  if (!hasConfig && Object.entries(original).every(([key, value]) =>
+    key === "adapterConfig" || (key === "useProjectWorkspace" && value === null))) return null;
+  return { ...original, adapterConfig: hasConfig ? config : null };
+}
+
+/** The Pi driver applies the level when a new process opens the saved session.
+ * The level does not identify the conversation; process reuse still compares it. */
+export function sessionPiTurnSettings(adapterConfig: Record<string, unknown>, issueOverrides: unknown) {
+  const overrideConfig = readPiOverrideConfig(issueOverrides);
+  if (!overrideConfig || !hasLegalPiLevels(adapterConfig) || !hasLegalPiLevels(overrideConfig)) {
+    return { adapterConfig, issueOverrides };
+  }
+  return {
+    adapterConfig: omitKeys(adapterConfig, PI_TASK_LEVEL_KEYS),
+    issueOverrides: PI_TASK_LEVEL_KEYS.some(key => Object.hasOwn(overrideConfig, key))
+      ? withPiTaskConfig(issueOverrides, omitKeys(overrideConfig, PI_TASK_LEVEL_KEYS)) : issueOverrides,
+  };
+}
+
+/** The old composer wrote piRpcThinkingLevel. Replay that override over the
+ * agent's default, or vary the inherited level with no override. Keep aliases
+ * and every other old-writer input exact; the caller verifies the full hash. */
+export function* previousPiSessionLevelInputs(adapterConfig: Record<string, unknown>, issueOverrides: unknown, agentConfig: Record<string, unknown>) {
+  const overrides = readPiOverrideConfig(issueOverrides);
+  if (!overrides || !hasLegalPiLevels(adapterConfig) || !hasLegalPiLevels(overrides) || !hasLegalPiLevels(agentConfig)) return;
+  const taskLevel = overrides.piRpcThinkingLevel;
+  if (taskLevel !== undefined && taskLevel !== adapterConfig.piRpcThinkingLevel) return;
+  const defaultLevel = taskLevel === undefined ? adapterConfig.piRpcThinkingLevel : agentConfig.piRpcThinkingLevel;
+  const config = omitKeys(adapterConfig, ["piRpcThinkingLevel"]);
+  const taskConfig = omitKeys(overrides, ["piRpcThinkingLevel"]);
+  const withLevel = (base: Record<string, unknown>, level: unknown) => level === undefined ? base : { ...base, piRpcThinkingLevel: level };
+  yield { adapterConfig: withLevel(config, defaultLevel), issueOverrides: withPiTaskConfig(issueOverrides, taskConfig) };
+  if (taskLevel === undefined) yield { adapterConfig: config, issueOverrides };
+  for (const level of PI_SESSION_THINKING_LEVELS) {
+    yield { adapterConfig: withLevel(config, level), issueOverrides: withPiTaskConfig(issueOverrides, withLevel(taskConfig, level)) };
+    if (taskLevel === undefined) yield { adapterConfig: withLevel(config, level), issueOverrides };
+  }
 }
 
 /** Classify saved live inputs without changing next-run session compatibility. */
