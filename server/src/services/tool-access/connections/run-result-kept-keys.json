@@ -142,6 +142,7 @@
     "instructionSave"
   ],
   "committedToolReceipts": [
-    "semanticToolReceipts"
+    "semanticToolReceipts",
+    "semanticToolReceiptsProjection"
   ]
 }
