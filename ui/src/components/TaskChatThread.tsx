@@ -3464,6 +3464,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           replyByItem.set(comment.clientRequestId.slice(`native-final:${source.id}:`.length), comment);
       }
       for (const replies of repliesByText.values()) replies.sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
+      let combinedBoardFinalId: string | undefined;
       const settledSegmentFinalResponse = (
         segmentIndex: number,
         parsed: readonly TaskChatItem[],
@@ -3492,6 +3493,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         if (deferredAnswer && segmentIndex === projectedSegments.length - 1) return sourcePresentationItem;
         if (openSegments && !final) return undefined;
         const lastSegment = segmentIndex === lastPopulatedSegmentIndex;
+        // A Board response-wake can save the completed final and accepted summary
+        // in one unkeyed comment. Match that exact body, not a prose prefix.
+        if (!conversationMode && timelineAnchors.length === 0 && sourceAcceptedResponseWake &&
+            final && finalEntry?.kind === "assistant" && finalEntry.channel === "final" && !finalEntry.delta && meta?.agentId) {
+          const summary = sourceAcceptedResponseWake.summary.trim();
+          // The writer does not append a summary already present in the final.
+          if (!normalizedMessageText(final.text).includes(normalizedMessageText(summary))) {
+            const body = `${final.text.trim()}\n\n${summary}`;
+            const matches = sourceReplies.filter(comment => comment.createdByRunId === source.id &&
+              comment.authorAgentId === meta.agentId && !comment.presentation && !comment.clientRequestId &&
+              !progressCommentIds.has(comment.id) &&
+              !replyPlacementByCommentId.has(comment.id) &&
+              (decidedCommentId === undefined || decidedCommentId === comment.id) && comment.body === body);
+            const saved = matches.length === 1 ? messageItemsById.get(matches[0]!.id) : undefined;
+            if (saved) {
+              combinedBoardFinalId = final.id;
+              return { ...saved, completedAtMs: final.completedAtMs, atMs: final.atMs ?? toMs(saved.createdAtIso) };
+            }
+          }
+        }
         if (final || timelineAnchors.length > 0 || openSegments) {
           const segment = segments[segmentIndex]!;
           // Persistence may lag the next question; match repeated answers in transcript order.
@@ -3551,11 +3572,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           (item.status === "in_progress" || item.status === "pending"));
         const segmentStreaming = openSegments && (runningTool || (segmentIndex === activeSegmentIndex &&
           (!finalResponse || finalStreaming)));
+        const timelineItems = timelineItemsBySegment[segmentIndex] ?? [];
         const runHealth = {
           failures: projectedSegments[segmentIndex]?.mcpStartupFailures ?? [],
-          rest: partitionRunHealthItems(omitProgressRepeatedByResponseAcrossSegments(
-            [timelineItemsBySegment[segmentIndex] ?? []], finalResponse?.text,
-          )[0] ?? []).rest,
+          // The combined reply owns one authored item, not other matching prose.
+          rest: partitionRunHealthItems(combinedBoardFinalId
+            ? timelineItems.filter(item => item.id !== combinedBoardFinalId)
+            : omitProgressRepeatedByResponseAcrossSegments([timelineItems], finalResponse?.text)[0] ?? []).rest,
         };
         const children = settledRunChildren(runHealth.rest);
         // Reserved/read input is not work. Empty slots draw no group.
@@ -3844,6 +3867,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     logErrorsByRun,
     hydratedLogRunIds,
     coordinatorEnabled,
+    conversationMode,
     conversationWindowStart,
     decisionReceipts.receipts,
     pendingQuestions.questions,
