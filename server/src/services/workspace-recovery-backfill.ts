@@ -41,6 +41,7 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     // the weaker lock lets a foreign-key check (FOR KEY SHARE) through. An insert that references both rows,
     // such as a run's workspace operation, checks its run before its issue, so a FOR UPDATE here deadlocked
     // with it: we held the issue and waited for the run, it held the run and waited for the issue.
+    // Nothing later in this transaction locks either row FOR UPDATE: that upgrade would deadlock too.
     await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issue.id)).for("no key update");
     const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
       eq(heartbeatRuns.id, run.id))).for("no key update");

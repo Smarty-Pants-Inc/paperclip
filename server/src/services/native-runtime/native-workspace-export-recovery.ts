@@ -42,7 +42,8 @@ async function recoverCandidate(db: Db, candidate: { runId: string; companyId: s
     return db.transaction(async tx => {
       // NO KEY UPDATE on the issue and run: no key column changes and neither row is deleted, so a
       // foreign-key check (FOR KEY SHARE) may pass; FOR UPDATE could deadlock with an insert that
-      // checks its run before its issue.
+      // checks its run before its issue. Nothing later in this transaction locks either row FOR UPDATE:
+      // that upgrade would deadlock too.
       const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.issueId))).for("no key update").limit(1);
       const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
         eq(nativeRunFinalizations.companyId, candidate.companyId), eq(nativeRunFinalizations.runId, candidate.runId),

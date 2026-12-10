@@ -124,9 +124,9 @@ export async function reconcileAbandonedExecutionControl(
           await tx.execute(
             sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
           );
-          // NO KEY UPDATE on the issue and run: this repair changes no key column and deletes neither
-          // row, so a foreign-key check (FOR KEY SHARE) may pass. An insert that references both checks
-          // its run before its issue; a FOR UPDATE here could deadlock with it.
+          // FOR UPDATE, not NO KEY UPDATE: preserving a failed native workspace locks this issue and run
+          // FOR UPDATE again later in this transaction, and a weaker first lock would make that an
+          // upgrade, which deadlocks with a reader that holds the issue's KEY SHARE and waits for the run.
           const task = candidate.issueId
             ? (
                 await tx
@@ -138,7 +138,7 @@ export async function reconcileAbandonedExecutionControl(
                       eq(issues.companyId, candidate.companyId),
                     ),
                   )
-                  .for("no key update")
+                  .for("update")
               )[0]
             : null;
           const [coordinator] = await tx
@@ -160,7 +160,7 @@ export async function reconcileAbandonedExecutionControl(
                 eq(heartbeatRuns.companyId, candidate.companyId),
               ),
             )
-            .for("no key update");
+            .for("update");
           if (
             !run ||
             ![

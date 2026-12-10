@@ -828,10 +828,10 @@ export async function settleUnrecoverableExecutions(
         await tx.execute(
           sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
         );
-        // Same issue -> coordinator -> run ordering as replacement/finalization. NO KEY UPDATE on the
-        // issue and run: this changes no key column and deletes neither row, and the weaker lock lets
-        // a foreign-key check through, so an insert that checks its run before its issue (a failing
-        // run's workspace operation) cannot deadlock with it.
+        // Same issue -> coordinator -> run ordering as replacement/finalization. FOR UPDATE, not
+        // NO KEY UPDATE: the fresh continuation locks this issue and run FOR UPDATE later in this
+        // transaction, and a weaker first lock would make that an upgrade, which deadlocks with a
+        // reader that holds the issue's KEY SHARE and waits for the run (cost accounting).
         const [task] = await tx
           .select()
           .from(issues)
@@ -841,7 +841,7 @@ export async function settleUnrecoverableExecutions(
               eq(issues.id, candidate.sourceIssueId),
             ),
           )
-          .for("no key update");
+          .for("update");
         const [coordinator] = await tx
           .select()
           .from(nativeRunFinalizations)
@@ -861,7 +861,7 @@ export async function settleUnrecoverableExecutions(
               eq(heartbeatRuns.id, runId),
             ),
           )
-          .for("no key update");
+          .for("update");
         const [action] = await tx
           .select()
           .from(issueRecoveryActions)

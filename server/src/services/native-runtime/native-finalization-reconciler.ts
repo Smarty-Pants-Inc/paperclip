@@ -163,12 +163,12 @@ export async function claimNativeSessionResumptions(input: {
     let leaseLiveByDatabaseClock = false;
     const claimed = await input.db.transaction(async (tx) => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
-      // NO KEY UPDATE on the issue and run: this claim changes no key column and deletes neither row,
-      // so a foreign-key check (FOR KEY SHARE) may pass. An insert that references both checks its run
-      // before its issue; a FOR UPDATE here could deadlock with it.
+      // FOR UPDATE, not NO KEY UPDATE: the task update below locks this issue FOR UPDATE again, and a
+      // weaker first lock would make that an upgrade, which deadlocks with a reader that holds the
+      // issue's KEY SHARE and waits for the run.
       const [issue] = await tx.select().from(issues).where(and(
         eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.issueId),
-      )).for("no key update").limit(1);
+      )).for("update").limit(1);
       if (!issue) return false;
       const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
         eq(nativeRunFinalizations.companyId, candidate.companyId), eq(nativeRunFinalizations.runId, candidate.runId),
@@ -177,7 +177,7 @@ export async function claimNativeSessionResumptions(input: {
       const [run] = await tx.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.id, candidate.runId),
         eq(heartbeatRuns.nativeIssueId, issue.id),
-      )).for("no key update").limit(1);
+      )).for("update").limit(1);
       if (!run || !coordinator || run.runnerProfileJson?.legacyWorkspaceRecoveryMigration != null) return false;
       const retiredSuperseded = await retireSupersededNativeRetry(tx as unknown as Db, {
         run, coordinator, issueExecutionRunId: issue.executionRunId, now,
