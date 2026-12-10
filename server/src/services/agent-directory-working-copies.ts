@@ -169,6 +169,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       }, "agent_directory_handoff");
     }
     let row = await get(input.companyId, input.runId);
+    const freshCopy = !row;
     if (row?.receipt?.retainedByRunId) throw conflict("Agent directory ownership passed to another run");
     const origin = typeof row?.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : input.runId;
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(origin)) throw conflict("Invalid agent directory owner");
@@ -270,7 +271,12 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
           if (runtime.runtimeRootDir !== sandboxTransferRoot(row, input.target.remoteCwd)) throw new Error("Agent directory transfer scratch path changed");
         }
       }
-      const observed = await observe(row, input.target).catch(() => null);
+      const freshManagedPiSandbox = freshCopy && !input.warm && !input.reuseRunId && input.target?.kind === "remote"
+        && input.target.transport === "sandbox" && agent.adapterType === "paperclip_runner"
+        && (agent.adapterConfig as { provider?: unknown } | null)?.provider === "pi_rpc";
+      // hasChanges treats a missing identity as possibly changed. A fresh managed Pi run therefore
+      // need not wait for a pre-start observation that cannot change its prepared copy.
+      const observed = freshManagedPiSandbox ? null : await observe(row, input.target).catch(() => null);
       return await patch(row, { state: "prepared", receipt: { ...row.receipt,
         ...(observed?.digest === agentDirectoryBaselineDigest(snapshot) ? { materializationIdentity: observed.identity } : {}) } });
     } catch (error) {
