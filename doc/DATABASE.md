@@ -345,6 +345,17 @@ array lists every packed migration in journal order with `idx`, `tag`,
 `compatibility`, `classified` (the classifier's verdict before an override),
 `override`, `overrideJustification`, and `reasons`.
 
+### Rolling back below a migration
+
+A release rollback leaves the database at the newer schema. The older release
+ignores an added nullable column, but it also ignores what that column means:
+
+- `0527_moaning_wolf_cub` adds `native_run_finalizations.runner_retirement`. Before
+  a controller stops a remote Runner, it records there that this Runner is
+  retired, and a release with 0527 never reattaches to a retired Runner. An older
+  release does reattach to it. Rolling back below 0527 requires zero running
+  native runs: drain them first. Keep the column; do not drop it to roll back.
+
 ## Migration authoring checklist
 
 Older embedded databases can use `SQL_ASCII`. Test encoding-sensitive SQL on
