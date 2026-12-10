@@ -77,11 +77,16 @@ function ownerHeldSql({ owner, companyId }: AppendHeartbeatRunEventInput): SQL {
       and owner_row.controller_generation = ${owner.generation}::integer for share)` : sql.empty();
 }
 
+/** An owned append the run's coordinator refused: another controller holds the run. */
+export class RunEventOwnerLostError extends Error {
+  constructor() { super("native_session_lease_lost"); }
+}
+
 /** A guarded append matched no row. With the run's binding intact, the coordinator no longer names this writer. */
 async function ownerLost(tx: Db, input: AppendHeartbeatRunEventInput): Promise<never> {
   const [run] = await tx.execute(sql`select 1 from heartbeat_runs
     where id = ${input.runId} and company_id = ${input.companyId} and agent_id = ${input.agentId}`);
-  throw new Error(run ? "native_session_lease_lost" : "heartbeat_run_event_binding_mismatch");
+  throw run ? new RunEventOwnerLostError() : new Error("heartbeat_run_event_binding_mismatch");
 }
 
 type NativeSourceEventInput = AppendHeartbeatRunEventInput & Required<Pick<AppendHeartbeatRunEventInput, "nativeSource">>;
