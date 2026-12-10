@@ -548,7 +548,9 @@ export function activityService(db: Db) {
 
     inputFactsForIssue: async (companyId: string, issueId: string, commentIds: string[]) => {
       if (!commentIds.length) return [];
-      const commentId = sql<string>`${activityLog.details}->>'commentId'`;
+      const commentId = sql<string>`case when ${activityLog.action} = 'issue.conversation_session_started'
+        then ${activityLog.details}->>'boundaryCommentId'
+        else ${activityLog.details}->>'commentId' end`;
       return db.selectDistinctOn([commentId, activityLog.action])
         .from(activityLog)
         .where(and(
@@ -556,7 +558,7 @@ export function activityService(db: Db) {
           eq(activityLog.entityType, "issue"),
           eq(activityLog.entityId, issueId),
           inArray(commentId, commentIds),
-          inArray(activityLog.action, ["issue.queued_comment_steered", "issue.comment_added"]),
+          inArray(activityLog.action, ["issue.queued_comment_steered", "issue.comment_added", "issue.conversation_session_started"]),
           sql`${activityLog.details}->>'duplicate' is distinct from 'true'`,
         ))
         .orderBy(commentId, activityLog.action, asc(activityLog.createdAt), asc(activityLog.id));
