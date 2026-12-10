@@ -11,7 +11,8 @@ import { billingReconciliationService } from "../services/billing-reconciliation
 import { adjustCostSchema, importBillingInvoiceSchema, repairAccountingSchema, retryAccountingSchema } from "@paperclipai/shared";
 import { Router } from "express";
 import { z } from "zod";
-import type { Db } from "@paperclipai/db";
+import { budgetPolicies, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import {
   createCostEventSchema,
   createFinanceEventSchema,
@@ -35,6 +36,7 @@ import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo }
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
 import { badRequest, forbidden } from "../errors.js";
+import { isHiringManagerOf } from "../services/hiring-manager.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 const reportDateSchema = z.union([z.iso.datetime({ offset: true }), z.iso.date()]);
@@ -420,19 +422,33 @@ export function costRoutes(
     const agent = await getAccessibleResource(req, res, agents.getById(agentId), "Agent not found");
     if (!agent) return;
 
-    assertBoard(req);
+    // Besides the Board, the agent that hired a direct report may set its
+    // budget, never above its own: 0 (no limit) only when it has none itself.
+    const manager = await isHiringManagerOf(db, req.actor, agent) ? getActorInfo(req) : null;
+    if (!manager) assertBoard(req);
+    if (manager) {
+      const [own] = await db.select({ amount: budgetPolicies.amount }).from(budgetPolicies).where(and(
+        eq(budgetPolicies.companyId, agent.companyId), eq(budgetPolicies.scopeType, "agent"),
+        eq(budgetPolicies.scopeId, manager.actorId), eq(budgetPolicies.metric, "billed_cents"),
+        eq(budgetPolicies.windowKind, "calendar_month_utc"), eq(budgetPolicies.isActive, true)));
+      const amount = req.body.budgetMonthlyCents;
+      if (own && own.amount > 0 && (amount <= 0 || amount > own.amount)) {
+        throw forbidden(`A manager can set its hire's monthly budget only up to its own (${own.amount} cents), and not to 0 (no limit).`);
+      }
+    }
 
-    await budgets.upsertPolicy(
-      agent.companyId,
-      {
-        scopeType: "agent",
-        scopeId: agent.id,
-        amount: req.body.budgetMonthlyCents,
-        isActive: req.body.budgetMonthlyCents > 0,
-        windowKind: "calendar_month_utc",
-      },
-      req.actor.type === "board" ? req.actor.userId ?? "board" : null,
-    );
+    const policy = {
+      scopeType: "agent" as const,
+      scopeId: agent.id,
+      amount: req.body.budgetMonthlyCents,
+      isActive: req.body.budgetMonthlyCents > 0,
+      windowKind: "calendar_month_utc" as const,
+    };
+    const actorUserId = req.actor.type === "board" ? req.actor.userId ?? "board" : null;
+    await (manager
+      ? budgets.upsertPolicy(agent.companyId, policy, actorUserId,
+        { actorId: manager.actorId, agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId })
+      : budgets.upsertPolicy(agent.companyId, policy, actorUserId));
 
     res.json(await agents.getById(agentId));
   });
