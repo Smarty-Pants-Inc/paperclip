@@ -85,7 +85,7 @@ export function readIssueRunStateFromCache(
 
 interface UseStopStartingRunOptions {
   queryClient: QueryClient;
-  issue: Pick<Issue, "id" | "executionRunId"> | null | undefined;
+  issue: Pick<Issue, "id" | "executionRunId" | "interruption"> | null | undefined;
   issueId: string | undefined;
   issueCacheRefs: readonly string[];
   agentMap: ReadonlyMap<string, Agent>;
@@ -199,13 +199,28 @@ export function useStopStartingRun({
     // page's copy of the task can be a render old either way: it may not say
     // "retry scheduled" yet, or a message saved since may have taken that retry
     // away. So the task is read once, fresh, beside the wait below and within
-    // its deadline. The Stop goes to whichever turns up first, once.
+    // its deadline. The retry that read names is this Stop's only if the page
+    // already held it, or the run it retries, when Stop was pressed: a retry of
+    // a message saved after the press is never taken. One Stop, to a live run
+    // or to that retry.
     const deadline = Date.now() + timeoutMs;
     const taskRead = { waitingRetry: null as string | null };
     if (!targetRun && !pendingSubmission) {
+      const heldAtPress = [issue?.executionRunId, issue?.interruption?.observedRunId];
       void issuesApi.get(targetIssueId, { fresh: true, cache: "no-store", timeoutMs }).then(
         (task) => {
-          taskRead.waitingRetry = waitingRetryId(task);
+          // The read's own scheduledRetry must name that run as still scheduled: the
+          // state object can go on naming a retry that a later message has cancelled.
+          const scheduled = task.scheduledRetry;
+          const retry = waitingRetryId(task);
+          if (
+            retry &&
+            scheduled?.runId === retry &&
+            scheduled.status === "scheduled_retry" &&
+            [retry, scheduled.retryOfRunId].some((id) => id && heldAtPress.includes(id))
+          ) {
+            taskRead.waitingRetry = retry;
+          }
         },
         () => undefined,
       );
