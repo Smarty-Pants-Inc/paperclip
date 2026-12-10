@@ -15,7 +15,7 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
-import { preservePersonStopResultSql } from "../person-stop-result.js";
+import { personStopHoldsRunEndRecovery, preservePersonStopResultSql } from "../person-stop-result.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -2275,11 +2275,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       return;
     }
     if (decision.kind !== "enqueue") return;
-    // A person's Stop ended this run's turn (seam 0233): no recovery starts work after it.
-    const [stopped] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
-      sql`${heartbeatRuns.resultJson} #> '{personStop,requestedAt}' is not null`)).limit(1);
-    if (stopped) return;
+    // Seams 0233/0260: no recovery starts after a person's Stop that ended this run's turn; one still settling defers it.
+    if (await personStopHoldsRunEndRecovery(db, run)) return;
 
     const recoveryRun = await enqueueWakeup(issue.assigneeAgentId, {
       source: "automation",
