@@ -67,10 +67,8 @@ export function useNativeRunReasoning(source: NativeRunReasoningSource | undefin
       }
       return settledReasoning(events, runId);
     },
+    // A finished run's reasoning never changes; a failed read follows the app's retry and refetch policy.
     staleTime: Infinity,
-    retryOnMount: false,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
   }] : [];
   return useQueries({ queries }, client ?? (detachedClient ??= new QueryClient()))[0]?.data;
 }

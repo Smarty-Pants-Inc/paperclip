@@ -9,6 +9,9 @@ const volatilePreferences = new Map<string, ReasoningDisplay>();
 let detachedClient: QueryClient | undefined;
 const InlineReasoningContext = createContext(false);
 export const useInlineReasoning = () => useContext(InlineReasoningContext);
+const FinishedInlineReasoningContext = createContext(false);
+/** A finished reply keeps the stock work disclosure unless the viewer has saved Inline. */
+export const useFinishedInlineReasoning = () => useContext(FinishedInlineReasoningContext);
 /** The agent a thread belongs to: its turns follow the viewer's choice for that agent. */
 export const ReasoningDisplayAgentContext = createContext<string | null>(null);
 
@@ -52,6 +55,7 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
   return {
     supported,
     display: supported ? preference ?? "inline" : "folded",
+    chosen: supported ? preference : null,
     canSave: Boolean(key),
     setDisplay(display: ReasoningDisplay) {
       if (!key) return;
@@ -63,6 +67,8 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
 }
 
 export function RunnerReasoningDisplay({ children }: { children: ReactNode }) {
-  const { display } = useReasoningDisplay("paperclip_runner");
-  return <InlineReasoningContext.Provider value={display === "inline"}>{children}</InlineReasoningContext.Provider>;
+  const { display, chosen } = useReasoningDisplay("paperclip_runner");
+  return <InlineReasoningContext.Provider value={display === "inline"}>
+    <FinishedInlineReasoningContext.Provider value={chosen === "inline"}>{children}</FinishedInlineReasoningContext.Provider>
+  </InlineReasoningContext.Provider>;
 }

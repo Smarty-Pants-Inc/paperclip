@@ -1,6 +1,6 @@
 import { groupImageResources } from "./image-resources";
 import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerLookup, useTaskChatAnswerBoundary, useTaskChatRunItemPlacement, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
-import { RunnerReasoningDisplay, useInlineReasoning } from "./reasoning-display";
+import { RunnerReasoningDisplay, useFinishedInlineReasoning } from "./reasoning-display";
 import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
 import { useTaskChatExpansion } from "./expansion-state";
 import { motionTokenMs } from "./motion-tokens";
@@ -344,7 +344,7 @@ function RunnerTurnContent({
     decision: TaskChatRuntimeRequestDecision,
   ) => void | Promise<void>;
 }) {
-  const inlineReasoning = useInlineReasoning();
+  const inlineReasoning = useFinishedInlineReasoning();
   const [workHistoryExpanded, setWorkHistoryExpanded] = useTaskChatExpansion(`${turnId}:work`, false);
   const [stoppedWorkExpanded, setStoppedWorkExpanded] = useTaskChatExpansion(`${turnId}:stopped-work`, true);
   const answerFor = useTaskChatAnswerLookup();

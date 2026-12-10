@@ -1,7 +1,7 @@
 import { useContext, useId, useMemo, type ReactNode } from "react";
 import type { RunWorkMark } from "@/api/activity";
 import { useNativeRunReasoning } from "@/components/transcript/useNativeRunReasoning";
-import { useInlineReasoning } from "./reasoning-display";
+import { useFinishedInlineReasoning } from "./reasoning-display";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { Terminal } from "lucide-react";
 import { ActivityDisclosureButton, CompletedActivityLabel, ExpandedActivity } from "./TaskChatRunnerActivityGroup";
@@ -50,13 +50,14 @@ type CompactWorkRow = { kind: "work"; id: string; atMs: number; eventSeq?: numbe
 
 /** A mounted reply hydrates only its marked run; folded views never subscribe. */
 export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined, completed: boolean) {
-  const inline = useInlineReasoning();
+  const inline = useFinishedInlineReasoning();
   const compact = inline && completed ? history?.compact : undefined;
   const reasoning = useNativeRunReasoning(compact?.source);
   return useMemo(() => {
-    if (!compact) return undefined;
+    // Until the read has drawn a line, the ordinary disclosure stays: it still opens the full history.
+    if (!compact || !reasoning?.length) return undefined;
     const marks = compact.marks.filter(mark => mark.kind !== "reasoning");
-    const thoughts = (reasoning ?? []).map(({ text, ...position }) => ({
+    const thoughts = reasoning.map(({ text, ...position }) => ({
       ...position, kind: "thinking" as const, lines: text.split("\n"),
     }));
     const ordered = [...marks.map(mark => ({ mark, atMs: Date.parse(mark.at), eventSeq: mark.eventSeq })), ...thoughts]
@@ -108,7 +109,7 @@ interface TimelineProps {
 
 /** One settled owner for inline reasoning and the inspectable spans around it. */
 export function TaskChatRunnerTimeline(props: TimelineProps) {
-  const inline = useInlineReasoning();
+  const inline = useFinishedInlineReasoning();
   const fold = (rows: readonly TaskChatTurnChildItem[], id: string, history = props.history, inlineFragment = false) => {
     const items = props.spanScope ? rows.flatMap(row => row.kind === "activity_phase" ? row.items : []) : [];
     const anchor = items.find(item => callName(item)) ?? items[0];
