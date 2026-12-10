@@ -220,7 +220,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
   const retainSlowStatus = props.takingLonger && hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait)
     && (!stopped || repair && !(props.blocker?.savedMessageCount))
     && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
-  const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && !refused
+  const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && props.presentation?.canRetry !== false && props.blocker?.canRetry !== false && !refused
     && (props.presentation.canRetry || props.blocker?.canRetry);
   const retryError = props.error && !optimistic && !takingLonger ? describeError(props.error).body : null;
   return <><ExecutionBlockerNoticeContent {...props} optimistic={optimistic} takingLonger={takingLonger} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
@@ -301,7 +301,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Stop is not a failure, but it does not resolve any hold on saved messages.
   if (!workspaceRepairRequired && heldMessageCount <= 0 && personStopped) return null;
   const retryRefused = isExecutionRetryRefused(presentation, observedErrorCode ?? blocker?.cause, observedResultJson);
-  const baseCanRetry = canRetry && !retryRefused && (!repairRecoveryOwned ||
+  const baseCanRetry = canRetry && !retryRefused && presentation?.canRetry !== false && blocker?.canRetry !== false && (!repairRecoveryOwned ||
     (presentation?.canRetry ?? blocker?.workspaceRecovery?.canRetry ?? false) && blocker?.workspaceRecovery?.canRetry !== false);
   // Keep page-authorized legacy recovery actions. Added recovery actions
   // below still require their explicit server capability.
