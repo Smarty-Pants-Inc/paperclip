@@ -2665,6 +2665,7 @@ function createSandboxEnvironmentDriver(
       return await environmentsSvc.releaseLease(input.lease.id, releaseStatus, {
         failureReason: input.status === "failed" ? "adapter_or_run_failure" : undefined,
         cleanupStatus,
+        expectedState: selectedLeaseState(input.lease),
       });
     },
 
@@ -3472,6 +3473,7 @@ function createSandboxEnvironmentDriver(
       failureReason,
       cleanupStatus,
       ...(cleanupStatus === "success" && termination ? { remoteExecutionTermination: termination } : {}),
+      expectedState: selectedLeaseState(input.lease),
     });
   }
 
