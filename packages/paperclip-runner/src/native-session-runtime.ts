@@ -2195,6 +2195,8 @@ async function reconcileRecoveryCheckpoint(input: {
   runId: string;
   sourceInstanceId: string;
   signal: AbortSignal;
+  /** The same run reattaching to its live Runner, which delivers again what the transcript lacks. */
+  exactReattachment?: boolean;
 }): Promise<PersistedNativeSession> {
   const checkpointHighWater = checkpointCursor(input.checkpoint.cursor);
   let afterSourceSeq = checkpointHighWater;
@@ -2254,9 +2256,10 @@ async function reconcileRecoveryCheckpoint(input: {
     afterSourceSeq = pageHighWater;
   }
   // Only the Codex app-server driver records where it emitted its result and
-  // terminals; other drivers keep their checkpoint as saved.
+  // terminals, and only an exact reattachment has the Runner deliver again
+  // what the transcript lacks; other recoveries keep the checkpoint as saved.
   if (persistedHighWater === checkpointHighWater && checkpointHighWater > 0
-    && input.checkpoint.driverKind === "codex_app_server") {
+    && input.exactReattachment === true && input.checkpoint.driverKind === "codex_app_server") {
     // The driver maps ahead of the transcript, so a checkpoint can be saved
     // ahead of it: its cursor, and a result or terminal whose event never
     // committed. The transcript is the truth. Resume numbering after its
@@ -2815,6 +2818,7 @@ export async function executeNativeSession(
           runId: input.binding.runId,
           sourceInstanceId: options.runnerInstanceId,
           signal,
+          exactReattachment: options.retainedRunnerReattachment === true,
         }),
     });
     reconciledRecoveryCheckpoint = persistedSession;

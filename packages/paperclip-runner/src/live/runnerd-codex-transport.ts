@@ -8762,8 +8762,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    * event is delivered again, in source order, so a driver whose canonical
    * events for it were only partly committed emits the rest, and every later
    * acknowledged event follows. A transcript frontier this journal does not
-   * hold, or holds under another event, came from another journal: resume
-   * after the ACK. One the journal no longer retains fails closed.
+   * hold, or holds under another event, came from another journal or has left
+   * the window: resume after the ACK.
    */
   #resumeFromApplicationFrontier(
     committedEvents: readonly DurableRecoveryCommittedEvent[],

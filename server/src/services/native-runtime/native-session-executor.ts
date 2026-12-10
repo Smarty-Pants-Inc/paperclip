@@ -18466,13 +18466,14 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
  * driver source that names the Runner event it was mapped from, and the canonical events the transcript
  * holds for that same Runner event. Reads newest first along heartbeat_run_events_run_source_seq_uq and
  * stops at the first older Runner event, so a reattach reads one or two short pages however long the run.
- * Source sequence 0 means the transcript holds no named event; null, that it is too long to tell.
+ * Source sequence 0 means the transcript applied no Runner event; null, that it cannot tell (a transcript
+ * written before its rows named their Runner events, or one too long to read back).
  */
 async function runnerApplicationFrontier(db: Db, binding: { companyId: string; runId: string },
   sourceInstanceId: string): Promise<RunnerApplicationFrontier | null> {
   const PAGE = 64, UNNAMED_LIMIT = 512;
   let frontier: RunnerApplicationFrontier | null = null;
-  let before: number | null = null, unnamed = 0;
+  let before: number | null = null, unnamed = 0, unnamedTurnStart = false;
   for (;;) {
     const rows = await db.select({
       sourceSeq: heartbeatRunEvents.sourceSeq,
@@ -18493,6 +18494,7 @@ async function runnerApplicationFrontier(db: Db, binding: { companyId: string; r
       const deliverySeq = Number(row.deliverySeq);
       if (!row.deliveryEventId || !Number.isSafeInteger(deliverySeq) || deliverySeq < 1) {
         if (frontier === null && ++unnamed > UNNAMED_LIMIT) return null;
+        if (row.eventType === "turn.started") unnamedTurnStart = true;
         continue;
       }
       if (frontier === null) frontier = { sourceEventId: row.deliveryEventId, sourceSeq: deliverySeq, committed: [] };
@@ -18500,9 +18502,14 @@ async function runnerApplicationFrontier(db: Db, binding: { companyId: string; r
       frontier.committed.push({ eventType: row.eventType, ordinal: Number(row.ordinal),
         ...(row.turnId ? { turnId: row.turnId } : {}), ...(row.itemId ? { itemId: row.itemId } : {}) });
     }
-    // No row names a Runner event: the transcript applied none, so every
-    // retained Runner event is delivered again.
-    if (rows.length < PAGE) return frontier ?? { sourceEventId: "", sourceSeq: 0, committed: [] };
+    // No row names a Runner event. If one still came from a Runner event (a
+    // provider turn's start; the transcript was written before rows named
+    // theirs), how far it got is unknown: resume after the ACK, as before.
+    // Otherwise it applied none, and every retained Runner event is delivered
+    // again.
+    if (rows.length < PAGE) {
+      return frontier ?? (unnamedTurnStart ? null : { sourceEventId: "", sourceSeq: 0, committed: [] });
+    }
     before = rows.at(-1)!.sourceSeq!;
   }
 }

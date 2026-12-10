@@ -670,13 +670,25 @@ delivery resumes after the ACK, as before.
 
 The Codex driver maps ahead of the transcript, so its session checkpoint can be
 saved ahead of it. The checkpoint records the source sequence of the result
-proposal and of each turn terminal the driver emitted. When it recovers a Codex
-app-server checkpoint whose cursor is above the transcript's highest event for
-the driver's source, the runtime restores the cursor to that event and drops a
+proposal and of each turn terminal the driver emitted. When an exact
+reattachment recovers a Codex app-server checkpoint whose cursor is above the
+transcript's highest event for the driver's source, the runtime restores the
+cursor to that event and drops a
 result or terminal emitted above it; that turn is active again, and the Runner
 events delivered again write its events. The driver then numbers new events
 after the transcript's highest, so a late row of a lost controller collides on
-the unique source sequence instead of landing beside the successor's.
+the unique source sequence instead of landing beside the successor's. A
+collision is never a deduplication: the later writer's append fails with
+`native_event_replay_conflict`. When the successor wrote that sequence first,
+the lost controller's append fails; when the lost controller's row landed
+first, the successor's append fails, and so does its run. A checkpoint saved
+before this change records no such sequences: its cursor is restored to the
+transcript's, and nothing is dropped.
+
+An exact reattach of a transcript that names no Runner event delivers every
+retained Runner event again, unless the transcript holds a provider turn's
+start: then it was written before its rows named their Runner events, and
+delivery resumes after the ACK, as before.
 
 The transport hands the driver a Runner event's notifications and requests in
 source order. A semantic tool call starts only after the driver has mapped
