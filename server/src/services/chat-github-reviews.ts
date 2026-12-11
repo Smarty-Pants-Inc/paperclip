@@ -1288,15 +1288,16 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
               origin && company
                 ? `${origin}/${encodeURIComponent(company.prefix)}`
                 : null;
-            const summaryText = `${githubReviewSummary({
-              botDisplayName: source.endpoint.botDisplayName,
-              botUsername: source.endpoint.botUsername,
-              agentName: source.agent.name,
-              score: assessment.complete ? assessment.score : null,
-              summary: assessment.summary,
-              rationale: assessment.rationale,
-            })}\n\nReviewed commit: \`${review.headSha}\`\n\nCoverage: ${assessment.coverage.reviewedPaths.length} files.\n${assessment.coverage.limitations.join("\n")}`;
-            const renderSummary = (allowBoardMetadata: boolean) => {
+            const renderSummary = (allowBoardMetadata: boolean, useGenericHeading = false) => {
+              const summaryText = `${githubReviewSummary({
+                botDisplayName: source.endpoint.botDisplayName,
+                botUsername: source.endpoint.botUsername,
+                agentName: source.agent.name,
+                score: assessment.complete ? assessment.score : null,
+                summary: assessment.summary,
+                rationale: assessment.rationale,
+                useGenericHeading,
+              })}\n\nReviewed commit: \`${review.headSha}\`\n\nCoverage: ${assessment.coverage.reviewedPaths.length} files.\n${assessment.coverage.limitations.join("\n")}`;
               if (!allowBoardMetadata) return projectSafeChatPublicationText(summaryText);
               const taskLink = board
                 ? `[${source.issue.identifier}](${board}/issues/${source.issue.id})`
@@ -1433,15 +1434,14 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
               `/commits/${review.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
             );
             const { allowBoardMetadata } = await currentHead(review.headSha);
-            const { check, externalId, pullUrl } = githubReviewCheckTarget({
-              repository: source.repository,
+            const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
               repositoryId: source.repositoryId,
               endpointId: source.endpoint.id,
               number: source.number,
               headSha: review.headSha,
               appId: source.endpoint.botExternalId,
             }, allowBoardMetadata, checks.check_runs);
-            const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : pullUrl;
+            const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
             const postedCheck = await api.request<{
               id: number;
               html_url: string;
@@ -1458,7 +1458,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                   title: assessment.complete
                     ? `${assessment.score}/5`
                     : "Incomplete review",
-                  summary: renderSummary(allowBoardMetadata),
+                  summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
                 },
               },
             });

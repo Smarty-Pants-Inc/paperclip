@@ -14,11 +14,15 @@ export function githubReviewHeading(input: {
 export function githubReviewSummary(input: Parameters<typeof githubReviewHeading>[0] & {
   summary: string;
   rationale: string;
+  useGenericHeading?: boolean;
 }) {
-  const heading = githubReviewHeading(input);
-  const escapedLabel = heading.slice(0, heading.lastIndexOf(" — "));
+  const appHeading = githubReviewHeading(input);
+  const ratingStart = appHeading.lastIndexOf(" — ");
+  const escapedLabel = appHeading.slice(0, ratingStart);
   const plainLabel = escapedLabel.replace(/\\(.)/g, "$1");
-  const labels = new Set([escapedLabel, plainLabel, "## Paperclip Review"]);
+  const genericLabel = "## Paperclip Review";
+  const labels = new Set([escapedLabel, plainLabel, genericLabel]);
+  const heading = input.useGenericHeading ? `${genericLabel}${appHeading.slice(ratingStart)}` : appHeading;
   const bodies = [input.summary, input.rationale].map(text => {
     let body = text.replace(/^(?:[ \t]*\r?\n)+/, "");
     while (body) {
