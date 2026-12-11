@@ -51,11 +51,16 @@ const server = await realpath(serverDirectory);
 assert.equal(JSON.parse(await readFile(join(server, 'package.json'), 'utf8')).name, '@paperclipai/server');
 const { resolvePaperclipRunnerBinary } = await import(pathToFileURL(join(server, 'dist/services/native-runtime/native-codex-runner.js')));
 const { createCapabilityRunnerdCodexTransport } = await import(pathToFileURL(join(server, 'dist/vendor/paperclip-runner/live/runnerd-codex-transport.js')));
-const { QUALIFIED_ACPX_PROFILES } = await import(pathToFileURL(join(server, 'dist/vendor/paperclip-runner/drivers/acpx/qualified-profiles.js')));
-assert.equal(QUALIFIED_ACPX_PROFILES.pi.agentProfileVersion, 37);
-assert.equal(QUALIFIED_ACPX_PROFILES.pi.commandDigest, 'sha256:42e186b921f36accf3087cf64986a88346dcdb0bdf78c2ef44a2c4f8abd3453a');
-assert.equal(Object.hasOwn(QUALIFIED_ACPX_PROFILES.pi, 'qualificationModel'), false);
-assert.equal(Object.hasOwn(QUALIFIED_ACPX_PROFILES.pi, 'reportedModelId'), false);
+const { QUALIFIED_ACPX_PROFILES: { pi: installedPi } } = await import(pathToFileURL(join(server, 'dist/vendor/paperclip-runner/drivers/acpx/qualified-profiles.js')));
+const { profiles: { pi: expectedPi } } = JSON.parse(await readFile(new URL('./acpx-profiles.json', import.meta.url), 'utf8'));
+assert.ok(Number.isSafeInteger(expectedPi.agentProfileVersion) && expectedPi.agentProfileVersion > 0);
+assert.match(expectedPi.commandDigest, /^sha256:[a-f0-9]{64}$/);
+assert.ok(typeof expectedPi.agentRuntimeVersion === 'string' && expectedPi.agentRuntimeVersion.length > 0);
+assert.equal(installedPi.agentProfileVersion, expectedPi.agentProfileVersion, 'Installed Pi profile version must match the release manifest');
+assert.equal(installedPi.commandDigest, expectedPi.commandDigest, 'Installed Pi command digest must match the release manifest');
+assert.equal(installedPi.agentRuntimeVersion, expectedPi.agentRuntimeVersion, 'Installed Pi runtime version must match the release manifest');
+assert.equal(Object.hasOwn(installedPi, 'qualificationModel'), false);
+assert.equal(Object.hasOwn(installedPi, 'reportedModelId'), false);
 const daemon = resolvePaperclipRunnerBinary();
 const { runnerBinaryTarget } = await import(pathToFileURL(join(server, 'dist/vendor/paperclip-runner/live/runner-binary.js')));
 await verifyPiPackagedDaemon(server, daemon, `${process.platform}-${process.arch}`, runnerBinaryTarget);
@@ -97,12 +102,12 @@ try {
   for (const item of evidence) assert.deepEqual(item.childEnvironmentKeys, ['LANG', 'PATH']);
   const state = JSON.parse(await readFile(join(root, 'state/runner/acpx-provider-state.json'), 'utf8'));
   assert.equal(state.descriptor.agent, 'pi');
-  assert.equal(state.descriptor.agentRuntimeVersion, '1.0.0');
+  assert.equal(state.descriptor.agentRuntimeVersion, expectedPi.agentRuntimeVersion);
   assert.equal(state.descriptor.piThinkingLevel, 'low');
   assert.equal(state.activeTurnId, null);
   assert.equal(state.identity, null);
   assert.equal(state.providerExitUnconfirmed, false);
-  console.log(JSON.stringify({ schema: 'paperclip.pi.public-npm-install.v1', target: `${process.platform}-${process.arch}`, normalPackagedDaemon: true, exactPiProfile: QUALIFIED_ACPX_PROFILES.pi.agentProfileVersion, runtime: '1.0.0', credentials: 'none', promptCalls: 0, settledMs, cleanRunnerExit: true }));
+  console.log(JSON.stringify({ schema: 'paperclip.pi.public-npm-install.v1', target: `${process.platform}-${process.arch}`, normalPackagedDaemon: true, exactPiProfile: installedPi.agentProfileVersion, runtime: state.descriptor.agentRuntimeVersion, credentials: 'none', promptCalls: 0, settledMs, cleanRunnerExit: true }));
 } finally {
   try { await bundle?.transport.close(); }
   finally { clearTimeout(watchdog); await rm(root, { recursive: true, force: true }); }

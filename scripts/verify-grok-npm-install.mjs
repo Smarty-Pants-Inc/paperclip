@@ -430,6 +430,8 @@ try {
   // isolated; the actual admission probe runs without a network or credentials.
   const piProbe = join(assets, 'pi-public-install-probe.mjs');
   cpSync(join(repo, 'scripts/pi-public-install-probe.mjs'), piProbe); chmodSync(piProbe, 0o644);
+  const acpxManifest = join(assets, 'acpx-profiles.json');
+  cpSync(join(repo, 'packages/paperclip-runner/acpx-profiles.json'), acpxManifest); chmodSync(acpxManifest, 0o644);
   // Pi assembles a bundled runtime in scratch space before atomic publication.
   // Keep the existing sandbox and memory bound; only this download needs more
   // temporary capacity than the smaller offline lifecycle probes.
