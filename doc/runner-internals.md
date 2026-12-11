@@ -188,10 +188,11 @@ The connection's own URL and authentication are used, not model hints saved in
 its configuration. A model absent from a successfully loaded list returns 422
 before any settings, comments, or audit records are saved. Lists are cached in
 memory for five minutes per connection and URL. Chat open and active use warm the
-list in the background; concurrent refreshes share one request, with a
-three-second deadline. Saves and sends never wait for it. A missing, expired,
-or unavailable list allows the operation, and a failed refresh logs a warning. Unmanaged providers and router-owned model selection retain
-their existing validation.
+list in the background. Explicit settings writes can wait for a shared refresh
+outside the write transaction, with a three-second gateway request deadline.
+Sending a message never waits for a refresh: a missing or expired list allows
+the send. An unavailable or invalid list allows both operations and logs a warning.
+Unmanaged providers and router-owned model selection retain their existing validation.
 
 Agent configuration uses the same section layout across adapters: model and
 provider belong to **Adapter**, environment variables have their own section,
