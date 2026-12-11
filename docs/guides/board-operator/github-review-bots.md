@@ -163,8 +163,8 @@ Under **Settings → Review results**, **Passing score** defaults to `5` out of 
 - **Strict head binding:** Every check run attaches to the exact commit SHA reviewed. Pushing new commits requires a fresh assessment (automatically when **Updated commits** is enabled, or via `@app-slug`). An earlier passing result never stands in for a newer commit, and stale runs cannot overwrite the latest head.
 - **Incomplete assessments cannot pass:** If the agent cannot inspect required files or a build/tool fails, the assessment cannot satisfy a score threshold.
 - **Inline comment controls:** Under **Settings → Review results** and **Inline comment options**, toggle **Post a review summary**, **Post inline findings**, and **Minimum inline severity** (`Info`, `Warning`, or `Error`; defaults to `Warning`). Filtering which findings appear as inline comments does not remove them from the saved assessment or score. Stable finding keys prevent duplicate inline comments across repeat reviews.
-- **Traceability:** Unless GitHub confirms the repository is private, **Details**
-  on pending and completed checks opens the [GitHub Review Bot setup guide](https://docs.paperclip.ing/connectors/github-review-bot-setup/),
+- **Traceability:** For public repositories, **Details** on pending and completed
+  checks opens the [GitHub Review Bot setup guide](https://docs.paperclip.ing/connectors/github-review-bot-setup/),
   and a posted PR summary omits internal board task, run, and review-history IDs
   and links. For confirmed private repositories, **Details** opens the Paperclip
   task (or the bot's **Reviews** view before a task exists) when a Paperclip public

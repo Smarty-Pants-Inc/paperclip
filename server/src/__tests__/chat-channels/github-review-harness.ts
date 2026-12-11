@@ -172,7 +172,7 @@ export function createGitHubReviewHarness(h: ChatChannelHarness, gh: GitHubHarne
     return { ...f, conversation, run, session };
   }
 
-  async function publicationRetryFixture(findingCategories?: string[]) {
+  async function publicationRetryFixture(findingCategories?: string[], { confirmedPrivateBase = false } = {}) {
     const db = h.db;
     const f = await toolReplyFixture("github:paperclipai/paperclip:418", true, findingCategories);
     const head = "b".repeat(40);
@@ -187,7 +187,11 @@ export function createGitHubReviewHarness(h: ChatChannelHarness, gh: GitHubHarne
           state: "open",
           draft: false,
           head: { sha: head },
-          base: { sha: "a".repeat(40), ref: "master" },
+          base: {
+            sha: "a".repeat(40),
+            ref: "master",
+            ...(confirmedPrivateBase ? { repo: { id: 97531, private: true, visibility: "private" } } : {}),
+          },
           user: { id: 42, login: "octocat", type: "User" },
           labels: [],
         });
