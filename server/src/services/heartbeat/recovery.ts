@@ -1308,9 +1308,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       },
     });
     // The released lease lets another controller claim the run before this event commits. With cross-process
-    // work the event commits only while the coordinator still names the boot and generation read above;
-    // otherwise the run is another controller's, and this boot writes nothing more to it.
-    if (!crossProcessWorkEnabled() || !owner?.bootId) await suspension();
+    // work the event commits only while the coordinator still names the boot (or no boot) and the generation
+    // read above; otherwise the run is another controller's, and this boot writes nothing more to it.
+    if (!crossProcessWorkEnabled() || !owner) await suspension();
     else {
       try {
         await runAsRunAttemptOwner({ authorityRunId: run.id, bootId: owner.bootId, generation: owner.generation }, suspension);
