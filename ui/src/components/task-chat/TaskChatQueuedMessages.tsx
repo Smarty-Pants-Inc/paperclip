@@ -501,7 +501,7 @@ function TaskChatQueuedMessageQueue({
   // back to the ordinary queue instead of retrying in a loop.
   const localCancelledAutoSteer = useRef(new Set<string>());
   const localAttemptedAutoSteer = useRef(new Set<string>());
-  const cancelledAutoSteer = autoSteerDelayMs === 0 ? localCancelledAutoSteer.current : cancelledAutoSteerIds ?? localCancelledAutoSteer.current;
+  const cancelledAutoSteer = cancelledAutoSteerIds ?? localCancelledAutoSteer.current;
   const attemptedAutoSteer = attemptedAutoSteerKeys ?? localAttemptedAutoSteer.current;
   const [autoSteerChoiceVersion, setAutoSteerChoiceVersion] = useState(0);
   // First time this view offered each message revision for automatic steering.
