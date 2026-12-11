@@ -1,16 +1,28 @@
 import type { TaskChatItem } from "./task-chat-model";
 
-type HandoffItem = Extract<TaskChatItem, { kind: "task_handoff" }>;
+type CreationCard = Extract<TaskChatItem, { kind: "task_handoff" | "task_created" }>;
+const issueIdFor = (card: CreationCard) => card.kind === "task_handoff" ? card.handoff.issueId : card.task.id;
+const timeFor = (card: CreationCard) => Date.parse(card.kind === "task_handoff" ? card.handoff.createdAt : card.timestamp);
+const keyFor = (card: CreationCard) => `${card.kind === "task_handoff" ? card.handoff.sourceRunId : card.originRunId}:${issueIdFor(card)}`;
 export type TaskCreationAnchors = Map<string, { id: string; atMs: number }>;
+
+function confirmsTaskCreation(result: string, issueId: string): boolean {
+  try {
+    const receipt = JSON.parse(result) as { commandId?: unknown; disposition?: unknown; task?: { id?: unknown } } | null;
+    return receipt?.commandId === `create-task:${issueId}`
+      && receipt.disposition === "applied" && receipt.task?.id === issueId;
+  } catch {
+    return false;
+  }
+}
 
 /** Resolve against the whole run so steering never resets creation ordinals. */
 export function embedTaskHandoffsAtCreateBoundaries(
   segments: readonly (readonly TaskChatItem[])[],
-  cards: readonly HandoffItem[],
+  cards: readonly CreationCard[],
   anchors: TaskCreationAnchors = new Map(),
 ): TaskChatItem[][] {
-  const unique = [...new Map(cards.map(card => [card.handoff.issueId, card])).values()]
-    .sort((a, b) => Date.parse(a.handoff.createdAt) - Date.parse(b.handoff.createdAt));
+  const unique = [...new Map(cards.map(card => [keyFor(card), card])).values()].sort((a, b) => timeFor(a) - timeFor(b));
   const cardIds = new Set(unique.map(card => card.id));
   const clean = segments.map(items => items.filter(item => !cardIds.has(item.id)));
   const positions = clean.flatMap((items, segment) => items.map((item, index) => {
@@ -22,24 +34,34 @@ export function embedTaskHandoffsAtCreateBoundaries(
     const authoredAt = "atMs" in item ? item.atMs : start;
     return { id: item.id, segment, index, start, end, authoredAt, tool: item.kind === "tool" || !!activity,
       creation: !!name?.replaceAll("-", "_").toLowerCase().match(/(^|[_.])create_task$/),
+      completed: (item.kind === "tool" ? item.status : activity?.status) === "completed",
       result: item.kind === "tool" ? item.detail ?? "" : activity?.output ?? "" };
   }));
   const firstDated = positions.find(position => position.start != null);
   const calls = positions.filter(position => position.tool);
   const creations = calls.filter(call => call.creation);
-  const keyFor = (card: HandoffItem) => `${card.handoff.sourceRunId}:${card.handoff.issueId}`;
   const matched = unique.map(card => {
+    if (card.kind === "task_created") {
+      return card.originRunId ? creations.find(call => call.completed && confirmsTaskCreation(call.result, card.task.id)) : undefined;
+    }
     const retained = anchors.get(keyFor(card));
     return retained ? calls.find(call => call.id === retained.id)
-      : calls.find(call => (call.start == null || call.start <= Date.parse(card.handoff.createdAt))
-        && call.result.includes(card.handoff.issueId));
+      : calls.find(call => (call.start == null || call.start <= timeFor(card))
+        && call.result.includes(issueIdFor(card)));
   });
   const used = new Set(matched.filter(call => !!call));
-  const after = new Map<string, HandoffItem[]>();
+  const after = new Map<string, CreationCard[]>();
   unique.forEach((card, ordinal) => {
-    const retained = anchors.get(keyFor(card));
-    const at = Date.parse(card.handoff.createdAt);
     let call = matched[ordinal];
+    if (card.kind === "task_created") {
+      if (!call) return;
+      const key = `${call.segment}:${call.index}`;
+      const atMs = call.authoredAt ?? call.start ?? timeFor(card);
+      after.set(key, [...(after.get(key) ?? []), { ...card, atMs }]);
+      return;
+    }
+    const retained = anchors.get(keyFor(card));
+    const at = timeFor(card);
     if (!call && !retained) {
       const available = creations.filter(candidate => !used.has(candidate) && (candidate.start == null || candidate.start <= at));
       call = available.includes(creations[ordinal]) ? creations[ordinal] : available[0];

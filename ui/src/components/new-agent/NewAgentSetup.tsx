@@ -200,7 +200,6 @@ function Setup({
   const [connection, setConnection] = useState<ProviderConnection | null>(null);
   const [choosingAdapter, setChoosingAdapter] = useState(false);
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
-  const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
   const [repository, setRepository] = useState("");
   const [branch, setBranch] = useState("");
   const [createdInSession, setCreated] = useState<Agent | null>(null);
@@ -225,6 +224,8 @@ function Setup({
   const created =
     (savedAgent.data?.companyId === companyId ? savedAgent.data : null) ?? currentCreated;
   const nativePi = runner !== "legacy" && (runnerProvider === "pi_rpc" || created?.adapterConfig.provider === "pi_rpc");
+  const connectionHarness = nativePi ? "pi_rpc" : brandType; // the harness the server runs and checks connections for
+  const connectionModels = useConnectionModels(companyId, aiBinding, connectionHarness);
   const savedSetupChoice = pendingAgentSetupChoice(created);
   const resumeSavedChoice = savedSetupChoice && (adapterType !== savedSetupChoice.adapterType || runnerProvider !== savedSetupChoice.runnerProvider);
   useEffect(() => {
@@ -1278,7 +1279,7 @@ function Setup({
                             checked={allowUnmeteredProvider} onChange={value => { setAllowUnmeteredProvider(value); resetTest(); }} />
                         </>}
                         {!connectionAdapter && aiProviderForAdapter(brandType) && (
-                          <AiConnectionField companyId={companyId} agentName={name} adapterType={brandType} model={model} environmentId={environmentId ?? undefined} value={aiBinding}
+                          <AiConnectionField companyId={companyId} agentName={name} adapterType={brandType} harnessType={connectionHarness} model={model} environmentId={environmentId ?? undefined} value={aiBinding}
                             onUseHarnessAuth={multiProvider ? () => { setRuntimeAiBinding(undefined); setConnection(null); resetTest(); } : undefined}
                             onChange={binding => { binding.mode !== "router" && setRuntimeAiBinding(binding); resetTest();
                               if (accountCatalogAvailable && hashKey([aiBinding ?? null]) === hashKey([binding ?? null])) void refreshAccountModels();

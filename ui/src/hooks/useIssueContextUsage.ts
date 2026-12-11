@@ -1,9 +1,14 @@
 import { useEffect, useRef } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { issuesApi } from "@/api/issues";
+import { useCompanyLiveEvent } from "@/context/LiveUpdatesProvider";
 import { queryKeys } from "@/lib/queryKeys";
 
-/** Share the task's reading, active-run polling, and final refresh across surfaces. */
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** Share the task's reading, its refresh on each live usage report, and the final refresh across surfaces. */
 export function useIssueContextUsage({
   issueId,
   assigneeAgentId,
@@ -17,14 +22,39 @@ export function useIssueContextUsage({
   hasActiveRun: boolean;
   sessionGeneration?: number;
 }) {
+  const queryClient = useQueryClient();
+  const queryKey = queryKeys.issues.contextUsage(issueId ?? "", assigneeAgentId);
   const query = useQuery({
-    queryKey: queryKeys.issues.contextUsage(issueId ?? "", assigneeAgentId),
+    queryKey,
     queryFn: () => issuesApi.getContextUsage(issueId!),
     enabled: issueId !== null,
-    refetchInterval: hasActiveRun ? 8_000 : false,
     staleTime: hasActiveRun ? 0 : 60_000,
   });
-  const { refetch } = query;
+  const { refetch, fetchStatus, dataUpdatedAt, errorUpdatedAt } = query;
+  // A run reports usage as a native `item.completed` usage item, which the live
+  // stream already delivers. Read the projection when one arrives, not on a timer.
+  // A read already in flight may have started before the report was saved, so
+  // queue one more read after it settles; reports during that wait share it.
+  // A report saved before this page subscribed to the run's events was not
+  // delivered, so the run's first delivered event also reads once.
+  const readAfterFetch = useRef(false);
+  const subscribedRuns = useRef({ issueId, runIds: new Set<string>() });
+  useCompanyLiveEvent((event) => {
+    if (issueId === null || !hasActiveRun || event.type !== "heartbeat.run.event") return;
+    if (event.payload.issueId !== issueId || typeof event.payload.runId !== "string") return;
+    if (subscribedRuns.current.issueId !== issueId) subscribedRuns.current = { issueId, runIds: new Set() };
+    const firstEvent = !subscribedRuns.current.runIds.has(event.payload.runId);
+    subscribedRuns.current.runIds.add(event.payload.runId);
+    const item = record(record(record(event.payload.payload)?.prpEvent)?.payload);
+    if (!firstEvent && (event.payload.eventType !== "item.completed" || item?.kind !== "usage")) return;
+    if (queryClient.getQueryState(queryKey)?.fetchStatus !== "fetching" && !readAfterFetch.current) void refetch({ cancelRefetch: false });
+    else readAfterFetch.current = true;
+  });
+  useEffect(() => {
+    if (fetchStatus !== "idle" || !readAfterFetch.current) return;
+    readAfterFetch.current = false;
+    void refetch({ cancelRefetch: false });
+  }, [fetchStatus, dataUpdatedAt, errorUpdatedAt, refetch]);
   const wasActive = useRef(hasActiveRun);
   useEffect(() => {
     if (issueId !== null && wasActive.current && !hasActiveRun) void refetch();

@@ -443,7 +443,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       && isHeartbeatRunTerminalStatus(status) && await nativeRunNeverLaunchedRunner(db, input.runId, input.companyId);
     const defer = (reason: string) => deferEnvironmentLeaseRelease(input, reason, providerResourceDisposition);
     if (cancelledRun?.runtimeMode === "native" && status === "cancelled"
-      && readNativeWorkspaceSyncReference(cancelledRun.runnerProfileJson?.nativeWorkspaceSync)?.state === "prepared"
+      && (readNativeWorkspaceSyncReference(cancelledRun.runnerProfileJson?.nativeWorkspaceSync)?.state === "prepared"
+        || parseObject(cancelledRun.runnerProfileJson?.remoteWorkspace).state === "prepared")
       && !nativeRunHasNoWorkspaceAccess(cancelledRun) && !await runnerNeverLaunched()) {
       let deferral: string | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {

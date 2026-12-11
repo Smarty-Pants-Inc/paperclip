@@ -63,7 +63,8 @@ async function automaticSendInFlight(tx: Pick<Db, "select">, result: Record<stri
 /** This process as the run's owner: its boot on the run's coordinator row, at that row's generation.
  * A hint only: each owner transaction locks that row for this boot and generation first, and checks its
  * lease by the database clock after its last wait (lockNativeSteeringOwner, assertNativeSteeringOwnerLive). */
-export async function readNativeSteeringOwner(db: Pick<Db, "select">, input: SteerQueuedCommentInput): Promise<NativeCommandOwner | null> {
+export async function readNativeSteeringOwner(db: Pick<Db, "select">,
+  input: Pick<SteerQueuedCommentInput, "issue" | "targetRunId">): Promise<NativeCommandOwner | null> {
   const { bootId } = await currentNativeControllerIdentity();
   const [row] = await db.select({ generation: nativeRunFinalizations.controllerGeneration }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.runId, input.targetRunId), eq(nativeRunFinalizations.companyId, input.issue.companyId),
@@ -197,8 +198,15 @@ export async function assertNativeSteeringOwnerLive(tx: Pick<Db, "select">, inpu
   if (!await nativeCommandOwnerLive(tx, ownerTarget(input, owner))) throw ownerChanged();
 }
 
+export async function notifyNativeSteeringOwner(db: Db, runId: string) {
+  await db.transaction(tx => notifyNativeCommand(tx, topic, runId));
+}
+
+export type NativeSteeringLiveRun = { companyId: string; issueId: string; agentId: string };
+
 export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  deliver: (command: NativeSteeringCommand, owner: NativeCommandOwner) => Promise<Exclude<NativeSteeringCommand["state"], "pending">>) {
+  deliver: (command: NativeSteeringCommand, owner: NativeCommandOwner) => Promise<Exclude<NativeSteeringCommand["state"], "pending">>,
+  options: { reconsiderLiveRuns?: (runs: NativeSteeringLiveRun[]) => Promise<void> } = {}) {
   const worker = coordinator.register(topic, {
     retryMs: 1000, runDuringDrain: true,
     async run(signal) {
@@ -234,6 +242,14 @@ export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<t
       }));
       const failures = deliveries.filter(result => result.status === "rejected");
       if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Native steering delivery is pending");
+      if (options.reconsiderLiveRuns) {
+        const live = await db.select({ companyId: heartbeatRuns.companyId, issueId: heartbeatRuns.nativeIssueId,
+          agentId: heartbeatRuns.agentId }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+          eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+          .where(and(inArray(heartbeatRuns.id, ids), liveOwner(bootId), eq(heartbeatRuns.status, "running")));
+        await options.reconsiderLiveRuns(live.flatMap(run => run.issueId ? [{ companyId: run.companyId, issueId: run.issueId,
+          agentId: run.agentId }] : []));
+      }
     },
     hasPending: async () => false,
   });
