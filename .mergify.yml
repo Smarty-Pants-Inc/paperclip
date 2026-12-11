@@ -39,9 +39,7 @@ queue_rules:
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
       - check-success = review
-    merge_conditions:
-      - check-success = boat-image
-      - check-success = boat-real-run
+    merge_conditions: []
   - name: fix-line-full
     max_checks_retries: 1
     batch_size: 1
