@@ -302,7 +302,10 @@ fn pi_acpx_config(state_dir: &Path, mode: &str) -> DurableRunnerConfig {
         .unwrap()
         .args
         .last_mut()
-        .unwrap() = pi_acpx_profile()["commandDigest"].as_str().unwrap().to_owned();
+        .unwrap() = pi_acpx_profile()["commandDigest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     config
 }
 
