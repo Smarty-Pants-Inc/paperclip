@@ -1,6 +1,6 @@
 import { issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 
 export const ISSUE_MONITOR_DEFERRAL_BASE_DELAY_MS = 30_000;
 export const ISSUE_MONITOR_DEFERRAL_MAX_DELAY_MS = 60 * 60_000;
@@ -211,22 +211,28 @@ function matchingDeferredRetryAtSql() {
   end)`;
 }
 
+/** Parked on a recovery hold, or on a caller's hold of the monitor's wake. */
+function parkedSql(heldWake?: SQL) {
+  const parked = parkedOnUnchangedRecoveryHoldSql();
+  return heldWake ? sql`(${parked} or ${heldWake})` : parked;
+}
+
 /**
  * Excludes scheduled monitors that are either parked on an unchanged active
- * execution-reconciliation hold (unless a non-wake_owner timeoutAt is now due)
- * or waiting out their exponential deferral backoff window.
+ * execution-reconciliation hold or on `heldWake` (unless a non-wake_owner
+ * timeoutAt is now due), or waiting out their exponential deferral backoff window.
  */
-export function eligibleDeferredMonitorCondition(now: Date) {
+export function eligibleDeferredMonitorCondition(now: Date, heldWake?: SQL) {
   const nowIso = now.toISOString();
-  const parked = parkedOnUnchangedRecoveryHoldSql();
+  const parked = parkedSql(heldWake);
   const nonWakeTimeout = nonWakeOwnerTimeoutAtSql();
   const retryAt = matchingDeferredRetryAtSql();
   return sql`((not ${parked} and (${retryAt} is null or ${retryAt} <= ${nowIso}::timestamptz))
     or (${parked} and ${nonWakeTimeout} is not null and ${nonWakeTimeout} <= ${nowIso}::timestamptz))`;
 }
 
-export function nextIssueMonitorWhereCondition() {
-  return sql`(not ${parkedOnUnchangedRecoveryHoldSql()} or ${nonWakeOwnerTimeoutAtSql()} is not null)`;
+export function nextIssueMonitorWhereCondition(heldWake?: SQL) {
+  return sql`(not ${parkedSql(heldWake)} or ${nonWakeOwnerTimeoutAtSql()} is not null)`;
 }
 
 export async function resolveScheduledMonitorDeferralUpdate(
@@ -279,8 +285,8 @@ export async function resolveScheduledMonitorDeferralUpdate(
   };
 }
 
-export function nextIssueMonitorAtSelectSql() {
-  const parked = parkedOnUnchangedRecoveryHoldSql();
+export function nextIssueMonitorAtSelectSql(heldWake?: SQL) {
+  const parked = parkedSql(heldWake);
   const nonWakeTimeout = nonWakeOwnerTimeoutAtSql();
   const retryAt = matchingDeferredRetryAtSql();
   return sql<string | null>`min(case

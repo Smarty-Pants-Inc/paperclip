@@ -312,7 +312,7 @@ function resolveActorLabel(
   if (actorType === "system") return "System";
   if (actorType === "user" && actorId) {
     return resolveUserName(queryClient, companyId, actorId) ??
-      (actorId === "board" || actorId === "local-board" ? "Board" : `User ${shortId(actorId)}`);
+      (actorId === "board" || actorId === "local-board" ? "User" : `User ${shortId(actorId)}`);
   }
   return actorType === "plugin" ? "Plugin" : "Unknown actor";
 }
@@ -2014,10 +2014,14 @@ function invalidateActivityQueries(
           },
         });
       }
-      const visibleConversation = !!options?.pathname && action === "issue.updated"
+      const nativeStatusDecision =
+        (action === "issue.updated" || action === "issue.status_decision_recorded") &&
+        actorType === "system" && actorId === "native-status-committer";
+      const refreshVisibleIssueComments = !!options?.pathname && (action === "issue.updated" || nativeStatusDecision)
         && (() => {
           const context = resolveVisibleIssueRouteContext(queryClient, options.pathname!, { isForegrounded: options.isForegrounded });
-          return !!context?.conversation && context.issueRefs.has(entityId);
+          return !!context?.issueRefs.has(entityId) &&
+            (context.conversation ? action === "issue.updated" : nativeStatusDecision);
         })();
       for (const ref of issueRefs) {
         const invalidationOptions =
@@ -2048,11 +2052,11 @@ function invalidateActivityQueries(
           action === "issue.comment_added" ||
           isBoardCommentAction ||
           action === "issue.conversation_session_started" ||
-          visibleConversation
+          refreshVisibleIssueComments
         ) {
           queryClient.invalidateQueries({
             queryKey: queryKeys.issues.comments(ref),
-            ...(visibleConversation || isBoardCommentAction ? undefined : invalidationOptions),
+            ...(refreshVisibleIssueComments || isBoardCommentAction ? undefined : invalidationOptions),
           });
         }
         // Continuous replies update run receipts without ending the run.

@@ -18,6 +18,7 @@ import {
   type GitHubReviewCheckRun,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
+import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
 import { githubReviewSummary } from "./chat-channels/github/review-heading.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
@@ -1215,12 +1216,14 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
           };
           const operation = action.payload.operation;
           let receipt: Record<string, unknown>;
+          let emitProcessedActionMessage = false;
           if (operation === "comment" || operation === "update_comment") {
             receipt = await writeGitHubResponseComment(db, source, api, lease, {
               body: String(action.payload.body), final: operation === "comment", versionAt: action.createdAt,
             }, async () => assertPublicationAuthority(await scope(session, true), action));
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
               receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true), action));
+            emitProcessedActionMessage = true;
           } else if (operation === "formal_review") {
             const parsed = formalSchema.parse({
               body: action.payload.body,
@@ -1248,6 +1251,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                 },
               ));
             receipt = { id: String(posted.id), url: posted.html_url };
+            emitProcessedActionMessage = !prior;
           } else if (operation === "assessment") {
             const [review] = await db
               .select()
@@ -1288,15 +1292,16 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
               origin && company
                 ? `${origin}/${encodeURIComponent(company.prefix)}`
                 : null;
-            const summaryText = `${githubReviewSummary({
-              botDisplayName: source.endpoint.botDisplayName,
-              botUsername: source.endpoint.botUsername,
-              agentName: source.agent.name,
-              score: assessment.complete ? assessment.score : null,
-              summary: assessment.summary,
-              rationale: assessment.rationale,
-            })}\n\nReviewed commit: \`${review.headSha}\`\n\nCoverage: ${assessment.coverage.reviewedPaths.length} files.\n${assessment.coverage.limitations.join("\n")}`;
-            const renderSummary = (allowBoardMetadata: boolean) => {
+            const renderSummary = (allowBoardMetadata: boolean, useGenericHeading = false) => {
+              const summaryText = `${githubReviewSummary({
+                botDisplayName: source.endpoint.botDisplayName,
+                botUsername: source.endpoint.botUsername,
+                agentName: source.agent.name,
+                score: assessment.complete ? assessment.score : null,
+                summary: assessment.summary,
+                rationale: assessment.rationale,
+                useGenericHeading,
+              })}\n\nReviewed commit: \`${review.headSha}\`\n\nCoverage: ${assessment.coverage.reviewedPaths.length} files.\n${assessment.coverage.limitations.join("\n")}`;
               if (!allowBoardMetadata) return projectSafeChatPublicationText(summaryText);
               const taskLink = board
                 ? `[${source.issue.identifier}](${board}/issues/${source.issue.id})`
@@ -1328,12 +1333,27 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                 },
                 final: true, versionAt: action.createdAt,
               }, async () => { currentSummary = await currentHead(review.headSha); });
+              const isNewSummary = !review.publicationReceipts.summary;
               summaryReceipt = { id: Number(published.id), html_url: published.url };
               receipts.summary = { id: published.id, url: published.url,
                 digest: hash(renderedSummary ?? renderSummary(currentSummary.allowBoardMetadata)) };
               await lease.commit(async tx => {
                 await tx.update(chatGitHubReviews).set({ summaryId: published.id, summaryUrl: published.url,
                   publicationReceipts: receipts, updatedAt: new Date() }).where(eq(chatGitHubReviews.id, review.id));
+                if (isNewSummary) {
+                  emitChatChannelMessageAfterCommit({
+                    endpoint: source.endpoint,
+                    direction: "outbound",
+                    messageKind: "reply",
+                    conversationId: source.conversation.id,
+                    issueId: source.issue.id,
+                    actorKind: "agent",
+                    actorUserId: source.endpoint.sponsorUserId,
+                    isDm: false,
+                    isTest: source.endpoint.status === "verifying",
+                    isEdit: false,
+                  });
+                }
               });
               await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source, published, api, lease,
                 async () => { await currentHead(review.headSha); });
@@ -1415,11 +1435,26 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                     })
                     .onConflictDoNothing();
                 });
+                const isNewInlineComment = !prior && !review.publicationReceipts[key];
                 receipts[key] = { id: String(posted.id), url: posted.html_url, digest: hash(finding) };
                 firstInlineReceipt ??= { id: String(posted.id), url: posted.html_url };
                 await lease.commit(async tx => {
                   await tx.update(chatGitHubReviews).set({ publicationReceipts: receipts, updatedAt: new Date() })
                     .where(eq(chatGitHubReviews.id, review.id));
+                  if (isNewInlineComment) {
+                    emitChatChannelMessageAfterCommit({
+                      endpoint: source.endpoint,
+                      direction: "outbound",
+                      messageKind: "reply",
+                      conversationId: source.conversation.id,
+                      issueId: source.issue.id,
+                      actorKind: "agent",
+                      actorUserId: source.endpoint.sponsorUserId,
+                      isDm: false,
+                      isTest: source.endpoint.status === "verifying",
+                      isEdit: false,
+                    });
+                  }
                 });
               }
             if (!source.policy.publishSummary && firstInlineReceipt) {
@@ -1433,15 +1468,14 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
               `/commits/${review.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
             );
             const { allowBoardMetadata } = await currentHead(review.headSha);
-            const { check, externalId, pullUrl } = githubReviewCheckTarget({
-              repository: source.repository,
+            const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
               repositoryId: source.repositoryId,
               endpointId: source.endpoint.id,
               number: source.number,
               headSha: review.headSha,
               appId: source.endpoint.botExternalId,
             }, allowBoardMetadata, checks.check_runs);
-            const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : pullUrl;
+            const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
             const postedCheck = await api.request<{
               id: number;
               html_url: string;
@@ -1458,7 +1492,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                   title: assessment.complete
                     ? `${assessment.score}/5`
                     : "Incomplete review",
-                  summary: renderSummary(allowBoardMetadata),
+                  summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
                 },
               },
             });
@@ -1494,6 +1528,20 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                 updatedAt: new Date(),
               })
               .where(eq(chatActions.id, action.id));
+            if (emitProcessedActionMessage) {
+              emitChatChannelMessageAfterCommit({
+                endpoint: source.endpoint,
+                direction: "outbound",
+                messageKind: operation === "update_comment" ? "progress" : "reply",
+                conversationId: source.conversation.id,
+                issueId: source.issue.id,
+                actorKind: "agent",
+                actorUserId: source.endpoint.sponsorUserId,
+                isDm: false,
+                isTest: source.endpoint.status === "verifying",
+                isEdit: operation === "update_comment",
+              });
+            }
             // A confirmed tool reply completes the acknowledgement even while
             // the model continues its turn. Commit cleanup in the same outbox
             // transaction; a restart or failed removal is retried independently.

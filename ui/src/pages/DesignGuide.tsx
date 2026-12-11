@@ -1910,10 +1910,10 @@ export function DesignGuide() {
         <SubSection title="Task conversation loading">
           <div className="grid gap-6 md:grid-cols-2">
             <div className="relative h-96 overflow-hidden rounded-md border border-border">
-              <TaskChatLoadingShell mobile={false} streamlined coordinator={false} />
+              <TaskChatLoadingShell mobile={false} streamlined />
             </div>
             <div className="coordinator-workspace relative h-96 overflow-hidden rounded-md border border-border">
-              <TaskChatLoadingShell mobile streamlined coordinator />
+              <TaskChatLoadingShell mobile streamlined />
             </div>
           </div>
         </SubSection>
@@ -2282,7 +2282,7 @@ export function DesignGuide() {
             <TaskDetailTasksPanel
               subtasks={[DESIGN_GUIDE_TASK]}
               createdTasks={[
-                { ...DESIGN_GUIDE_TASK, projectId: "design-board", project: { id: "design-board", name: "Board UI" } as Issue["project"] },
+                { ...DESIGN_GUIDE_TASK, projectId: "design-board", project: { id: "design-board", name: "Web app" } as Issue["project"] },
                 { ...DESIGN_GUIDE_TASK, id: "design-followup", identifier: "PAP-428", title: "Write release notes", status: "todo", projectId: null },
               ]}
               projects={[]}
