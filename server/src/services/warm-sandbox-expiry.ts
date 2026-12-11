@@ -1,10 +1,12 @@
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { environmentLeases, type Db } from "@paperclipai/db";
+import { controllerInstances, environmentLeases, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { logger } from "../middleware/logger.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
+import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
 
 /**
  * Warm sandbox expiry.
@@ -51,8 +53,10 @@ export const WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS = 2 * 60_000;
  * copy-back retry). Like every other stop road, the expiry closes the session first.
  * A busy or failed close is rechecked until WARM_CLOSE_HOLD_MS after the window end;
  * a close still running then gets one more WARM_CLOSE_HOLD_MS. Then the sandbox is
- * stopped and kept as before. Known limit: the held-session check is this process's
- * own registry, as on the release path; a sibling controller's session is not seen.
+ * stopped and kept as before. With more than one controller the sweep can run on a
+ * process that does not hold the session: when the lease's controller stamp names a
+ * live peer and the lease has no backup stamp from after its run started, the expiry
+ * waits the same bounded hold for that peer's own close to save it.
  */
 export const WARM_EXPIRY_RECHECK_AT_KEY = "warmExpiryRecheckAt";
 export const WARM_EXPIRY_RECHECK_MS = 30_000;
@@ -160,6 +164,15 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
             busy: closing.busy, failed: closing.failed },
           "warm window hold ended before the warm session closed; stopping and keeping the sandbox, the session stays on its disk");
         }
+      } else if (await peerOwesWarmClose(db, lease, now, Number(endsAt) + WARM_CLOSE_HOLD_MS)) {
+        const holdEnds = Number(endsAt) + WARM_CLOSE_HOLD_MS;
+        await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+          || ${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS, holdEnds) })}::jsonb` })
+          .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "retained")));
+        logger.info({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId,
+          holdLeftMs: holdEnds - now.getTime() },
+        "warm window ended while a peer controller still owes the warm session's backup; the expiry waits for it");
+        continue;
       }
     }
     // The stop intent is a compare-and-swap on the exact retained row, so a run
@@ -170,6 +183,21 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
     if (prepared) stopping++;
   }
   return { stopping };
+}
+
+/**
+ * The lease's run executed on a live peer controller, which holds its warm session in
+ * its own memory, and the lease has no backup stamp from after that run started.
+ */
+async function peerOwesWarmClose(db: Db, lease: typeof environmentLeases.$inferSelect, now: Date, holdEnds: number): Promise<boolean> {
+  if (now.getTime() >= holdEnds) return false;
+  const owner = readEnvironmentLeaseController(lease.metadata);
+  if (!owner || owner.bootId === currentControllerBootId()) return false;
+  const [peer] = await db.select({ bootId: controllerInstances.bootId }).from(controllerInstances)
+    .where(and(eq(controllerInstances.bootId, owner.bootId), sql`${controllerInstances.leaseExpiresAt} > now()`)).limit(1);
+  if (!peer) return false;
+  const { warmSessionBackupOwed } = await import("./environment-runtime.js");
+  return warmSessionBackupOwed(db, lease);
 }
 
 export async function stopWarmSandboxesPastWindowWhenDue(db: Db, now = new Date()): Promise<{ stopping: number }> {
