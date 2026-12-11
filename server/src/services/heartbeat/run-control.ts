@@ -198,7 +198,7 @@ async function withBudgetStopDelivery<T>(db: Db, work: () => Promise<T>): Promis
 
 /** `preservePauseDeferred`: the stop comes from a pause, which keeps the
  * messages it deferred for delivery once the pause lifts. */
-export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string };
+export type StopInvocationOptions = { preservePauseDeferred?: boolean; pauseErrorCode?: "agent_paused"; trigger?: string };
 
 /** Cancellation shares executor ownership and delegates lifecycle and admission effects. */
 
@@ -329,6 +329,7 @@ export type CancelRunOptions = {
     terminationGraceMs?: number;
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
+    nativePause?: boolean;
     /** Settle a durable Stop. Only a fresh executor that exited before dispatch
      * can acknowledge it without waiting for another controller. */
     nativeStopRecovery?: { exitedBeforeDispatch: boolean };
@@ -1620,15 +1621,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     // additional durable fence before its existing cancellation path.
     if (!committedBudgetCancellation && (options.expectedStatus || options.budgetEnforcement || (!options.cancellationRequestId && (run.runtimeMode === "native" || (!run.runtimeModeResolvedAt && !running && !control))))) {
       const fence = async (tx: Db) => {
-        await notifyScheduledRetryCancellation(tx, { companyId: run!.companyId, runId });
+        const startup = sql`${heartbeatRuns.resultJson}->'startupCancellation'`;
         const [fenced] = await tx.update(heartbeatRuns).set({
           // Record handoff intent before native cancellation can finalize and release
           // the run. Only its audited stop acknowledgement suppresses recovery.
           resultJson: runCancellationFenceSql({ cancellation, errorCode, attribution, preserveCancellation: Boolean(options.nativeStopRecovery),
             reassignmentStopRequested: options.errorCode === "issue_reassigned" && options.resultJson?.reassignmentStopConfirmed === true }),
-        }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
+        }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run!.companyId), inArray(heartbeatRuns.status,
           options.expectedStatus ? [options.expectedStatus] : pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
-        ))).returning();
+        ), options.nativePause ? or(
+          ne(heartbeatRuns.runtimeMode, "native"), ne(heartbeatRuns.status, "running"),
+          sql`jsonb_typeof(${startup}) is distinct from 'object'`,
+          errorCode !== "agent_paused" ? sql`${startup}->>'errorCode' is distinct from 'agent_paused'` : undefined,
+          sql`${heartbeatRuns.resultJson}->'nativeStartupCleanup'->>'schema' = 'paperclip.native-startup-cleanup.v1'
+            and ${startup}->>'errorCode' is null and ${startup}->>'cancellationRequestId' is null
+            and jsonb_typeof(${heartbeatRuns.resultJson}->'cancellation') is distinct from 'object'`,
+        ) : undefined)).returning();
+        if (fenced) await notifyScheduledRetryCancellation(tx, { companyId: fenced.companyId, runId });
         return fenced ?? null;
       };
       let fenced: typeof run | null;
@@ -1967,7 +1976,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   async function cancelActiveForAgentInternal(
     agentId: string,
     reason = "Cancelled due to agent pause",
-    errorCode = "cancelled",
+    errorCode: "cancelled" | "agent_paused" = "cancelled",
+    nativePause = errorCode === "agent_paused",
   ) {
     const runs = await db
       .select({ id: heartbeatRuns.id })
@@ -1982,7 +1992,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
     for (const run of runs) {
       if (await deferManualPauseForAcceptedResult(db, run.id, reason)) continue;
-      await cancelRunInternal(run.id, reason, { errorCode });
+      await cancelRunInternal(run.id, reason, { errorCode, nativePause });
     }
 
     return runs.length;
@@ -2037,7 +2047,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     );
     let runsCancelled = 0;
     for (const agentId of uniqueAgentIds) {
-      runsCancelled += await cancelActiveForAgentInternal(agentId, reason);
+      runsCancelled += await cancelActiveForAgentInternal(agentId, reason, options.pauseErrorCode, options.preservePauseDeferred);
     }
     const wakeupsCancelled = await cancelPendingWakeupsForAgentsInternal(
       uniqueAgentIds,

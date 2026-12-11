@@ -11,7 +11,7 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleDriver } from "../modules/agent-lifecycle/index.js";
 import { agentHarnessVerificationService } from "./agent-harness-verification.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
-import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
+import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
 
 export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): LifecycleDriver {
   const { verify } = agentHarnessVerificationService(db, manager);
@@ -73,14 +73,16 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
         const ids = agent.lifecycleState === "pausing" ? [agent.id]
           : [agent.id, ...listInvalidOrgChainDescendantIds(agent.id,
             await db.select().from(agents).where(eq(agents.companyId, agent.companyId)))];
-        const reason = agent.lifecycleHolds?.includes("company_archived")
-          ? COMPANY_ARCHIVED_STOP_REASON : AGENT_LIFECYCLE_STOP_REASON;
+        // The cause recorded when the pause started survives a resume that
+        // already removed the holds before this Stop ran.
+        const cause = agent.lifecycleOperation?.pauseCause;
+        const archived = agent.lifecycleHolds?.includes("company_archived");
+        const manualPause = agent.lifecycleState === "pausing" && !archived && cause?.holds.includes("manual");
+        const reason = archived ? COMPANY_ARCHIVED_STOP_REASON
+          : manualPause ? AGENT_PAUSE_STOP_REASON : AGENT_LIFECYCLE_STOP_REASON;
         // Record what this pause stopped the runs for, so a budget resume
         // continues only the work its own budget stopped, never a manual pause.
         if (agent.lifecycleState === "pausing") {
-          // The cause recorded when the pause started survives a resume that
-          // already removed the holds before this Stop ran.
-          const cause = agent.lifecycleOperation?.pauseCause;
           const pauseStop = sql`jsonb_build_object('pauseStop', jsonb_build_object(
             'holds', ${JSON.stringify(cause?.holds ?? agent.lifecycleHolds ?? [])}::jsonb,
             'companyPauseReason', ${cause ? sql`${cause.companyPauseReason}::text`
@@ -93,6 +95,7 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
         }
         const blocker = await heartbeat.agentInvocationStopBlocker(ids, reason,
           { preservePauseDeferred: agent.lifecycleState === "pausing",
+            ...(manualPause ? { pauseErrorCode: "agent_paused" } : {}),
             ...(agent.lifecycleOperation?.id ? { trigger: `lifecycle:${agent.lifecycleOperation.id}` } : {}) });
         if (blocker) return { pending: blocker };
       }
