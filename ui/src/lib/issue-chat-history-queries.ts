@@ -17,6 +17,7 @@ export interface RecentIssueRunWindow {
   runs: RunForIssue[];
   hasEarlierRuns: boolean;
   earlierRun?: Pick<RunForIssue, "runId" | "status" | "resultJson"> | null;
+  earlierNativeFailedRunId?: string;
 }
 
 export function recentIssueActivityQueryKey(issueRef: string) {
@@ -150,6 +151,9 @@ export function buildRecentIssueRunWindow(
     hasEarlierRuns: !!omitted || retained,
   };
   const earlierRun = omitted ? { runId: omitted.runId, status: omitted.status, resultJson: omitted.resultJson } : retained ? previousEarlierRun : undefined;
+  if (omitted && omitted === recent[1] && omitted.runtimeMode === "native" && omitted.status === "failed") {
+    window.earlierNativeFailedRunId = omitted.runId;
+  }
   if (earlierRun) window.earlierRun = earlierRun;
   return window;
 }

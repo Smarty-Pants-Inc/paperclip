@@ -1739,6 +1739,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const {
     data: linkedRunHistory,
     isPending: linkedRunsPending,
+    isPlaceholderData: linkedRunsPlaceholder,
     isError: linkedRunsError,
     refetch: refetchLinkedRuns,
   } = useQuery<RunForIssue[] | RecentIssueRunWindow>({
@@ -1803,6 +1804,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return [...byId.values()];
   }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data, steeredRunIds.length, steeredRuns.data]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
+  const earlierNativeFailedRunId = linkedRunsPlaceholder
+    ? queryClient.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueQueryRef))?.earlierNativeFailedRunId
+    : Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierNativeFailedRunId;
   const hasEarlierRuns = !Array.isArray(linkedRunHistory) && linkedRunHistory?.hasEarlierRuns === true && !(
     earlierRun?.status === "succeeded" && hasVisibleRunAnswer(comments, earlierRun.runId, earlierRun.resultJson)
   );
@@ -2887,6 +2891,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              earlierNativeFailedRunId,
               onFailureNoticeChange,
               taskRetryControl,
               onRetryPlacementChange,
