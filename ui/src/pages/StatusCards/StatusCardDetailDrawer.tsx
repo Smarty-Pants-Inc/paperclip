@@ -178,22 +178,59 @@ export function StatusCardDetailDrawer({
     mutationFn: (submission: SaveSettingsSubmission) =>
       statusCardsApi.patch(submission.cardId, submission.payload),
     onMutate: () => setActionError(null),
-    onSuccess: async (_savedCard, submission) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(submission.companyId, false) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.detail(submission.cardId) }),
-      ]);
-      setTextEdits((current) => {
-        if (current.cardId !== submission.cardId) return current;
-        const title = current.title === submission.titleEdit ? null : current.title;
-        const interest = current.interest === submission.interestEdit ? null : current.interest;
-        return title === current.title && interest === current.interest
-          ? current
-          : { ...current, title, interest };
-      });
+    onSuccess: async (savedCard, submission) => {
+      const listKeys = [
+        queryKeys.statusCards.list(submission.companyId, false),
+        queryKeys.statusCards.list(submission.companyId, true),
+      ];
+      const detailKey = queryKeys.statusCards.detail(submission.cardId);
+      if (savedCard.id === submission.cardId && savedCard.companyId === submission.companyId) {
+        for (const queryKey of listKeys) {
+          queryClient.setQueryData<StatusCardView[]>(queryKey, (cards) =>
+            cards?.map((cached) =>
+              cached.id === submission.cardId && cached.companyId === submission.companyId
+                ? { ...cached, ...savedCard }
+                : cached,
+            ),
+          );
+        }
+        queryClient.setQueryData<StatusCardView | undefined>(detailKey, (cached) => {
+          if (!cached) return savedCard;
+          return cached.id === submission.cardId && cached.companyId === submission.companyId
+            ? { ...cached, ...savedCard }
+            : cached;
+        });
+      }
+      await Promise.all(
+        [...listKeys, detailKey].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
+      );
     },
     onError: (err) => setActionError(describeError(err, { action: "save the settings" }).body),
   });
+
+  const completedSave = saveSettingsMutation.status === "success"
+    ? { savedCard: saveSettingsMutation.data, submission: saveSettingsMutation.variables }
+    : null;
+  const confirmedSave = card && completedSave &&
+    textEdits.cardId === card.id &&
+    completedSave.submission.cardId === card.id &&
+    completedSave.submission.companyId === card.companyId &&
+    completedSave.savedCard.id === completedSave.submission.cardId &&
+    completedSave.savedCard.companyId === completedSave.submission.companyId
+    ? completedSave
+    : null;
+  if (confirmedSave && card) {
+    const { savedCard, submission } = confirmedSave;
+    const nextTitleEdit = textEdits.title === submission.titleEdit && card.title === savedCard.title
+      ? null
+      : textEdits.title;
+    const nextInterestEdit = textEdits.interest === submission.interestEdit && card.interestPrompt === savedCard.interestPrompt
+      ? null
+      : textEdits.interest;
+    if (nextTitleEdit !== textEdits.title || nextInterestEdit !== textEdits.interest) {
+      setTextEdits({ ...textEdits, title: nextTitleEdit, interest: nextInterestEdit });
+    }
+  }
 
   if (!card) return null;
 
