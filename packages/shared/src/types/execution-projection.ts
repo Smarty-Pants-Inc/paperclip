@@ -1,3 +1,6 @@
+export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
+  "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
+
 export interface ExecutionBlocker {
   /** Null when live execution authority itself blocks continuation. */
   recoveryActionId: string | null;
