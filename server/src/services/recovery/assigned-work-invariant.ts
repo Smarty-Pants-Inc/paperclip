@@ -312,14 +312,39 @@ export type PauseWait = Extract<WaitingReason, "company_paused" | "agent_paused"
 export function violationBehindPause(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, now: Date = new Date(),
   unpausedInterruption?: AssignedWorkFacts["interruption"]):
   { pause: PauseWait; verdict: Extract<AssignedWorkVerdict, { kind: "violation" }> } | null {
+  const lifted = verdictWithPauseLifted(facts, verdict, now, unpausedInterruption);
+  if (!lifted || lifted.verdict.kind !== "violation" || lifted.verdict.stale) return null;
+  return { pause: lifted.pause, verdict: lifted.verdict };
+}
+
+/** For a pause wait, the verdict with only the pause lifted (as in
+ * `violationBehindPause`), whatever its kind; null when no pause explains the
+ * wait. Read-only. */
+export function verdictWithPauseLifted(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, now: Date = new Date(),
+  unpausedInterruption?: AssignedWorkFacts["interruption"]): { pause: PauseWait; verdict: AssignedWorkVerdict } | null {
   const pause = liftablePause(facts, verdict);
   if (!pause) return null;
   const agent = facts.agent && agentHeldByPause(facts.agent)
     ? { ...facts.agent, invokable: facts.agent.invokableUnpaused ?? true } : facts.agent;
   const interruption = unpausedInterruption === undefined ? facts.interruption : unpausedInterruption;
-  const lifted = evaluateAssignedWork({ ...facts, companyPaused: false, pauseHold: false, agent, interruption }, now);
-  if (lifted.kind !== "violation" || lifted.stale) return null;
-  return { pause, verdict: lifted };
+  return { pause, verdict: evaluateAssignedWork({ ...facts, companyPaused: false, pauseHold: false, agent, interruption }, now) };
+}
+
+/** Waits whose next move is the board's. */
+const BOARD_WAITS: ReadonlySet<WaitingReason> = new Set<WaitingReason>(["board_confirmation", "board_response"]);
+
+/**
+ * Whether the board holds the task: an active recovery action the board owns,
+ * whatever its kind or cause and whatever the task's status, that the sweep
+ * does not continue by itself; or, for a wait, a move that is the board's (a
+ * confirmation, a response, or a block whose unblock owner is the board).
+ * Read only by the report.
+ */
+export function heldForBoard(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
+  const hold = facts.activeRecoveryAction;
+  if (hold && hold.ownerType === "board" && !hold.continuedBySweep) return true;
+  if (verdict.kind !== "ok" || verdict.clause !== "waiting") return false;
+  return BOARD_WAITS.has(verdict.reason) || (facts.issue.status === "blocked" && facts.issue.unblockOwner === "board");
 }
 
 /** For a pause wait, the pause that holds the task: the company's pause, or
