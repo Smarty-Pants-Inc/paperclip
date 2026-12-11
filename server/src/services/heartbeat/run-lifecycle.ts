@@ -1534,8 +1534,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             run.errorCode ??
             (terminalStatus === "interrupted"
               ? "lease_released_before_terminal"
-              : hasAcknowledgedNativeReassignmentStopIntent(run) ? "issue_reassigned"
-                : stopRequested ? "cancelled" : null),
+              : !stopRequested || run.runtimeMode !== "native" ? null
+                : hasAcknowledgedNativeReassignmentStopIntent(run) ? "issue_reassigned" : "cancelled"),
         },
         undefined,
         terminalStatus === "cancelled" ? undefined : not(recordedUserStopRequestSql()),
