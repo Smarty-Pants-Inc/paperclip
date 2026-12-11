@@ -60,9 +60,10 @@ queue_rules:
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
       - check-success = review
-    # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
-    # build it again; the after-landing line-check covers the merged line.
-    merge_conditions: []
+    # The draft PR must pass both Boat checks before merging.
+    merge_conditions:
+      - check-success = boat-image
+      - check-success = boat-real-run
   - name: fix-line
     batch_size: 1
     merge_method: merge
