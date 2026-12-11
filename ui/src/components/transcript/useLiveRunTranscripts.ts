@@ -490,7 +490,7 @@ export function useLiveRunTranscripts({
         }
       }
       let recordInitialWindow = previousReadLimit === undefined || rewinding;
-      try { console.info("[p22135] " + JSON.stringify({ what: "log-read-start", t: Math.round(performance.now()), run: run.id.slice(0, 8), status: run.status, offset, known: logOffsetByRunRef.current.has(run.id), healthy: stream.healthy, epoch: stream.epoch, gap: sequence(run.id).needsCatchup })); } catch { /* probe only */ }
+      try { (globalThis as unknown as { __p22135?: (line: string) => void }).__p22135?.("[p22135] " + JSON.stringify({ what: "log-read-start", t: Math.round(performance.now()), run: run.id.slice(0, 8), status: run.status, offset, known: logOffsetByRunRef.current.has(run.id), healthy: stream.healthy, epoch: stream.epoch, gap: sequence(run.id).needsCatchup })); } catch { /* probe only */ }
       try {
         if (isTerminalStatus(run.status)) releaseTerminalRead = await acquireTerminalLogRead();
         if (cancelled) return;
