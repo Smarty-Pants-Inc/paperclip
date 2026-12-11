@@ -1158,7 +1158,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       violationCountIsLowerBound: truncated, ok: {} as Record<string, number>,
       violations: {} as Record<string, number>, violationCount: 0, heldByRecoveryOwner: 0, staleBlocked: 0, settling: 0,
       sample: [] as Array<{ identifier: string | null; status: string; reason: string }>,
-      violationsBehindPause: 0, violationsBehindPauseByReason: {} as Record<string, number>,
+      violationsBehindPause: 0, violationsBehindPauseByReason: {} as Record<string, number>, heldByRecoveryOwnerBehindPause: 0,
       violationsBehindPauseSample: [] as Array<{ identifier: string | null; status: string; reason: string; behindPause: PauseWait }> };
     for (let index = 0; index < rows.length; index += 200) {
       const batch = rows.slice(index, index + 200);
@@ -1182,6 +1182,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             summary.violationsBehindPause += 1;
             const reason = behind.verdict.reason;
             summary.violationsBehindPauseByReason[reason] = (summary.violationsBehindPauseByReason[reason] ?? 0) + 1;
+            // A pause changes neither count: a block the hold's owner keeps is
+            // still held, as in heldByRecoveryOwner.
+            const hold = facts.get(issue.id)!.activeRecoveryAction;
+            if (issue.status === "blocked" && hold && !hold.continuedBySweep) summary.heldByRecoveryOwnerBehindPause += 1;
             if (summary.violationsBehindPauseSample.length < 20) {
               summary.violationsBehindPauseSample.push({ identifier: issue.identifier, status: issue.status, reason, behindPause: behind.pause });
             }
