@@ -22,6 +22,7 @@ export type TranscriptEntry = SharedTranscriptEntry & {
   contentVersion?: TranscriptContentVersion;
   eventSeq?: number;
   steeringEvent?: { kind: "ack" | "input" | "end"; turnId: string | null; commentId?: string; inputId?: string; command?: boolean };
+  providerPolicyRefusal?: true;
 };
 export type { StdoutLineParser, CreateConfigValues } from "@paperclipai/adapter-utils";
 
