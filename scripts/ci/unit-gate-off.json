@@ -837,7 +837,6 @@
     "scripts/chat-adapter-patch-packaging.test.mjs",
     "scripts/check-agent-lifecycle-boundaries.test.mjs",
     "scripts/check-maps.test.mjs",
-    "scripts/check-module-boundaries.test.mjs",
     "scripts/check-no-git-push.test.mjs",
     "scripts/check-query-error-rendering.test.mjs",
     "scripts/check-release-package-bootstrap.test.mjs",
