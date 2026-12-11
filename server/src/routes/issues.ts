@@ -21086,7 +21086,6 @@ export function issueRoutes(
         const sendHold = isReset ? null : await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
-        const chatAgentId = issue.conversationAgentId;
         const publications: ActivityPublication[] = [];
         const comment = await db.transaction(async (tx) => {
           const txDb = tx as unknown as Db;
@@ -21096,21 +21095,32 @@ export function issueRoutes(
           }).from(issueRows).where(and(
             eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId),
           )).for("update");
-          const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-            eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+          // Read the receipt after acquiring the lock (it may have just been
+          // committed by the prior sender). Project only Pi's agent inputs.
+          const [sendState] = await tx.select({
+            existing: issueComments.id,
+            agent: {
+              id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType,
+              adapterConfig: agents.adapterConfig, runtimeConfig: agents.runtimeConfig,
+              defaultEnvironmentId: agents.defaultEnvironmentId,
+            },
+          }).from(issueRows).leftJoin(issueComments, and(
+            eq(issueComments.companyId, issueRows.companyId), eq(issueComments.issueId, issueRows.id),
             eq(issueComments.authorUserId, userId), eq(issueComments.clientRequestId, req.body.clientRequestId),
-          ));
+          )).leftJoin(agents, and(
+            eq(agents.id, issueRows.conversationAgentId), eq(agents.companyId, issueRows.companyId),
+            !isReset && !sendHold ? and(eq(agents.adapterType, "paperclip_runner"), isNull(issueComments.id)) : sql`false`,
+          )).where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId)));
+          const existing = sendState?.existing;
           // An accepted request keeps its receipt even if the chat is now paused or its settings changed.
           if (!existing && sendHold) return null;
-          if (!existing && !isReset && lockedSelection) {
-            const agent = await agentService(txDb).getById(chatAgentId);
-            if (agent?.companyId === issue.companyId && isNativePiAgent(agent)) {
-              await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
-                id: issue.id,
-                environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
-                initialSend: { credentialDb: db },
-              });
-            }
+          const agent = sendState?.agent;
+          if (!existing && lockedSelection && agent && isNativePiAgent(agent)) {
+            await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
+              id: issue.id,
+              environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
+              initialSend: { credentialDb: db },
+            });
           }
           const chatDeliveryIntent = !existing && req.body.chatDelivery ? {
             ...req.body.chatDelivery, revision: randomUUID(), state: "pending" as const,
