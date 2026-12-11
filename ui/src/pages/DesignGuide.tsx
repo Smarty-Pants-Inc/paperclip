@@ -1910,10 +1910,10 @@ export function DesignGuide() {
         <SubSection title="Task conversation loading">
           <div className="grid gap-6 md:grid-cols-2">
             <div className="relative h-96 overflow-hidden rounded-md border border-border">
-              <TaskChatLoadingShell mobile={false} streamlined coordinator={false} />
+              <TaskChatLoadingShell mobile={false} streamlined />
             </div>
             <div className="coordinator-workspace relative h-96 overflow-hidden rounded-md border border-border">
-              <TaskChatLoadingShell mobile streamlined coordinator />
+              <TaskChatLoadingShell mobile streamlined />
             </div>
           </div>
         </SubSection>
