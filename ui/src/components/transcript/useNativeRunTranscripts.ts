@@ -254,9 +254,11 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           const tracked = sequence(run.id);
           const observedBeforeRead = tracked.observed;
           const incoming: HeartbeatRunEvent[] = [];
-          const released: HeartbeatRunEvent[] = [];
+          // Rows covered for this read only; the shared coverage moves when the read commits.
+          let covered = 0;
           for (;;) {
-            const afterSeq = run.conversationOnly ? cursor : Math.max(cursor, tracked.persisted);
+            covered = Math.max(covered, tracked.persisted);
+            const afterSeq = run.conversationOnly ? cursor : Math.max(cursor, covered);
             if (afterSeq > cursor) persistedEventsByRunRef.current.set(run.id, null);
             // Rows the socket delivered after a gap are already held: read only the gap.
             const held = run.conversationOnly ? undefined : pendingEventsByRunRef.current.get(run.id);
@@ -276,8 +278,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
               // The gap is filled and the run has ended, so no socket row will follow:
               // take the held rows after the gap, then read on past them to the end.
               cursor = nextCursor;
-              tracked.confirm(cursor);
-              advanceLiveCoverage(tracked, held, released);
+              covered = cursor;
+              while (held.has(covered + 1)) covered += 1;
               continue;
             }
             if (page.length < limit || nextCursor === cursor || limit < EVENT_PAGE_SIZE) {
@@ -292,7 +294,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           cursorByRunRef.current.set(run.id, historyCursor);
           tracked.confirm(historyCursor);
           const pending = pendingEventsByRunRef.current.get(run.id);
-          const ready: HeartbeatRunEvent[] = [...released];
+          const ready: HeartbeatRunEvent[] = [];
           if (pending) {
             const releaseThrough = run.conversationOnly && !tracked.needsCatchup ? Infinity : historyCursor;
             for (const [seq, row] of pending) {
