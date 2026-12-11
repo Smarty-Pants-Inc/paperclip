@@ -273,12 +273,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
         : undefined);
       const diagnostics = events.filter(event => (event as { eventType: string }).eventType === "native.post_result_failure") as Array<{ payload: unknown }>;
       expect(diagnostics).toHaveLength(diagnosticExpected ? 1 : 0);
-      if (diagnosticExpected) expect(diagnostics[0].payload).toEqual({
-        stage: "post_result_execution",
-        category: scenario === "unknown-code" ? "execution_failure" : scenario === "permission" ? "io_permission_denied" : scenario === "io" ? "io_failure" : "io_not_found",
-        resultAlreadyAccepted: true,
-        ...(scenario === "unknown-code" ? {} : { failureCode: scenario === "permission" ? "EACCES" : scenario === "io" ? "EIO" : "ENOENT" }),
-      });
+      if (diagnosticExpected) expect(diagnostics[0].payload).toEqual({ stage: "post_result_execution", category: scenario === "unknown-code" ? "execution_failure" : scenario === "permission" ? "io_permission_denied" : scenario === "io" ? "io_failure" : "io_not_found", resultAlreadyAccepted: true });
       expect(JSON.stringify(diagnostics)).not.toContain(home);
       expect(JSON.stringify(diagnostics)).not.toContain("private-");
       const [after] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));

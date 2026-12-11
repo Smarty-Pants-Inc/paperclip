@@ -51,13 +51,13 @@ export function nativePostResultFailureEventCodes(error: unknown): { failureCode
   const result: { failureCode?: string; sqlState?: string } = {};
   for (let current = error, depth = 0; current instanceof Error && depth < 4; depth++, current = current.cause) {
     const databaseCode = databaseClientErrorCode(current);
-    if (databaseCode && /^[0-9A-Z]{5}$/.test(databaseCode)) {
+    if (typeof databaseCode === "string" && /^[0-9A-Z]{5}$/.test(databaseCode)) {
       result.sqlState ??= databaseCode;
-    } else if (databaseCode && POST_RESULT_DATABASE_CONNECTION_CODES.has(databaseCode)) {
+    } else if (typeof databaseCode === "string" && POST_RESULT_DATABASE_CONNECTION_CODES.has(databaseCode)) {
       result.failureCode ??= databaseCode;
     }
     const code = (current as NodeJS.ErrnoException).code;
-    if (code && POST_RESULT_ERROR_CODES.has(code)) result.failureCode ??= code;
+    if (typeof code === "string" && POST_RESULT_ERROR_CODES.has(code)) result.failureCode ??= code;
   }
   return result;
 }

@@ -486,11 +486,12 @@ function nativePostResultFailureEventDetail(error: unknown, site?: PostResultThr
     if (error instanceof CurrentWakeCommentsFenceError) {
       return { ...codes, failureCode: error.failureCode, throwSite: `assertCurrentWakeCommentsRead:${error.branch}` };
     }
-    return { ...codes, ...(site ? { throwSite: site } : {}) };
+    if (site) return { ...codes, throwSite: site };
+    if (codes.failureCode || codes.sqlState) return codes;
   } catch {
     // The existing event and control flow must survive unavailable diagnostic detail.
-    return {};
   }
+  return undefined;
 }
 
 class NativePostResultFailureError extends Error {
@@ -15053,6 +15054,9 @@ async function executePaperclipNativeSessionAttempt(
     const startupUnsettled = executionContext ? !(await executionContext.drain()) : false;
     if (startupUnsettled) throw new NativeStartupCleanupPendingError(executionContext!.id, executionContext!.deadlineAtMs,
       leaseOwner, executionContext!.pluginSupported, input.runnerExecutionTarget?.kind === "remote" ? input.runnerExecutionTarget.leaseId ?? undefined : undefined);
+    // Redaction can replace an immutable driver error with a plain Error.
+    // Keep only its attested codes and the fixed site, not the original error.
+    const postResultCause = nativePostResultFailureEventDetail(error, postResultThrowSite);
     // Preserve typed failure semantics while removing credentials before any
     // persistence, reporting, logging, or rethrow at this boundary.
     if (error instanceof Error) {
@@ -15955,7 +15959,13 @@ async function executePaperclipNativeSessionAttempt(
           await boundedExecutionCleanup(async () => {
             await input.onEvent?.({ eventType: "native.post_result_failure", level: "warn",
               message: "Native execution failed after its result was accepted.",
-              payload: { ...failure.diagnostic, ...nativePostResultFailureEventDetail(error, postResultThrowSite) } });
+              payload: { ...failure.diagnostic } });
+            // Keep the upstream payload stable; fork diagnostics use a separate event.
+            if (postResultCause) {
+              await input.onEvent?.({ eventType: "native.post_result_failure_cause", level: "info",
+                message: "Native post-result failure cause",
+                payload: postResultCause });
+            }
           });
         }
         throw failure;
