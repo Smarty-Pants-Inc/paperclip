@@ -196,7 +196,7 @@ import {
   workProductHref,
 } from "@/lib/issue-artifacts";
 import { heartbeatsApi, type RuntimeRequestResolution } from "@/api/heartbeats";
-import { issuesApi } from "@/api/issues";
+import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "@/api/issues";
 import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
@@ -680,8 +680,10 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onRetryPlacementChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
   onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[]) => Promise<boolean>;
+  onInterruptQueued?: (runId: string | null, expected?: QueuedInterruptWitness) => Promise<IssueQueuedCommentQueue | void>;
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
+  chatSteeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
   hiddenThreadCommentIds?: ReadonlySet<string>;
   hiddenQueuedCommentIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
@@ -1134,7 +1136,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   const attemptedAutoSteer = useRef(new Set<string>());
   const queuedMessageQueue = queuedCommentQueue;
-  const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, queuedMessageQueue);
+  // Ordinary chat delivery belongs to the server; only the sending tab runs the opt-in timer.
+  const browserSteerDelayMs = conversationMode && !queuedMessageAutoSteerDelayMs ? null : queuedMessageAutoSteerDelayMs;
+  const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, browserSteerDelayMs == null ? null : queuedMessageQueue);
+  const hasBacklog = Boolean(queuedMessageQueue?.entries.length || queuedMessageQueue?.pendingQueue?.entries.length);
   const returnedCommentIds = useMemo(() => new Set((linkedRuns ?? []).flatMap(run => {
     const stop = run.resultJson?.personStop as { returned?: unknown } | undefined;
     return Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
@@ -1156,10 +1161,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     () =>
       new Set(
         [...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? [])]
-          .filter(entry => !sentCommentIds?.has(entry.comment.id))
+          .filter(entry => !sentCommentIds?.has(entry.comment.id) && !hiddenQueuedCommentIds?.has(entry.comment.id))
           .map((entry) => entry.comment.id),
       ),
-    [queuedMessageQueue, sentCommentIds],
+    [queuedMessageQueue, sentCommentIds, hiddenQueuedCommentIds],
   );
   const [queuedEdit, setQueuedEdit] = useState<{
     commentId: string;
@@ -4965,8 +4970,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       explicitlyOpenedInputRef.current = null;
       setTakeoverMode("normal");
       try {
-        await onAdd(...args);
+        const comment = await onAdd(...args);
         dismissInput(pendingComposerInputs.map(input => input.kind === "durable" ? input.interaction.id : input.key));
+        return comment;
       } catch (error) {
         if (inputSelectionVersionRef.current === selectionVersion) {
           explicitlyOpenedInputRef.current = selectedPendingInput?.key ?? null;
@@ -4982,7 +4988,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
   const sendMcpAppMessage = useCallback(
-    (body: string, clientRequestId: string) => handleThreadAdd(body, undefined, undefined, undefined, clientRequestId),
+    async (body: string, clientRequestId: string) => {
+      await handleThreadAdd(body, undefined, undefined, undefined, clientRequestId);
+    },
     [handleThreadAdd],
   );
   const requestRun = [...runs].filter(run => latestUserComment && requestCommentByRun.get(run.id) === latestUserComment.id)
@@ -5245,12 +5253,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   const renderQueuedAction = useCallback(
     (item: TaskChatMessageItem) => {
-      const runId = item.queueTargetRunId;
+      const runId = conversationMode ? queuedMessageQueue?.targetRunId : item.queueTargetRunId;
       if (steeringAnchorByCommentId.has(item.id) || stopPending || stoppingReply || composerPause || item.optimistic !== "queued" || !runId || !onInterruptQueued)
         return null;
       // Agent Chat: Interrupt while the agent starts cancels the start; the tray says it sends when the agent starts.
       if (conversationMode && queuedMessageQueue?.steeringDisposition === "temporarily_unavailable") return null;
 
+      const witnessedQueue = conversationMode && queuedMessageQueue?.queueId &&
+        queuedMessageQueue.entries.some(({ comment }) => comment.id === item.id) ? queuedMessageQueue : null;
+      if (conversationMode && !witnessedQueue) return null;
       const isInterrupting = interruptingQueuedRunId === runId;
       return (
         <Button
@@ -5258,13 +5269,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           variant="link"
           className="h-auto p-0 text-(length:--text-micro)"
           disabled={isInterrupting}
-          onClick={() => void onInterruptQueued(runId)}
+          onClick={() => void (witnessedQueue
+            ? onInterruptQueued(runId, queuedInterruptWitness(witnessedQueue, item.id))
+            : onInterruptQueued(runId))}
         >
           {isInterrupting ? "Interrupting…" : "Interrupt"}
         </Button>
       );
     },
-    [steeringAnchorByCommentId, stopPending, stoppingReply, composerPause, interruptingQueuedRunId, onInterruptQueued, conversationMode, queuedMessageQueue?.steeringDisposition],
+    [steeringAnchorByCommentId, stopPending, stoppingReply, composerPause, interruptingQueuedRunId, onInterruptQueued, conversationMode, queuedMessageQueue],
   );
 
   const reopenToolReview = useCallback((interactionId: string) => {
@@ -5990,7 +6003,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           userProfileMap={userProfileMap}
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
-                          autoSteerDelayMs={stopPending || stoppingReply ? null : queuedMessageAutoSteerDelayMs}
+                          autoSteerDelayMs={stopPending || stoppingReply ? null : browserSteerDelayMs}
                           attemptedAutoSteerKeys={attemptedAutoSteer.current}
                           autoSteerCommentIds={locallySubmittedCommentIds}
                           onReorder={async (orderedCommentIds, revision) => {
@@ -6008,10 +6021,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           }}
                           onInterrupt={
                             onInterruptQueued && queuedMessageQueue?.queueId
-                              ? async () => {
-                                  return onInterruptQueued(
-                                    queuedMessageQueue.targetRunId,
-                                  );
+                              ? async (commentId) => {
+                                  if (!conversationMode) return onInterruptQueued(queuedMessageQueue.targetRunId);
+                                  const witness = queuedInterruptWitness(queuedMessageQueue, commentId);
+                                  return onInterruptQueued(witness.target.targetRunId, witness);
                                 }
                               : undefined
                           }
@@ -6035,6 +6048,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         <TaskChatComposer
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}
+                          deliveryRun={conversationMode && props.chatSteeringDisposition && onInterruptQueued && liveRun?.status === "running" && !tailBeforeTurn && !tailEnded && !stopPending && !stoppingReply
+                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition !== "unsupported", hasBacklog } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>

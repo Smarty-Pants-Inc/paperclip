@@ -253,6 +253,9 @@ export function clearDraft(draftKey: string, attemptId?: string) {
   }
 }
 
+export type ChatSendMode = "steer" | "queue" | "interrupt";
+export type ChatSendDelivery = { mode: ChatSendMode; runId: string };
+
 /**
  * The exact comment request, kept so a send that failed transiently or lost
  * its receipt can be resent with the same `attemptId`. The server dedupes by
@@ -268,6 +271,8 @@ export interface ComposerSendRequest {
   runSettings?: Record<string, unknown>;
   /** A structured native command ("swarm"), resent unchanged so a retry stays a swarm request. */
   nativeCommand?: "swarm";
+  /** Preserve explicit choices across retries; Steer only controls local presentation. */
+  chatDelivery?: ChatSendDelivery;
 }
 
 export interface ComposerDraftSubmission {
@@ -302,7 +307,11 @@ function isNullableString(value: unknown): value is string | null {
 export function isComposerSendRequest(value: unknown): value is ComposerSendRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand"].includes(key))) return false;
+  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand", "chatDelivery"].includes(key))) return false;
+  if (row.chatDelivery !== undefined) {
+    const delivery = row.chatDelivery as Partial<ChatSendDelivery> | null;
+    if (!delivery || typeof delivery.runId !== "string" || !["steer", "queue", "interrupt"].some(mode => mode === delivery.mode)) return false;
+  }
   if (typeof row.body !== "string") return false;
   if (row.nativeCommand !== undefined && row.nativeCommand !== "swarm") return false;
   if (row.reopen !== undefined && typeof row.reopen !== "boolean") return false;
