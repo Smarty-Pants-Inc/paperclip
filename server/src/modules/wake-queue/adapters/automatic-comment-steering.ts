@@ -5,6 +5,7 @@ import { isConversationReset } from "../../../services/agent-conversations.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
+import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
@@ -54,39 +55,54 @@ export async function steerCommittedQueuedComment(
       eq(heartbeatRuns.agentId, issues.assigneeAgentId)))
     .where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId), eq(issues.assigneeAgentId, scope.agentId)));
   if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop) return;
-  const head = await findAutomaticSteeringHead(db, row.issue, row.run);
+  const head: { queueId: string; commentId: string; answeredByUserId?: string } | null =
+    await findAutomaticSteeringHead(db, row.issue, row.run, true);
   if (!head) return;
+  const { answeredByUserId } = head;
+  const isAnswer = answeredByUserId !== undefined;
   const [wake] = await db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.id, head.queueId), eq(agentWakeupRequests.companyId, scope.companyId),
     eq(agentWakeupRequests.agentId, scope.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
   ));
-  const [comment] = await db.select().from(issueComments).where(and(
+  if (!wake || wake.payload?.issueId !== scope.issueId ||
+      !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
+  if (isAnswer && (!answeredByUserId || crossProcessWorkEnabled() || queuedInteractionId(wake.payload) !== head.commentId ||
+      wake.payload?.interactionStatus !== "answered")) return;
+  if (!isAnswer && wake.payload?.mutation === "interaction") return;
+  const comment = isAnswer ? undefined : (await db.select().from(issueComments).where(and(
     eq(issueComments.id, head.commentId), eq(issueComments.issueId, scope.issueId),
     eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt),
-  ));
-  if (!wake || !comment || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
-  if (!comment.authorAgentId && process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false") return;
-  if (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn") return;
-  if (comment.body.trim() === "/new" || isConversationReset(comment.body)) return;
-  const actor = comment.authorAgentId
+  )))[0];
+  if (!isAnswer && !comment) return;
+  if (!comment?.authorAgentId && process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false") return;
+  if (comment && (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn" ||
+      isConversationReset(comment.body))) return;
+  const userId = answeredByUserId ?? comment?.authorUserId;
+  const actor = comment?.authorAgentId
     ? { actorType: "agent" as const, actorId: comment.authorAgentId, agentId: comment.authorAgentId,
       runId: comment.createdByRunId, agentApiKeyId: null }
-    : comment.authorUserId
-      ? { actorType: "user" as const, actorId: comment.authorUserId, agentId: null, runId: null, agentApiKeyId: null }
+    : userId
+      ? { actorType: "user" as const, actorId: userId, agentId: null, runId: null, agentApiKeyId: null }
       : null;
   if (!actor) return;
-  const allowLegacyAgentTurn = !crossProcessWorkEnabled() && comment.authorType === "agent" &&
+  const allowLegacyAgentTurn = !crossProcessWorkEnabled() && comment?.authorType === "agent" &&
     Boolean(comment.authorAgentId) && actor.actorType === "agent" && actor.agentId === comment.authorAgentId &&
     comment.authorAgentId !== row.issue.assigneeAgentId &&
     (!row.issue.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "true");
   const queueState = { wake, state: "deferred" as const, queueRun: null };
   const board = await readBoardQueuedComments({ executor: db, issue: row.issue, activeRun: row.run, actor, queueState });
+  const entry = board.entries.find(entry => entry.comment.id === head.commentId);
   if (board.state !== "deferred" || board.steeringDisposition !== "available" || board.queueId !== head.queueId ||
-      board.targetRunId !== row.run.id || !board.entries.some(entry => entry.comment.id === head.commentId) ||
-      board.entries.some(({ comment: item }) => isConversationReset(item.body))) return;
-  if (comment.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
+      board.targetRunId !== row.run.id || !entry || board.entries.some(({ comment: item }) => isConversationReset(item.body))) return;
+  if (isAnswer) {
+    if (entry.source?.kind !== "interaction" || entry.source.interactionId !== head.commentId ||
+        entry.source.interactionKind !== "ask_user_questions" || entry.source.requiresFreshSession ||
+        entry.comment.authorUserId !== answeredByUserId || entry.comment.authorAgentId) return;
+  } else if (entry.source?.kind === "interaction") return;
+  if (comment?.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
   const accepted = await createBoardQueuedCommentSteering(db, {
-    requireQueueHead: true, allowLegacyAgentTurn,
+    requireQueueHead: true, includeAnswersInQueueHead: true, allowLegacyAgentTurn,
+    ...(isAnswer ? { automaticAnswer: true as const } : {}),
   })({
     issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId,
   });
