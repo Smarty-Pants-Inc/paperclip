@@ -11906,6 +11906,8 @@ type NativeSessionExecutionInput = Omit<Parameters<typeof executePaperclipNative
 export async function executePaperclipNativeSession({ clippedChatWakeComment, ...input }: {
   /** Run-local text attested by heartbeat; not part of the persisted launch input. */
   clippedChatWakeComment?: ClippedChatWakeComment;
+  /** Transient provenance of this run's canonical first Chat prompt. */
+  piPromptPresentation?: Parameters<typeof executeNativeSession>[0]["piPromptPresentation"];
   casesEnabled?: boolean;
   responsibilitiesEnabled?: boolean;
   getFreshSessionHandoff?: () => Promise<string | null>;
@@ -14404,6 +14406,8 @@ async function executePaperclipNativeSessionAttempt(
           return executeNativeSession({
             ...(clippedChatWakeComment && !input.restartRecovery && !scheduledResumeContinuation
               ? { clippedChatWakeComment } : {}),
+            piPromptPresentation: attempt === 1 && !input.restartRecovery && !scheduledResumeContinuation
+              ? input.piPromptPresentation : undefined,
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,

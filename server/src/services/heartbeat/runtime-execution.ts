@@ -160,7 +160,7 @@ export interface HeartbeatRuntimeExecutionInput {
     issueId: string | null;
     taskKey: string | null;
   };
-  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
+  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff" | "piPromptPresentation"> & {
     nativeRuntimeResolution: Selection["nativeRuntimeResolution"];
     adapter: ServerAdapterModule;
     runtimeForAdapter: AdapterExecutionContext["runtime"];
@@ -719,6 +719,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             const clippedChatWakeComment = readClippedChatWakeComment(input, nativeExecution.provider);
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
+              piPromptPresentation: input.runtime.piPromptPresentation,
               casesEnabled: context.paperclipCasesEnabled === true,
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
               db,

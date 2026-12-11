@@ -1,6 +1,7 @@
 import type { ProviderFailure } from "./provider-failure.generated.js";
 import type { DurableRecoveryIdentity } from "./durable-recovery.js";
 import type { NativeRunRuntimeGrant } from "./runtime-context.js";
+import type { PiPromptPresentation } from "./pi-prompt-presentation.js";
 import type {
   NativeRunIdentity,
   NativeSessionCapabilities,
@@ -265,6 +266,7 @@ export interface NativeSession {
   events(input?: { afterCursor?: string | null }): AsyncIterable<PrpEvent>;
   startTurn(input: {
     message: NativeUserMessage;
+    paperclipPromptPresentation?: PiPromptPresentation;
     /** Set by orchestration only after successful provider-session recovery. */
     continuation?: true;
     requestedCollaborationMode?: "default" | "plan";

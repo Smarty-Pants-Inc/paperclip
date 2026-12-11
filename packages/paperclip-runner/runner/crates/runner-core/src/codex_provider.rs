@@ -2144,7 +2144,7 @@ impl CodexProvider {
         cwd: &str,
         options: CodexTurnOptions<'_>,
     ) -> Result<Value, LocalRunnerError> {
-        self.start_turn_with_options_and_effort(message, cwd, options, None, None)
+        self.start_turn_with_options_and_effort(message, cwd, options, None, None, None)
     }
 
     pub(crate) fn start_turn_with_options_and_effort(
@@ -2154,6 +2154,7 @@ impl CodexProvider {
         options: CodexTurnOptions<'_>,
         effort: Option<&Value>,
         run_id: Option<&str>,
+        paperclip_prompt_presentation: Option<&Value>,
     ) -> Result<Value, LocalRunnerError> {
         let CodexTurnOptions {
             skills,
@@ -2237,6 +2238,15 @@ impl CodexProvider {
             {
                 turn_params_object.insert(key.to_owned(), value);
             }
+        }
+        // Optional Pi presentation hints travel outside the canonical text.
+        if let Some(presentation) = paperclip_prompt_presentation
+            .filter(|value| self.config.provider == "pi_rpc" && value.is_object())
+        {
+            turn_params_object.insert(
+                "paperclipPromptPresentation".to_owned(),
+                presentation.clone(),
+            );
         }
         if let Some(effort) = effort {
             turn_params_object.insert("effort".to_owned(), effort.clone());

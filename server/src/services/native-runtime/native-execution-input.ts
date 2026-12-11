@@ -1,6 +1,7 @@
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
+import type { PromptFragment } from "@paperclipai/adapter-utils/prompt-fragments";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { nativeSha256 } from "./canonical.js";
 import {
@@ -71,6 +72,8 @@ export interface BuildNativeExecutionInput {
    */
   onDeliveredContinuationMessages?: (prompt: string, delivered: Record<string, string>, bootstrapDelivered: Record<string, string>) => void;
   onOpeningHumanResponses?: (prompt: string, responses: Record<"bootstrap" | "resume", Record<string, string>>) => void;
+  assignmentPresentation?: { source: string; spans: PromptFragment[] };
+  onPromptPresentation?: (prompt: string, spans: PromptFragment[]) => void;
   companyId: string;
   runId: string;
   issue: {
@@ -250,6 +253,10 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
   // The bounded continuation the bootstrap prompt actually renders.
   let renderedContinuation: ExecutionContinuationEnvelope | null = null;
+  const presentation = input.provider === "pi_rpc" && input.conversationMode &&
+    input.issue.conversationAgentId === input.agentId && !input.resumedSession && !input.previousTurn && !input.caseContext
+    ? input.assignmentPresentation : undefined;
+  let wakeFragments: PromptFragment[] = [];
   const { taskContextNote, wakePrompt } = selectPaperclipPromptSections({
     paperclipTaskMarkdownAssignment: assignmentPrompt,
     paperclipWake: bootstrapWakePayload,
@@ -258,6 +265,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     resumedSession: false,
     includeCommunicationGuidance: false,
     nativeWakeReaderAvailable: true,
+    onWakeFragments: presentation ? (parts) => { wakeFragments = parts; } : undefined,
     // The history gets what remains of the runner turn after the task text.
     boundContinuationForRunnerTurn: {
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
@@ -278,18 +286,22 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const externalChatSkillDescription = configuredGitHubSkills.length > 0
     ? `Configured GitHub instruction skills:\n${configuredGitHubSkills.map((skill) => `/${skill.runtimeName}`).join("\n")}`
     : null;
-  const taskPrompt = caseProjectionBootstrapPrefix(input.caseContext) + [
-    wakePrompt,
-    // Durable task questions must survive the current provider turn.
-    // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
-    "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with resolverPolicy:human_only and continuationPolicy:wake_assignee. Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
-    externalChatTurn && wake?.externalChatProvider === "github"
-      ? NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE
-      : "",
-    taskContextNote,
-  ]
-    .filter((section) => section.length > 0)
-    .join("\n\n");
+  // Durable task questions must survive the current provider turn.
+  // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
+  const questionGuidance = "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with resolverPolicy:human_only and continuationPolicy:wake_assignee. Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.";
+  const githubGuidance = externalChatTurn && wake?.externalChatProvider === "github" ? NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE : "";
+  const casePrefix = caseProjectionBootstrapPrefix(input.caseContext);
+  const taskPrompt = casePrefix + [wakePrompt, questionGuidance, githubGuidance, taskContextNote].filter(Boolean).join("\n\n");
+  if (presentation && !externalChatTurn && !casePrefix &&
+    (taskContextNote === presentation.source || taskContextNote.startsWith(presentation.source + "\n\n"))) {
+    const guidanceStart = wakePrompt ? wakePrompt.length + 2 : 0;
+    const assignmentStart = guidanceStart + questionGuidance.length + 2;
+    input.onPromptPresentation?.(taskPrompt, [
+      ...wakeFragments,
+      { kind: "static", start: guidanceStart, end: guidanceStart + questionGuidance.length },
+      ...presentation.spans.map(({ kind, start, end }) => ({ kind, start: start + assignmentStart, end: end + assignmentStart })),
+    ]);
+  }
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
     : [];

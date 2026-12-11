@@ -207,18 +207,7 @@ export class CodexHarnessSession
     return this.eventQueue;
   }
 
-  async startTurn(input: {
-    message: NativeUserMessage;
-    /** Set by orchestration only after successful provider-session recovery. */
-    continuation?: true;
-    requestedCollaborationMode?: "default" | "plan";
-    /** OpenCode/OpenRouter only. Applies to this turn, never subsequent turns. */
-    reasoningMode?: "default" | "disabled";
-    /** Run the provider's context compaction as this turn. */
-    compact?: true;
-    /** Last context occupancy recorded before a compaction turn. */
-    contextTokensBefore?: number;
-  }): Promise<{
+  async startTurn(input: Parameters<HarnessSession["startTurn"]>[0]): Promise<{
     turnId: string;
     effectiveCollaborationMode: "default" | "plan";
   }> {
@@ -309,6 +298,8 @@ export class CodexHarnessSession
         : await this.transport.request("turn/start", {
         threadId: this.opened.threadId,
         ...(input.reasoningMode === undefined ? {} : { reasoningMode: input.reasoningMode }),
+        ...(this.driverKind === "pi_rpc" && taskText === input.message.text && !continuationTurn && input.paperclipPromptPresentation
+          ? { paperclipPromptPresentation: input.paperclipPromptPresentation } : {}),
         ...(this.reasoningEffort ? { effort: this.reasoningEffort } : {}),
         // Codex resolves an unset summary from the model, and current models
         // resolve it to "none": reasoning items then carry no text at all.

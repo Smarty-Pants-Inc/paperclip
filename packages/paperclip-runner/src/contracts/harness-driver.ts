@@ -6,6 +6,7 @@ import type {
   PrpStructuredRunResult,
 } from "../protocol/replay-contract.js";
 import type { NativeSessionCapabilities, NativeTurnControlCapabilities, NativeUserMessage } from "./types.js";
+import type { PiPromptPresentation } from "./pi-prompt-presentation.js";
 import {
   PAPERCLIP_RUNTIME_REQUEST_SCHEMA_V2,
   parsePaperclipQuestionResponse,
@@ -789,6 +790,7 @@ export interface HarnessSession {
   attachRun?(input: { runId: string; dynamicTools?: readonly Readonly<Record<string, unknown>>[]; currentRunGrant?: NativeRunRuntimeGrant; completionContract?: { revision: string; criterionIds: readonly string[] } }): Promise<void> | void;
   startTurn(input: {
     message: NativeUserMessage;
+    paperclipPromptPresentation?: PiPromptPresentation;
     /** Set by orchestration only after successful provider-session recovery. */
     continuation?: true;
     requestedCollaborationMode?: "default" | "plan";

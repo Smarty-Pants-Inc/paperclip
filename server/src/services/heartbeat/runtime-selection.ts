@@ -121,6 +121,7 @@ export interface HeartbeatRuntimeSelectionInput {
     safeWakeCommentContext: { id: string; body: string } | null;
     paperclipWakePayload: Awaited<ReturnType<typeof buildPaperclipWakePayload>>;
     acceptedPlanContinuationWake: boolean;
+    assignmentPresentation?: Parameters<typeof buildNativeExecutionInput>[0]["assignmentPresentation"];
   };
   session: {
     persistedNativeExecutionInput: NativeExecutionInput | null;
@@ -172,6 +173,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   selected: true;
   nativeExecution: NativeExecutionInput | null;
   nativeRunnerInstanceId: string | null;
+  piPromptPresentation?: { prompt: string; spans: NonNullable<Parameters<typeof buildNativeExecutionInput>[0]["assignmentPresentation"]>["spans"] };
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
@@ -347,6 +349,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   // Delivered continuation messages per built task prompt, reported by the builder.
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
+  const piPresentationsByPrompt = new Map<string, NonNullable<Extract<HeartbeatRuntimeSelectionResult, { selected: true }>["piPromptPresentation"]>>();
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
@@ -861,6 +864,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
+              assignmentPresentation: input.session.isFailedChatRunRetry ? undefined : input.task.assignmentPresentation,
+              onPromptPresentation: (prompt, spans) => piPresentationsByPrompt.set(prompt, { prompt, spans }),
               agentKeyId: agentIdentity?.keyId,
               companyId: agent.companyId,
               runId: run.id,
@@ -1286,5 +1291,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync,
+    piPromptPresentation: nativeExecution && !input.session.persistedNativeExecutionInput
+      ? piPresentationsByPrompt.get(nativeExecution.task.prompt) : undefined };
 }

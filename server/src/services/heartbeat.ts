@@ -3057,7 +3057,7 @@ export function heartbeatService(
         usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: runLedgerScope })}::jsonb`,
       }).where(eq(heartbeatRuns.id, run.id));
       const {
-        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
+        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest, assignmentPresentation,
       } = await timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
         run, agent,
         task: { issueRef, issueContext, context, taskSession },
@@ -3870,6 +3870,7 @@ export function heartbeatService(
             safeWakeCommentContext,
             paperclipWakePayload,
             acceptedPlanContinuationWake,
+            assignmentPresentation,
           },
           session: {
             persistedNativeExecutionInput,
@@ -3957,6 +3958,7 @@ export function heartbeatService(
             getNativeFreshSessionHandoff,
             pluginTaskDescription: runtimeSelection.pluginTaskDescription,
             toolRefreshOnResume: runtimeSelection.toolRefreshOnResume,
+            piPromptPresentation: runtimeSelection.piPromptPresentation,
             getFreshSessionHandoff,
             runOptions,
           },

@@ -4441,6 +4441,7 @@ impl CodexCommandExecutor {
                     },
                     payload.get("effort"),
                     run_id.as_deref(),
+                    payload.get("paperclipPromptPresentation"),
                 )
             };
             (

@@ -5,6 +5,7 @@ import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
+import type { PromptFragment } from "@paperclipai/adapter-utils/prompt-fragments";
 import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
@@ -455,12 +456,17 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     : null;
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
-  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
+  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }, onFragments?: (parts: PromptFragment[]) => void) =>
     assignmentPrefix
-      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), standingChecks].filter(Boolean).join("\n\n")
+      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }, onFragments), standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
   let taskMarkdown = markdown({});
-  let taskMarkdownAssignment = markdown({ includeWakeComments: false });
+  let assignmentFragments: PromptFragment[] | undefined;
+  const captureAssignment = process.env.PAPERCLIP_EXPERIMENTAL_PI_PROMPT_PRESENTATION === "true" &&
+    agent.adapterType === "paperclip_runner" && isConversation(issueContext) && !input.policy.recovering;
+  const taskMarkdownAssignment = markdown({ includeWakeComments: false }, captureAssignment ? (parts) => {
+    assignmentFragments = parts.map(({ kind, start, end }) => ({ kind, start: start + assignmentPrefix.length, end: end + assignmentPrefix.length }));
+  } : undefined);
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
   if (issueRef) {
@@ -568,7 +574,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
-  if (parkedWithheld.includes(String(safeWakeCommentContext?.id)))
-    return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext: null, pinnedSkillTest };
-  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
+  // Do not transport offsets across redaction or a later rewrite of the assignment.
+  const assignmentPresentation = assignmentFragments && context.paperclipTaskMarkdownAssignment === taskMarkdownAssignment
+    ? { source: taskMarkdownAssignment, spans: assignmentFragments } : undefined;
+  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments,
+    safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext,
+    pinnedSkillTest, assignmentPresentation };
 }

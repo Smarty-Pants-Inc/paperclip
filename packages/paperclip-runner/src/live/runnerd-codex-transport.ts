@@ -8529,6 +8529,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ...(this.options.provider === "pi_rpc" && !compactionTurn ? {
             ...(this.options.piRpcModel === undefined ? {} : { model: this.options.piRpcModel }),
             ...(this.options.piRpcThinkingLevel === undefined ? {} : { effort: this.options.piRpcThinkingLevel }),
+            ...(input.length === 1 && input[0]?.type === "text" && params.paperclipPromptPresentation
+              ? { paperclipPromptPresentation: params.paperclipPromptPresentation } : {}),
           } : {}),
           ...(reasoningMode === undefined ? {} : { reasoningMode }),
           ...(skills.length ? { skills } : {}),

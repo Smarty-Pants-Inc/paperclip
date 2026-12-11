@@ -13,6 +13,7 @@ import type {
   NativeSessionExecutionResult,
 } from "./contracts/native-execution.js";
 import { readProviderFailure } from "./contracts/provider-failure.generated.js";
+import { buildPiPromptPresentation, type PiPromptSpan } from "./contracts/pi-prompt-presentation.js";
 import {
   buildNativeModelEnvelope,
   isNativePiConversation,
@@ -367,6 +368,8 @@ export interface ExecuteNativeSessionOptions {
    */
   getFirstTurnQueuedInput?: () => Promise<string | null>;
   prepareWakeAttachmentPrompt?: () => Promise<string>;
+  /** Transient renderer provenance for the fresh Pi Agent Chat prompt. */
+  piPromptPresentation?: { prompt: string; spans: PiPromptSpan[] };
   /** Server-selected, redacted current wake for a clipped internal Pi Agent Chat turn. Never launch input. */
   clippedChatWakeComment?: { id: string; body: string };
   /**
@@ -3660,8 +3663,17 @@ export async function executeNativeSession(
             modelEnvelope.schema === NATIVE_MODEL_ENVELOPE_SCHEMA
             ? withClippedChatWakeComment(modelEnvelope, originalText, options.clippedChatWakeComment, input.binding.issueId, input.provider)
             : originalText;
+          const source = options.piPromptPresentation;
+          const paperclipPromptPresentation = source && !recovered && !dispositionOnlyRecovery &&
+            descriptor.kind === "runner" && descriptor.name === "pi_rpc" && isNativePiConversation(input) &&
+            modelEnvelope.schema === NATIVE_MODEL_ENVELOPE_SCHEMA && !options.clippedChatWakeComment && turnText === originalText
+            ? buildPiPromptPresentation({ text: turnText, prompt: modelEnvelope.task.prompt, source,
+                prefix: "initialCommunicationGuidance" in input && input.initialCommunicationGuidance
+                  ? `${input.initialCommunicationGuidance}\n\n` : "" })
+            : undefined;
           const startedTaskTurn = await session.startTurn({
             message: { role: "user", text: turnText },
+            ...(paperclipPromptPresentation ? { paperclipPromptPresentation } : {}),
             ...(recovered && modelEnvelope.schema === "paperclip.native-continuation.v1"
               ? { continuation: true as const } : {}),
             requestedCollaborationMode:
