@@ -50,9 +50,9 @@ def main(stage):
     if (
         os.environ.get("GITHUB_REPOSITORY") != REPO
         or os.environ.get("GITHUB_REF") != "refs/heads/master"
-        or os.environ.get("GITHUB_EVENT_NAME") != "schedule"
+        or os.environ.get("GITHUB_EVENT_NAME") not in ("schedule", "workflow_dispatch")
     ):
-        raise RuntimeError("Expected the scheduled default-branch workflow")
+        raise RuntimeError("Expected the canary workflow on the default branch")
 
     if stage == "refresh":
         started = datetime.now(timezone.utc).replace(microsecond=0)
