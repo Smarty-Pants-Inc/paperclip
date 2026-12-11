@@ -110,9 +110,10 @@ function StatusLineRunAvatar({ runId }: { runId: string }) {
 }
 
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, startedAtMs, finishedAtMs, agent, agentName }: {
+export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName }: {
   state: TaskChatLineState;
   clockKey: string;
+  clockScope?: "run" | "turn";
   startedAtMs: number | null;
   finishedAtMs?: number | null;
   /** Same running-agent identity supplied to the reply header, not draft recipient. */
@@ -138,7 +139,7 @@ export function TaskChatStatusLine({ state, clockKey, startedAtMs, finishedAtMs,
       </Link>
     </span> : null}
     {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 text-muted-foreground tabular-nums"
-      aria-label="Elapsed run time">
+      aria-label={`Elapsed ${clockScope} time`}>
       {duration}
     </span> : null}
   </div>;
