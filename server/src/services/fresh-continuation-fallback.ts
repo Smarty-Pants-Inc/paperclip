@@ -14,7 +14,9 @@ import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js
 import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
-import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { personStopOutcome } from "./person-stop-result.js";
+import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
@@ -136,6 +138,7 @@ type Input = {
    * task in the same transaction, and that wake is the continuation.
    */
   delivery?: "record" | "caller_owns";
+  assignedWorkClaim?: true;
 };
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -581,8 +584,23 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const owned = pastBound() ? holds.filter(hold => isOwnedReconciliationHold(hold, run)
     || (isRestoreHold(hold) && blocksExecution(hold) && !isHumanGate(hold))) : ownedHolds;
 
+  const stopped = object(run.resultJson);
+  const companyPause = input.trigger === "assigned_work" && input.assignedWorkClaim === true && run.runtimeMode === "native"
+    && isOrdinaryCompanyPauseStop(run)
+    && !hasRecordedUserStopRequest(run) && personStopOutcome(run.resultJson) === null && stopped.reassignmentStopRequested !== true
+    && !(["user", "agent", "board"] as unknown[]).includes(stopped.cancelledByActorType) && !holds.some(isHumanGate);
+  const preservedAfterCompanyPause = companyPause && ownedHolds.length > 0
+    && holds.filter(blocksExecution).every(hold => ownedHolds.includes(hold)
+      && hold.cause === "native_continuation_requires_reconciliation" && hold.status === "resolved" && hold.outcome === "blocked"
+      && hold.evidence.runId === run.id && hold.evidence.continuationDelivery === "invalidated"
+      && object(hold.evidence.automaticRecovery).policy === "preserve_without_replay_v1"
+      && object(hold.evidence.automaticRecovery).replay === "blocked" && object(hold.evidence.automaticRecovery).runId === run.id
+      && readSystemRecovery(hold.evidence)?.state === "complete");
+  if (companyPause && !preservedAfterCompanyPause)
+    return { kind: "person_owned", reason: await personOwnedTaskWait(tx, { companyId, issue, run }) ?? "execution_reconciliation_required" };
+
   // (b) Causes that are the person's.
-  if (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run)))
+  if (!preservedAfterCompanyPause && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
     return { kind: "person_owned", reason: run.errorCode! };
   // A Stop a person (or an agent acting on the task) asked for is never undone.
   const cancellation = readRunCancellation(run.resultJson);
@@ -645,6 +663,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // (the reaper or a Stop) settles it first, then the fallback continues.
   const aliveWait = writer === "alive" ? pending("previous_process_running", new Date(now.getTime() + step)) : null;
   if (aliveWait) return aliveWait;
+  const unconfirmed = object(coordinator?.failureDetail).unconfirmedActions;
+  const unverified = [...new Set([...await unverifiedActions(tx, run),
+    ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
+  if (preservedAfterCompanyPause && unverified.length) return { kind: "person_owned", reason: "execution_reconciliation_required" };
   const fenced = await fenceSourceWorkspace(tx, run);
   const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
   const workspaceBindingInvalidated = workspaceProviderFailure?.retryable === false
@@ -658,9 +680,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       ? "writer_ended"
       : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
-  const unconfirmed = object(coordinator?.failureDetail).unconfirmedActions;
-  const unverified = [...new Set([...await unverifiedActions(tx, run),
-    ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
