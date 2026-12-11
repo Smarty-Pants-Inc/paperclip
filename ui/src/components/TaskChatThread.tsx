@@ -1136,7 +1136,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   );
 
   const attemptedAutoSteer = useRef(new Set<string>());
-  const autoSteerChoices = queuedMessageAutoSteerDelayMs ? localAutoSteerChoices(queryClient) : null;
+  const autoSteerChoices = localAutoSteerChoices(queryClient);
   const queuedMessageQueue = queuedCommentQueue;
   // Ordinary chat delivery belongs to the server; only the sending tab runs the opt-in timer.
   const browserSteerDelayMs = conversationMode && !queuedMessageAutoSteerDelayMs ? null : queuedMessageAutoSteerDelayMs;
@@ -6006,8 +6006,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
                           autoSteerDelayMs={stopPending || stoppingReply ? null : browserSteerDelayMs}
-                          attemptedAutoSteerKeys={autoSteerChoices?.attempted ?? attemptedAutoSteer.current}
-                          cancelledAutoSteerIds={autoSteerChoices?.cancelled}
+                          attemptedAutoSteerKeys={queuedMessageAutoSteerDelayMs ? autoSteerChoices.attempted : attemptedAutoSteer.current}
+                          cancelledAutoSteerIds={autoSteerChoices.cancelled}
                           autoSteerCommentIds={locallySubmittedCommentIds}
                           onReorder={async (orderedCommentIds, revision) => {
                             if (!onReorderQueuedComments)

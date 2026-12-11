@@ -499,11 +499,11 @@ function TaskChatQueuedMessageQueue({
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
-  const cancelledAutoSteerStore = useRef(cancelledAutoSteerIds ?? new Set<string>());
-  const [cancelledAutoSteer, setCancelledAutoSteer] = useState<ReadonlySet<string>>(() => new Set(cancelledAutoSteerStore.current));
-  const attemptedAutoSteer = useRef(attemptedAutoSteerKeys ?? new Set<string>());
-  // Recomputes the deadlines after an attempt; the set itself is a ref.
-  const [autoSteerAttempts, setAutoSteerAttempts] = useState(0);
+  const localCancelledAutoSteer = useRef(new Set<string>());
+  const localAttemptedAutoSteer = useRef(new Set<string>());
+  const cancelledAutoSteer = autoSteerDelayMs === 0 ? localCancelledAutoSteer.current : cancelledAutoSteerIds ?? localCancelledAutoSteer.current;
+  const attemptedAutoSteer = attemptedAutoSteerKeys ?? localAttemptedAutoSteer.current;
+  const [autoSteerChoiceVersion, setAutoSteerChoiceVersion] = useState(0);
   // First time this view offered each message revision for automatic steering.
   const firstEligibleAt = useRef(new Map<string, number>());
   const [now, setNow] = useState(() => Date.now());
@@ -572,14 +572,14 @@ function TaskChatQueuedMessageQueue({
     for (const entry of autoSteerEntries) {
       if (queuedMessageAutoSteerEligible({ queue, entry,
         holdsSend: autoSteerCommentIds?.has(entry.comment.id) ?? false,
-        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
+        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer, editingCommentId })) {
         const key = queuedMessageAutoSteerKey(entry);
         if (!firstEligibleAt.current.has(key)) firstEligibleAt.current.set(key, Date.now());
         deadlines.set(entry.comment.id, queuedMessageAutoSteerDeadline(entry, firstEligibleAt.current.get(key)!, autoSteerDelayMs));
       }
     }
     return deadlines;
-  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts, autoSteerCommentIds]);
+  }, [autoSteerEntries, queue, cancelledAutoSteer, attemptedAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerChoiceVersion, autoSteerCommentIds]);
 
   // Announce a new countdown once; the ticking text itself is not a live region.
   const announcedCountdowns = useRef(new Set<string>());
@@ -602,15 +602,15 @@ function TaskChatQueuedMessageQueue({
     if (pending || reordering) return;
     const due = autoSteerEntries.find(entry => {
       const deadline = autoSteerDeadlines.get(entry.comment.id);
-      // The deadlines memo does not see these refs change; check them here.
       return deadline !== undefined && (autoSteerDelayMs === 0 || deadline <= now)
         && (autoSteerCommentIds?.has(entry.comment.id) ?? false)
-        && !attemptedAutoSteer.current.has(queuedMessageAutoSteerKey(entry))
+        && !cancelledAutoSteer.has(entry.comment.id)
+        && !attemptedAutoSteer.has(queuedMessageAutoSteerKey(entry))
         && !optimisticDeliveryIds.current.has(entry.comment.id);
     });
     if (!due) return;
-    attemptedAutoSteer.current.add(queuedMessageAutoSteerKey(due));
-    setAutoSteerAttempts((count) => count + 1);
+    attemptedAutoSteer.add(queuedMessageAutoSteerKey(due));
+    setAutoSteerChoiceVersion((version) => version + 1);
     void runRowAction(due.comment.id, "steer", true);
   });
 
@@ -824,8 +824,8 @@ function TaskChatQueuedMessageQueue({
                   return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
                 })()}
                 onCancelAutoSteer={() => {
-                  cancelledAutoSteerStore.current.add(entry.comment.id);
-                  setCancelledAutoSteer(current => new Set(current).add(entry.comment.id));
+                  cancelledAutoSteer.add(entry.comment.id);
+                  setAutoSteerChoiceVersion((version) => version + 1);
                 }}
                 onEdit={() => onEdit(entry.comment.id)}
                 onSteer={() => void runRowAction(entry.comment.id, "steer")}
