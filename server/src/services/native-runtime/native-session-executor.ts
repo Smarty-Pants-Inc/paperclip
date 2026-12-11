@@ -17,7 +17,7 @@ import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, nativeSandbo
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
-import { nativePostResultFailureCategory, type NativePostResultFailureCategory } from "./native-post-result-failure.js";
+import { nativePostResultFailureCategory, nativePostResultFailureEventCodes, type NativePostResultFailureDiagnostic } from "./native-post-result-failure.js";
 import { logger } from "../../middleware/logger.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
@@ -328,6 +328,7 @@ import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
 import {
   assertCurrentWakeCommentsRead,
+  CurrentWakeCommentsFenceError,
   NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ,
   NATIVE_CURRENT_WAKE_COMMENTS_UNREAD,
   resolveCurrentWakeCommentsBinding,
@@ -476,12 +477,25 @@ export class NativeCancellationPendingRecoveryError extends Error {
   }
 }
 
+type PostResultThrowSite = "assertControllerActive" | "persistAccountingUsage" | "completeManagedNativeCredentialTurn"
+  | "readSavedNativeAcceptedOutcome" | "assertCurrentWakeCommentsRead" | "recordNativeResultFinalize";
+
+function nativePostResultFailureEventDetail(error: unknown, site?: PostResultThrowSite) {
+  try {
+    const codes = nativePostResultFailureEventCodes(error);
+    if (error instanceof CurrentWakeCommentsFenceError) {
+      return { ...codes, failureCode: error.failureCode, throwSite: `assertCurrentWakeCommentsRead:${error.branch}` };
+    }
+    if (site) return { ...codes, throwSite: site };
+    if (codes.failureCode || codes.sqlState) return codes;
+  } catch {
+    // The existing event and control flow must survive unavailable diagnostic detail.
+  }
+  return undefined;
+}
+
 class NativePostResultFailureError extends Error {
-  readonly diagnostic: Readonly<{
-    stage: "post_result_execution";
-    category: NativePostResultFailureCategory;
-    resultAlreadyAccepted: true;
-  }>;
+  readonly diagnostic: NativePostResultFailureDiagnostic;
 
   constructor(error: unknown) {
     // Keep the existing control classification. These labels explain why its
@@ -13900,6 +13914,7 @@ async function executePaperclipNativeSessionAttempt(
   );
   let native: Awaited<ReturnType<typeof executeNativeSession>>;
   let acceptedOutcome: NativeAcceptedOutcome | null = null;
+  let postResultThrowSite: PostResultThrowSite | undefined;
   let releaseGoalController: (() => void) | null = null;
   let releaseHeldConfigurationObserver: (() => void) | undefined;
   const releaseRegisteredGoalController = () => {
@@ -14985,7 +15000,9 @@ async function executePaperclipNativeSessionAttempt(
     );
     // A detached consumer can resolve successfully after its stream closes.
     // Only the replacement controller may settle the run or certify accounting.
+    postResultThrowSite = "assertControllerActive";
     assertControllerActive();
+    postResultThrowSite = "persistAccountingUsage";
     // Persist provider accounting before any workspace/issue finalization. A
     // detached controller or failed finalizer must not lose a completed turn.
     // session.usage() may be an attachment baseline, a partial report, or a
@@ -15000,6 +15017,7 @@ async function executePaperclipNativeSessionAttempt(
       && observedAccountingTurn !== undefined && observedAccountingTurn === native.turnId;
     native = { ...native, usage: observedAccountingUsage };
     await persistAccountingUsage(native.usage, nativeAccountingComplete);
+    postResultThrowSite = "completeManagedNativeCredentialTurn";
     try {
       await completeManagedNativeCredentialTurn(managedCredentialSession);
     } catch {
@@ -15010,24 +15028,28 @@ async function executePaperclipNativeSessionAttempt(
       }
       await input.onLog?.("stderr", "[paperclip-runner] managed credential refresh failed; provider session retired.\n");
     }
+    postResultThrowSite = "readSavedNativeAcceptedOutcome";
     acceptedOutcome = await readSavedNativeAcceptedOutcome(input.db, input.execution.binding, native.turnId);
     if (native.terminal.runTerminalState === "succeeded" || acceptedOutcome) {
       // A truncated, verified external-chat wake cannot settle from the
       // provider's partial inline prompt. The run-scoped reader records a
       // durable complete-page receipt; this fence revalidates that exact
       // current snapshot before any native finalization can become authoritative.
+      postResultThrowSite = "assertCurrentWakeCommentsRead";
       await assertCurrentWakeCommentsRead(
         input.db,
         input.execution.binding,
         expectedCurrentWakeComments,
       );
     }
+    postResultThrowSite = "recordNativeResultFinalize";
     await trace.record({
       name: "native.result.finalize",
       parentName: "task.settle",
       startedAtMs: turnCompletedAtMs ?? nativeSessionExecuteStartedAtMs,
       endedAtMs: Date.now(),
     });
+    postResultThrowSite = undefined;
     liveQuestions.close();
     activeNativeSessions.delete(input.execution.binding.runId);
     clearSteeringDeliveries(input.execution.binding.runId);
@@ -15040,6 +15062,9 @@ async function executePaperclipNativeSessionAttempt(
     const startupUnsettled = executionContext ? !(await executionContext.drain()) : false;
     if (startupUnsettled) throw new NativeStartupCleanupPendingError(executionContext!.id, executionContext!.deadlineAtMs,
       leaseOwner, executionContext!.pluginSupported, input.runnerExecutionTarget?.kind === "remote" ? input.runnerExecutionTarget.leaseId ?? undefined : undefined);
+    // Redaction can replace an immutable driver error with a plain Error.
+    // Keep only its attested codes and the fixed site, not the original error.
+    const postResultCause = nativePostResultFailureEventDetail(error, postResultThrowSite);
     // Preserve typed failure semantics while removing credentials before any
     // persistence, reporting, logging, or rethrow at this boundary.
     if (error instanceof Error) {
@@ -15943,6 +15968,12 @@ async function executePaperclipNativeSessionAttempt(
             await input.onEvent?.({ eventType: "native.post_result_failure", level: "warn",
               message: "Native execution failed after its result was accepted.",
               payload: { ...failure.diagnostic } });
+            // Keep the upstream payload stable; fork diagnostics use a separate event.
+            if (postResultCause) {
+              await input.onEvent?.({ eventType: "native.post_result_failure_cause", level: "info",
+                message: "Native post-result failure cause",
+                payload: postResultCause });
+            }
           });
         }
         throw failure;
