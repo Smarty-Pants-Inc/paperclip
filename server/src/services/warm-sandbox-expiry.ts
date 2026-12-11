@@ -4,6 +4,7 @@ import { environmentLeases, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
+import { logger } from "../middleware/logger.js";
 
 /**
  * Warm sandbox expiry.
@@ -45,13 +46,16 @@ export const WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS = 2 * 60_000;
 
 /**
  * Lease metadata: when the expiry next looks at a sandbox whose warm session this
- * server still holds (epoch ms). That session saves only when it closes, and its
+ * server still holds (epoch ms). That session saves only when it closes, and its own
  * idle close can run after the window ends (a person's Stop followed by a workspace
- * copy-back retry keeps it busy). The expiry waits for it, at most WARM_CLOSE_HOLD_MS
- * after the window end, then stops and keeps the sandbox as before.
+ * copy-back retry). Like every other stop road, the expiry closes the session first.
+ * A busy or failed close is rechecked until WARM_CLOSE_HOLD_MS after the window end;
+ * a close still running then gets one more WARM_CLOSE_HOLD_MS. Then the sandbox is
+ * stopped and kept as before. Known limit: the held-session check is this process's
+ * own registry, as on the release path; a sibling controller's session is not seen.
  */
 export const WARM_EXPIRY_RECHECK_AT_KEY = "warmExpiryRecheckAt";
-export const WARM_EXPIRY_RECHECK_MS = 15_000;
+export const WARM_EXPIRY_RECHECK_MS = 30_000;
 
 const STOP_PAGE_SIZE = 25;
 
@@ -130,17 +134,33 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
   let stopping = 0;
   for (const { lease, endsAt } of due) {
     // A warm session this server still holds on the sandbox saves only when it
-    // closes. Wait for that close (bounded), as the release path does, rather
-    // than stop the sandbox under it. The recheck time is a compare-and-swap on
-    // the exact retained row.
-    if (lease.environmentId && lease.providerLeaseId && Number(endsAt) + WARM_CLOSE_HOLD_MS > now.getTime()
-      && (await import("./native-runtime/native-session-executor.js")).warmNativeSessionHeldOnSandbox({
-        environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId })) {
-      await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
-        || ${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS,
-          Number(endsAt) + WARM_CLOSE_HOLD_MS) })}::jsonb` })
-        .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "retained")));
-      continue;
+    // closes. Close it first, as the release, destroy and delete roads do, rather
+    // than stop the sandbox under it; a busy or failed close is rechecked (bounded).
+    if (lease.environmentId && lease.providerLeaseId) {
+      const executor = await import("./native-runtime/native-session-executor.js");
+      const scope = { environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId };
+      if (executor.warmNativeSessionHeldOnSandbox(scope)) {
+        const closing = await executor.closeWarmNativeSessionsForEnvironment({ ...scope,
+          reason: "warm window ended", forceStopUnsettled: false, retryIdleCloseOnFailure: true, db })
+          .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
+        if (executor.warmNativeSessionHeldOnSandbox(scope)) {
+          // Never cut a close that is still running: it gets one more hold past the first.
+          const holdEnds = Number(endsAt) + WARM_CLOSE_HOLD_MS + (closing.busy > 0 ? WARM_CLOSE_HOLD_MS : 0);
+          if (now.getTime() < holdEnds) {
+            const recheckAt = Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS, holdEnds);
+            await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+              || ${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: recheckAt })}::jsonb` })
+              .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "retained")));
+            logger.info({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId,
+              busy: closing.busy, failed: closing.failed, holdLeftMs: holdEnds - now.getTime() },
+            "warm window ended with its warm session still held; the expiry waits for the session to close");
+            continue;
+          }
+          logger.warn({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId,
+            busy: closing.busy, failed: closing.failed },
+          "warm window hold ended before the warm session closed; stopping and keeping the sandbox, the session stays on its disk");
+        }
+      }
     }
     // The stop intent is a compare-and-swap on the exact retained row, so a run
     // that reacquired the sandbox since this read keeps it.
