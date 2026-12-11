@@ -2406,7 +2406,7 @@ async function startServerWithDatabaseTeardown(
     // owner command workers and their transport until the handoff below ends.
     const deliveryWorkStop = await preDrain.run("delivery_work_stop", () => deliveryWork.stop(ownsNativeCommands ? new Set([
       DELIVERY_QUEUES.nativeCancellation, DELIVERY_QUEUES.nativeRuntimeResponses,
-      ...(steeringDelivery ? [DELIVERY_QUEUES.nativeSteering] : []),
+      ...(steeringDelivery ? [DELIVERY_QUEUES.nativeSteering, DELIVERY_QUEUES.nativeAutomaticSteering] : []),
       ...(deploymentHints ? [DELIVERY_QUEUES.question, DELIVERY_QUEUES.deploymentNotifications, DELIVERY_QUEUES.liveInvalidations] : []),
     ]) : undefined));
     await afterStalledShutdownStep(deliveryWorkStop, () => abortStuckMultipartUploads(signal));
