@@ -500,42 +500,39 @@ export async function resolveManagedGitHubIdentitySelection(
   const shared = appSharedGrants.filter(grant => (!context.responsibleUserId || members.length > 0) &&
     (!audience.some(member => member.grantId === grant.id) || audience.some(member =>
       member.grantId === grant.id && member.subjectType === "user" && member.subjectId === context.responsibleUserId)));
-  const repository = context.repository?.trim().toLowerCase();
-  // Whether a grant's connection serves the repository. An App installation
-  // serves its account's repositories (only the saved ones unless installed for
-  // all); any other connection serves its saved list, or anything without one.
-  const repositoryMatch = async (grant: typeof connectionGrants.$inferSelect, repository: string) => {
-    const connection = connectionsById.get(grant.connectionId)!;
-    const config = connection.config.methodConfig as Record<string, unknown> | undefined;
+  // An agent's own grant answers only for the repositories saved on its
+  // connection, the ones its App token is minted for (no GitHub call here);
+  // without a saved list it answers for any. For another repository the agent
+  // uses a shared App, never a person's grant.
+  const requested = context.repository?.trim().toLowerCase();
+  const servingDedicated = requested ? dedicated.filter(grant => {
+    const config = connectionsById.get(grant.connectionId)?.config.methodConfig as Record<string, unknown> | undefined;
     const saved = typeof config?.repositories === "string"
       ? config.repositories.split(/[,\n]/).map(repo => repo.trim().toLowerCase()).filter(Boolean)
-      : null;
-    const owner = repository.split("/")[0];
-    const listed = saved?.includes(repository) ?? false;
-    if (!isGitHubAppConnection(connection)) return { grant, listed, unknown: false, eligible: !saved || listed
-      || (!repository.includes("/") && saved.some(repo => repo.split("/")[0] === owner)) };
-    const installation = await resolveGitHubAppInstallation(db, connection, grant).catch(() => null);
-    return { grant, listed, unknown: !installation, eligible: installation?.account?.login?.toLowerCase() === owner
-      && (!repository.includes("/") || installation.repository_selection === "all" || listed) };
-  };
-  // An agent's own grant answers only for the repositories its connection
-  // serves; for any other repository the run falls through to the grants below.
-  // A failed installation lookup proves nothing, so it keeps the grant and its
-  // credential acquisition fails closed as before.
-  const servingDedicated = repository && dedicated.length > 0
-    ? (await Promise.all(dedicated.map(grant => repositoryMatch(grant, repository))))
-      .filter(match => match.eligible || match.unknown).map(match => match.grant)
-    : dedicated;
-  let candidates = servingDedicated.length > 0 ? servingDedicated : disabledDedicated ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
-  const identitySource = servingDedicated.length > 0 || (shared.length > 0 && candidates === shared) ? "dedicated" as const : "personal" as const;
+      : [];
+    return saved.length === 0 || saved.includes(requested)
+      || (!requested.includes("/") && saved.some(repo => repo.split("/")[0] === requested));
+  }) : dedicated;
+  let candidates = servingDedicated.length > 0 ? servingDedicated : disabledDedicated || dedicated.length > 0 ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
+  const identitySource = dedicated.length > 0 || (shared.length > 0 && candidates === shared) ? "dedicated" as const : "personal" as const;
   // Shared App installations authorize repositories, not GitHub user identities.
   // Restrict this exception to one grant per connection; personal, dedicated and
   // delegated account ambiguity continues through the stock resolver below.
   if (candidates === shared && candidates.length > 0
     && new Set(candidates.map(grant => grant.connectionId)).size === candidates.length) {
+    const repository = context.repository?.trim().toLowerCase();
     let matching = candidates;
     if (repository) {
-      const matches = await Promise.all(candidates.map(grant => repositoryMatch(grant, repository)));
+      const owner = repository.split("/")[0];
+      const matches = await Promise.all(candidates.map(async grant => {
+        const connection = connectionsById.get(grant.connectionId)!;
+        const config = connection.config.methodConfig as Record<string, unknown> | undefined;
+        const listed = typeof config?.repositories === "string"
+          && config.repositories.split(/[,\n]/).some(repo => repo.trim().toLowerCase() === repository);
+        const installation = await resolveGitHubAppInstallation(db, connection, grant).catch(() => null);
+        return { grant, listed, eligible: installation?.account?.login?.toLowerCase() === owner
+          && (!repository.includes("/") || installation.repository_selection === "all" || listed) };
+      }));
       const eligible = matches.filter(match => match.eligible);
       const hasSavedMatch = eligible.some(match => match.listed);
       matching = eligible.filter(match => !hasSavedMatch || match.listed).map(match => match.grant);
