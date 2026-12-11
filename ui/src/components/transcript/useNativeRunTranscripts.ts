@@ -12,6 +12,9 @@ import { readTranscriptRequest } from "./read-transcript-request";
 
 const EVENT_PAGE_SIZE = 1_000;
 const EVENT_POLL_INTERVAL_MS = 2_000;
+const p22135 = (what: string, data: Record<string, unknown>) => {
+  try { console.info("[p22135] " + JSON.stringify({ what, t: Math.round(performance.now()), ...data })); } catch { /* probe only */ }
+};
 
 interface SavedNativeHistory {
   events: HeartbeatRunEvent[];
@@ -127,6 +130,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       }
       // A new row is fresh evidence: if a short read has finished, retry now
       // rather than waiting for its fallback timer. In-flight reads coalesce.
+      p22135("gap-refresh", { run: runId.slice(0, 8), seq: row.seq, persisted: cursor.persisted, missing: cursor.missingThrough, reader: refreshByRunRef.current.has(runId) });
       refreshByRunRef.current.get(runId)?.();
     }
     if (!hasTranscriptBody) return;
@@ -155,6 +159,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       const run = runsById.get(id);
       if (options.enabled === false || refreshExisting || !run || (streamChanged && !settled(run))
         || lifetime.status !== run.status || lifetime.conversationOnly !== Boolean(run.conversationOnly)) {
+        p22135("dispose", { run: id.slice(0, 8), enabled: options.enabled, refreshExisting, gone: !run, streamChanged,
+          settled: run ? settled(run) : null, status: [lifetime.status, run?.status ?? null],
+          mode: [lifetime.conversationOnly, run ? Boolean(run.conversationOnly) : null], healthy: stream.healthy, epoch: stream.epoch });
         lifetime.dispose();
         readLifetimesRef.current.delete(id);
       }
@@ -220,6 +227,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         window.clearTimeout(timer);
         timer = undefined;
         historyReadsRef.current.set(run.id, controller.signal);
+        p22135("read-start", { run: run.id.slice(0, 8), status: run.status, cursor: cursorByRunRef.current.get(run.id) ?? null,
+          persisted: sequence(run.id).persisted, observed: sequence(run.id).observed, missing: sequence(run.id).missingThrough, healthy: stream.healthy, epoch: stream.epoch });
         let failed = false;
         try {
           const saved = savedHistory.get(run.id);
@@ -231,7 +240,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
               (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, cursor, EVENT_PAGE_SIZE, { signal }),
               controller.signal,
             );
-            if (cancelled) return;
+            if (cancelled) { p22135("read-discarded", { run: run.id.slice(0, 8), rows: page.length, last: page.at(-1)?.seq ?? null }); return; }
             const last = page.at(-1);
             const nextCursor = last ? Math.max(cursor, last.seq) : cursor;
             incoming.push(...page.filter((event) => event.seq > cursor));
@@ -246,6 +255,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           const coveredCursor = run.conversationOnly ? Math.max(cursor, observedBeforeRead) : cursor;
           cursorByRunRef.current.set(run.id, coveredCursor);
           sequence(run.id).confirm(coveredCursor);
+          p22135("commit", { run: run.id.slice(0, 8), cursor: coveredCursor, persisted: sequence(run.id).persisted, missing: sequence(run.id).missingThrough, rows: incoming.length });
           failed = sequence(run.id).needsCatchup;
           if (!failed && gapPendingRef.current.delete(run.id)) setCatchingUpRunIds(new Set(gapPendingRef.current));
           const pending = pendingEventsByRunRef.current.get(run.id) ?? [];
@@ -283,6 +293,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             return new Map(previous).set(run.id, { status: run.status, full });
           });
         } catch (error) {
+          p22135("read-error", { run: run.id.slice(0, 8), cancelled, message: error instanceof Error ? error.message.slice(0, 120) : String(error).slice(0, 120) });
           if (cancelled) return;
           // Missing stored activity is not a transport failure. Leave Retry to the reader.
           failed = !errorCodes(error).includes("native_run_activity_missing");
@@ -299,6 +310,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         if (historyReadsRef.current.get(run.id) === controller.signal) historyReadsRef.current.delete(run.id);
         if (cancelled) return;
         setHydratedRunIds((previous) => previous.has(run.id) ? previous : new Set([...previous, run.id]));
+        p22135("read-next", { run: run.id.slice(0, 8), pendingRefresh, failed, live: isLive(run.status), healthy: stream.healthy });
         if (pendingRefresh) {
           void refreshRun();
         } else if ((isLive(run.status) && !stream.healthy) || failed) {
