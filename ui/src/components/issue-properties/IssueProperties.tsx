@@ -1931,7 +1931,7 @@ export function IssueProperties({
         ) : null}
         {visibleUserOptions.length > 0 ? (
           <>
-            {sectionHeader("Board users")}
+            {sectionHeader("Users")}
             {visibleUserOptions.map((option) => renderAssigneeOption(option))}
           </>
         ) : null}

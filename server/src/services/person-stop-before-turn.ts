@@ -10,6 +10,7 @@ import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
+import { readTaskRetryIntent } from "./task-retry.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -121,16 +122,48 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
     (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine)}), ${heartbeatRuns.resultJson})` }).where(eq(heartbeatRuns.id, runId));
 }
 
+/** The caller holds the issue then the run. Record a board Stop on the original Task Retry
+ * attempt while it still owns the claim. The typed failure receipt can land later; only its
+ * renewal gate reads this mark. This is not input hand-back or cancellation of another run. */
+export async function recordRetirementRetryStop(tx: Tx, task: Pick<typeof issues.$inferSelect, "id" | "executionRunId" | "assigneeAgentId"> | undefined,
+  run: Run, stop: PersonStop): Promise<Run | null> {
+  if (!task || task.executionRunId !== run.id || task.assigneeAgentId !== run.agentId ||
+      run.status !== "failed" || run.runtimeMode !== "native" || run.scopeKind !== "issue" ||
+      run.issueId !== task.id || run.nativeIssueId !== task.id || run.contextSnapshot?.issueId !== task.id) return null;
+  const explicit = asRecord(run.contextSnapshot.explicitUserContinuation);
+  const requestId = explicit?.taskRetryRequestId;
+  if (typeof requestId !== "string" || !isUuidLike(requestId) || explicit?.commentId !== null ||
+      explicit.failedRunId || explicit.queuedCommentInterruptId || explicit.queuedCommentRequestId) return null;
+  const [wake] = await tx.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.id, requestId), eq(agentWakeupRequests.runId, run.id),
+    eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.status, "coalesced"),
+    eq(agentWakeupRequests.source, "on_demand"), eq(agentWakeupRequests.triggerDetail, "manual"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`,
+  ));
+  const intent = readTaskRetryIntent(wake?.payload);
+  if (!wake?.requestedByActorId || !wake.idempotencyKey?.startsWith("task-retry:") || intent?.strategy !== "continue" ||
+      intent.sourceRunId !== explicit.previousRunId || intent.actorId !== wake.requestedByActorId || intent.generationId !== wake.id ||
+      intent.initiatedBy || intent.boardMessageOrigin || intent.chatActionId || intent.queuedChatRequestId || intent.canonicalIntentId) return null;
+  if (run.resultJson?.retirementRetryStop) return run;
+  const [stopped] = await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+    || ${JSON.stringify({ retirementRetryStop: { requestedAt: stop.pressedAt, userId: stop.userId } })}::jsonb` })
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).returning();
+  return stopped ?? null;
+}
+
 /** Shared with first-turn admission: issue -> run -> wake input, never run -> issue.
  * Issue serialization must permit event persistence's FK KEY SHARE; no issue key changes. */
-export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop, lockedWakeIds?: string[]) {
+export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop, lockedWakeIds?: string[], recordRetryStop = false) {
   const { pressedAt } = stop, runId = existing.id;
   return db.transaction(async tx => {
     const issueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
-    if (typeof issueId === "string") await tx.select({ id: issues.id }).from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update");
-    const [current] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+    const [task] = typeof issueId === "string" ? await tx.select({ id: issues.id, executionRunId: issues.executionRunId, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update") : [];
+    const [current] = await tx.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, existing.companyId), eq(heartbeatRuns.id, runId))).for("update");
     if (!current || current.status === "queued") return null;
+    if (recordRetryStop) await recordRetirementRetryStop(tx, task, current, stop);
     const terminal = ["failed", "cancelled", "timed_out", "interrupted", "succeeded"].includes(current.status);
     // A running native Pi process/session is not delivery of its first input.
     // Keep generic and terminal absence-of-work safeguards unchanged.

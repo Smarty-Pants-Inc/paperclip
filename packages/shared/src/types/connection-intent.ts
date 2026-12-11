@@ -55,6 +55,8 @@ export interface ConnectionSearchResultItem {
   }>;
   state: ConnectionAvailabilityState;
   connectionId: string | null;
+  /** Each connection of this service the agent can use, when there is more than one; the first is connectionId. */
+  usableConnections?: Array<{ connectionId: string; name: string }>;
 }
 
 export interface ConnectionsSearchResult {

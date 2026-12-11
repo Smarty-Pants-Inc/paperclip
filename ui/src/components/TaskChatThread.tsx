@@ -1442,8 +1442,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     previousLinkedRunMeta.current = linkedRunMetaById;
     if (recoveredIds.size) setTerminalStatuses(current => new Map([...current].filter(([id]) => !recoveredIds.has(id))));
   }, [linkedRunMetaById]);
-  // Every run we might need a transcript for (history + live), deduped by id.
-  const runs = useMemo<RunTranscriptSource[]>(() => {
+
+  // Current query results determine live and recovery ownership. A retained
+  // transcript source can bridge a gap, but must not influence that choice.
+  const observedRuns = useMemo<RunTranscriptSource[]>(() => {
     const map = new Map<string, RunTranscriptSource>();
     for (const r of linkedRuns ?? []) {
       map.set(r.runId, {
@@ -1487,7 +1489,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     });
   }, [linkedRuns, liveRuns, activeRun, linkedRunMetaById, terminalStatuses]);
 
-  const requestCommentByRun = useMemo(() => {
+  const observedRequestComments = useMemo(() => {
     const byRun = new Map((linkedRuns ?? []).map(run => { const request = run as typeof run & { wakeCommentId?: string; contextCommentId?: string };
       return [run.runId, request.wakeCommentId ?? request.contextCommentId] as const; }));
     for (const run of [...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]) {
@@ -1499,15 +1501,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestedMissingComments = useRef("");
   useEffect(() => {
     if (!issueId) return;
-    const missing = runs.flatMap(run => {
-      const commentId = requestCommentByRun.get(run.id);
+    const missing = observedRuns.flatMap(run => {
+      const commentId = observedRequestComments.get(run.id);
       return commentId && !commentsById.has(commentId) && !isTerminalRunStatus(run.status) ? [commentId] : [];
     });
     const key = `${issueId}:${[...new Set(missing)].sort().join(",")}`;
     if (requestedMissingComments.current === key) return;
     requestedMissingComments.current = key;
     if (missing.length) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) }, { cancelRefetch: false });
-  }, [issueId, runs, requestCommentByRun, commentsById, queryClient]);
+  }, [issueId, observedRuns, observedRequestComments, commentsById, queryClient]);
   const [stoppedRunIds, setStoppedRunIds] = useState(() => new Set<string>());
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null);
   useEffect(() => {
@@ -1519,7 +1521,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return stoppedRunIds.has(id) || isPersonStoppedRun(linkedRunMetaById.get(id));
   }, [linkedRunMetaById, stoppedRunIds]);
   // Retries of one request join runs; session continuity across new messages does not.
-  const runChainIdsById = useMemo(() => {
+  const observedRunChains = useMemo(() => {
     const predecessors = new Map<string, string | null | undefined>();
     const explicitRetries = new Map<string, string>();
     for (const run of linkedRuns ?? []) {
@@ -1531,8 +1533,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       predecessors.set(run.id, explicitRetries.get(run.id) ?? run.execution?.predecessorRunId ?? predecessors.get(run.id));
     }
     for (const [runId, predecessorId] of predecessors) {
-      const request = requestCommentByRun.get(runId);
-      const previousRequest = predecessorId && requestCommentByRun.get(predecessorId);
+      const request = observedRequestComments.get(runId);
+      const previousRequest = predecessorId && observedRequestComments.get(predecessorId);
       const explicitRetry = !!predecessorId && explicitRetries.get(runId) === predecessorId;
       if (!explicitRetry && !(request && request === previousRequest)) {
         predecessors.delete(runId);
@@ -1540,8 +1542,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     const previousByComment = new Map<string, string>();
     const humanCommentIds = new Set(comments.filter(comment => comment.authorUserId && !comment.authorAgentId).map(comment => comment.id));
-    for (const run of [...runs].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))) {
-      const commentId = requestCommentByRun.get(run.id);
+    for (const run of [...observedRuns].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))) {
+      const commentId = observedRequestComments.get(run.id);
       if (!commentId || !humanCommentIds.has(commentId)) continue;
       if (previousByComment.has(commentId) && !explicitRetries.has(run.id)) predecessors.set(run.id, previousByComment.get(commentId));
       previousByComment.set(commentId, run.id);
@@ -1549,8 +1551,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // A failed continuous run may have taken this request by Steer, not at admission.
     const failedSteeringRuns = linkedRuns?.filter(candidate =>
       ["failed", "timed_out", "interrupted"].includes(candidate.status) && candidate.resultJson?.queuedSteeringAcknowledgements);
-    for (const run of runs) {
-      const request = requestCommentByRun.get(run.id);
+    for (const run of observedRuns) {
+      const request = observedRequestComments.get(run.id);
       const previous = request && failedSteeringRuns?.findLast(candidate => candidate.runId !== run.id &&
         Object.prototype.hasOwnProperty.call(candidate.resultJson!.queuedSteeringAcknowledgements, request) &&
         toMs(candidate.createdAt) < toMs(run.createdAt));
@@ -1561,11 +1563,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // tail would draw its saved reply a second time and remove its old slot.
     // Success without a saved final is not ownership. Index comments once;
     // progress receipts and presentation decisions are checked per owner.
-    const replyOwners = new Set(runs.filter(run => hasVisibleRunAnswer(
+    const replyOwners = new Set(observedRuns.filter(run => hasVisibleRunAnswer(
       replyCommentsByRun.get(run.id) ?? [], run.id, linkedRunMetaById.get(run.id)?.resultJson,
     )).map(run => run.id));
     const chains = new Map<string, string[]>();
-    for (const run of runs) {
+    for (const run of observedRuns) {
       const ids = [run.id];
       let predecessor = predecessors.get(run.id);
       while (predecessor && !ids.includes(predecessor) && !isUserStop(predecessor) &&
@@ -1576,7 +1578,51 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       chains.set(run.id, ids);
     }
     return chains;
-  }, [runs, linkedRuns, liveRuns, activeRun, requestCommentByRun, linkedRunMetaById, comments, replyCommentsByRun, isUserStop]);
+  }, [observedRuns, linkedRuns, liveRuns, activeRun, observedRequestComments, linkedRunMetaById, comments, replyCommentsByRun, isUserStop]);
+
+  // The single in-flight run whose turn we stream live (non-terminal).
+  const liveRun = useMemo(() => {
+    if (isTerminalIssueStatus(issueStatus)) return null;
+    const isCurrentLive = (r: { id: string; status: string }) => isLiveIssueRun(r, issueStatus) &&
+      !isTerminalRunStatus(terminalStatuses.get(r.id) ?? linkedRunMetaById.get(r.id)?.status ?? "");
+    if (activeRun && isCurrentLive(activeRun)) return activeRun;
+    const live = (liveRuns ?? []).find(isCurrentLive);
+    if (live) return live;
+    const recovering = linkedRuns?.find((r) => !["succeeded", "cancelled"].includes(terminalStatuses.get(r.runId) ?? "") && !statusRelevance.isHistoricalRun(r.runId) && ["reconnecting", "retry_scheduled"].includes(r.execution?.phase ?? "") &&
+      ![...observedRunChains.values()].some((ids) => ids.at(-1) !== r.runId && ids.includes(r.runId)));
+    return recovering ? { ...recovering, id: recovering.runId, agentName: recovering.agentName ?? "", adapterType: recovering.adapterType ?? "", currentStatusMessage: null } : null;
+  }, [activeRun, issueStatus, liveRuns, linkedRuns, linkedRunMetaById, observedRunChains, statusRelevance, terminalStatuses]);
+
+  // The active-run and history queries settle independently. Keep the last live
+  // transcript and its placement inputs subscribed until saved history takes over.
+  const [lastLive, setLastLive] = useState<{
+    issueId: typeof issueId;
+    companyId: typeof companyId;
+    run: NonNullable<typeof liveRun>;
+    requestId: string | undefined;
+    chain: string[] | undefined;
+  } | null>(null);
+  const liveRequestId = liveRun ? observedRequestComments.get(liveRun.id) : undefined;
+  const liveChain = liveRun ? observedRunChains.get(liveRun.id) : undefined;
+  useLayoutEffect(() => {
+    if (liveRun) setLastLive({ issueId, companyId, run: liveRun, requestId: liveRequestId, chain: liveChain });
+    else setLastLive(previous => previous && previous.issueId === issueId && previous.companyId === companyId ? previous : null);
+  }, [issueId, companyId, liveRun, liveRequestId, liveChain]);
+  const settling = !liveRun && lastLive && lastLive.issueId === issueId && lastLive.companyId === companyId ? lastLive : null;
+  const settlingRun = settling?.run ?? null;
+  const retainedSource = settling && !observedRuns.some(run => run.id === settling.run.id) ? settling : null;
+  const runs = useMemo<RunTranscriptSource[]>(() => {
+    if (!retainedSource) return observedRuns;
+    const { run } = retainedSource;
+    const status = terminalStatuses.get(run.id);
+    return [...observedRuns, status && isTerminalRunStatus(status) ? { ...run, status } : run];
+  }, [observedRuns, retainedSource, terminalStatuses]);
+  const requestCommentByRun = useMemo(() => retainedSource?.requestId
+    ? new Map(observedRequestComments).set(retainedSource.run.id, retainedSource.requestId)
+    : observedRequestComments, [observedRequestComments, retainedSource]);
+  const runChainIdsById = useMemo(() => retainedSource?.chain
+    ? new Map(observedRunChains).set(retainedSource.run.id, retainedSource.chain)
+    : observedRunChains, [observedRunChains, retainedSource]);
 
   // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
   // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
@@ -1893,13 +1939,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     nativeTranscriptByRun, rawTranscriptByRun, nativeTranscriptErrorsByRun, logErrorsByRun]);
   const deliveryPointsByRun = useMemo(() => new Map(runs.map(run => {
     const reads = [activeRun?.id === run.id ? activeRun : undefined,
-      liveRuns?.find(live => live.id === run.id), linkedRunMetaById.get(run.id)];
+      liveRuns?.find(live => live.id === run.id), linkedRunMetaById.get(run.id),
+      settlingRun?.id === run.id ? settlingRun : undefined];
     const start = reads.find(read => read?.startedAt)?.startedAt ?? reads.find(read => read?.createdAt)?.createdAt;
     const delivery = steeringDeliveryPoints(rawTranscriptByRun.get(run.id) ?? [], start ? toMs(start) : undefined);
     // A fresher text log can supply output without carrying the opening read.
     delivery.opening ??= steeringDeliveryPoints(nativeTranscriptByRun.get(run.id) ?? []).opening;
     return [run.id, delivery];
-  })), [runs, rawTranscriptByRun, nativeTranscriptByRun, activeRun, liveRuns, linkedRunMetaById]);
+  })), [runs, rawTranscriptByRun, nativeTranscriptByRun, activeRun, liveRuns, linkedRunMetaById, settlingRun]);
   // A missing ACK/question never suppresses later output, finals or terminal.
   const transcriptByRun = rawTranscriptByRun;
   const compactReasoningByRun = useMemo(() => new Map(runs.flatMap(run => {
@@ -1922,18 +1969,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId))
       setTerminalStatuses((current) => new Map(current).set(runId, status));
   });
-  // The single in-flight run whose turn we stream live (non-terminal).
-  const liveRun = useMemo(() => {
-    if (isTerminalIssueStatus(issueStatus)) return null;
-    const isCurrentLive = (r: { id: string; status: string }) => isLiveIssueRun(r, issueStatus) &&
-      !isTerminalRunStatus(terminalStatuses.get(r.id) ?? linkedRunMetaById.get(r.id)?.status ?? "");
-    if (activeRun && isCurrentLive(activeRun)) return activeRun;
-    const live = (liveRuns ?? []).find(isCurrentLive);
-    if (live) return live;
-    const recovering = linkedRuns?.find((r) => !["succeeded", "cancelled"].includes(terminalStatuses.get(r.runId) ?? "") && !statusRelevance.isHistoricalRun(r.runId) && ["reconnecting", "retry_scheduled"].includes(r.execution?.phase ?? "") &&
-      ![...runChainIdsById.values()].some((ids) => ids.at(-1) !== r.runId && ids.includes(r.runId)));
-    return recovering ? { ...recovering, id: recovering.runId, agentName: recovering.agentName ?? "", adapterType: recovering.adapterType ?? "", currentStatusMessage: null } : null;
-  }, [activeRun, issueStatus, liveRuns, linkedRuns, linkedRunMetaById, runChainIdsById, statusRelevance, terminalStatuses]);
   // Recovery owns status, never a predecessor's saved activity or reply.
   const coveredAttemptIds = useMemo(() => {
     const covered = new Set([...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1)));
@@ -1948,42 +1983,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const stoppingReply = !!liveRun && !isTerminalRunStatus(linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status) &&
     (stoppingRunId === liveRun.id || (stopPending && stoppedRunIds.has(liveRun.id)) || Boolean(linkedRunMetaById.get(liveRun.id)?.resultJson?.personStop));
 
-  // The live runner turn remains the sole owner of its response until the
-  // canonical comment and settled activity are both ready. This state is
-  // established in a layout effect so the live lane never disappears for a
-  // paint between `liveRun` ending and the persistence handoff beginning.
-  const [settlingRun, setSettlingRun] = useState<{
-    id: string;
-    startedAtMs: number | null;
-  } | null>(null);
-  const prevLiveRunRef = useRef<typeof liveRun>(null);
-  useLayoutEffect(() => {
-    if (liveRun) {
-      prevLiveRunRef.current = liveRun;
-      setSettlingRun((current) =>
-        current && current.id !== liveRun.id ? null : current,
-      );
-      return;
-    }
-    const prev = prevLiveRunRef.current;
-    prevLiveRunRef.current = null;
-    if (!prev) return;
-    setSettlingRun({
-      id: prev.id,
-      startedAtMs:
-        prev.startedAt ? toMs(prev.startedAt) : null,
-    });
-  }, [liveRun]);
-
-  const heldPaperclipRunnerRunId =
-    liveRun && isNativePaperclipRunnerRun(liveRun)
-      ? liveRun.id
-      : settlingRun &&
-          isNativePaperclipRunnerRun(
-            runs.find((run) => run.id === settlingRun.id),
-          )
-        ? settlingRun.id
-        : null;
+  const tailOwner = liveRun ?? settlingRun;
+  const tailHasTranscript = tailOwner != null && (transcriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
+  const heldPaperclipRunnerRunId = tailOwner && (liveRun || tailHasTranscript) &&
+    isNativePaperclipRunnerRun(liveRun ?? runs.find(run => run.id === tailOwner.id)) ? tailOwner.id : null;
+  const tailOwnerStartedAtMs = tailOwner ? toMs(tailOwner.startedAt ?? tailOwner.createdAt) : null;
   const heldPaperclipRunnerFinalText = useMemo(() => {
     if (!heldPaperclipRunnerRunId) return null;
     const entries = transcriptByRun.get(heldPaperclipRunnerRunId) ?? [];
@@ -2443,7 +2447,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const active = activeRun?.id === run.id ? activeRun : undefined;
     const live = liveRuns?.find(candidate => candidate.id === run.id);
     const startedAtMs = toMs(active?.startedAt ?? live?.startedAt ?? meta?.startedAt) ||
-      (settlingRun?.id === run.id ? settlingRun.startedAtMs : null);
+      (settlingRun?.id === run.id ? toMs(settlingRun.startedAt) : null);
     if (startedAtMs == null || startedAtMs <= 0) return [];
     const finishedAtMs = toMs(meta?.finishedAt ?? active?.finishedAt ?? live?.finishedAt);
     return [[run.id, { startedAtMs, finishedAtMs: finishedAtMs >= startedAtMs ? finishedAtMs : null }] as const];
@@ -2453,7 +2457,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const answerClocksByRun = useMemo(() => new Map(runs.map(run => {
     const meta = linkedRunMetaById.get(run.id);
     const startedAt = (activeRun?.id === run.id ? activeRun.startedAt : undefined) ??
-      liveRuns?.find(live => live.id === run.id)?.startedAt ?? meta?.startedAt;
+      liveRuns?.find(live => live.id === run.id)?.startedAt ?? meta?.startedAt ??
+      (settlingRun?.id === run.id ? settlingRun.startedAt : undefined);
     const request = commentsById.get(requestCommentByRun.get(run.id) ?? "");
     const openingSends = [...(openingInputsByRun.get(run.id)?.questionIds ?? [])]
       .map(id => commentsById.get(id)).filter(comment => comment?.authorType === "user" && !comment.deletedAt);
@@ -2474,7 +2479,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     });
     return [run.id, clocks] as const;
   })), [runs, linkedRunMetaById, activeRun, liveRuns, commentsById, requestCommentByRun, openingInputsByRun,
-    steeringSlotsByRun, transcriptByRun, continuousReplyPlacements]);
+    steeringSlotsByRun, transcriptByRun, continuousReplyPlacements, settlingRun]);
 
   // A native-runner Plan is part of the turn that wrote its current revision.
   // Legacy adapters do not expose the semantic write_document boundary needed
@@ -3042,7 +3047,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (liveRun && runChainIdsById.get(liveRun.id)?.includes(source.id) && !openSegments && !isNativePaperclipRunnerRun(source)) continue;
       const entries = transcriptByRun.get(source.id) ?? [];
       const meta: NonNullable<TaskChatThreadProps["linkedRuns"]>[number] | undefined = linkedRunMetaById.get(source.id) ??
-        (openSegments && liveRun ? { ...liveRun, runId: source.id } : undefined);
+        (openSegments && liveRun ? { ...liveRun, runId: source.id } :
+          settlingRun?.id === source.id ? { ...settlingRun, runId: source.id } : undefined);
       if (missingOutputRunIds.has(source.id)) {
         const item: TaskChatMarkerItem = {
           id: `${source.id}:history-missing`, kind: "marker", variant: "interrupted",
@@ -3996,6 +4002,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
     const responseIds = new Set(settledTurns.flatMap(({ turn }) => turn.finalResponse ? [turn.finalResponse.id] : []));
+    // Dedupe by the rendered reply, not by a live/settling run's comment
+    // ownership: that run may also have authored earlier replies and progress.
     // A segment owns every saved native answer it still draws, not just its
     // current final. Saving a later answer must not return an earlier one to
     // the standalone backbone ahead of the segment's already-drawn work.
@@ -4185,7 +4193,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ? isRunnerResponseComment({
             comment,
             runId: settlingRun.id,
-            runStartedAtMs: settlingRun.startedAtMs,
+            runStartedAtMs: tailOwnerStartedAtMs,
             finalText: heldPaperclipRunnerFinalText,
           })
         : replyRunId(comment) === settlingRun.id && !comment.deletedAt,
@@ -4198,8 +4206,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         !isSuppressedThreadInteraction(interaction) &&
         !shouldHideInteractionCard(interaction),
     );
+  // A turn drawn solely from retained data cannot replace that same source.
   const settledRunRendered =
-    settlingRun != null &&
+    settlingRun != null && !retainedSource &&
     (settlingIsPaperclipRunner
       ? settledRunIds.has(settlingRun.id) &&
         // A saved comment is not proof that the yielded turn can draw its reply.
@@ -4218,14 +4227,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // second activity tail just because that fetch is slower.
           settledReplyRunIds.has(settlingRun.id))
       : settlingHasComment || settledRunIds.has(settlingRun.id));
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!settlingRun) return;
     if (settledRunRendered) {
-      setSettlingRun(null);
+      setLastLive(null);
       return;
     }
     const timer = window.setTimeout(
-      () => setSettlingRun(null),
+      () => setLastLive(null),
       SETTLING_TAIL_MAX_MS,
     );
     return () => window.clearTimeout(timer);
@@ -4237,7 +4246,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !liveRun &&
     settlingRun != null &&
     !settledRunRendered &&
-    (transcriptByRun.get(settlingRun.id)?.length ?? 0) > 0;
+    tailHasTranscript;
   const tailRunId = liveRun
     ? liveRun.id
     : showSettlingTail
@@ -4394,7 +4403,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailRunStatus = terminalStatuses.get(tailRunId ?? "") ?? (stoppingReply ? "stopping" : liveRun
     ? liveRun.status
     : isTerminalIssueStatus(issueStatus) ? (issueStatus === "cancelled" ? "cancelled" : "succeeded")
-    : (runs.find((run) => run.id === settlingRun?.id)?.status ?? "succeeded"));
+    : (observedRuns.find((run) => run.id === settlingRun?.id)?.status ?? "succeeded"));
   const tailClock = tailRunId ? answerClocksByRun.get(tailRunId)?.[tailSegmentIndex] : undefined;
   const tailStartedAtMs = tailClock?.startedAtMs ?? null;
   const tailRunFinishedAtMs = liveRun
@@ -4441,10 +4450,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     interruption: props.interruption,
     onRefresh: props.onRefreshLatestComments,
   });
+  const visibleTailOwner = tailRunId ? tailOwner : null;
   const tailAgentName =
-    liveRun?.agentName ?? linkedRunMetaById.get(tailRunId ?? "")?.agentName;
+    visibleTailOwner?.agentName ?? linkedRunMetaById.get(tailRunId ?? "")?.agentName;
   const tailAgentId =
-    liveRun?.agentId ??
+    visibleTailOwner?.agentId ??
     linkedRunMetaById.get(tailRunId ?? "")?.agentId ??
     submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
@@ -4890,6 +4900,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useLayoutEffect(() => {
     selectedPendingInputKeyRef.current = selectedPendingInput?.key ?? null;
   }, [selectedPendingInput?.key]);
+  const requestHistory = useMemo(() => ({ issueId: issueId ?? "unknown", companyId, userId: currentUserId }), [issueId, companyId, currentUserId]);
   const interactionDraftKey = selectedPendingInput
     ? `paperclip:task-input:${issueId ?? "unknown"}:${selectedPendingInput.key}`
     : undefined;
@@ -5659,7 +5670,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const thread = (
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
-    <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
+    <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
@@ -5683,7 +5694,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           >
             {!historyRevealed ? (
               <div className={cn("absolute inset-0 z-10 overflow-hidden bg-background", ANALYTICS_MASK_CLASS)} data-testid="task-chat-history-loading">
-                <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} coordinator={coordinatorEnabled} />
+                <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
               </div>
             ) : null}
             <div

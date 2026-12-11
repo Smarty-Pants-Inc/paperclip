@@ -3,10 +3,9 @@ import { cn } from "@/lib/utils";
 import { TaskChatComposerDock } from "./TaskChatComposerDock";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 
-export function TaskChatLoadingShell({ mobile, streamlined, coordinator }: {
+export function TaskChatLoadingShell({ mobile, streamlined }: {
   mobile: boolean;
   streamlined: boolean;
-  coordinator: boolean;
 }) {
   return <div
     data-testid="task-chat-loading-frame"
@@ -18,15 +17,17 @@ export function TaskChatLoadingShell({ mobile, streamlined, coordinator }: {
       "mx-auto flex min-h-0 w-full max-w-(--tc-shell-max-w) flex-1 flex-col gap-6 overflow-hidden px-4 pt-3",
       streamlined && "md:px-0",
     )}>
-      <div className="space-y-3">
-        <div data-slot="task-loading-title" className={cn("space-y-3", coordinator ? "text-2xl font-normal" : streamlined ? "text-xl font-semibold" : "text-base font-semibold", "leading-normal")}>
-          <Skeleton className="h-6 w-4/5" />
-          <Skeleton className="h-6 w-3/5" />
-        </div>
-        <div className="flex h-6 items-center gap-3">
-          <Skeleton className="h-4 w-20" />
+      <div className="flex shrink-0 flex-col gap-1">
+        <div className="flex h-6 items-center gap-1">
+          <Skeleton className="size-4 rounded-full" />
+          <Skeleton className="h-4 w-12" />
           <Skeleton className="h-4 w-24" />
-          <Skeleton className="h-6 w-6 rounded-full" />
+        </div>
+        <div className={cn("flex flex-col justify-center", mobile && "min-h-(--sz-44px)")}>
+          <div data-slot="task-loading-title" className="text-base font-semibold leading-5">
+            <Skeleton className="h-5 w-4/5" />
+          </div>
+          <Skeleton className="h-4 w-3/5" />
         </div>
       </div>
       <Skeleton className="h-16 w-3/4 shrink-0" />
