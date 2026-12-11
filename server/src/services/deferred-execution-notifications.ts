@@ -1,4 +1,4 @@
-import { agentWakeupRequests, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, companies, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
@@ -20,6 +20,25 @@ export function isAssignmentWakePayload(payload: Record<string, unknown> | null 
   return context !== null && typeof context === "object" && !Array.isArray(context)
     && (context as Record<string, unknown>).wakeReason === ASSIGNMENT_WAKE_REASON;
 }
+
+const NATIVE_REVIEW_REPAIR_KEY_PREFIX = "native-review:";
+const NATIVE_REVIEW_REPAIR_KEY_SUFFIX = ":repair";
+export const nativeReviewRepairKey = (interactionId: string) =>
+  `${NATIVE_REVIEW_REPAIR_KEY_PREFIX}${interactionId}${NATIVE_REVIEW_REPAIR_KEY_SUFFIX}`;
+
+const nativeReviewInteractionIdSql = sql`${agentWakeupRequests.payload}->>'nativeReviewInteractionId'`;
+export const nativeReviewRepairIntentSql = sql<boolean>`coalesce(
+  ${agentWakeupRequests.requestedByActorType} = 'system'
+  and ${agentWakeupRequests.requestedByActorId} = 'native-status-committer'
+  and ${agentWakeupRequests.source} = 'automation'
+  and ${agentWakeupRequests.triggerDetail} = 'system'
+  and ${agentWakeupRequests.reason} = 'native_completion_review'
+  and ${nativeReviewInteractionIdSql} = ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeReviewInteractionId}'
+  and ${agentWakeupRequests.idempotencyKey} = ${NATIVE_REVIEW_REPAIR_KEY_PREFIX} || (${nativeReviewInteractionIdSql}) || ${NATIVE_REVIEW_REPAIR_KEY_SUFFIX}, false)`;
+
+export const nativeStatusWakeNotHeldByCompanyPauseSql = sql`not (${nativeReviewRepairIntentSql} and exists (
+  select 1 from ${companies} where ${companies.id} = ${agentWakeupRequests.companyId} and ${companies.status} = 'paused'
+))`;
 
 function hint(scope: DeferredExecutionScope) {
   return JSON.stringify({ companyId: scope.companyId, requestId: scope.requestId });
