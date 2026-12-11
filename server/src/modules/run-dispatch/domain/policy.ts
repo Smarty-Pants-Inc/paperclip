@@ -97,6 +97,10 @@ export type ScheduledRetryFacts = {
   issueCheckoutRunId?: string | null;
 
   isNonAssigneeWorkspaceBusyRetry: boolean;
+  /** The run answers a pending card's wake, directly or as a retry of one. */
+  isPendingInteractionWakeOrigin?: boolean;
+  /** Verified under the issue lock: that card is pending, addressed to this agent and not revoked. */
+  isAddressedPendingInteractionWake?: boolean;
   reviewParticipant: ReviewParticipantFacts;
   activePauseHold: PauseHoldFacts | null;
   dependenciesBlocked: DependencyBlockFacts | null;
@@ -158,6 +162,10 @@ export type QueuedRunFacts = {
   isInteractionWake: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
   isNonAssigneeWorkspaceBusyRetry: boolean;
+  /** The run answers a pending card's wake, directly or as a retry of one. */
+  isPendingInteractionWakeOrigin?: boolean;
+  /** Verified under the issue lock: that card is pending, addressed to this agent and not revoked. */
+  isAddressedPendingInteractionWake?: boolean;
 
   resumeIntent: boolean;
   wakeCommentIdPresent: boolean;
@@ -182,6 +190,8 @@ type OwnershipFacts = {
   isInteractionWake?: boolean;
   isCurrentReviewParticipant?: boolean;
   isAuthorizedSourceScopedRecovery?: boolean;
+  isPendingInteractionWakeOrigin?: boolean;
+  isAddressedPendingInteractionWake?: boolean;
 };
 
 type OwnershipOutcome = "current_owner" | "reassigned";
@@ -193,6 +203,12 @@ type OwnershipOutcome = "current_owner" | "reassigned";
  */
 function decideIssueOwnership(facts: OwnershipFacts): OwnershipOutcome {
   if (facts.issueAssigneeAgentId === facts.runAgentId) return "current_owner";
+  // A pending card's addressee runs only on that card's authority: once the
+  // card is answered, re-addressed or revoked by a reassignment, no other
+  // exemption keeps the run. The card admits the run; it grants no ownership.
+  if (facts.isPendingInteractionWakeOrigin) {
+    return facts.isAddressedPendingInteractionWake ? "current_owner" : "reassigned";
+  }
   if (facts.isNonAssigneeWorkspaceBusyRetry) return "current_owner";
   if (facts.isInteractionWake) return "current_owner";
   if (facts.isCurrentReviewParticipant) return "current_owner";
@@ -351,6 +367,8 @@ export function decideScheduledRetryGate(
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
+    isPendingInteractionWakeOrigin: facts.isPendingInteractionWakeOrigin,
+    isAddressedPendingInteractionWake: facts.isAddressedPendingInteractionWake,
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.hasParticipant &&
@@ -441,6 +459,7 @@ export function decideScheduledRetryGate(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
+    bypass: facts.isAddressedPendingInteractionWake === true,
   });
   if (participantOutcome === "participant_changed") {
     return {
@@ -586,6 +605,8 @@ export function decideQueuedRunStaleness(
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
     isInteractionWake: facts.isInteractionWake,
+    isPendingInteractionWakeOrigin: facts.isPendingInteractionWakeOrigin,
+    isAddressedPendingInteractionWake: facts.isAddressedPendingInteractionWake,
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.participantIsAgent &&
@@ -690,7 +711,7 @@ export function decideQueuedRunStaleness(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.wakeCommentIdPresent,
+    bypass: facts.wakeCommentIdPresent || facts.isAddressedPendingInteractionWake === true,
   });
   if (participantOutcome === "participant_changed") {
     return {

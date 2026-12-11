@@ -29,11 +29,17 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issueComments,
+  issueThreadInteractions,
   issueTreeHolds,
   issues,
   nativeRunFinalizations,
   projects,
 } from "@paperclipai/db";
+import {
+  ADDRESSED_CARD_WAKE_REVOKED_ERROR,
+  addressedCardWakeKey,
+  pendingCardAddressedTo,
+} from "../../../services/addressed-interaction-card.js";
 import { ISSUE_DISPOSITION_REPAIR_RETRY_REASON, isUuidLike } from "@paperclipai/shared";
 import { withOperationAccountingTransaction } from "../../../services/accounting-transaction.js";
 import { lockBudgetAdmissionControls } from "../../../services/budget-admission-controls.js";
@@ -83,7 +89,9 @@ import {
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
+  isPendingInteractionWakeOrigin,
   isResolvedInteractionContinuationWakeContext,
+  readPendingInteractionWakeId,
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
@@ -149,6 +157,35 @@ const NO_REVIEW_PARTICIPANT: ReviewParticipantFacts = {
   currentStageType: null,
   currentParticipant: null,
 };
+
+/**
+ * Whether a non-assignee's pending-card wake still has its card's authority,
+ * read under the caller's issue lock: the card it names is pending, addressed
+ * to this agent and not a decision-bound native completion review (that card
+ * keeps its own participant rule), and no reassignment revoked its wake.
+ */
+async function hasAddressedPendingInteractionWake(dbOrTx: Db, input: {
+  companyId: string; issueId: string; agentId: string; contextSnapshot: Record<string, unknown>;
+}): Promise<boolean> {
+  const interactionId = readPendingInteractionWakeId(input.contextSnapshot);
+  if (!interactionId || !isUuidLike(interactionId)) return false;
+  const card = await dbOrTx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+    .where(and(
+      pendingCardAddressedTo({ ...input, interactionId }),
+      sql`coalesce(${issueThreadInteractions.payload}->'target'->>'key', '') <> 'native_completion_review'`,
+    ))
+    .limit(1).then((rows) => rows[0] ?? null);
+  if (!card) return false;
+  const revoked = await dbOrTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+    .where(and(
+      eq(agentWakeupRequests.companyId, input.companyId),
+      eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.idempotencyKey, addressedCardWakeKey(interactionId)),
+      eq(agentWakeupRequests.error, ADDRESSED_CARD_WAKE_REVOKED_ERROR),
+    ))
+    .limit(1).then((rows) => rows[0] ?? null);
+  return revoked === null;
+}
 
 async function readNativeReviewParticipantFacts(db: Db, input: {
   companyId: string; issueId: string; agentId: string; contextSnapshot: unknown;
@@ -463,6 +500,12 @@ export function createPostgresRunDispatchAdapter(
     facts.issueAssigneeAgentId = issue.assigneeAgentId;
     facts.issueExecutionRunId = issue.executionRunId;
     facts.issueCheckoutRunId = issue.checkoutRunId;
+    facts.isPendingInteractionWakeOrigin = isPendingInteractionWakeOrigin(input.contextSnapshot);
+    facts.isAddressedPendingInteractionWake = facts.isPendingInteractionWakeOrigin &&
+      issue.assigneeAgentId !== input.agentId &&
+      await hasAddressedPendingInteractionWake(dbOrTx, {
+        companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: input.contextSnapshot,
+      });
     if (input.conversationContinuation || retryReason === "interrupted_preparation") {
       facts.pendingResponse = await connectionContinuationPendingResponse(dbOrTx as unknown as Db,
         issue, input.responsibleUserId, input.runId);
@@ -717,6 +760,12 @@ export function createPostgresRunDispatchAdapter(
         : false;
 
     const retryReasonKind = classifyRetryReasonKind(retryReason);
+    const isPendingCardOrigin = isPendingInteractionWakeOrigin(context);
+    const isAddressedPendingCardWake = Boolean(issue && isPendingCardOrigin &&
+      issue.assigneeAgentId !== input.agentId &&
+      await hasAddressedPendingInteractionWake(dbOrTx, {
+        companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context,
+      }));
     // Dependency edges can change after scheduled promotion without changing
     // the displayed status. Read them again under the queued/final issue lock.
     const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
@@ -763,6 +812,8 @@ export function createPostgresRunDispatchAdapter(
       isInteractionWake,
       isAuthorizedSourceScopedRecovery,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
+      isPendingInteractionWakeOrigin: isPendingCardOrigin,
+      isAddressedPendingInteractionWake: isAddressedPendingCardWake,
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
       isCompletedOnboardingHandoffWake: await isCompletedOnboardingHandoffWake(dbOrTx, {

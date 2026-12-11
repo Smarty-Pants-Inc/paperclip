@@ -101,7 +101,9 @@ import {
   WAKE_COMMENT_IDS_KEY,
   extractWakeCommentIds,
   deriveCommentId,
+  readPendingInteractionWakeId,
 } from "../../modules/run-dispatch/index.js";
+import { pendingCardAddressedTo } from "../addressed-interaction-card.js";
 import {
   DIRECT_NON_INVOKABLE_STATUSES,
   type AgentOrgRow,
@@ -2317,8 +2319,8 @@ export async function readAddressedInteractionWake(input: {
   issueId: string | null;
   contextSnapshot: Record<string, unknown>;
 }): Promise<AddressedInteractionWake | null> {
-  if (readNonEmptyString(input.contextSnapshot.wakeReason) !== "interaction_pending") return null;
-  const interactionId = readNonEmptyString(input.contextSnapshot.interactionId);
+  // The dispatch gate admits the same card, including a retry of its wake.
+  const interactionId = readPendingInteractionWakeId(input.contextSnapshot);
   if (!input.agentId || !input.issueId || !interactionId || !isUuidLike(interactionId)) return null;
   const row = await input.db
     .select({
@@ -2334,15 +2336,9 @@ export async function readAddressedInteractionWake(input: {
       issues,
       and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, input.companyId)),
     )
-    .where(
-      and(
-        eq(issueThreadInteractions.id, interactionId),
-        eq(issueThreadInteractions.companyId, input.companyId),
-        eq(issueThreadInteractions.issueId, input.issueId),
-        eq(issueThreadInteractions.addresseeAgentId, input.agentId),
-        eq(issueThreadInteractions.status, "pending"),
-      ),
-    )
+    .where(pendingCardAddressedTo({
+      companyId: input.companyId, issueId: input.issueId, interactionId, agentId: input.agentId,
+    }))
     .then((rows) => rows[0] ?? null);
   if (!row || row.assigneeAgentId === input.agentId) return null;
   const routes = ADDRESSED_INTERACTION_ANSWER_ROUTES[row.kind];
