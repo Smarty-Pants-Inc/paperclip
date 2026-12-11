@@ -476,7 +476,9 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
       const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, disabledTypes);
       // Only fresh Pi-card selections need the legacy harness availability check.
       // Saved native agents stay editable when the Pi adapter is disabled.
-      if (piCard && !agentRunnerAvailability("pi_local", target, disabledTypes).supportedRunners.includes("paperclip")) throw unprocessable(
+      const pluginSandboxPi = target.driver === "sandbox" && target.pluginSandbox && !target.platform
+        && runnerAdaptersAvailable("pi_local", target.driver, disabledTypes);
+      if (piCard && !pluginSandboxPi && !agentRunnerAvailability("pi_local", target, disabledTypes).supportedRunners.includes("paperclip")) throw unprocessable(
         "The installed native Pi driver requires Paperclip Runner in a supported environment. Enable its adapters, choose a supported Computer or explicitly select Legacy.",
         { code: "agent_runner_unavailable" },
       );

@@ -17,6 +17,7 @@ import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskC
 import { taskChatAnswerClock } from "@/components/task-chat/answer-clock";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
+import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
@@ -26,6 +27,7 @@ import {
   recordIssueDetailReadiness,
 } from "@/lib/issue-detail-performance";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
@@ -931,6 +933,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onOpenSkill,
     onRestoreStoppedMessages,
   } = props;
+  const companyPrefix = useOptionalCompany()?.companies.find(company => company.id === companyId)?.issuePrefix ?? null;
   const queryClient = useQueryClient();
   const { userId: reasoningViewerId } = useResolvedViewerId();
   // The draft key is stable even before the chat has its backing issue.
@@ -3364,7 +3367,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             id,
             kind: "marker",
             variant: "interrupted",
-            label: failure?.title ?? (branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : isUserStop(source.id) ? "Stopped" : "Couldn't finish"),
+            label: failure?.title ?? (branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : isUserStop(source.id) ? "Stopped"
+              : source.status === "cancelled" && !aiRequest && code !== "execution_reconciliation_required" ? "Run cancelled" : "Couldn't finish"),
             runId: source.status === "cancelled" ? undefined : source.id,
             retryable: source.status === "failed" || source.status === "timed_out",
             ...(branchUnavailable || aiRequest?.status === "pending" ? { retryable: false } : {}),
@@ -3433,6 +3437,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? sourcePresentationItem.createdAtIso : meta?.finishedAt);
           const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment ? savedSealMs : finishedAtMs;
           const failed = !sourcePendingWait && (source.status !== "succeeded" || personStopped);
+          const cancelled = failed && source.status === "cancelled";
           const awaitingRunFinish = useFinalRunClock && savedSealMs !== undefined && finalRunClock?.finishedAtMs == null;
           const durationMs = replyEndMs !== undefined && replyEndMs > 0
             ? finalRunClock?.finishedAtMs != null
@@ -3453,7 +3458,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             agentKey: meta?.agentId ?? "",
             agentName: meta?.agentName,
             anchorCommentId: null,
-            parts: [{ entries, durationMs, failed, personStopped }],
+            parts: [{ entries, durationMs, failed, cancelled, personStopped }],
           });
           settledTurns.push({
             sourceRunId: source.id,
@@ -3480,7 +3485,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 agentName: meta?.agentName,
                 fallbackSummary: acceptedSummary,
               }),
-              summary: buildTurnSummary(entries, { durationMs, failed, personStopped }),
+              summary: buildTurnSummary(entries, { durationMs, failed, cancelled, personStopped }),
             },
             anchorCommentId: null,
             startMs: Math.max(
@@ -3708,11 +3713,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // The writer does not append a summary already present in the final.
           if (!normalizedMessageText(final.text).includes(normalizedMessageText(summary))) {
             const body = `${final.text.trim()}\n\n${summary}`;
-            const matches = sourceReplies.filter(comment => comment.createdByRunId === source.id &&
+            const candidates = sourceReplies.filter(comment => comment.createdByRunId === source.id &&
               comment.authorAgentId === meta.agentId && !comment.presentation && !comment.clientRequestId &&
               !progressCommentIds.has(comment.id) &&
               !replyPlacementByCommentId.has(comment.id) &&
-              (decidedCommentId === undefined || decidedCommentId === comment.id) && comment.body === body);
+              (decidedCommentId === undefined || decidedCommentId === comment.id));
+            let matches = candidates.filter(comment => comment.body === body);
+            // Saving can turn made-up-host links into app routes. Keep the
+            // original match first; otherwise require the exact rewritten body.
+            if (matches.length === 0 && candidates.length > 0) {
+              const rewritten = relativizeInventedHostLinks(body, { companyPrefix, ownOrigin: null });
+              if (rewritten !== body) matches = candidates.filter(comment => comment.body === rewritten);
+            }
             const comment = matches.length === 1 ? matches[0] : undefined;
             const saved = comment && messageItemsById.get(comment.id);
             if (comment && saved) {
@@ -3779,6 +3791,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const markerEnd = personStopped && (nativeStopMarkerId || savedFinalIsStopMarker)
           ? entries.findLast(entry => entry.kind === "run_terminal") : undefined;
         const failed = !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
+        const cancelled = failed && source.status === "cancelled";
         const stableRunnerSegment = sourceIsPaperclipRunner;
         if (segment.entries.length === 0 && !stableRunnerSegment) continue;
         const finalEntry = segment.entries.findLast(entry => entry.kind === "assistant" && entry.channel === "final");
@@ -3889,7 +3902,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           agentName: meta?.agentName,
           anchorCommentId,
           parts: [
-            { entries: segment.entries, durationMs: segmentDurationMs, failed, personStopped },
+            { entries: segment.entries, durationMs: segmentDurationMs, failed, cancelled, personStopped },
           ],
         });
         settledTurns.push({
@@ -3919,6 +3932,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             summary: buildTurnSummary(segment.entries, {
               durationMs: sourceIsPaperclipRunner ? segmentDurationMs : durationMs,
               failed,
+              cancelled,
               personStopped,
             }),
           },
@@ -4105,6 +4119,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     hydratedLogRunIds,
     coordinatorEnabled,
     conversationMode,
+    companyPrefix,
     conversationWindowStart,
     decisionReceipts.receipts,
     pendingQuestions.questions,
@@ -5862,10 +5877,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                                 : "Waiting for transcript...")
                                         }
                                       />
-                                      {isTerminalRunStatus(tailStatus) ? <TaskChatAnswerFooter runId={tailRunId} failed={tailStatus !== "succeeded" && !isUserStop(tailRunId ?? "")}
+                                      {isTerminalRunStatus(tailStatus) ? <TaskChatAnswerFooter runId={tailRunId} failed={tailStatus !== "succeeded" && !isUserStop(tailRunId ?? "")} cancelled={tailStatus === "cancelled"}
                                         duration={formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs)}
                                         state={answerEndState({ duration: formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs),
-                                          failed: tailStatus !== "succeeded", personStopped: isUserStop(tailRunId ?? "") })}
+                                          failed: tailStatus !== "succeeded", cancelled: tailStatus === "cancelled", personStopped: isUserStop(tailRunId ?? "") })}
                                         at={tailFinishedAtMs} copyText={answerCopyText(tailItems)} /> : null}
                                     </TaskChatShimmerScope>
                                   )}

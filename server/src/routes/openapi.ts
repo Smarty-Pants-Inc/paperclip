@@ -8476,7 +8476,12 @@ registry.registerPath({
   tags: ["runs"],
   summary: "Cancel a heartbeat run",
   request: { params: z.object({ runId: heartbeatRunIdParamSchema }) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    409: { ...r.conflict, description: "The accepted result is waiting for confirmation that the previous workspace save stopped." },
+  },
 });
 
 registry.registerPath({

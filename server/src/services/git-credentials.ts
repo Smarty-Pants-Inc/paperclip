@@ -500,7 +500,20 @@ export async function resolveManagedGitHubIdentitySelection(
   const shared = appSharedGrants.filter(grant => (!context.responsibleUserId || members.length > 0) &&
     (!audience.some(member => member.grantId === grant.id) || audience.some(member =>
       member.grantId === grant.id && member.subjectType === "user" && member.subjectId === context.responsibleUserId)));
-  let candidates = dedicated.length > 0 ? dedicated : disabledDedicated ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
+  // An agent's own grant answers only for the repositories saved on its
+  // connection, the ones its App token is minted for (no GitHub call here);
+  // without a saved list it answers for any. For another repository the agent
+  // uses a shared App, never a person's grant.
+  const requested = context.repository?.trim().toLowerCase();
+  const servingDedicated = requested ? dedicated.filter(grant => {
+    const config = connectionsById.get(grant.connectionId)?.config.methodConfig as Record<string, unknown> | undefined;
+    const saved = typeof config?.repositories === "string"
+      ? config.repositories.split(/[,\n]/).map(repo => repo.trim().toLowerCase()).filter(Boolean)
+      : [];
+    return saved.length === 0 || saved.includes(requested)
+      || (!requested.includes("/") && saved.some(repo => repo.split("/")[0] === requested));
+  }) : dedicated;
+  let candidates = servingDedicated.length > 0 ? servingDedicated : disabledDedicated || dedicated.length > 0 ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
   const identitySource = dedicated.length > 0 || (shared.length > 0 && candidates === shared) ? "dedicated" as const : "personal" as const;
   // Shared App installations authorize repositories, not GitHub user identities.
   // Restrict this exception to one grant per connection; personal, dedicated and
