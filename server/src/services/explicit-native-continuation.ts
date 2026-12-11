@@ -909,6 +909,10 @@ async function readTaskRetryRetryAuthority(db: Db, input: {
       || admittedReadiness.data.retryIntentId !== requestId.data
       || admittedReadiness.data.sourceRunId !== explicit.previousRunId)) return null;
   const wake = await readCoalescedTaskRetryWake(db, { companyId, issueId, agentId: input.agentId, requestId: requestId.data });
+  // Use the locked issue's transition into its current Block, not the fallback's
+  // unlocked status snapshot. Only a Block strictly older than the original Retry wake can pass.
+  const task = input.nativeRetirementTask;
+  if (task?.status === "blocked" && !(task.blockedTransitionAt && wake?.createdAt && task.blockedTransitionAt < wake.createdAt)) return null;
   const intent = input.nativeRetirementTask
     ? readOriginalContinueIntent(wake, input.parentRunId, explicit.previousRunId) : readTaskRetryIntent(wake?.payload);
   const freshAttempt = intent?.strategy === "fresh_isolated_workspace";
@@ -1080,10 +1084,7 @@ export async function admitExplicitContinuationRetry(input: {
   const context = parent.contextSnapshot;
   const explicit = context.explicitUserContinuation as Record<string, unknown> | undefined;
   if (!explicit || !z.string().guid().safeParse(explicit.previousRunId).success || explicit.failedRunId) return null;
-  // Use the locked issue's transition into its current Block, not the fallback's
-  // unlocked status snapshot. Only a Block strictly older than this attempt can pass.
   if (nativeRetirementRenewal && (task.assigneeUserId || explicit.commentId !== null ||
-      (task.status === "blocked" && !(task.blockedTransitionAt && task.blockedTransitionAt < parent.createdAt)) ||
       !await canRenewNativeRetirementFallback(db, parent, issueId, explicit.previousRunId) ||
       !await nativeRetirementDependenciesReady(db, companyId, issueId))) return null;
   const authority = explicit.commentId === null
