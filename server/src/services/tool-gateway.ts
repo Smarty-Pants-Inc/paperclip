@@ -3258,7 +3258,7 @@ export function createToolGatewayService(
           requestedByAgentId: input.session.originatingAgentId ?? input.session.agentId,
           payload: {
             title: `Approve high-risk tool action: ${input.tool.name}`,
-            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal board approval before execution.`,
+            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal approval before execution.`,
             recommendedAction:
               "Approve only if the reviewed arguments match the intended operation.",
             risks: [
@@ -13248,7 +13248,7 @@ export function createToolGatewayService(
         if (!formalApproval || formalApproval.status !== "approved") {
           throw new ToolGatewayHttpError(
             409,
-            "Tool action request requires formal board approval before execution",
+            "Tool action request requires formal approval before execution",
             "formal_approval_required",
             { approvalId: actionRequest.approvalId },
           );
@@ -13931,7 +13931,7 @@ export function createToolGatewayService(
           if (!formalApproval || formalApproval.status !== "approved") {
             throw new ToolGatewayHttpError(
               409,
-              "Tool action request requires formal board approval before execution",
+              "Tool action request requires formal approval before execution",
               "formal_approval_required",
               { approvalId: actionRequest.approvalId },
             );
