@@ -512,17 +512,19 @@ export async function resolveManagedGitHubIdentitySelection(
       : null;
     const owner = repository.split("/")[0];
     const listed = saved?.includes(repository) ?? false;
-    if (!isGitHubAppConnection(connection)) return { grant, listed, eligible: !saved || listed
+    if (!isGitHubAppConnection(connection)) return { grant, listed, unknown: false, eligible: !saved || listed
       || (!repository.includes("/") && saved.some(repo => repo.split("/")[0] === owner)) };
     const installation = await resolveGitHubAppInstallation(db, connection, grant).catch(() => null);
-    return { grant, listed, eligible: installation?.account?.login?.toLowerCase() === owner
+    return { grant, listed, unknown: !installation, eligible: installation?.account?.login?.toLowerCase() === owner
       && (!repository.includes("/") || installation.repository_selection === "all" || listed) };
   };
   // An agent's own grant answers only for the repositories its connection
   // serves; for any other repository the run falls through to the grants below.
+  // A failed installation lookup proves nothing, so it keeps the grant and its
+  // credential acquisition fails closed as before.
   const servingDedicated = repository && dedicated.length > 0
     ? (await Promise.all(dedicated.map(grant => repositoryMatch(grant, repository))))
-      .filter(match => match.eligible).map(match => match.grant)
+      .filter(match => match.eligible || match.unknown).map(match => match.grant)
     : dedicated;
   let candidates = servingDedicated.length > 0 ? servingDedicated : disabledDedicated ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
   const identitySource = servingDedicated.length > 0 || (shared.length > 0 && candidates === shared) ? "dedicated" as const : "personal" as const;
