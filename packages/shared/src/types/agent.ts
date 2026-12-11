@@ -104,8 +104,10 @@ export interface Agent {
   lifecycleState?: AgentLifecycleState;
   lifecycleVersion?: number;
   lifecycleError?: string | null;
-  /** Agent detail: ISO timestamp for the next attempt after an environment provisioning failure. */
+  /** Agent detail: ISO timestamp while a retry after an environment provisioning failure is scheduled. */
   lifecycleEnvironmentRetryAt?: string;
+  /** Agent detail: the scheduled environment retry is due or has an active worker lease. */
+  lifecycleEnvironmentRetryStatus?: "due" | "checking";
   reportsTo: string | null;
   capabilities: string | null;
   adapterType: AgentAdapterType;

@@ -43,7 +43,8 @@ export function useAgentLifecycleStatus(agent?: Agent) {
     enabled: Boolean(agent),
     select: current => ({ status: current.status, pauseReason: current.pauseReason, pausedAt: current.pausedAt, lifecycleState: current.lifecycleState,
       lifecycleVersion: current.lifecycleVersion, lifecycleError: current.lifecycleError,
-      lifecycleEnvironmentRetryAt: current.lifecycleEnvironmentRetryAt }),
+      lifecycleEnvironmentRetryAt: current.lifecycleEnvironmentRetryAt,
+      lifecycleEnvironmentRetryStatus: current.lifecycleEnvironmentRetryStatus }),
     refetchInterval: query => agentLifecycleRefetchInterval(query.state.data?.lifecycleState ?? agent?.lifecycleState),
   });
 }
@@ -84,7 +85,7 @@ export function AgentPausePill({ state }: { state?: PauseState }) {
 }
 
 export function AgentLifecycleStatus({ agent, onRetry, retryPending, refreshError = false }: {
-  agent: Pick<Agent, "lifecycleState" | "lifecycleError" | "lifecycleEnvironmentRetryAt">;
+  agent: Pick<Agent, "lifecycleState" | "lifecycleError" | "lifecycleEnvironmentRetryAt" | "lifecycleEnvironmentRetryStatus">;
   onRetry: () => void;
   retryPending: boolean;
   refreshError?: boolean;
@@ -93,20 +94,24 @@ export function AgentLifecycleStatus({ agent, onRetry, retryPending, refreshErro
   const phase = inline ? undefined : pendingPhase(agent.lifecycleState);
   if (!phase && !refreshError) return null;
   const nextTryAt = agent.lifecycleState === "verifying" ? agent.lifecycleEnvironmentRetryAt : undefined;
-  const showFailure = Boolean(agent.lifecycleError && !nextTryAt);
+  const retryStatus = agent.lifecycleState === "verifying" ? agent.lifecycleEnvironmentRetryStatus : undefined;
+  const retryLabel = retryStatus === "checking" ? "Checking now"
+    : retryStatus === "due" ? "Retry due"
+    : nextTryAt ? "Waiting for environment" : undefined;
+  const showFailure = Boolean(agent.lifecycleError && !retryLabel);
   return <div role="status" aria-live="polite" className="space-y-2 text-sm">
     {refreshError && <p className="text-destructive">Could not refresh agent lifecycle status.</p>}
     {phase && <div className="flex flex-wrap items-center gap-2">
       <Badge variant={showFailure ? "destructive" : "secondary"}>
-        {!agent.lifecycleError && <Loader2 aria-hidden="true" className="mr-1 size-3 animate-spin motion-reduce:animate-none" />}
-        {nextTryAt ? "Verifying" : showFailure ? failedPhases[agent.lifecycleState as keyof typeof failedPhases] : phase[0]}
+        {(!agent.lifecycleError || retryStatus === "checking") && <Loader2 aria-hidden="true" className="mr-1 size-3 animate-spin motion-reduce:animate-none" />}
+        {retryLabel ? "Verifying" : showFailure ? failedPhases[agent.lifecycleState as keyof typeof failedPhases] : phase[0]}
       </Badge>
-      {nextTryAt ? <span className="font-medium">Waiting for environment</span>
+      {retryLabel ? <span className="font-medium">{retryLabel}</span>
         : !agent.lifecycleError && phase[1] && <span className="text-muted-foreground">{phase[1]}</span>}
     </div>}
-    {phase && agent.lifecycleError && <div className={nextTryAt ? "text-muted-foreground" : "text-destructive"}>
+    {phase && agent.lifecycleError && <div className={retryLabel ? "text-muted-foreground" : "text-destructive"}>
       <div className="flex flex-wrap items-center gap-2">
-        <span>{agent.lifecycleError}</span>
+        <span>{retryStatus ? "Last attempt: " : ""}{agent.lifecycleError}</span>
         <Button variant="outline" size="sm" disabled={retryPending} onClick={onRetry}>
           {retryPending ? "Retrying…" : "Retry now"}
         </Button>
