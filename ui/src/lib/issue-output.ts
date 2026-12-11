@@ -31,7 +31,7 @@ export function formatBytes(bytes: number): string {
   const bytesPerUnit = 1024;
   if (bytes < bytesPerUnit) return `${Math.round(bytes)} B`;
   const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes / 102.4;
+  let value = bytes / bytesPerUnit;
   let unitIndex = 0;
   while (value >= bytesPerUnit && unitIndex < units.length - 1) {
     value /= bytesPerUnit;
