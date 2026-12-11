@@ -65,9 +65,10 @@ import {
   CONTINUATION_REVIEW_MESSAGE,
   CONTINUATION_CAP_WINDOW_MS,
   evaluateAssignedWork,
+  heldForBoard,
   liftablePause,
   type PauseWait,
-  violationBehindPause,
+  verdictWithPauseLifted,
   STALE_BLOCK_MS,
   NATIVE_STALL_MS,
   type AssignedWorkFacts,
@@ -1163,6 +1164,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       violations: {} as Record<string, number>, violationCount: 0, heldByRecoveryOwner: 0, staleBlocked: 0, settling: 0,
       sample: [] as Array<{ identifier: string | null; status: string; reason: string }>,
       violationsBehindPause: 0, violationsBehindPauseByReason: {} as Record<string, number>, heldByRecoveryOwnerBehindPause: 0,
+      heldForBoardWaits: 0, heldForBoardWaitsByReason: {} as Record<string, number>, heldForBoardInViolations: 0,
       violationsBehindPauseSample: [] as Array<{ identifier: string | null; status: string; reason: string; behindPause: PauseWait }> };
     for (let index = 0; index < rows.length; index += 200) {
       const batch = rows.slice(index, index + 200);
@@ -1180,16 +1182,27 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         if (verdict.kind === "ok") {
           const key = verdict.clause === "live_run" ? "live_run" : verdict.clause === "pending_intent" ? `pending:${verdict.intent}` : `waiting:${verdict.reason}`;
           summary.ok[key] = (summary.ok[key] ?? 0) + 1;
-          const behind = unpaused.has(issue.id)
-            ? violationBehindPause(facts.get(issue.id)!, verdict, at, interruptionFact(unpaused.get(issue.id) ?? null)) : null;
+          const taskFacts = facts.get(issue.id)!;
+          const lifted = unpaused.has(issue.id)
+            ? verdictWithPauseLifted(taskFacts, verdict, at, interruptionFact(unpaused.get(issue.id) ?? null)) : null;
+          const behind = lifted && lifted.verdict.kind === "violation" && !lifted.verdict.stale
+            ? { pause: lifted.pause, verdict: lifted.verdict } : null;
+          // A wait the board holds (its recovery hold, or its move), read with
+          // any pause lifted, so a pause changes neither count.
+          const judged = lifted?.verdict ?? verdict;
+          if (!behind && judged.kind === "ok" && judged.clause === "waiting" && heldForBoard(taskFacts, judged)) {
+            summary.heldForBoardWaits += 1;
+            summary.heldForBoardWaitsByReason[judged.reason] = (summary.heldForBoardWaitsByReason[judged.reason] ?? 0) + 1;
+          }
           if (behind) {
             summary.violationsBehindPause += 1;
             const reason = behind.verdict.reason;
             summary.violationsBehindPauseByReason[reason] = (summary.violationsBehindPauseByReason[reason] ?? 0) + 1;
             // A pause changes neither count: a block the hold's owner keeps is
             // still held, as in heldByRecoveryOwner.
-            const hold = facts.get(issue.id)!.activeRecoveryAction;
+            const hold = taskFacts.activeRecoveryAction;
             if (issue.status === "blocked" && hold && !hold.continuedBySweep) summary.heldByRecoveryOwnerBehindPause += 1;
+            else if (heldForBoard(taskFacts, behind.verdict)) summary.heldForBoardInViolations += 1;
             if (summary.violationsBehindPauseSample.length < 20) {
               summary.violationsBehindPauseSample.push({ identifier: issue.identifier, status: issue.status, reason, behindPause: behind.pause });
             }
@@ -1200,6 +1213,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           summary.violationCount += 1;
           const hold = facts.get(issue.id)!.activeRecoveryAction;
           if (issue.status === "blocked" && hold && !hold.continuedBySweep) summary.heldByRecoveryOwner += 1;
+          // A violation the board holds that heldByRecoveryOwner leaves out,
+          // such as an in_progress task under a board-owned hold.
+          else if (heldForBoard(facts.get(issue.id)!, verdict)) summary.heldForBoardInViolations += 1;
           summary.violations[verdict.reason] = (summary.violations[verdict.reason] ?? 0) + 1;
           if (summary.sample.length < 20) summary.sample.push({ identifier: issue.identifier, status: issue.status, reason: verdict.reason });
         }
