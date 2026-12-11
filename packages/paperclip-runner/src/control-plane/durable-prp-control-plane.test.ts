@@ -5399,7 +5399,7 @@ describe("DurablePrpControlPlane", () => {
     } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("reports an oversized semantic result without exposing its content or redispatching", async () => {
+  it("settles an oversized semantic result as a bounded error without exposing its content or redispatching", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-result-limit-"));
     const handler = vi.fn(async () => ({ result: { privateContent: "x".repeat(600_000) } }));
     const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
@@ -5408,12 +5408,14 @@ describe("DurablePrpControlPlane", () => {
       await core.start();
       const client = (await authenticate(core, core.issueBootstrapTicket()))!;
       sendSecure(client, semanticInputEvent());
-      await vi.waitFor(() => expect(core.semanticToolSettlementDiagnostics()).toMatchObject({
-        persistenceFailed: true,
-        failures: [{ callId: "call-1", operationId: "get_task_context", stage: "persist_result", code: "command_payload_too_large" }],
-      }));
-      expect(core.store.state.commands).toEqual([]);
-      expect(core.semanticToolResultsSettled()).toBe(false);
+      // #24335: dropping it left the provider waiting on its own 300 s transport timer.
+      await vi.waitFor(() => expect(core.store.state.commands).toHaveLength(1));
+      expect(core.store.state.commands[0]).toMatchObject({ type: "semantic_tool.result", payload: {
+        callId: "call-1", operationId: "get_task_context", isError: true,
+        result: { error: { code: "semantic_tool_result_too_large", retryable: false } },
+      } });
+      expect(JSON.stringify(core.store.state.commands)).not.toContain("privateContent");
+      expect(core.semanticToolSettlementDiagnostics()).toMatchObject({ persistenceFailed: false, failures: [] });
       expect(JSON.stringify(core.semanticToolSettlementDiagnostics())).not.toContain("privateContent");
       expect(handler).toHaveBeenCalledOnce();
       client.socket.destroy();
