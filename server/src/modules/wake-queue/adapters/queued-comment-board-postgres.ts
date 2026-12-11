@@ -230,8 +230,10 @@ async function readStandaloneQuestionResponse(executor: IssueQueueDb, issue: Aut
   return answer && answer.resolvedByUserId === wake.requestedByActorId ? { interaction: saved.interaction, answer } : null;
 }
 
-async function automaticAnswerAuthor(executor: IssueQueueDb, issue: AutomaticSteeringIssue, run: AutomaticSteeringRun,
-  wake: IssueQueueWake, id: string): Promise<string | null> {
+const unresolvedAnswerReservation = Symbol("unresolvedAnswerReservation");
+
+async function automaticAnswerDisposition(executor: IssueQueueDb, issue: AutomaticSteeringIssue, run: AutomaticSteeringRun,
+  wake: IssueQueueWake, id: string): Promise<string | typeof unresolvedAnswerReservation | null> {
   const context = parseObject(run.contextSnapshot);
   const wakeContext = parseObject(wake.payload?._paperclipWakeContext);
   const result = parseObject(run.resultJson);
@@ -247,12 +249,22 @@ async function automaticAnswerAuthor(executor: IssueQueueDb, issue: AutomaticSte
       !isAutomaticSteeringWake(wake.reason, wakeContext, wake.source)) return null;
 
   const saved = await readStandaloneQuestionResponse(executor, issue, wake, id);
-  if (!saved || !(await readActiveNativeTurn(executor, issue.companyId, run.id)) ||
-      !(await readQueuedInteractionResponse(executor as Db, issue.companyId, issue.id, wake.payload))) return null;
+  if (!saved) return null;
+  const activeTurnId = await readActiveNativeTurn(executor, issue.companyId, run.id);
+  if (!activeTurnId) return null;
+  const response = await readQueuedInteractionResponse(executor as Db, issue.companyId, issue.id, wake.payload);
+  if (!response) return null;
   const { answer } = saved;
   const reservation = parseObject(parseObject(wake.payload?.queuedSteeringReservations)[id]);
-  if (reservation.queueId && (reservation.targetRunId !== run.id ||
-      !await storedSteeringAcknowledgement(executor, { companyId: issue.companyId, runId: run.id, messageId: id }))) return null;
+  if (reservation.queueId) {
+    if (reservation.queueId !== wake.id || reservation.targetRunId !== run.id || reservation.expectedTurnId !== activeTurnId ||
+        reservation.commentUpdatedAt !== response.comment.updatedAt.toISOString() ||
+        reservation.messageDigest !== steeringMessageDigest(response.comment.body)) return null;
+    // Until this exact send is resolved, do not resend it or let later automatic input pass it.
+    if (!await storedSteeringAcknowledgement(executor, { companyId: issue.companyId, runId: run.id, messageId: id })) {
+      return unresolvedAnswerReservation;
+    }
+  }
 
   const runEvents = and(eq(heartbeatRunEvents.companyId, issue.companyId), eq(heartbeatRunEvents.agentId, wake.agentId),
     eq(heartbeatRunEvents.runId, run.id));
@@ -296,8 +308,9 @@ export async function findAutomaticSteeringHead(
     if (steerAnswers && isInteractionWake(wake)) {
       const id = queuedInteractionId(wake.payload);
       if (id && !claimed.has(id)) {
-        const answeredByUserId = await automaticAnswerAuthor(executor, issue, activeRun, wake, id);
-        if (answeredByUserId) return { queueId: wake.id, commentId: id, answeredByUserId };
+        const disposition = await automaticAnswerDisposition(executor, issue, activeRun, wake, id);
+        if (disposition === unresolvedAnswerReservation) return null;
+        if (disposition) return { queueId: wake.id, commentId: id, answeredByUserId: disposition };
       }
       continue;
     }
