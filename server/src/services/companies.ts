@@ -140,9 +140,10 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     updatedAt: companies.updatedAt,
   };
 
-  function enrichCompany<T extends { logoAssetId: string | null; status: string; pauseReason: string | null }>(company: T) {
+  function enrichCompany<T extends { logoAssetId: string | null; status: string; pauseReason: string | null; lastResumedAt?: Date | null }>(company: T) {
+    const { lastResumedAt: _lastResumedAt, ...visible } = company;
     return {
-      ...company,
+      ...visible,
       status: company.status as Company["status"],
       pauseReason: company.pauseReason as Company["pauseReason"],
       logoUrl: company.logoAssetId ? `/api/assets/${company.logoAssetId}/content` : null,
@@ -297,7 +298,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return enrichCompany(hydrated);
     },
 
-    create: async (data: typeof companies.$inferInsert) => {
+    create: async (data: Omit<typeof companies.$inferInsert, "lastResumedAt">) => {
       const created = await createCompanyWithUniquePrefix(data);
       await environmentsSvc.ensureLocalEnvironment(created.id);
       await builtInAgents.autoProvisionBundledAgents(created.id);
@@ -311,7 +312,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
     update: async (
       id: string,
-      data: Partial<typeof companies.$inferInsert> & { logoAssetId?: string | null },
+      data: Partial<Omit<typeof companies.$inferInsert, "lastResumedAt">> & { logoAssetId?: string | null },
       actor: CompanyActivityActor = SYSTEM_COMPANY_ACTOR,
     ) => {
       const budgetPublications: ActivityPublication[] = [];
@@ -367,6 +368,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .set({
             ...companyPatch,
             ...(renamedPrefix ? { issuePrefix: renamedPrefix.toPrefix } : {}),
+            ...(willReactivate ? { lastResumedAt: sql`clock_timestamp()` } : {}),
             updatedAt: new Date(),
           })
           .where(eq(companies.id, id))

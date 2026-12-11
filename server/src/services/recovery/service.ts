@@ -5097,7 +5097,7 @@ export function recoveryService(
 
     for (const issue of candidates) {
       if (handledIssueIds.has(issue.id)) continue;
-      const [company] = await db.select({ status: companies.status, updatedAt: companies.updatedAt })
+      const [company] = await db.select({ status: companies.status, lastResumedAt: companies.lastResumedAt })
         .from(companies).where(eq(companies.id, issue.companyId));
       if (company?.status === "paused") {
         result.skipped += 1;
@@ -5251,10 +5251,10 @@ export function recoveryService(
       }
       // The company can be active before lifecycle clears its holds from the agent.
       // Give lifecycle time to settle instead of making the board own the task.
-      if (!agentInvokable && agent?.companyId === issue.companyId && company?.status === "active" &&
+      if (!agentInvokable && agent?.companyId === issue.companyId && company?.status === "active" && company.lastResumedAt &&
         (agent.lifecycleState === "pausing" || (agent.lifecycleState === "paused" && agent.lifecycleHolds.length > 0)) &&
         agent.lifecycleHolds.every(hold => hold === "company_paused" || hold === "company_archived")) {
-        const until = company.updatedAt.getTime() + SETTLING_MAX_MS;
+        const until = company.lastResumedAt.getTime() + SETTLING_MAX_MS;
         if (Date.now() < until) {
           opts?.onDeferredDeadline?.(until);
           result.skipped += 1;
