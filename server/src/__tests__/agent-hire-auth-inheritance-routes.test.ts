@@ -296,7 +296,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       });
       const res = await hire(agentActor(companyId, parent.id), companyId, {
         name: "Private native Codex child", role: "engineer", adapterType: "paperclip_runner",
-        adapterConfig: { provider: "codex", model: "gpt-5.4" },
+        adapterConfig: { provider: "codex", model: "gpt-5.4", modelReasoningEffort: "medium" },
       });
       expect(res.status, JSON.stringify(res.body)).toBe(201);
       const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
