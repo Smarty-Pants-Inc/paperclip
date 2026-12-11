@@ -55,6 +55,7 @@ import {
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
 import { toolConnections } from "@paperclipai/db";
+import { withCompanyInstructionsPrefix } from "../services/company-instructions-prefix.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
@@ -2759,12 +2760,20 @@ export function agentRoutes(
       return (updated as T | null) ?? { ...agent, adapterConfig: nextAdapterConfig };
     }
 
-    const files = input?.files
+    const entryFile = input?.entryFile ?? "AGENTS.md";
+    const suppliedOrDefault = input?.files
       ?? await loadDefaultAgentInstructionsBundle(resolveDefaultAgentInstructionsBundleRole(agent.role));
+    // The company's instructions prefix (Board-owned; empty = off) goes first in the entry file, for supplied and
+    // default text alike, in this request before the new agent can be given work.
+    const [company] = await db.select({ instructionsPrefix: companies.instructionsPrefix }).from(companies)
+      .where(eq(companies.id, agent.companyId));
+    const files = company?.instructionsPrefix?.trim()
+      ? { ...suppliedOrDefault, [entryFile]: withCompanyInstructionsPrefix(suppliedOrDefault[entryFile] ?? "", company.instructionsPrefix) }
+      : suppliedOrDefault;
     const materialized = await instructions.materializeManagedBundle(
       agent,
       files,
-      { entryFile: input?.entryFile ?? "AGENTS.md", replaceExisting: false },
+      { entryFile, replaceExisting: false },
     );
     const nextAdapterConfig = { ...materialized.adapterConfig };
     delete nextAdapterConfig.promptTemplate;
