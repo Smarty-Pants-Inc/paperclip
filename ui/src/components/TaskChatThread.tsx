@@ -4607,9 +4607,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       latestUserComment.steeredIntoRunId === statusLineRun.id ||
       toMs(latestUserComment.createdAt) >= toMs(statusLineRun.createdAt))
     ? latestUserComment : null;
-  // The strip can show status before execution starts. Only its own run
-  // supplies elapsed time; a new send or steer doesn't restart that clock.
-  const statusLineRunClock = statusLineRun ? runClocksById.get(statusLineRun.id) : undefined;
+  // Working time belongs to the run. When stopping its current reply, use
+  // the same turn's start as the stopped footer, not a previous send's clock.
+  const stoppingTurnClock = stoppingReply && statusLineRun?.id === tailRunId && tailClock?.startedAtMs != null
+    ? tailClock : undefined;
+  const statusLineClock = stoppingTurnClock ?? (statusLineRun ? runClocksById.get(statusLineRun.id) : undefined);
   // Status may use a legacy ACK as delivery, but never as a placement read.
   // Input-aware streams must identify this question's own session input.
   const statusLineTranscript = statusLineRun ? transcriptByRun.get(statusLineRun.id) ?? [] : [];
@@ -4674,9 +4676,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
-    clockKey={`${statusLineRun.id}:${statusLineRunClock?.startedAtMs ?? ""}`}
-    startedAtMs={statusLineRunClock?.startedAtMs ?? null}
-    finishedAtMs={statusLineRunClock?.finishedAtMs}
+    clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
+    clockScope={stoppingTurnClock ? "turn" : "run"}
+    startedAtMs={statusLineClock?.startedAtMs ?? null}
+    finishedAtMs={statusLineClock?.finishedAtMs}
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
       execution: liveExecution,
