@@ -1792,7 +1792,7 @@ describe("startServer feedback export wiring", () => {
     } finally { release(); await starting; timer.mockRestore(); }
   });
 
-  it.each([false, true])("joins timed-out workspace repairs before teardown with hot-restart skipDrain=%s", async skipDrain => {
+  it.each([false, true])("joins timed-out workspace repairs before teardown, for a bounded time, with hot-restart skipDrain=%s", async skipDrain => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
     let releaseFirst!: () => void;
     let releaseSecond!: () => void;
@@ -1839,12 +1839,18 @@ describe("startServer feedback export wiring", () => {
       await settleStartupHousekeeping();
       expect(appShutdown).not.toHaveBeenCalled();
       expect(stopped).toBe(false);
-      releaseSecond();
+      // A repair that stays stalled for the whole join bound no longer holds the exit.
+      await vi.advanceTimersByTimeAsync(30_000);
       await stopping;
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({ step: "workspace_recovery_stop_join", timeoutMs: 30_000 }),
+        "shutdown step timed out; continuing shutdown without it",
+      );
       expect(appShutdown).toHaveBeenCalledOnce();
       expect(app.locals.paperclipDatabaseClosing).toBe(true);
       expect(stopped).toBe(true);
       expect(stop).toHaveBeenCalledOnce();
+      releaseSecond();
     } finally {
       releaseFirst();
       releaseSecond();

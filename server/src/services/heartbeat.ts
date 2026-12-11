@@ -1137,6 +1137,7 @@ export function heartbeatService(
     sweepPendingCleanupLeases,
     markNativeOwnershipUnverified,
     prepareHotRestartShutdown,
+    closeIdleWarmSessionsForShutdown,
     reconcileHotRestartAdoption,
     recoverNativeRunsAfterRestart,
     recoverActiveExecutions,
@@ -5132,6 +5133,7 @@ export function heartbeatService(
       }),
 
     prepareHotRestartShutdown,
+    closeIdleWarmSessionsForShutdown,
     reconcileHotRestartAdoption,
     recoverNativeRunsAfterRestart: async (...args: Parameters<typeof recoverNativeRunsAfterRestart>) => {
       await recoverUnlaunchedConfiguration(args[1]);

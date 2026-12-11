@@ -286,8 +286,13 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             // Shared prover: the receipt's PID space, or this host for older receipts.
             const copybackProof = await proveCopybackOwnerGone(prior);
             const bootProof = copybackProof.reason === "controller_stopped" || copybackProof.reason === "controller_fenced";
-            const canRecoverRemote = input.recoverAcceptedRemoteSnapshot && crossProcessWorkEnabled()
-              && run.profile?.nativeWorkspaceSync == null;
+            // A remote save writes no files on this host. Its owner checks this lock and its token before
+            // it publishes, and the commit rechecks the workspace's epoch, writer and parent snapshot. A
+            // same-run successor joins the same save operation and its immutable capture, so an old owner
+            // that still commits publishes that same snapshot. So a gone owner boot proves no other writer
+            // remains with one process too: a stop that left the save running, or a container replaced
+            // under a new hostname. Host copyback keeps its child proof.
+            const canRecoverRemote = input.recoverAcceptedRemoteSnapshot && run.profile?.nativeWorkspaceSync == null;
             const pidProof = canRecoverRemote && prior.hostHash && copybackProof.verdict === "gone"
               && (copybackProof.reason === "pid_dead" || copybackProof.reason === "pid_reused") ? copybackProof.reason : null;
             const remoteSnapshot = canRecoverRemote && (pidProof || bootProof || copybackOwnerOnAnotherHost(copybackProof))
@@ -295,10 +300,10 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             // Both proofs stand for a remote save only; the claim rechecks this authority under its row lock.
             const remoteReference = remoteSnapshot?.success && prior.controllerBootId
               && await remoteSnapshotAuthorityHeld(input.db, input, remoteSnapshot.data) ? remoteSnapshot.data : null;
-            if (remoteReference && prior.controllerBootId && pidProof) {
-              controllerProof = { reason: pidProof, previousBootId: prior.controllerBootId };
-              controllerProofReference = remoteReference;
-            } else if (remoteReference && prior.controllerBootId) {
+            if (remoteReference && prior.controllerBootId) {
+              // The owner boot's own lease is read first, for every proof. A PID proof compares process
+              // start times, which a clock step can move (they are derived from /proc/stat btime), so it
+              // never stands against a lease that is still live or in its grace.
               const [attempt] = await input.db.select({ updatedAt: workspaceOperations.updatedAt }).from(workspaceOperations).where(and(
                 eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.heartbeatRunId, input.runId),
                 eq(workspaceOperations.phase, "workspace_finalize"),
@@ -307,10 +312,12 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
                 sql`${workspaceOperations.metadata}#>>'{finalizeOwner,bootId}' = ${prior.controllerBootId}`,
               )).orderBy(sql`${workspaceOperations.updatedAt} desc`).limit(1);
               const state = await proveControllerInstance(input.db, prior.controllerBootId, attempt?.updatedAt ?? null);
-              if (state === "stopped" || state === "fenced") {
-                controllerProof = { reason: state === "fenced" ? "controller_fenced" : "controller_stopped", previousBootId: prior.controllerBootId };
+              if (state === "live" || state === "grace") return { acquired: false, reason: "busy" } as const;
+              const reason = state === "fenced" ? "controller_fenced" as const : state === "stopped" ? "controller_stopped" as const : pidProof;
+              if (reason) {
+                controllerProof = { reason, previousBootId: prior.controllerBootId };
                 controllerProofReference = remoteReference;
-              } else if (state === "live" || state === "grace") return { acquired: false, reason: "busy" } as const;
+              }
             }
             if (!controllerProof && copybackProof.verdict !== "gone") return requireStopVerification();
             // A dead parent may have orphaned tar/Git children. Only a durable
