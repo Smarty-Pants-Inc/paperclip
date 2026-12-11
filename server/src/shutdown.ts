@@ -104,6 +104,16 @@ function createShutdownStepBudget(input: {
   };
 }
 
+/**
+ * The part of the pre-drain budget that every step before the hot-restart
+ * session close shares: stock's 20 s, and never more than half the budget.
+ * The rest belongs to the session close alone, so a stalled worker stop can no
+ * longer leave it 0 ms with idle owners unreached.
+ */
+export function preDrainStopsBudgetMs(budgetMs: number): number {
+  return Math.min(PRE_DRAIN_SHUTDOWN_BUDGET_MS, Math.floor(budgetMs / 2));
+}
+
 export function createPreDrainShutdownBudget(input: {
   signal: "SIGINT" | "SIGTERM";
   budgetMs?: number;
@@ -111,8 +121,12 @@ export function createPreDrainShutdownBudget(input: {
   now?: () => number;
 }) {
   const budgetMs = input.budgetMs ?? preDrainShutdownBudgetMs();
-  input.log.info({ signal: input.signal, budgetMs }, "pre-drain shutdown budget");
-  return createShutdownStepBudget({ ...input, budgetMs });
+  const stopsBudgetMs = preDrainStopsBudgetMs(budgetMs);
+  input.log.info({ signal: input.signal, budgetMs, stopsBudgetMs }, "pre-drain shutdown budget");
+  // Both deadlines start now: whatever the stops use, the session close keeps
+  // at least budgetMs - stopsBudgetMs of the whole budget.
+  const stops = createShutdownStepBudget({ ...input, budgetMs: stopsBudgetMs });
+  return { ...createShutdownStepBudget({ ...input, budgetMs }), stops };
 }
 
 /** Each step after the run drain gets only what is left of one shared deadline. */

@@ -26,6 +26,7 @@ import {
   coordinateHeartbeatSchedulerShutdown,
   createPostDrainShutdownBudget,
   createPreDrainShutdownBudget,
+  preDrainStopsBudgetMs,
   drainRunExecutionFinalizersForShutdown,
   finalizeServerShutdown,
   finishServiceShutdown,
@@ -546,6 +547,7 @@ describe("runBoundedShutdownStep", () => {
 describe("createPreDrainShutdownBudget", () => {
   it("reads its budget from PAPERCLIP_PRE_DRAIN_SHUTDOWN_BUDGET_MS, else stock's 20 s", () => {
     expect(preDrainShutdownBudgetMs({})).toBe(20_000);
+    expect([20_000, 120_000].map(preDrainStopsBudgetMs)).toEqual([10_000, 20_000]);
     expect(preDrainShutdownBudgetMs({ PAPERCLIP_PRE_DRAIN_SHUTDOWN_BUDGET_MS: "180000" })).toBe(180_000);
     expect(preDrainShutdownBudgetMs({ PAPERCLIP_PRE_DRAIN_SHUTDOWN_BUDGET_MS: "700000" })).toBe(600_000);
     for (const bad of ["", "0", "180", "0x10", "1.5", "abc"]) {
@@ -574,15 +576,16 @@ describe("createPreDrainShutdownBudget", () => {
     }
   });
 
-  it("reaches the run drain within the budget when every pre-drain step hangs", async () => {
+  it("reaches the run drain within the budget when every pre-drain step hangs, keeping the session close its own slice", async () => {
     vi.useFakeTimers();
     try {
-      const budget = createPreDrainShutdownBudget({ signal: "SIGTERM", budgetMs: 1_000, log: stubLogger() });
+      const log = stubLogger();
+      const budget = createPreDrainShutdownBudget({ signal: "SIGTERM", budgetMs: 1_000, log });
       const hang = () => new Promise<void>(() => undefined);
       const drain = vi.fn(async () => ({ interrupted: 1 }));
       const shutdown = (async () => {
-        await budget.run("skill_source_sync_stop", hang);
-        await budget.run("delivery_work_stop", hang);
+        await budget.stops.run("skill_source_sync_stop", hang);
+        await budget.stops.run("delivery_work_stop", hang);
         await coordinateHeartbeatSchedulerShutdown({
           signal: "SIGTERM",
           prepareHotRestartShutdown: async () => {
@@ -592,7 +595,7 @@ describe("createPreDrainShutdownBudget", () => {
             throw new Error("hot-restart shutdown preparation timed out");
           },
           waitForHeartbeatSchedulerIdle: async () => {
-            await budget.run("scheduler_idle", hang);
+            await budget.stops.run("scheduler_idle", hang);
           },
         });
         return drain();
@@ -604,6 +607,11 @@ describe("createPreDrainShutdownBudget", () => {
       await expect(shutdown).resolves.toEqual({ interrupted: 1 });
       expect(drain).toHaveBeenCalledOnce();
       expect(Date.now() - startedAt).toBeLessThan(1_010);
+      // The stalled stops shared half; the session close still had the other half.
+      const step = (name: string) => log.info.mock.calls.find(([fields]) => (fields as { step?: string }).step === name)?.[0] as
+        { timeoutMs: number } | undefined;
+      expect(step("delivery_work_stop")?.timeoutMs).toBe(0);
+      expect(step("hot_restart_prepare")?.timeoutMs).toBeGreaterThanOrEqual(495);
     } finally {
       vi.useRealTimers();
     }

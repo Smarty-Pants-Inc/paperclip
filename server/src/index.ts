@@ -2386,47 +2386,49 @@ async function startServerWithDatabaseTeardown(
     },
       drainRequests: abort => drainHttpRequestWork(app, abort) });
     const preDrain = createPreDrainShutdownBudget({ signal, log: logger });
-    await preDrain.run("run_start_handover_release", async () => {
+    // Every step before the session close shares only preDrain.stops; the rest
+    // of the budget is kept for the close itself (hot_restart_prepare below).
+    await preDrain.stops.run("run_start_handover_release", async () => {
       await runStartRelease;
       // A failed clear is retried once more before the workers stop.
       await runStartHandover?.release();
     });
-    await preDrain.run("systemd_notify", () =>
+    await preDrain.stops.run("systemd_notify", () =>
       systemdNotify(["--stopping", `--status=Stopping after ${signal}`]));
     heartbeatSchedulerStopped = true;
     skillVersionRetentionWorker?.unsubscribe();
-    await preDrain.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
+    await preDrain.stops.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
-    await preDrain.run("skill_source_sync_stop", () => skillSourceSync.stop());
+    await preDrain.stops.run("skill_source_sync_stop", () => skillSourceSync.stop());
     unsubscribeChatCompletions?.();
     unsubscribeNativeResponsePresentation?.();
     unsubscribeNativeWorkspaceFinalization?.();
     unsubscribeRetainedNativeSessionCleanup?.();
     // B can accept Stop/answers while A still owns an execution. Preserve the
     // owner command workers and their transport until the handoff below ends.
-    const deliveryWorkStop = await preDrain.run("delivery_work_stop", () => deliveryWork.stop(ownsNativeCommands ? new Set([
+    const deliveryWorkStop = await preDrain.stops.run("delivery_work_stop", () => deliveryWork.stop(ownsNativeCommands ? new Set([
       DELIVERY_QUEUES.nativeCancellation, DELIVERY_QUEUES.nativeRuntimeResponses,
       ...(steeringDelivery ? [DELIVERY_QUEUES.nativeSteering] : []),
       ...(deploymentHints ? [DELIVERY_QUEUES.question, DELIVERY_QUEUES.deploymentNotifications, DELIVERY_QUEUES.liveInvalidations] : []),
     ]) : undefined));
     await afterStalledShutdownStep(deliveryWorkStop, () => abortStuckMultipartUploads(signal));
-    await preDrain.run("run_evidence_migration_stop", async () => {
+    await preDrain.stops.run("run_evidence_migration_stop", async () => {
       await runEvidenceMigrationWork?.stop();
     });
-    await preDrain.run("provider_trace_retention_stop", () => providerTraceRetentionWork.stop());
-    await preDrain.run("tool_connection_content_deletion_stop", () => toolConnectionContentDeletionWork.stop());
-    await preDrain.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
-    await preDrain.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
-    await preDrain.run("skill_version_retention_dispose", async () => {
+    await preDrain.stops.run("provider_trace_retention_stop", () => providerTraceRetentionWork.stop());
+    await preDrain.stops.run("tool_connection_content_deletion_stop", () => toolConnectionContentDeletionWork.stop());
+    await preDrain.stops.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
+    await preDrain.stops.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
+    await preDrain.stops.run("skill_version_retention_dispose", async () => {
       await skillVersionRetentionWorker?.dispose();
     });
     const workspaceRecoveryStop = workspaceRecoveryWork.stop();
-    await afterStalledShutdownStep(await preDrain.run("workspace_recovery_stop", () => workspaceRecoveryStop),
+    await afterStalledShutdownStep(await preDrain.stops.run("workspace_recovery_stop", () => workspaceRecoveryStop),
       () => abortStuckMultipartUploads(signal));
     unregisterTerminalWorkspaceProbe?.();
     unsubscribeNativeWorkspaceSyncRetention?.();
 
-    if (nativeHandOff) await preDrain.run("native_run_hand_off", () => nativeHandOff);
+    if (nativeHandOff) await preDrain.stops.run("native_run_hand_off", () => nativeHandOff);
     const prepareHotRestart = prepareHotRestartShutdown;
     const heartbeatShutdown = await coordinateHeartbeatSchedulerShutdown({
       signal,
@@ -2440,7 +2442,7 @@ async function startServerWithDatabaseTeardown(
         }
         : null,
       waitForHeartbeatSchedulerIdle: async () => {
-        await preDrain.run("scheduler_idle", waitForHeartbeatSchedulerIdle);
+        await preDrain.stops.run("scheduler_idle", waitForHeartbeatSchedulerIdle);
       },
     });
     const skipHeartbeatDrain = heartbeatShutdown.hotRestart?.skipDrain === true;

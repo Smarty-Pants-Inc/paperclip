@@ -17,6 +17,23 @@ type AttemptInput = Parameters<typeof attemptNativeWorkspaceFinalization>[0];
 
 const OWNERSHIP_RECHECK_MS = 30_000;
 
+/**
+ * A copy-back has no wall-clock bound and does not observe this worker stop, so
+ * a stopping worker stops waiting for it instead of holding shutdown for the
+ * rest of a sandbox export. The attempt is then left exactly as a controller
+ * exit leaves it: its lock and receipt end with this process and the next
+ * owner settles it.
+ */
+function untilWorkerStops<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new Error("Native workspace finalization stopped"));
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
+}
+
 export function nativeWorkspaceFinalizationWork(db: Db, options: {
   environmentRuntime?: AttemptInput["environmentRuntime"];
   pluginWorkerManager?: AttemptInput["pluginWorkerManager"];
@@ -84,9 +101,9 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
       return { ...due, dueAt: Date.now() + OWNERSHIP_RECHECK_MS };
     }
     if (signal?.aborted) throw new Error("Native workspace finalization stopped");
-    const outcome = await measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
+    const outcome = await untilWorkerStops(measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
       db, runId: current.id, environmentRuntime: options.environmentRuntime, pluginWorkerManager: options.pluginWorkerManager,
-    }));
+    })), signal);
     if (outcome.kind === "retry") return { ...due, dueAt: outcome.retryAt.getTime() };
     if (outcome.kind === "waiting") {
       // A pending stop proof rechecks on its own; the board action stays visible meanwhile.
