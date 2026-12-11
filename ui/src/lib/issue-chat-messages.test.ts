@@ -1598,7 +1598,7 @@ describe("buildIssueChatMessages", () => {
 
     expect(messages).toHaveLength(1);
     expect(messages[0]?.metadata.custom).toMatchObject({
-      chainOfThoughtLabel: "Paused by board after 1 minute",
+      chainOfThoughtLabel: "Paused by a user after 1 minute",
       runStatus: "cancelled",
     });
   });
@@ -1639,7 +1639,7 @@ describe("buildIssueChatMessages", () => {
 
     expect(messages).toHaveLength(1);
     expect(messages[0]?.metadata.custom).toMatchObject({
-      chainOfThoughtLabel: "Interrupted by board after 1 minute",
+      chainOfThoughtLabel: "Interrupted by a user after 1 minute",
       runOperatorInterrupted: true,
       runStatus: "cancelled",
     });
