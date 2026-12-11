@@ -698,12 +698,16 @@ function recheckSteeringDelivery(db: Db, { issue, commentId, queueId }: SteerQue
   });
 }
 
+function automaticSendPending(send: AutomaticSteeringSend) {
+  return sql`${heartbeatRuns.resultJson}->'automaticSteeringSends' @> ${JSON.stringify([{
+    attemptId: send.attemptId, queueId: send.queueId, commentId: send.commentId, state: "pending",
+  }])}::jsonb`;
+}
+
 function automaticOwnerScope(input: SteerQueuedCommentInput, owner: NativeCommandOwner, send?: AutomaticSteeringSend) {
   return and(eq(heartbeatRuns.status, "running"),
     nativeCommandOwnerLiveCondition({ companyId: input.issue.companyId, runId: input.targetRunId, owner }),
-    send ? sql`${heartbeatRuns.resultJson}->'automaticSteeringSends' @> ${JSON.stringify([{
-      attemptId: send.attemptId, queueId: send.queueId, commentId: send.commentId, state: "pending",
-    }])}::jsonb` : undefined);
+    send ? automaticSendPending(send) : undefined);
 }
 
 export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueueOptions & { command?: NativeSteeringCommand;
@@ -960,17 +964,16 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
         return { queue, turnId, duplicate: false };
       });
     } catch (error) {
-      // A send that was refused releases its record, under the same owner checks; an uncertain one keeps it.
       const refused = claimed;
-      if (refused && !adapter.isDeliveryUncertain(error, true)) await adapter.withLockedTarget(input, async (_locked, tx) => {
+      const release = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+      if (refused && !adapter.isDeliveryUncertain(error, true)) await release.withLockedTarget(input, async (_locked, tx) => {
         const run = await lockRun(tx);
         const result = parseObject(run?.result);
-        if (refused.identity) await rejectSteeredIdentity(tx, refused.identity);
         const [written] = await tx.update(heartbeatRuns).set({ resultJson: { ...result,
           automaticSteeringSends: automaticSteeringSends(result).map(saved =>
             saved.attemptId === refused.send.attemptId ? { ...saved, state: "rejected" as const } : saved) } })
-          .where(and(runScope, automaticOwnerScope(input, owner, refused.send))).returning({ id: heartbeatRuns.id });
-        if (!written) throw new Error("native_steering_owner_changed");
+          .where(and(runScope, automaticSendPending(refused.send))).returning({ id: heartbeatRuns.id });
+        if (written && refused.identity) await rejectSteeredIdentity(tx, refused.identity);
       }).catch(() => undefined);
       throw error;
     }
