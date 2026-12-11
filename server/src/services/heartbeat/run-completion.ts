@@ -8,6 +8,7 @@ import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { PREDECESSOR_RETIREMENT_FALLBACK_KEY, readPredecessorRetirementFallback, type PredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
+import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fallback.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
@@ -201,6 +202,8 @@ export interface FailHeartbeatRunInput extends RunCompletionInput {
   taskSession: TaskSession;
   /** Set when the run failed on an unretired predecessor and its next attempt was prepared for a fresh sandbox. */
   predecessorRetirementFallback?: PredecessorRetirementFallback | null;
+  /** Settle the possible native Retry renewal after this executor's lease cleanup. */
+  deferRetirementRetry?: (finish: (cleanupSettled: boolean) => Promise<void>) => void;
 }
 
 export interface FailHeartbeatRunSetupInput {
@@ -1432,21 +1435,39 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
    * interaction keeps its response through its own continuation retry. Its own
    * coordinator, claimed or not, ends without a result: nothing ran under it.
    */
-  async function schedulePredecessorRetirementFallbackRetry(run: Run, agent: Agent, fallback: PredecessorRetirementFallback | null | undefined) {
-    if (!fallback || run.status !== "failed") return null;
-    const scheduled = await schedulePredecessorRetirementContinuation(run, agent, fallback);
-    if (scheduled?.outcome !== "scheduled") {
-      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"continuationScheduling":"refused"}'::jsonb` })
-        .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "failed")))
-        .catch(error => logger.warn({ err: error, runId: run.id }, "could not record that a run's continuation was not scheduled"));
-    }
-    return scheduled;
+  async function recordPredecessorRetirementRetryRefusal(run: Run) {
+    await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"continuationScheduling":"refused"}'::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "failed")))
+      .catch(error => logger.warn({ err: error, runId: run.id }, "could not record that a run's continuation was not scheduled"));
   }
 
-  async function schedulePredecessorRetirementContinuation(run: Run, agent: Agent, fallback: PredecessorRetirementFallback) {
+  async function schedulePredecessorRetirementFallbackRetry(run: Run, agent: Agent, fallback: PredecessorRetirementFallback,
+    defer?: (schedule: (cleanupSettled: boolean) => Promise<{ outcome: string } | null>) => void) {
+    if (run.status !== "failed") return null;
+    // A deferral is supplied only for the canonical native Task Retry candidate.
+    const settled = await settlePredecessorRetirementFallback(run, fallback, defer ? run.issueId : null);
+    if (settled && "run" in settled) {
+      const schedule = async (cleanupSettled: boolean) => {
+        const result = cleanupSettled ? await schedulePredecessorRetirementContinuation(settled.run, agent) : null;
+        if (result?.outcome !== "scheduled") await recordPredecessorRetirementRetryRefusal(run);
+        return result;
+      };
+      if (defer) {
+        defer(schedule);
+        return { outcome: "deferred_until_cleanup" as const };
+      }
+      return schedule(true);
+    }
+    await recordPredecessorRetirementRetryRefusal(run);
+    return settled;
+  }
+
+  async function settlePredecessorRetirementFallback(run: Run, fallback: PredecessorRetirementFallback, candidateIssueId: string | null):
+    Promise<{ run: Run } | { outcome: "workspace_preservation_required" } | null> {
     // Files this run's setup may have written are never dropped: without the
     // shared unchanged-files proof the workspace stays dirty and preserved.
-    const released = await releaseUnchangedFallbackWorkspace(db, run).catch((error) => {
+    const nativeCandidate = candidateIssueId ? { issueId: candidateIssueId, fallback } : undefined;
+    const released = await releaseUnchangedFallbackWorkspace(db, run, nativeCandidate).catch((error) => {
       logger.warn({ err: error, runId: run.id }, "could not prove the failed run left its workspace unchanged");
       return false;
     });
@@ -1454,6 +1475,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     try {
       // Recorded only once the workspace is settled: it makes the run eligible for retry.
       if (!readPredecessorRetirementFallback(run.resultJson)) {
+        // Preserve the existing dispatch hint. Renewal admission checks the
+        // canonical Block transition under the issue and run locks instead.
         const [task] = run.issueId ? await db.select({ status: issues.status }).from(issues)
           .where(and(eq(issues.companyId, run.companyId), eq(issues.id, run.issueId))) : [];
         const record = { [PREDECESSOR_RETIREMENT_FALLBACK_KEY]: { ...fallback, ...(task ? { issueStatusAtFailure: task.status } : {}) },
@@ -1470,6 +1493,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       logger.warn({ err: error, runId: run.id }, "could not close the native coordinator of a run that did no provider work");
       return null;
     }
+    return { run };
+  }
+
+  async function schedulePredecessorRetirementContinuation(run: Run, agent: Agent) {
     // An answered interaction keeps its own wake, so the retry still carries
     // the answer as a resolved-interaction continuation, in the uncharged lane.
     const wakeReason = isResolvedInteractionContinuationWakeContext(run.contextSnapshot)
@@ -1762,9 +1789,31 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             : null;
         runnerRevisionWaitOutcome = runnerRevisionWait?.outcome;
         reportRunnerRevisionDecision(runnerRevisionWait?.outcome === "scheduled" ? "scheduled" : "not_scheduled");
+        const releaseClaim = async (nativeRetry?: { outcome: string } | null, retirementDecided = false) => {
+          await releaseIssueExecutionAndPromote(livenessRun, {
+            // Native recovery owns the original heartbeat run through
+            // exhaustion. A terminal coordinator must not spawn a generic
+            // retryOfRunId chain for the same provider work.
+            suppressImmediateRecovery: retirementDecided || nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
+              || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
+              || runnerRevisionWait?.outcome === "retry_exhausted" || nativeRetry?.outcome === "scheduled",
+          });
+          await handleIssueReviewPathDisposition(livenessRun);
+        };
+        const defer = input.deferRetirementRetry;
         const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null ? null
           : !stoppedDuringFailure && predecessorRetirementFallback
-            ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
+            ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback,
+              defer && await isNativeRetirementRetryCandidate(db, livenessRun, predecessorRetirementFallback).catch(error => {
+                logger.warn({ err: error, runId: run.id }, "could not read the original Task Retry before teardown");
+                return false;
+              }) ? schedule => defer(async cleanupSettled => {
+                // Keep B's claim while its own lease is going through teardown.
+                // Once this decision is made, release/promote without another
+                // automatic recovery attempt, even if renewal was refused.
+                try { await schedule(cleanupSettled); }
+                finally { await releaseClaim(null, true); }
+              }) : undefined)
             : await scheduleNativePreDispatchRetry(livenessRun, agent);
         // The workspace may hold this run's setup files: the caller preserves it as today.
         preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
@@ -1781,16 +1830,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
         // Another retry that took over after a failed storage wait keeps the promise.
         await settleStorageWaitMessage(livenessRun, fallbackRetry?.outcome === "scheduled" ? fallbackRetry : storageWait, err);
-        await releaseIssueExecutionAndPromote(livenessRun, {
-          // Native recovery owns the original heartbeat run through
-          // exhaustion. Once its durable coordinator has classified a
-          // terminal failure, generic issue recovery must not create a
-          // replacement retryOfRunId chain for the same provider work.
-          suppressImmediateRecovery: nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
-            || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
-            || runnerRevisionWait?.outcome === "retry_exhausted" || nativePreDispatchRetry?.outcome === "scheduled",
-        });
-        await handleIssueReviewPathDisposition(livenessRun);
+        if (nativePreDispatchRetry?.outcome !== "deferred_until_cleanup") await releaseClaim(nativePreDispatchRetry);
 
         await updateRuntimeState(
           agent,
