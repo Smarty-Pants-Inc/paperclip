@@ -218,6 +218,7 @@ import {
   systemNoticeLabelForTone,
 } from "../lib/system-notice-comment";
 import type {
+  IssueComment,
   IssueCommentMetadata,
   IssueCommentPresentation,
   SourceTrustMetadata,
@@ -659,7 +660,7 @@ interface IssueChatThreadProps {
     runSettings?: ComposerRunSettings,
     nativeCommand?: "swarm",
     chatDelivery?: import("@/lib/composer-draft").ChatSendDelivery,
-  ) => Promise<void>;
+  ) => Promise<IssueComment | void>;
   onCancelRun?: () => Promise<void>;
   stopPending?: boolean;
   stopScope?: "leaf" | "subtree";
@@ -6217,7 +6218,7 @@ export function IssueChatThread({
       clientRequestId ??= createUuid();
       const attempt = beginSubmission(clientRequestId, undefined, reopen);
       try {
-        await (chatDelivery
+        return await (chatDelivery
           ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery)
           : nativeCommand
           ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand)
@@ -6234,8 +6235,9 @@ export function IssueChatThread({
   const runtime = usePaperclipIssueRuntime({
     messages,
     isRunning,
-    onSend: ({ body, reopen, reassignment, attachmentIds }) =>
-      sendComposerComment(body, reopen, reassignment, attachmentIds),
+    onSend: async ({ body, reopen, reassignment, attachmentIds }) => {
+      await sendComposerComment(body, reopen, reassignment, attachmentIds);
+    },
     onCancel: onCancelRun,
   });
 

@@ -1374,16 +1374,7 @@ type IssueDetailChatTabProps = {
     vote: "up" | "down",
     options?: { allowSharing?: boolean; reason?: string },
   ) => Promise<void>;
-  onAdd: (
-    body: string,
-    reopen?: boolean,
-    reassignment?: CommentReassignment,
-    attachmentIds?: string[],
-    clientRequestId?: string,
-    runSettings?: ComposerRunSettings,
-    nativeCommand?: "swarm",
-    chatDelivery?: ChatSendDelivery,
-  ) => Promise<void>;
+  onAdd: TaskChatThreadProps["onAdd"];
   onImageUpload: (file: File) => Promise<string>;
   onAttachImage: (file: File) => Promise<IssueAttachment | void>;
   onInterruptQueued: (runId: string | null, expected?: QueuedInterruptWitness) => Promise<IssueQueuedCommentQueue | void>;
@@ -5718,8 +5709,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           next.set(comment.id, context.queuedCommentTargetRunId!);
           return next;
         });
+      }
+      // The server can have a newer live reply than our optimistic snapshot.
+      if (context?.queuedCommentTargetRunId || comment.chatInterrupt?.status === "not_applied") {
         void queryClient.invalidateQueries({
-          queryKey: queryKeys.issues.queuedComments(issueId ?? comment.issueId),
+          queryKey: queryKeys.issues.queuedComments(comment.issueId),
+          exact: true,
         });
       }
       if (issue?.conversationAgentId) {
@@ -7614,12 +7609,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               attachmentIds,
               clientRequestId,
               runSettings,
-            })
+            }).then(result => result.comment ?? undefined)
           : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings,
               chatDelivery: issue?.conversationAgentId ? delivery : undefined });
       pendingCommentSubmissionRef.current = submission;
       try {
-        await submission;
+        return await submission;
       } finally {
         if (pendingCommentSubmissionRef.current === submission) {
           pendingCommentSubmissionRef.current = null;

@@ -4900,8 +4900,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       explicitlyOpenedInputRef.current = null;
       setTakeoverMode("normal");
       try {
-        await onAdd(...args);
+        const comment = await onAdd(...args);
         dismissInput(pendingComposerInputs.map(input => input.kind === "durable" ? input.interaction.id : input.key));
+        return comment;
       } catch (error) {
         if (inputSelectionVersionRef.current === selectionVersion) {
           explicitlyOpenedInputRef.current = selectedPendingInput?.key ?? null;
@@ -4917,7 +4918,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
   const sendMcpAppMessage = useCallback(
-    (body: string, clientRequestId: string) => handleThreadAdd(body, undefined, undefined, undefined, clientRequestId),
+    async (body: string, clientRequestId: string) => {
+      await handleThreadAdd(body, undefined, undefined, undefined, clientRequestId);
+    },
     [handleThreadAdd],
   );
   const requestRun = [...runs].filter(run => latestUserComment && requestCommentByRun.get(run.id) === latestUserComment.id)
