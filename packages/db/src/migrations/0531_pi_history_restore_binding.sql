@@ -1,0 +1,176 @@
+-- paperclip:migration-compat online_compatible: Adds a new table and read-only function with no changes to existing tables or callers.
+
+-- Only the table owner manages the exact company, environment, and agent allowlist.
+create table if not exists public.pi_history_restore_allowlist (
+  company_id     uuid not null,
+  environment_id uuid not null,
+  agent_id       uuid not null,
+  note           text not null,
+  created_at     timestamptz not null default now(),
+  primary key (company_id, environment_id, agent_id)
+);
+revoke all on public.pi_history_restore_allowlist from public;
+--> statement-breakpoint
+
+-- The caller gets a binding, a no-stamp sentinel, or no rows. The function does not restore data.
+create or replace function public.pi_history_restore_binding(
+  p_company uuid, p_destination_run uuid, p_destination_provider_lease text)
+returns table (agent_id uuid, predecessor_run_id uuid, finished_at timestamptz, session_id text, last_admission_at timestamptz)
+language sql
+stable
+security definer
+set search_path = pg_catalog, public
+as $fn$
+with
+-- Require a single active destination lease, its running Pi run, and an allowlist entry.
+dst_lease as (
+  select l.*
+    from public.environment_leases l
+   where l.company_id = p_company
+     and l.heartbeat_run_id = p_destination_run
+     and l.provider_lease_id = p_destination_provider_lease
+     and l.provider = 'boat'
+     and l.status = 'active'
+     and l.released_at is null
+     and (l.expires_at is null or l.expires_at > now())
+),
+dst_lease_1 as (select * from dst_lease where (select count(*) from dst_lease) = 1),
+
+dst_run as (
+  select r.*
+    from public.heartbeat_runs r, dst_lease_1 d
+   where r.id = p_destination_run
+     and r.company_id = p_company
+     and r.status = 'running'
+     and r.runtime_mode = 'native'
+     and r.driver_kind = 'pi_rpc'
+     and r.native_issue_id = d.issue_id
+),
+dst_run_1 as (select * from dst_run where (select count(*) from dst_run) = 1),
+
+allowed as (
+  select 1
+    from public.pi_history_restore_allowlist a, dst_lease_1 d, dst_run_1 r
+   where a.company_id = p_company and a.environment_id = d.environment_id and a.agent_id = r.agent_id
+),
+
+-- Verify the destination stamp before looking for a current backup and its owner run.
+dst_stamp as (
+  select d.metadata -> 'nativeHarnessBackup' as s
+    from dst_lease_1 d, dst_run_1 r
+   where d.metadata -> 'nativeHarnessBackup' ->> 'schema' = 'paperclip.native-harness-backup-stamp.v2'
+     and d.metadata -> 'nativeHarnessBackup' ->> 'authorizedProviderLeaseId' = d.provider_lease_id
+     and d.metadata -> 'nativeHarnessBackup' ->> 'sourceProviderLeaseId' is not null
+     and d.metadata -> 'nativeHarnessBackup' ->> 'sourceProviderLeaseId' <> d.provider_lease_id
+     and d.metadata -> 'nativeHarnessBackup' ->> 'normalizedSessionId' = r.native_session_id::text
+     and d.metadata -> 'nativeHarnessBackup' ->> 'manifestSha256' like 'sha256:%'
+),
+
+backup as (
+  select b.*
+    from public.native_harness_backups b, dst_run_1 r, dst_stamp st
+   where b.company_id = p_company
+     and b.issue_id = r.native_issue_id
+     and b.scope_digest = st.s ->> 'sessionScopeSha256'
+     and b.manifest_sha256 = st.s ->> 'manifestSha256'
+     and b.status = 'current'
+),
+backup_1 as (select * from backup where (select count(*) from backup) = 1),
+
+owner as (
+  select o.*
+    from public.heartbeat_runs o, backup_1 b, dst_run_1 r, dst_stamp st
+   where o.id = b.run_id
+     and o.company_id = p_company
+     and o.agent_id = r.agent_id
+     and o.native_issue_id = r.native_issue_id
+     and o.native_session_id = r.native_session_id
+     and o.status = 'succeeded'
+     and o.runtime_mode = 'native' and o.driver_kind = 'pi_rpc'
+     and o.runner_instance_id::text = st.s ->> 'runnerInstanceId'
+     and o.finished_at is not null
+     and o.finished_at <= r.started_at
+),
+owner_1 as (select * from owner where (select count(*) from owner) = 1),
+
+-- Only admitted turns count. A later run that never admitted a turn does not block restore.
+turn_events as (
+  select e.run_id, e.created_at
+    from public.heartbeat_run_events e
+   where e.company_id = p_company
+     and e.event_type in ('turn.accepted', 'turn.started')
+),
+later_runs as (
+  select x.id
+    from public.heartbeat_runs x, owner_1 o, dst_run_1 r
+   where x.company_id = p_company
+     and x.agent_id = o.agent_id
+     and x.native_issue_id = o.native_issue_id
+     and x.native_session_id = o.native_session_id
+     and x.id <> o.id
+     and x.id <> r.id
+     and x.started_at > o.finished_at
+     and x.started_at < r.started_at
+     and exists (select 1 from turn_events t where t.run_id = x.id)
+),
+
+-- Independently bind the owner run to its released source lease and matching stamp.
+src_lease as (
+  select l.*
+    from public.environment_leases l, owner_1 o, backup_1 b, dst_stamp st
+   where l.company_id = p_company
+     and l.issue_id = o.native_issue_id
+     and l.heartbeat_run_id = b.run_id
+     and l.provider = 'boat'
+     and l.provider_lease_id = st.s ->> 'sourceProviderLeaseId'
+     and l.released_at is not null and l.released_at <= now()
+     and (l.status = 'released'
+          or (l.status = 'expired'
+              and l.failure_reason = 'paperclip_runner_destroy_after_turn'
+              and l.cleanup_status = 'success'))
+     and l.metadata -> 'nativeHarnessBackup' ->> 'schema' = st.s ->> 'schema'
+     and l.metadata -> 'nativeHarnessBackup' ->> 'normalizedSessionId' = st.s ->> 'normalizedSessionId'
+     and l.metadata -> 'nativeHarnessBackup' ->> 'runnerInstanceId' = st.s ->> 'runnerInstanceId'
+     and l.metadata -> 'nativeHarnessBackup' ->> 'sessionScopeSha256' = st.s ->> 'sessionScopeSha256'
+     and l.metadata -> 'nativeHarnessBackup' ->> 'manifestSha256' = st.s ->> 'manifestSha256'
+     and l.metadata -> 'nativeHarnessBackup' ->> 'completedAt' = st.s ->> 'completedAt'
+     and l.metadata -> 'nativeHarnessBackup' ->> 'sourceProviderLeaseId' = l.provider_lease_id
+     and l.metadata -> 'nativeHarnessBackup' ->> 'authorizedProviderLeaseId' = l.provider_lease_id
+),
+src_lease_1 as (select * from src_lease where (select count(*) from src_lease) = 1)
+select o.agent_id,
+       o.id as predecessor_run_id,
+       o.finished_at,
+       case
+         when o.session_id_after is null then null
+         when o.session_id_after = o.native_session_id::text then null
+         else o.session_id_after
+       end as session_id,
+       (select max(t.created_at) from turn_events t where t.run_id = o.id) as last_admission_at
+  from owner_1 o, src_lease_1 s, dst_stamp st, allowed
+ where (select count(*) from dst_stamp) = 1
+   and (select count(*) from allowed) = 1
+   and (select count(*) from later_runs) = 0
+   and (o.session_id_after is null
+        or o.session_id_after = o.native_session_id::text
+        or o.session_id_after ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+union all
+-- Only an absent stamp can return the sentinel. Any present stamp with a broken chain returns no rows.
+select r.agent_id, null::uuid, null::timestamptz, null::text, null::timestamptz
+  from dst_lease_1 d, dst_run_1 r
+ where (select count(*) from allowed) = 1
+   and d.metadata -> 'nativeHarnessBackup' is null
+$fn$;
+
+--> statement-breakpoint
+revoke all on function public.pi_history_restore_binding(uuid, uuid, text) from public;
+--> statement-breakpoint
+
+-- Do not create a deployment role. Grant only if the role already exists.
+do $grant$
+begin
+  if exists (select 1 from pg_roles where rolname = 'pi_history_checker') then
+    execute 'grant execute on function public.pi_history_restore_binding(uuid, uuid, text) to pi_history_checker';
+  end if;
+end
+$grant$;
