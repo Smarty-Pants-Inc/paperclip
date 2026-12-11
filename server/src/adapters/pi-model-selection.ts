@@ -54,23 +54,44 @@ export function assertPiHireModelPolicy(role: unknown, config: Record<string, un
     thinking: config.piRpcThinkingLevel });
 }
 
-/** The native create_task and reassign_task tools carry no model or level (their input contracts are generated
- * and closed), so under a model policy they cannot give a native Pi agent new work: refused before any write,
- * wake or stop, pointing to the REST routes that can name both. */
-export function assertNativeToolModelPolicy(
+/** The native create_task and reassign_task tools take an optional `model` and `reasoningLevel` (the same two fields
+ * as hire_agent) for a native Pi assignee, and map them to the task's assignee override. Called only for a new
+ * assignment, before any write, wake or stop. For a native Pi assignee under a pinned model policy both are
+ * required and checked against the table (no pick is inherited); without a pin a named pair still sets the
+ * override, and naming one without the other is refused. A person or another adapter takes neither field.
+ * Returns the override to save, or undefined (nothing named and nothing required). */
+export function nativeToolAssigneeOverrides(
   assignee: { adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  pick: { model?: unknown; reasoningLevel?: unknown },
   point: Exclude<ModelPolicyPoint, "hire">,
-): void {
-  if (!isNativePiAgent(assignee)) return;
-  const policy = loadModelPolicy();
-  if (!policy) return;
-  try {
-    assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: undefined, thinking: undefined });
-  } catch (error) {
-    if (!(error instanceof HttpError)) throw error;
-    throw unprocessable(`${error.message} This tool cannot name them: use POST /api/companies/{companyId}/issues or `
-      + "PATCH /api/issues/{issueId} with assigneeAdapterOverrides.adapterConfig.model and .piRpcThinkingLevel.", error.details);
+): { adapterConfig: Record<string, unknown> } | undefined {
+  const model = pick.model ?? null, reasoningLevel = pick.reasoningLevel ?? null;
+  const named = model !== null || reasoningLevel !== null;
+  if (!isNativePiAgent(assignee)) {
+    if (named) {
+      throw unprocessable("model and reasoningLevel apply only to a native Pi assignee; omit them for this assignee.",
+        { code: "native_task_model_not_applicable" });
+    }
+    return undefined;
   }
+  const overrides = named ? { adapterConfig: {
+    ...(model !== null ? { model } : {}), ...(reasoningLevel !== null ? { piRpcThinkingLevel: reasoningLevel } : {}),
+  } } : undefined;
+  const policy = loadModelPolicy();
+  if (policy) {
+    try {
+      assertModelPolicy(policy, { point, role: assignee?.role ?? null, model, thinking: reasoningLevel });
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      throw unprocessable(`${error.message} Name both model and reasoningLevel in this tool's input (company skill `
+        + "hiring-models). Fallback: call_api with POST /api/companies/{companyId}/issues or PATCH /api/issues/{issueId} "
+        + "and assigneeAdapterOverrides.adapterConfig.model and .piRpcThinkingLevel.", error.details);
+    }
+  } else if (named && (model === null || reasoningLevel === null)) {
+    throw unprocessable("Name both model and reasoningLevel for a native Pi assignee, or neither (company skill hiring-models).",
+      { code: "native_task_model_incomplete", fields: [model === null ? "model" : "reasoningLevel"] });
+  }
+  return overrides;
 }
 
 /** A new assignment of a native Pi agent by another agent: under a model policy the submitted override itself

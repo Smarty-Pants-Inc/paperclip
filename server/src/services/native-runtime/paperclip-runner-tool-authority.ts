@@ -168,7 +168,7 @@ import {
   type SchemaBlocksResponseBudget,
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
-import { assertNativeToolModelPolicy } from "../../adapters/pi-model-selection.js";
+import { nativeToolAssigneeOverrides, normalizePiIssueModelSelection, validatePiGatewayModelSelection } from "../../adapters/pi-model-selection.js";
 
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
@@ -647,6 +647,20 @@ export class PaperclipRunnerToolAuthority {
         && Object.hasOwn(bridge, "result")) return { result: bridge.result };
     }
     return null;
+  }
+
+  /** create_task and reassign_task: the assignee's model and level for this task (input `model` and `reasoningLevel`),
+   * with the REST route's checks: the pinned model policy, then the same normalization and gateway check as an
+   * agent's `assigneeAdapterOverrides` on PATCH /api/issues/:id. Returns the override to save, or undefined. */
+  async #assigneeTaskPick(tx: Db, assigneeAgentId: string, input: Record<string, unknown>,
+    point: "task_create" | "task_reassign", run: { responsibleUserId: string | null }): Promise<Record<string, unknown> | undefined> {
+    const [assignee] = await tx.select().from(agents)
+      .where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
+    const overrides = nativeToolAssigneeOverrides(assignee ?? null, { model: input.model, reasoningLevel: input.reasoningLevel }, point);
+    if (!overrides || !assignee) return undefined;
+    const normalized = normalizePiIssueModelSelection(assignee, overrides);
+    await validatePiGatewayModelSelection(tx, assignee, run.responsibleUserId ?? null, normalized);
+    return normalized;
   }
 
   async #agentNotFound(actorId: string): Promise<Error> {
@@ -2616,12 +2630,11 @@ export class PaperclipRunnerToolAuthority {
           },
         };
       }
-      if (assigneeAgentId) {
-        // Under a deployment model policy this tool cannot give a native Pi agent work: it names no model or level.
-        const [assignee] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
-          .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
-        assertNativeToolModelPolicy(assignee ?? null, "task_create");
-      }
+      // A native Pi assignee's model and level for this task (input model and reasoningLevel), checked against a
+      // pinned model policy after the idempotent replay and before the first write.
+      const assigneeAdapterOverrides = assigneeAgentId
+        ? await this.#assigneeTaskPick(tx as unknown as Db, assigneeAgentId, input, "task_create", context.run)
+        : nativeToolAssigneeOverrides(null, { model: input.model, reasoningLevel: input.reasoningLevel }, "task_create");
       const resolvedChannel = authorizedChannel
         ? await materializeRunnerTaskChannel(tx, this.binding.companyId, channelActor, authorizedChannel)
         : null;
@@ -2630,6 +2643,7 @@ export class PaperclipRunnerToolAuthority {
       const createInput = {
         id: issueId,
         projectId,
+        ...(assigneeAdapterOverrides ? { assigneeAdapterOverrides } : {}),
         workspaceSelectionActor: this.#privacyActor(context.run),
         ...(trust.kind === "low_trust_review" ? {
           executionPolicy: { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) },
@@ -2870,6 +2884,7 @@ export class PaperclipRunnerToolAuthority {
     };
     // Stop outside row locks: the runtime needs those locks to acknowledge cancellation.
     // A second locked check below prevents any intervening ownership/version change.
+    let reassignOverrides: Record<string, unknown> | undefined;
     const prepared = receiptOnly ? null : await this.db.transaction(async (tx) => {
       const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
       if (context.issue.workMode !== "standard") throw new Error("paperclip_runner_tool_mode_denied");
@@ -2879,11 +2894,11 @@ export class PaperclipRunnerToolAuthority {
       await assertReassignmentComment(tx as unknown as Db, target);
       if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
         // After a retry's receipt is found (that retry only repairs a committed handoff) and before the old holder
-        // is stopped: under a deployment model policy this tool cannot give a native Pi agent work, since it names
-        // no model or level.
-        const [assignee] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
-          .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
-        assertNativeToolModelPolicy(assignee ?? null, "task_reassign");
+        // is stopped: the new holder's model and level for this task (input model and reasoningLevel), checked
+        // against a pinned model policy.
+        reassignOverrides = await this.#assigneeTaskPick(tx as unknown as Db, assigneeAgentId, input, "task_reassign", context.run);
+      } else if (!assigneeAgentId) {
+        nativeToolAssigneeOverrides(null, { model: input.model, reasoningLevel: input.reasoningLevel }, "task_reassign");
       }
       return target;
     });
@@ -2949,6 +2964,7 @@ export class PaperclipRunnerToolAuthority {
       await assertReassignmentComment(tx, target);
       const updated = changed ? await issueService(tx).update(taskId, {
         companyGuard: this.binding.companyId, assigneeAgentId, assigneeUserId,
+        ...(assigneeAgentId && reassignOverrides ? { assigneeAdapterOverrides: reassignOverrides } : {}),
         status: target.status === "in_progress" ? "todo" : target.status,
         statusVersion: target.statusVersion + 1, actorAgentId: this.binding.agentId,
       }, tx) : target;
