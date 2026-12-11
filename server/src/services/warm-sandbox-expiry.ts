@@ -136,25 +136,35 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
     .where(and(warmSandboxExpiryCandidateCondition(), sql`${warmExpiryDueAtSql()} <= ${now.getTime()}`))
     .orderBy(asc(environmentLeases.lastUsedAt)).limit(STOP_PAGE_SIZE);
   let stopping = 0;
-  for (const { lease, endsAt } of due) {
-    // A warm session this server still holds on the sandbox saves only when it
-    // closes. Close it first, as the release, destroy and delete roads do, rather
-    // than stop the sandbox under it; a busy or failed close is rechecked (bounded).
+  for (const { lease: listed, endsAt } of due) {
+    // The page is read once; a close below can take long enough for a later candidate to
+    // change hands. Act only on the exact retained generation that was listed.
+    let lease = await currentGeneration(db, listed);
+    if (!lease) continue;
+    const holdEnds = Number(endsAt) + WARM_CLOSE_HOLD_MS;
     if (lease.environmentId && lease.providerLeaseId) {
       const executor = await import("./native-runtime/native-session-executor.js");
-      const scope = { environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId };
+      // A warm session this server still holds for this lease's run saves only when it
+      // closes. Close it first, as the release, destroy and delete roads do, and only that
+      // run's session: never a successor's on the same sandbox.
+      const scope = { environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId,
+        ...(lease.heartbeatRunId ? { ownerRunId: lease.heartbeatRunId } : {}) };
       if (executor.warmNativeSessionHeldOnSandbox(scope)) {
         const closing = await executor.closeWarmNativeSessionsForEnvironment({ ...scope,
           reason: "warm window ended", forceStopUnsettled: false, retryIdleCloseOnFailure: true, db })
           .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
+        // The close stamps its backup on the lease; read the row again so the stop below
+        // lands in this pass, and only if the lease is still this run's retained lease.
+        const after = await currentGeneration(db, lease, { allowMetadataChange: true });
+        if (!after) continue;
+        lease = after;
         if (executor.warmNativeSessionHeldOnSandbox(scope)) {
           // Never cut a close that is still running: it gets one more hold past the first.
-          const holdEnds = Number(endsAt) + WARM_CLOSE_HOLD_MS + (closing.busy > 0 ? WARM_CLOSE_HOLD_MS : 0);
-          if (now.getTime() < holdEnds) {
-            const recheckAt = Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS, holdEnds);
-            await writeWarmExpiryRecheck(db, lease, recheckAt);
+          const waitEnds = holdEnds + (closing.busy > 0 ? WARM_CLOSE_HOLD_MS : 0);
+          if (now.getTime() < waitEnds) {
+            await writeWarmExpiryRecheck(db, lease, Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS, waitEnds));
             logger.info({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId,
-              busy: closing.busy, failed: closing.failed, holdLeftMs: holdEnds - now.getTime() },
+              busy: closing.busy, failed: closing.failed, holdLeftMs: waitEnds - now.getTime() },
             "warm window ended with its warm session still held; the expiry waits for the session to close");
             continue;
           }
@@ -162,13 +172,16 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
             busy: closing.busy, failed: closing.failed },
           "warm window hold ended before the warm session closed; stopping and keeping the sandbox, the session stays on its disk");
         }
-      } else if (await peerOwesWarmClose(db, lease, now, Number(endsAt) + WARM_CLOSE_HOLD_MS)) {
-        const holdEnds = Number(endsAt) + WARM_CLOSE_HOLD_MS;
-        await writeWarmExpiryRecheck(db, lease, Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS, holdEnds));
-        logger.info({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId,
-          holdLeftMs: holdEnds - now.getTime() },
-        "warm window ended while a peer controller still owes the warm session's backup; the expiry waits for it");
-        continue;
+      } else if (await peerOwesWarmClose(db, lease)) {
+        if (now.getTime() < holdEnds) {
+          await writeWarmExpiryRecheck(db, lease, Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS, holdEnds));
+          logger.info({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId,
+            holdLeftMs: holdEnds - now.getTime() },
+          "warm window ended while a peer controller still owes the warm session's backup; the expiry waits for it");
+          continue;
+        }
+        logger.warn({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId },
+          "warm window hold ended before a peer controller saved the warm session; stopping and keeping the sandbox, the session stays on its disk");
       }
     }
     // The stop intent is a compare-and-swap on the exact retained row, so a run
@@ -179,6 +192,19 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
     if (prepared) stopping++;
   }
   return { stopping };
+}
+
+/**
+ * The lease row as it is now, if it is still the retained lease of the same run (and,
+ * unless allowMetadataChange, with the same metadata) that the expiry listed.
+ */
+async function currentGeneration(db: Db, listed: typeof environmentLeases.$inferSelect,
+  options: { allowMetadataChange?: boolean } = {}): Promise<typeof environmentLeases.$inferSelect | null> {
+  const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, listed.id)).limit(1);
+  if (!row || row.status !== "retained" || row.heartbeatRunId !== listed.heartbeatRunId
+    || row.providerLeaseId !== listed.providerLeaseId) return null;
+  if (!options.allowMetadataChange && JSON.stringify(row.metadata) !== JSON.stringify(listed.metadata)) return null;
+  return row;
 }
 
 /**
@@ -197,8 +223,7 @@ async function writeWarmExpiryRecheck(db: Db, lease: typeof environmentLeases.$i
  * The lease's run executed on a live peer controller, which holds its warm session in
  * its own memory, and the lease has no backup stamp from after that run started.
  */
-async function peerOwesWarmClose(db: Db, lease: typeof environmentLeases.$inferSelect, now: Date, holdEnds: number): Promise<boolean> {
-  if (now.getTime() >= holdEnds) return false;
+async function peerOwesWarmClose(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<boolean> {
   const owner = readEnvironmentLeaseController(lease.metadata);
   if (!owner || owner.bootId === currentControllerBootId()) return false;
   const [peer] = await db.select({ bootId: controllerInstances.bootId }).from(controllerInstances)
