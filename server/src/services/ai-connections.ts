@@ -6,7 +6,7 @@ import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-lo
 import { syncConnectionCredentialBindings } from "./connection-credential-bindings.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, ne, or, sql, type SQLWrapper } from "drizzle-orm";
 import {
   type Db,
   authUsers,
@@ -14,6 +14,7 @@ import {
   aiProviderDefaults,
   agents,
   heartbeatRuns,
+  companies,
   companyMemberships,
   companySecrets,
   userSecretDefinitions,
@@ -298,39 +299,54 @@ export function aiConnectionService(db: Db) {
       throw aiConnectionConfigurationFailure("ai_connection_incompatible", "Select an AI connection compatible with this harness and model");
     if (binding.mode === "responsible_user" && !userId)
       throw aiConnectionConfigurationFailure("ai_connection_responsible_user_missing", "This run needs a responsible user to select an AI connection");
-    if (userId && !(await membership(companyId, userId)))
+    // Read only the selected account and its authorization facts, in one
+    // statement. This is also used on the latency-sensitive chat Send path.
+    const isMember = (principalId: string | SQLWrapper) => exists(db.select({ id: companyMemberships.id })
+      .from(companyMemberships).where(and(
+        eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, principalId), eq(companyMemberships.status, "active"),
+      )));
+    const [selection] = await db.select({
+      connection: toolConnections,
+      grant: connectionGrants,
+      defaultGrantId: aiProviderDefaults.grantId,
+      userIsMember: userId ? isMember(userId) : sql<boolean>`false`,
+      ownerIsMember: isMember(connectionGrants.subjectUserId),
+      audience: sql<{ subjectType: string; subjectId: string }[]>`coalesce((
+        select jsonb_agg(jsonb_build_object('subjectType', ${connectionGrantMembers.subjectType}, 'subjectId', ${connectionGrantMembers.subjectId}))
+        from ${connectionGrantMembers}
+        where ${connectionGrantMembers.companyId} = ${companyId} and ${connectionGrantMembers.grantId} = ${connectionGrants.id}
+      ), '[]'::jsonb)`,
+      installed: exists(db.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls).where(and(
+        eq(toolConnectionInstalls.companyId, companyId),
+        eq(toolConnectionInstalls.connectionId, toolConnections.id),
+        or(
+          and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
+          and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, agentId)),
+        ),
+      ))),
+    }).from(companies)
+      .leftJoin(aiProviderDefaults, binding.mode === "responsible_user" && userId ? and(
+        eq(aiProviderDefaults.companyId, companies.id), eq(aiProviderDefaults.userId, userId),
+        eq(aiProviderDefaults.provider, binding.provider),
+      ) : sql`false`)
+      .leftJoin(connectionGrants, and(
+        eq(connectionGrants.companyId, companies.id),
+        eq(connectionGrants.id, binding.mode === "responsible_user" ? aiProviderDefaults.grantId : binding.grantId),
+      ))
+      .leftJoin(toolConnections, and(
+        eq(toolConnections.companyId, companies.id), eq(toolConnections.connectionPurpose, "ai"),
+        eq(toolConnections.id, connectionGrants.connectionId),
+        binding.mode === "responsible_user" ? undefined : eq(toolConnections.id, binding.connectionId),
+      ))
+      .where(eq(companies.id, companyId));
+    if (userId && !selection?.userIsMember)
       throw forbidden("The responsible user is not an active company member");
-    const defaultRow =
-      binding.mode === "responsible_user"
-        ? (
-            await db
-              .select()
-              .from(aiProviderDefaults)
-              .where(
-                and(
-                  eq(aiProviderDefaults.companyId, companyId),
-                  eq(aiProviderDefaults.userId, userId!),
-                  eq(aiProviderDefaults.provider, binding.provider),
-                ),
-              )
-              .limit(1)
-          )[0]
-        : null;
-    const grantId =
-      binding.mode === "responsible_user"
-        ? defaultRow?.grantId
-        : binding.grantId;
-    if (!grantId)
+    if (!(binding.mode === "responsible_user" ? selection?.defaultGrantId : binding.grantId))
       throw aiConnectionConfigurationFailure("ai_connection_default_missing", "Connect an account and choose your personal default");
-    const row = (await rows(companyId)).find(
-      (r) =>
-        r.grant.id === grantId &&
-        (binding.mode === "responsible_user" ||
-          r.connection.id === binding.connectionId),
-    );
-    if (!row)
+    if (!selection?.connection || !selection.grant)
       throw aiConnectionConfigurationFailure("ai_connection_missing", "The selected AI connection is unavailable");
-    const { connection, grant } = row;
+    const { connection, grant } = selection;
     const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai);
     if (
       !metadata.success ||
@@ -354,7 +370,7 @@ export function aiConnectionService(db: Db) {
       throw aiConnectionConfigurationFailure("ai_connection_unavailable", "Reconnect or validate the selected AI account", { connectionId: connection.id });
     if (
       grant.kind === "user" &&
-      !(await membership(companyId, grant.subjectUserId))
+      !selection.ownerIsMember
     )
       throw forbidden(
         "The account owner is no longer an active company member",
@@ -368,42 +384,16 @@ export function aiConnectionService(db: Db) {
       throw forbidden("Select a company-shared account");
     if (binding.mode === "delegated" && grant.kind !== "user")
       throw forbidden("Select a personal account");
-    const audience = await db
-      .select()
-      .from(connectionGrantMembers)
-      .where(and(
-        eq(connectionGrantMembers.companyId, companyId),
-        eq(connectionGrantMembers.grantId, grant.id),
-      ));
     // The existing human-access permission is authoritative for every binding,
     // including old explicit personal selections. Agent delegation cannot bypass it.
-    if (!canUseCredential(grant, userId, audience)) {
+    if (!canUseCredential(grant, userId, selection.audience)) {
       // Membership was checked above. A known user's sharing choice is an
       // operator action; absent identity must remain an unclassified denial.
       if (userId) throw aiConnectionCredentialNotSharedFailure({ connectionName: connection.name, grantId: grant.id });
       throw forbidden("This credential is not shared with the responsible user");
     }
-    const installs = await db
-      .select()
-      .from(toolConnectionInstalls)
-      .where(
-        and(
-          eq(toolConnectionInstalls.companyId, companyId),
-          eq(toolConnectionInstalls.connectionId, connection.id),
-          or(
-            and(
-              eq(toolConnectionInstalls.targetType, "company"),
-              eq(toolConnectionInstalls.targetId, companyId),
-            ),
-            and(
-              eq(toolConnectionInstalls.targetType, "agent"),
-              eq(toolConnectionInstalls.targetId, agentId),
-            ),
-          ),
-        ),
-      );
     if (
-      !installs.length &&
+      !selection.installed &&
       !(
         (input.allowUninstalledPersonal &&
           grant.kind === "user" && grant.subjectUserId === userId) ||
@@ -412,7 +402,8 @@ export function aiConnectionService(db: Db) {
     )
       throw forbidden("This connection is not permitted for this agent");
     return {
-      ...row,
+      connection,
+      grant,
       attribution: {
         connectionId: connection.id,
         grantId: grant.id,
