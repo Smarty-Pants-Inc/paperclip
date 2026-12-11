@@ -60,7 +60,12 @@
 <!--
   How can a reviewer confirm this works? Include test commands, manual
   steps, or both.
+  For behavior changes, replace the placeholder below with the exact Journey
+  line printed by the pre-push red-on-base/green-on-head check. Keep it as a
+  plain line, not in a list or code block. For changes that do not affect
+  behavior, remove the placeholder.
 -->
+Journey: tests/e2e-framework/road/<id>.mjs@<40-char-sha>
 
 -
 
