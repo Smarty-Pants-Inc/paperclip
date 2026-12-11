@@ -819,9 +819,10 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
       .from(heartbeatRuns).where(runScope).for("no key update").then(rows => rows[0]);
     const identity = await adapter.reserveIdentity(input);
     let attempted = false;
+    let otherAttempt = false;
     let send: AutomaticSteeringSend | undefined;
     try {
-      const selected = await adapter.withLockedTarget(input, async (locked, tx): Promise<SteerQueuedCommentResult
+      const selected = await adapter.withLockedTarget(input, async (locked, tx, wake): Promise<SteerQueuedCommentResult
         | { settle: AutomaticSteeringSend } | { send: AutomaticSteeringSend; message: string }> => {
         const duplicate = await replay(locked);
         if (duplicate) return duplicate;
@@ -832,7 +833,9 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
         }
         // One reservation for both senders: a routed Steer of this entry is the owner's worker's to send.
-        if (pendingRoutedSteering(result, input.queueId, input.commentId)) {
+        if (pendingRoutedSteering(result, input.queueId, input.commentId)
+          || parseObject(parseObject(parseObject(wake?.payload).queuedSteeringReservations)[input.commentId]).queueId) {
+          otherAttempt = true;
           throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
         }
         const pending = pendingAutomaticSteeringSend(result, input.queueId, input.commentId);
@@ -841,6 +844,7 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
           // record of it, for the turn it targeted, settles that attempt in the receipt below.
           const receipt = await storedSteeringAcknowledgement(tx, { companyId, runId: input.targetRunId, messageId: input.commentId });
           if (receipt?.turnId !== pending.turnId) {
+            otherAttempt = true;
             throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
           }
           return { settle: pending };
@@ -882,7 +886,7 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
         await tx.update(heartbeatRuns).set({ resultJson: { ...result, automaticSteeringSends: sends.map(saved =>
           saved.attemptId === refused.attemptId ? { ...saved, state: "rejected" as const } : saved) } }).where(runScope);
       }).catch(() => undefined);
-      if (identity && !uncertain) await adapter.rejectIdentity(identity);
+      if (identity && !uncertain && !otherAttempt) await adapter.rejectIdentity(identity);
       throw error;
     }
   };
@@ -1148,5 +1152,10 @@ export function registerBoardQueuedCommentSteering(db: Db, coordinator: ReturnTy
         && error.code !== "steering_temporarily_unavailable") return "rejected";
       throw error;
     }
+  }, {
+    async reconsiderLiveRuns(runs) {
+      const { reconsiderQueuedCommentSteering } = await import("./automatic-comment-steering.js");
+      for (const run of runs) await reconsiderQueuedCommentSteering(db, run).catch(() => undefined);
+    },
   });
 }

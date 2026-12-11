@@ -5,8 +5,9 @@ import { isConversationReset } from "../../../services/agent-conversations.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
+import { notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../services/native-runtime/native-steering-delivery.js";
 import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
-import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
+import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
 
@@ -55,9 +56,13 @@ export async function steerCommittedQueuedComment(
       eq(heartbeatRuns.agentId, issues.assigneeAgentId)))
     .where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId), eq(issues.assigneeAgentId, scope.agentId)));
   if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop) return;
-  const head: { queueId: string; commentId: string; answeredByUserId?: string } | null =
-    await findAutomaticSteeringHead(db, row.issue, row.run, true);
+  const split = crossProcessWorkEnabled();
+  const head = await findAutomaticSteeringHead(db, row.issue, row.run, !split);
   if (!head) return;
+  if (split && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id })) {
+    await notifyNativeSteeringOwner(db, row.run.id);
+    return;
+  }
   const { answeredByUserId } = head;
   const isAnswer = answeredByUserId !== undefined;
   const [wake] = await db.select().from(agentWakeupRequests).where(and(
@@ -66,7 +71,7 @@ export async function steerCommittedQueuedComment(
   ));
   if (!wake || wake.payload?.issueId !== scope.issueId ||
       !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
-  if (isAnswer && (!answeredByUserId || crossProcessWorkEnabled() || queuedInteractionId(wake.payload) !== head.commentId ||
+  if (isAnswer && (!answeredByUserId || split || queuedInteractionId(wake.payload) !== head.commentId ||
       wake.payload?.interactionStatus !== "answered")) return;
   if (!isAnswer && wake.payload?.mutation === "interaction") return;
   const comment = isAnswer ? undefined : (await db.select().from(issueComments).where(and(
@@ -85,7 +90,7 @@ export async function steerCommittedQueuedComment(
       ? { actorType: "user" as const, actorId: userId, agentId: null, runId: null, agentApiKeyId: null }
       : null;
   if (!actor) return;
-  const allowLegacyAgentTurn = !crossProcessWorkEnabled() && comment?.authorType === "agent" &&
+  const allowLegacyAgentTurn = !split && comment?.authorType === "agent" &&
     Boolean(comment.authorAgentId) && actor.actorType === "agent" && actor.agentId === comment.authorAgentId &&
     comment.authorAgentId !== row.issue.assigneeAgentId &&
     (!row.issue.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "true");
@@ -100,12 +105,13 @@ export async function steerCommittedQueuedComment(
         entry.comment.authorUserId !== answeredByUserId || entry.comment.authorAgentId) return;
   } else if (entry.source?.kind === "interaction") return;
   if (comment?.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
-  const accepted = await createBoardQueuedCommentSteering(db, {
-    requireQueueHead: true, includeAnswersInQueueHead: true, allowLegacyAgentTurn,
-    ...(isAnswer ? { automaticAnswer: true as const } : {}),
-  })({
-    issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId,
-  });
+  const input = { issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId };
+  const accepted = split
+    ? await createAutomaticQueuedCommentSteering(db)(input)
+    : await createBoardQueuedCommentSteering(db, {
+      requireQueueHead: true, includeAnswersInQueueHead: true, allowLegacyAgentTurn,
+      ...(isAnswer ? { automaticAnswer: true as const } : {}),
+    })(input);
   await logActivity(db, { companyId: scope.companyId, ...actor, action: "issue.queued_comment_steered",
     entityType: "issue", entityId: scope.issueId, details: { commentId: head.commentId, targetRunId: row.run.id,
       turnId: accepted.turnId, duplicate: accepted.duplicate, automatic: true } });

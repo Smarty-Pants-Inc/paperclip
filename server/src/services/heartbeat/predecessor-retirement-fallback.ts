@@ -2,6 +2,7 @@ import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeRunResults, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { persistActivity } from "../activity-log.js";
+import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
 import {
   findNativePredecessorRetirementUnproven, readPredecessorRetirementFallback, REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA,
@@ -10,7 +11,7 @@ import {
 import { FAILED_BEFORE_PROVIDER_TURN_KEY, FAILED_BEFORE_PROVIDER_TURN_SCHEMA, findNativeFailedBeforeProviderTurn,
   readFailedBeforeProviderTurnRecord } from "../native-runtime/failed-before-provider-turn.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch-abandonment.js";
-import { releaseUnchangedRemoteWorkspaceWriter } from "../remote-workspaces.js";
+import { lockWorkspaceRunParents, releaseUnchangedRemoteWorkspaceWriter } from "../remote-workspaces.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">;
 
@@ -30,7 +31,8 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">;
 export async function preparePredecessorRetirementFallback(db: Db, run: Run, error: unknown)
   : Promise<PredecessorRetirementFallback | null> {
   const beforeProviderTurn = findNativeFailedBeforeProviderTurn(error);
-  const failure = findNativePredecessorRetirementUnproven(error) ?? beforeProviderTurn;
+  const retirement = findNativePredecessorRetirementUnproven(error);
+  const failure = retirement ?? beforeProviderTurn;
   if (!failure) return null;
   if (!beforeProviderTurn && await hasNativeExecutionStartEvidence(db, { companyId: run.companyId, id: run.id })) return null;
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults)
@@ -65,7 +67,8 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
       action: "environment.lease_replacement_requested", entityType: "heartbeat_run", entityId: run.id, runId: run.id,
       details: { reason: failure.code, predecessorRunId: failure.predecessorRunId, providerLeaseIds: replacedProviderLeaseIds } });
     return { version: 1 as const, providerWorkStarted: false as const, predecessorRunId: failure.predecessorRunId,
-      replacedProviderLeaseIds };
+      replacedProviderLeaseIds, ...(current.runtimeMode === "native" && !beforeProviderTurn &&
+        retirement?.predecessorRunId && retirement.providerLeaseId ? { cause: retirement.code } : {}) };
   });
 }
 
@@ -86,15 +89,29 @@ async function replacementAlreadyMissed(db: Db, run: Pick<typeof heartbeatRuns.$
  * keeps the workspace dirty, so the caller preserves it as today and the
  * marked sandbox is never replaced.
  */
-export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run): Promise<boolean> {
-  const [current] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run,
+  nativeCandidate?: { issueId: string; fallback: PredecessorRetirementFallback }): Promise<boolean> {
+  const runScope = and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id));
+  const [current] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(runScope);
   if (!current || current.profile?.nativeWorkspaceSync != null) return false;
   if (current.profile?.remoteWorkspace == null) return true;
   const reference = remoteWorkspaceRunReferenceSchema.safeParse(current.profile.remoteWorkspace);
   if (!reference.success) return false;
   if (reference.data.state !== "prepared") return true;
   return db.transaction(async tx => {
+    if (nativeCandidate) {
+      // A concurrent accounting write can hold the writer row without settling its workspace.
+      // Wait only in parent order; the shared release below keeps its SKIP LOCKED default.
+      await tx.execute(sql`set local lock_timeout = '1s'`);
+      await lockWorkspaceRunParents(tx, run.companyId, run.id, nativeCandidate.issueId);
+      const [lockedRun] = await tx.select().from(heartbeatRuns).where(runScope);
+      const profile = lockedRun?.runnerProfileJson;
+      const lockedReference = remoteWorkspaceRunReferenceSchema.safeParse(profile?.remoteWorkspace);
+      if (!lockedRun || profile?.nativeWorkspaceSync != null || readFailedBeforeProviderTurnRecord(profile)
+        || !lockedReference.success || lockedReference.data.state !== "prepared"
+        || lockedReference.data.workspaceId !== reference.data.workspaceId || lockedReference.data.epoch !== reference.data.epoch
+        || !await isNativeRetirementRetryCandidate(tx as unknown as Db, lockedRun, nativeCandidate.fallback)) return false;
+    }
     const [workspace] = await tx.select().from(executionWorkspaces).where(and(
       eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, reference.data.workspaceId))).for("update");
     let authority: ReturnType<typeof readRemoteWorkspaceAuthority>;
@@ -105,9 +122,9 @@ export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run): Promi
     if (authority.writerRunId !== run.id) return false;
     // The heartbeat that owns this writer is the caller, and it started no runner.
     if (await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority, callerOwnsWriter: true })) return true;
-    if (!readFailedBeforeProviderTurnRecord(current.profile) || !authority.location || authority.epoch !== reference.data.epoch) return false;
-    const [writer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).for("update", { skipLocked: true });
+    if (nativeCandidate || !readFailedBeforeProviderTurnRecord(current.profile)
+      || !authority.location || authority.epoch !== reference.data.epoch) return false;
+    const [writer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runScope).for("update", { skipLocked: true });
     if (!writer) return false;
     await tx.transaction(savepoint => abandonUnverifiedRemoteWorkspaceEpoch(savepoint, { companyId: run.companyId,
       workspaceId: workspace.id, runId: run.id, epoch: authority.epoch, snapshotId: authority.snapshotId, location: authority.location! }));

@@ -18,14 +18,12 @@ it.each([
 ] as const)("runs every command in-process, as before, when %s", async (_name, start) => {
   state.start = start as typeof state.start;
   const { execFileInHelper } = await import("./exec-file-helper.js");
-  // Two commands wait on the same start; each runs once, in this process.
   const [first, second] = await Promise.all([
     execFileInHelper("sh", ["-c", "echo $PPID"]),
     execFileInHelper("sh", ["-c", "echo $PPID"]),
   ]);
   expect([first.stdout.trim(), second.stdout.trim()]).toEqual([String(process.pid), String(process.pid)]);
   await expect(execFileInHelper("sh", ["-c", "printf err >&2; exit 4"])).rejects.toMatchObject({ code: 4, stdout: "", stderr: "err" });
-  // One failed start is enough: later commands do not try again.
   expect(state.helperStarts).toBe(1);
 });
 
@@ -38,7 +36,6 @@ const outcome = async (run: () => Promise<{ stdout: string; stderr: string }>) =
 };
 
 it("stops a helper that never reports ready and runs the commands it held in-process, within the bound", async () => {
-  // A helper that starts, keeps its channel open and never says it is ready.
   let hungPid = 0;
   state.start = ((spawn: Spawn, file: string, _args: readonly string[], options: object) => {
     const hung = spawn(file, ["-e", "process.on('message', () => {}); setInterval(() => {}, 1000);"], options);
@@ -56,23 +53,19 @@ it("stops a helper that never reports ready and runs the commands it held in-pro
     const [first, second, third] = await Promise.all([
       outcome(() => execFileInHelper("sh", ["-c", "echo $PPID"])),
       outcome(() => execFileInHelper("sh", failing)),
-      // Held too, though it arrives later in the wait.
       new Promise((resolve) => setTimeout(resolve, 1_000)).then(() => outcome(() => execFileInHelper("sh", ["-c", "echo $PPID"]))),
     ]);
     const waited = Date.now() - started;
     // The wait ends at the bound, counted from the helper's start: not before, and not long after.
     expect(waited).toBeGreaterThanOrEqual(HELPER_READY_BOUND_MS - 100);
     expect(waited).toBeLessThan(HELPER_READY_BOUND_MS + 2_500);
-    // Each held command ran once, in this process, with the result an in-process execFile gives.
     expect(first).toEqual({ result: { stdout: `${process.pid}\n`, stderr: "" } });
     expect(third).toEqual(first);
     expect(second).toEqual(await outcome(() => execFile("sh", [...failing])));
     expect(second.error?.fields).toMatchObject({ code: 3, stdout: "out", stderr: "err" });
-    // The hung helper is stopped.
     expect(hungPid).toBeGreaterThan(0);
     for (let attempt = 0; attempt < 100 && alive(hungPid); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
     expect(alive(hungPid)).toBe(false);
-    // Later commands run in-process at once; no second helper, and one log line.
     const later = Date.now();
     expect((await execFileInHelper("sh", ["-c", "echo $PPID"])).stdout.trim()).toBe(String(process.pid));
     expect(Date.now() - later).toBeLessThan(2_000);
@@ -83,7 +76,6 @@ it("stops a helper that never reports ready and runs the commands it held in-pro
 }, 30_000);
 
 it("sends a command only after the helper reported ready", async () => {
-  // A helper that reports ready late, and counts what it was sent before that.
   const lateHelper = `
     const { execFile } = require("node:child_process");
     let early = 0, ready = false;
