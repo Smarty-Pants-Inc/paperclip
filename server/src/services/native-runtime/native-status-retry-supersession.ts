@@ -1,7 +1,14 @@
-import { agentWakeupRequests, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, personStopReceipts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
+import { personStopOutcome } from "../person-stop-result.js";
+import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE } from "./native-agent-blocker.js";
+import { NATIVE_ENVIRONMENT_BLOCKER_CODE } from "./native-environment-blocker.js";
+import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
+import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-tool-receipt-limit.js";
+import { NATIVE_RUN_FAILED_RETRY_CAUSE, type NativeStatusDecision } from "./status-arbiter.js";
 
 function inputFreeRetry(issueId: string, excludedIds: string[]) {
   return and(eq(agentWakeupRequests.coalescedCount, 0),
@@ -79,4 +86,64 @@ export async function nativeStatusRetryTakenOver(db: Db, input: {
         and jsonb_typeof(successor.context_snapshot->'carriedQuestionCommentIds') = 'array'
         and jsonb_array_length(successor.context_snapshot->'carriedQuestionCommentIds') > 0)`)).limit(1);
   return Boolean(taken);
+}
+
+export async function personStoppedRun(db: Db, run: { companyId: string; id: string }) {
+  const [row] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).for("share");
+  if (!row) return false;
+  if (personStopOutcome(row.resultJson) === "confirmed") return true;
+  const [receipt] = await db.select({ runId: personStopReceipts.runId }).from(personStopReceipts)
+    .where(eq(personStopReceipts.runId, run.id)).limit(1);
+  return Boolean(receipt);
+}
+
+export async function nativeStatusRetryStopped(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; intentId: string; idempotencyKey: string | null; wakeId?: string;
+}) {
+  if (!input.idempotencyKey || !isUuidLike(input.intentId)) return false;
+  const excludedIds = input.wakeId ? [input.intentId, input.wakeId] : [input.intentId];
+  const [source] = await db.select({ runId: statusDecisions.runId }).from(agentWakeupRequests)
+    .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.companyId, agentWakeupRequests.companyId),
+      sql`${statusDecisionEffects.targetId} = ${agentWakeupRequests.id}::text`, eq(statusDecisionEffects.targetType, "agent_wakeup_request"),
+      eq(statusDecisionEffects.effectKind, "schedule_retry"), eq(statusDecisionEffects.deliveryState, "delivered"),
+      sql`${statusDecisionEffects.payload}->>'cause' = ${NATIVE_RUN_FAILED_RETRY_CAUSE}`))
+    .innerJoin(statusDecisions, and(eq(statusDecisions.companyId, statusDecisionEffects.companyId),
+      eq(statusDecisions.issueId, statusDecisionEffects.issueId), eq(statusDecisions.id, statusDecisionEffects.decisionId)))
+    .where(and(eq(agentWakeupRequests.companyId, input.companyId), sql`${agentWakeupRequests.id}::text = ${input.intentId}`,
+      eq(agentWakeupRequests.agentId, input.agentId), isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.source, "automation"), eq(agentWakeupRequests.requestedByActorType, "system"),
+      eq(agentWakeupRequests.requestedByActorId, "native-status-committer"), eq(agentWakeupRequests.idempotencyKey, input.idempotencyKey),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+      eq(statusDecisions.issueId, input.issueId), eq(statusDecisions.applicationState, "applied"),
+      sql`${agentWakeupRequests.idempotencyKey} = 'native-status:' || ${statusDecisions.id}::text || ':retry'`,
+      inputFreeRetry(input.issueId, excludedIds))).limit(1);
+  return source ? personStoppedRun(db, { companyId: input.companyId, id: source.runId }) : false;
+}
+
+export async function retireStoppedNativeStatusRetry(db: Db, wake: typeof agentWakeupRequests.$inferSelect) {
+  const prefix = "native-status-wake-dispatch:", issueId = wake.payload?.issueId;
+  if (!wake.requestedByActorId?.startsWith(prefix) || typeof issueId !== "string" || wake.requestedByActorType !== "system"
+    || wake.source !== "automation" || wake.runId) return false;
+  const intentId = wake.requestedByActorId.slice(prefix.length);
+  if (!isUuidLike(intentId)) return false;
+  const [own] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, wake.id),
+    eq(agentWakeupRequests.companyId, wake.companyId), inputFreeRetry(issueId, [intentId, wake.id]))).limit(1);
+  if (!own || !await nativeStatusRetryStopped(db, { companyId: wake.companyId, issueId, agentId: wake.agentId, intentId,
+    idempotencyKey: wake.idempotencyKey, wakeId: wake.id })) return false;
+  await notifyStrandedAgentStatus(db, { companyId: wake.companyId, agentId: wake.agentId });
+  await notifyChatInboundWakeNotices(db, { companyId: wake.companyId, issueId });
+  await db.update(agentWakeupRequests).set({ status: "cancelled", error: "native_status_retry_superseded", finishedAt: new Date(),
+    updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, wake.companyId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution")));
+  return true;
+}
+
+const STOP_HELD_RETRY_CAUSES = [NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_ENVIRONMENT_BLOCKER_CODE,
+  NATIVE_AGENT_BLOCKER_CONTINUATION_CODE];
+
+export async function withoutStoppedRunRetry(db: Db, input: { companyId: string; runId: string; decision: NativeStatusDecision }) {
+  const held = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && STOP_HELD_RETRY_CAUSES.includes(effect.cause);
+  if (!input.decision.effects.some(held) || !await personStoppedRun(db, { companyId: input.companyId, id: input.runId })) return input.decision;
+  return { ...input.decision, effects: input.decision.effects.filter(effect => !held(effect)) };
 }
