@@ -739,7 +739,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             const clippedChatWakeComment = readClippedChatWakeComment(input, nativeExecution.provider);
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
-              casesEnabled: context.paperclipCasesEnabled === true,
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
               db,
               execution: nativeExecution,

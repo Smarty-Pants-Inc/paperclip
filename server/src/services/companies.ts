@@ -381,7 +381,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           previousIssuePrefix: string;
           issuePrefix: string;
           issuesRekeyed: number;
-          casesRekeyed: number;
         } | null = null;
         if (renamedPrefix) {
           const rekeyed = await rekeyCompanyIssueIdentifiers(tx, {
@@ -393,7 +392,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             previousIssuePrefix: renamedPrefix.fromPrefix,
             issuePrefix: renamedPrefix.toPrefix,
             issuesRekeyed: rekeyed.issues,
-            casesRekeyed: rekeyed.cases,
           };
         }
 
