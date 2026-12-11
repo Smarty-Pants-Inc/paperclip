@@ -48,7 +48,8 @@ import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
 import { environmentProviderWaitHonoursUnavailableUntil } from "../environment-provider-wait.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
-import { findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
+import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
+  findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
@@ -229,7 +230,7 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
   ) {
     return "chat_failed_run_retry_not_authorized";
   }
-  if (!(error instanceof HttpError) || error.status !== 422) return null;
+  if (!(error instanceof HttpError) || (error.status !== 422 && error.status !== 403)) return null;
   const code = readNonEmptyString(parseObject(error.details).code);
   return code && NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(code) ? code : null;
 }
@@ -1553,6 +1554,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       : null;
     const storageUnavailable = isStorageUnavailableError(err);
     const runnerRevisionMismatch = nativeTerminalFailureCode === null && isRunnerRevisionMismatch(err);
+    const workspaceStorageRetryCode = nativeTerminalFailureCode === null ? findRetryableWorkspaceStorageSetupCode(err) : null;
+    const permanentWorkspaceProviderCode = nativeTerminalFailureCode === null ? findPermanentWorkspaceProviderFailureCode(err) : null;
     const remoteWorkspacePreparationTimeout = !legacyAdapterEntered && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
@@ -1565,6 +1568,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       nativeTerminalFailureCode ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
+      workspaceStorageRetryCode ??
+      permanentWorkspaceProviderCode ??
       remoteWorkspacePreparationTimeout?.code ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
@@ -1615,6 +1620,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const deferRunnerRevisionReport = !stoppedDuringFailure && failureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
     const pluginTaskError = !stoppedDuringFailure ? readPluginTaskError(err) : null;
+    const workspaceProviderFailure = !stoppedDuringFailure ? findWorkspaceProviderFailureSummary(err) : null;
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
     const configFreshnessReceipt = await sessionConfigReceipt(run, configFreshnessResultMetadata, false);
@@ -1635,6 +1641,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ...(failureCause && !stoppedDuringFailure ? { failureCause } : {}),
           ...(pluginTaskError ? { pluginTaskError } : {}),
           ...(nativePromptCauseFromError(err) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(err) } : {}),
+          ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
           ...(providerFailure ? { providerFailure: { ...providerFailure,
             message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
           ...(interruptedExactResume ? { nativeExactResumeRefusal: {
@@ -1702,6 +1709,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         Boolean(nonRetryablePreflightFailureCode(err)) ||
+        Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage),
     });
     try {
@@ -1762,7 +1770,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             : null;
         runnerRevisionWaitOutcome = runnerRevisionWait?.outcome;
         reportRunnerRevisionDecision(runnerRevisionWait?.outcome === "scheduled" ? "scheduled" : "not_scheduled");
-        const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null ? null
+        const workspaceStorageWait = storageWait !== null || runnerRevisionWait !== null ? null
+          : livenessRun.errorCode !== null && WORKSPACE_STORAGE_RETRY_CODES.has(livenessRun.errorCode)
+            && (nativeTerminalFailureCode === null || WORKSPACE_STORAGE_RETRY_CODES.has(nativeTerminalFailureCode))
+            ? await (livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
+              ? scheduleBoundedRetryForRun(livenessRun, agent, WORKSPACE_RUNTIME_UPDATING_RETRY)
+              : scheduleBoundedRetryForRun(livenessRun, agent)
+            ).catch((retryError) => {
+              logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a bounded retry after a plugin workspace storage failure");
+              return null;
+            })
+            : null;
+        const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null ? null
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
             : await scheduleNativePreDispatchRetry(livenessRun, agent);
@@ -1772,6 +1791,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // The predecessor fallback already asked the interaction continuation retry once.
         if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted"
           && runnerRevisionWait?.outcome !== "scheduled" && runnerRevisionWait?.outcome !== "retry_exhausted"
+          && workspaceStorageWait?.outcome !== "scheduled" && workspaceStorageWait?.outcome !== "retry_exhausted"
           && nativePreDispatchRetry === null
           && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
           fallbackRetry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
@@ -1788,7 +1808,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // replacement retryOfRunId chain for the same provider work.
           suppressImmediateRecovery: nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
             || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
-            || runnerRevisionWait?.outcome === "retry_exhausted" || nativePreDispatchRetry?.outcome === "scheduled",
+            || runnerRevisionWait?.outcome === "retry_exhausted"
+            || workspaceStorageWait?.outcome === "scheduled" || workspaceStorageWait?.outcome === "retry_exhausted"
+            || nativePreDispatchRetry?.outcome === "scheduled",
         });
         await handleIssueReviewPathDisposition(livenessRun);
 

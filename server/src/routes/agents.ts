@@ -845,7 +845,10 @@ export function agentRoutes(
   const heartbeat = heartbeatService(db, {
     pluginWorkerManager: options.pluginWorkerManager,
   });
-  const issueRunPresence = issueRunPresenceService(db, { heartbeat, getAgentById: (id) => svc.getById(id) });
+  const issueRunPresence = issueRunPresenceService(db, {
+    heartbeat,
+    getAgentIdentityById: (id) => svc.getIdentityById(id),
+  });
   const providerTraces = providerTraceStore(db);
   const traceExpiryCleanup = providerTraces.cleanupExpired?.();
   void traceExpiryCleanup?.catch((error) => {
@@ -1519,7 +1522,7 @@ export function agentRoutes(
       // An agent denied hiring otherwise searches other routes for an override.
       // Say the denial is final and where a person can act instead.
       const explanation = options?.hiring && req.actor.type === "agent" && decision.reason === "deny_missing_grant"
-        ? `${decision.explanation} This agent cannot hire or create agents, and no other route overrides this denial. A board user can hire the agent directly, or turn on hiring for this agent on its permissions page.`
+        ? `${decision.explanation} This agent cannot hire or create agents, and no other route overrides this denial. A user can hire the agent directly, or turn on hiring for this agent on its permissions page.`
         : decision.explanation;
       throw forbidden(explanation, authorizationDeniedDetails(decision));
     }
@@ -1893,7 +1896,7 @@ export function agentRoutes(
       .where(eq(companies.id, target.companyId));
     const profile = company?.issuePrefix ? `[the agent's profile](/${company.issuePrefix}/agents/${target.id})` : "the agent's profile";
     const who = managerMayTerminate && req.actor.type === "agent" ? `, or its current hiring manager. ${NOT_CURRENT_HIRING_MANAGER}` : ".";
-    throw forbidden(`Board access required: only a board user can terminate an agent${who} Ask a person with board access to open ${profile} and choose Terminate from its actions menu.`);
+    throw forbidden(`User access required: only a user can terminate an agent${who} Ask a person with user access to open ${profile} and choose Terminate from its actions menu.`);
   }
 
   async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
@@ -5228,7 +5231,7 @@ export function agentRoutes(
     }
     if (company.requireBoardApprovalForNewAgents && !req.body.setupId) {
       throw conflict(
-        "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+        "Direct agent creation requires approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
       );
     }
 
@@ -5498,7 +5501,7 @@ export function agentRoutes(
 
   router.patch("/agents/:id/instructions-path", validate(updateAgentInstructionsPathSchema), async (req, res) => {
     if (req.actor.type !== "board") {
-      throw forbidden("Only board-authenticated callers can manage instructions path or bundle configuration");
+      throw forbidden("Only authenticated users can manage instructions path or bundle configuration");
     }
 
     const id = req.params.id as string;
@@ -7764,6 +7767,7 @@ export function agentRoutes(
     if (!(await assertRunReadAllowed(req, res, existing))) return;
     if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId)); return; }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
+    const operatorStopReason = "Cancelled by a user";
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
     // A person's Stop on a live Pi turn ends that turn only (seam 0233). The run then
     // finishes through the ordinary door and keeps its session, runner and machine.
@@ -7812,7 +7816,7 @@ export function agentRoutes(
           if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
             .onConflictDoNothing({ target: personStopReceipts.runId });
           // The run outlives this Stop, so apply cancelRun's own pending-intent fence here: a hand-over bound to it is cancelled, not released.
-          if (settlement === "confirmed" && typeof stopIssueId === "string") await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: existing.companyId, issueId: stopIssueId, sourceRunId: runId, reason: "Cancelled by a board operator", publications });
+          if (settlement === "confirmed" && typeof stopIssueId === "string") await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: existing.companyId, issueId: stopIssueId, sourceRunId: runId, reason: operatorStopReason, publications });
         });
         publications.forEach(publishActivity);
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
@@ -7905,7 +7909,7 @@ export function agentRoutes(
       });
     }
     async function withdrawRetry(stopped: { id: string; companyId: string }) {
-      const retry = await withdrawScheduledRetry(db, stopped, retryRunId => heartbeat.cancelRun(retryRunId, "Cancelled by a board operator", {
+      const retry = await withdrawScheduledRetry(db, stopped, retryRunId => heartbeat.cancelRun(retryRunId, operatorStopReason, {
         expectedStatus: "scheduled_retry", resultJson: { cancelledByActorType: "user", cancelledByUserId: req.actor.userId ?? null } }));
       if (retry) await logStopActivity(retry);
     }
@@ -7917,7 +7921,7 @@ export function agentRoutes(
     // Stamp the cancellation as operator-initiated (this route is board-only).
     // Recovery reads this to stand down instead of classifying the cancelled
     // run as agent stranding and re-waking the agent the operator just stopped.
-    let run = await heartbeat.cancelRun(runId, "Cancelled by a board operator", {
+    let run = await heartbeat.cancelRun(runId, operatorStopReason, {
       ...(requestId ? { cancellationRequestId: requestId, cancellationRequestedByUserId: req.actor.userId ?? null } : {}),
       resultJson: {
         cancelledByActorType: "user",

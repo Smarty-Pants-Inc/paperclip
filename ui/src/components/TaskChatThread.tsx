@@ -1437,6 +1437,29 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     previousLinkedRunMeta.current = linkedRunMetaById;
     if (recoveredIds.size) setTerminalStatuses(current => new Map([...current].filter(([id]) => !recoveredIds.has(id))));
   }, [linkedRunMetaById]);
+
+  const observedLiveRun = useMemo(() => {
+    if (isTerminalIssueStatus(issueStatus)) return null;
+    const isCurrentLive = (run: { id: string; status: string }) => isLiveIssueRun(run, issueStatus) &&
+      !isTerminalRunStatus(terminalStatuses.get(run.id) ?? linkedRunMetaById.get(run.id)?.status ?? "");
+    if (activeRun && isCurrentLive(activeRun)) return activeRun;
+    return (liveRuns ?? []).find(isCurrentLive) ?? null;
+  }, [activeRun, issueStatus, liveRuns, linkedRunMetaById, terminalStatuses]);
+
+  // Keep the last observed source subscribed while live and history reads settle
+  // independently. Recovery projections below do not replace this snapshot.
+  const [lastLive, setLastLive] = useState<{
+    issueId: typeof issueId;
+    companyId: typeof companyId;
+    run: NonNullable<typeof observedLiveRun>;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (observedLiveRun) setLastLive({ issueId, companyId, run: observedLiveRun });
+    else setLastLive(previous => previous && previous.issueId === issueId && previous.companyId === companyId ? previous : null);
+  }, [issueId, companyId, observedLiveRun]);
+  const retainedRun = !observedLiveRun && lastLive && lastLive.issueId === issueId && lastLive.companyId === companyId
+    ? lastLive.run : null;
+
   // Every run we might need a transcript for (history + live), deduped by id.
   const runs = useMemo<RunTranscriptSource[]>(() => {
     const map = new Map<string, RunTranscriptSource>();
@@ -1475,12 +1498,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         lastOutputBytes: activeRun.lastOutputBytes,
       });
     }
+    if (retainedRun && !map.has(retainedRun.id)) map.set(retainedRun.id, retainedRun);
     return [...map.values()].map((run) => {
       // A stale live snapshot must not restart a settled segment's clock or tail.
       const status = terminalStatuses.get(run.id) ?? linkedRunMetaById.get(run.id)?.status;
       return status && isTerminalRunStatus(status) ? { ...run, status } : run;
     });
-  }, [linkedRuns, liveRuns, activeRun, linkedRunMetaById, terminalStatuses]);
+  }, [linkedRuns, liveRuns, activeRun, retainedRun, linkedRunMetaById, terminalStatuses]);
 
   const requestCommentByRun = useMemo(() => {
     const byRun = new Map((linkedRuns ?? []).map(run => { const request = run as typeof run & { wakeCommentId?: string; contextCommentId?: string };
@@ -1489,8 +1513,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const commentId = run.contextWakeCommentId ?? run.contextCommentId;
       if (commentId) byRun.set(run.id, commentId);
     }
+    if (retainedRun && !byRun.get(retainedRun.id)) {
+      const commentId = retainedRun.contextWakeCommentId ?? retainedRun.contextCommentId;
+      if (commentId) byRun.set(retainedRun.id, commentId);
+    }
     return byRun;
-  }, [linkedRuns, liveRuns, activeRun]);
+  }, [linkedRuns, liveRuns, activeRun, retainedRun]);
   const requestedMissingComments = useRef("");
   useEffect(() => {
     if (!issueId) return;
@@ -1905,15 +1933,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // The single in-flight run whose turn we stream live (non-terminal).
   const liveRun = useMemo(() => {
     if (isTerminalIssueStatus(issueStatus)) return null;
-    const isCurrentLive = (r: { id: string; status: string }) => isLiveIssueRun(r, issueStatus) &&
-      !isTerminalRunStatus(terminalStatuses.get(r.id) ?? linkedRunMetaById.get(r.id)?.status ?? "");
-    if (activeRun && isCurrentLive(activeRun)) return activeRun;
-    const live = (liveRuns ?? []).find(isCurrentLive);
-    if (live) return live;
+    if (observedLiveRun) return observedLiveRun;
     const recovering = linkedRuns?.find((r) => !["succeeded", "cancelled"].includes(terminalStatuses.get(r.runId) ?? "") && !statusRelevance.isHistoricalRun(r.runId) && ["reconnecting", "retry_scheduled"].includes(r.execution?.phase ?? "") &&
       ![...runChainIdsById.values()].some((ids) => ids.at(-1) !== r.runId && ids.includes(r.runId)));
     return recovering ? { ...recovering, id: recovering.runId, agentName: recovering.agentName ?? "", adapterType: recovering.adapterType ?? "", currentStatusMessage: null } : null;
-  }, [activeRun, issueStatus, liveRuns, linkedRuns, linkedRunMetaById, runChainIdsById, statusRelevance, terminalStatuses]);
+  }, [observedLiveRun, issueStatus, linkedRuns, runChainIdsById, statusRelevance, terminalStatuses]);
   // Recovery owns status, never a predecessor's saved activity or reply.
   const coveredAttemptIds = useMemo(() => {
     const covered = new Set([...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1)));
@@ -1928,45 +1952,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const stoppingReply = !!liveRun && !isTerminalRunStatus(linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status) &&
     (stoppingRunId === liveRun.id || (stopPending && stoppedRunIds.has(liveRun.id)) || Boolean(linkedRunMetaById.get(liveRun.id)?.resultJson?.personStop));
 
-  // The live runner turn remains the sole owner of its response until the
-  // canonical comment and settled activity are both ready. This state is
-  // established in a layout effect so the live lane never disappears for a
-  // paint between `liveRun` ending and the persistence handoff beginning.
-  const [settlingRun, setSettlingRun] = useState<{
-    id: string;
-    startedAtMs: number | null;
-  } | null>(null);
-  const prevLiveRunRef = useRef<typeof liveRun>(null);
-  useLayoutEffect(() => {
-    if (liveRun) {
-      prevLiveRunRef.current = liveRun;
-      setSettlingRun((current) =>
-        current && current.id !== liveRun.id ? null : current,
-      );
-      return;
-    }
-    const prev = prevLiveRunRef.current;
-    prevLiveRunRef.current = null;
-    if (!prev) return;
-    setSettlingRun({
-      id: prev.id,
-      startedAtMs:
-        prev.startedAt ? toMs(prev.startedAt) : null,
-    });
-  }, [liveRun]);
-
-  const heldPaperclipRunnerRunId =
-    liveRun && isNativePaperclipRunnerRun(liveRun)
-      ? liveRun.id
-      : settlingRun &&
-          isNativePaperclipRunnerRun(
-            runs.find((run) => run.id === settlingRun.id),
-          )
-        ? settlingRun.id
-        : null;
-  const heldPaperclipRunnerFinalText = useMemo(() => {
-    if (!heldPaperclipRunnerRunId) return null;
-    const entries = transcriptByRun.get(heldPaperclipRunnerRunId) ?? [];
+  const settlingRun = !liveRun ? retainedRun : null;
+  const tailOwner = liveRun ?? settlingRun;
+  const tailHasTranscript = tailOwner != null && (transcriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
+  const settlingRunnerId = settlingRun && isNativePaperclipRunnerRun(settlingRun) ? settlingRun.id : null;
+  const settlingStartedAtMs = settlingRun ? toMs(settlingRun.startedAt ?? settlingRun.createdAt) || null : null;
+  const settlingRunnerFinalText = useMemo(() => {
+    if (!settlingRunnerId) return null;
+    const entries = transcriptByRun.get(settlingRunnerId) ?? [];
     for (let index = entries.length - 1; index >= 0; index -= 1) {
       const entry = entries[index];
       if (
@@ -1978,7 +1971,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     return null;
-  }, [heldPaperclipRunnerRunId, transcriptByRun]);
+  }, [settlingRunnerId, transcriptByRun]);
 
   // Runs observed non-terminal while mounted: their turns ANIMATE the fold when
   // they settle. Runs already terminal at mount collapse instantly.
@@ -2423,17 +2416,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const active = activeRun?.id === run.id ? activeRun : undefined;
     const live = liveRuns?.find(candidate => candidate.id === run.id);
     const startedAtMs = toMs(active?.startedAt ?? live?.startedAt ?? meta?.startedAt) ||
-      (settlingRun?.id === run.id ? settlingRun.startedAtMs : null);
+      (retainedRun?.id === run.id ? toMs(retainedRun.startedAt) : null);
     if (startedAtMs == null || startedAtMs <= 0) return [];
     const finishedAtMs = toMs(meta?.finishedAt ?? active?.finishedAt ?? live?.finishedAt);
     return [[run.id, { startedAtMs, finishedAtMs: finishedAtMs >= startedAtMs ? finishedAtMs : null }] as const];
-  })), [runs, linkedRunMetaById, activeRun, liveRuns, settlingRun]);
+  })), [runs, linkedRunMetaById, activeRun, liveRuns, retainedRun]);
 
   // Each answer still has its own send and completion for status and placement.
   const answerClocksByRun = useMemo(() => new Map(runs.map(run => {
     const meta = linkedRunMetaById.get(run.id);
     const startedAt = (activeRun?.id === run.id ? activeRun.startedAt : undefined) ??
-      liveRuns?.find(live => live.id === run.id)?.startedAt ?? meta?.startedAt;
+      liveRuns?.find(live => live.id === run.id)?.startedAt ?? meta?.startedAt ??
+      (retainedRun?.id === run.id ? retainedRun.startedAt : null);
     const request = commentsById.get(requestCommentByRun.get(run.id) ?? "");
     const openingSends = [...(openingInputsByRun.get(run.id)?.questionIds ?? [])]
       .map(id => commentsById.get(id)).filter(comment => comment?.authorType === "user" && !comment.deletedAt);
@@ -2453,7 +2447,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ? toMs(question.serverCreatedAt ?? question.createdAt) : null, startedAt ? toMs(startedAt) : null, end);
     });
     return [run.id, clocks] as const;
-  })), [runs, linkedRunMetaById, activeRun, liveRuns, commentsById, requestCommentByRun, openingInputsByRun,
+  })), [runs, linkedRunMetaById, activeRun, liveRuns, retainedRun, commentsById, requestCommentByRun, openingInputsByRun,
     steeringSlotsByRun, transcriptByRun, continuousReplyPlacements]);
 
   // A native-runner Plan is part of the turn that wrote its current revision.
@@ -3014,7 +3008,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (liveRun && runChainIdsById.get(liveRun.id)?.includes(source.id) && !openSegments && !isNativePaperclipRunnerRun(source)) continue;
       const entries = transcriptByRun.get(source.id) ?? [];
       const meta: NonNullable<TaskChatThreadProps["linkedRuns"]>[number] | undefined = linkedRunMetaById.get(source.id) ??
-        (openSegments && liveRun ? { ...liveRun, runId: source.id } : undefined);
+        (openSegments && tailOwner?.id === source.id ? { ...tailOwner, runId: source.id } : undefined);
       if (missingOutputRunIds.has(source.id)) {
         const item: TaskChatMarkerItem = {
           id: `${source.id}:history-missing`, kind: "marker", variant: "interrupted",
@@ -4094,6 +4088,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     requestCommentByRun,
     liveRun,
     settlingRun,
+    tailOwner,
     transcriptByRun,
     cutLogRunIds,
     missingOutputRunIds,
@@ -4144,8 +4139,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ? isRunnerResponseComment({
             comment,
             runId: settlingRun.id,
-            runStartedAtMs: settlingRun.startedAtMs,
-            finalText: heldPaperclipRunnerFinalText,
+            runStartedAtMs: settlingStartedAtMs,
+            finalText: settlingRunnerFinalText,
           })
         : replyRunId(comment) === settlingRun.id && !comment.deletedAt,
     );
@@ -4177,18 +4172,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // second activity tail just because that fetch is slower.
           settledReplyRunIds.has(settlingRun.id))
       : settlingHasComment || settledRunIds.has(settlingRun.id));
-  useEffect(() => {
+  const settlingHasHistorySource = settlingRun != null && linkedRunMetaById.has(settlingRun.id);
+  useLayoutEffect(() => {
     if (!settlingRun) return;
-    if (settledRunRendered) {
-      setSettlingRun(null);
+    // A segment can render from the retained source while the history list is
+    // empty. Don't drop the subscription and remove that same segment.
+    if (settledRunRendered && settlingHasHistorySource) {
+      setLastLive(null);
       return;
     }
     const timer = window.setTimeout(
-      () => setSettlingRun(null),
+      () => setLastLive(null),
       SETTLING_TAIL_MAX_MS,
     );
     return () => window.clearTimeout(timer);
-  }, [settlingRun, settledRunRendered]);
+  }, [settlingRun, settledRunRendered, settlingHasHistorySource]);
 
   // The tail streams the live run, or — through the settle gap — the last run's
   // now-static transcript until its settled form renders (PAP-462 B4).
@@ -4196,7 +4194,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !liveRun &&
     settlingRun != null &&
     !settledRunRendered &&
-    (transcriptByRun.get(settlingRun.id)?.length ?? 0) > 0;
+    tailHasTranscript;
   const tailRunId = liveRun
     ? liveRun.id
     : showSettlingTail
@@ -4353,7 +4351,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailRunStatus = terminalStatuses.get(tailRunId ?? "") ?? (stoppingReply ? "stopping" : liveRun
     ? liveRun.status
     : isTerminalIssueStatus(issueStatus) ? (issueStatus === "cancelled" ? "cancelled" : "succeeded")
-    : (runs.find((run) => run.id === settlingRun?.id)?.status ?? "succeeded"));
+    : linkedRunMetaById.get(settlingRun?.id ?? "")?.status ?? "succeeded");
   const tailClock = tailRunId ? answerClocksByRun.get(tailRunId)?.[tailSegmentIndex] : undefined;
   const tailStartedAtMs = tailClock?.startedAtMs ?? null;
   const tailRunFinishedAtMs = liveRun
@@ -4381,6 +4379,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const {
     pending: runnerSubmissionPending,
     preparing: runnerPreparing,
+    takingLonger: submissionTakingLonger,
     attemptId: submissionAttemptId,
     agentId: submissionAgentId,
     startedAtMs: submissionStartedAtMs,
@@ -4400,10 +4399,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     interruption: props.interruption,
     onRefresh: props.onRefreshLatestComments,
   });
+  const tailIdentity = tailOwner?.id === tailRunId ? tailOwner : null;
   const tailAgentName =
-    liveRun?.agentName ?? linkedRunMetaById.get(tailRunId ?? "")?.agentName;
+    tailIdentity?.agentName ?? linkedRunMetaById.get(tailRunId ?? "")?.agentName;
   const tailAgentId =
-    liveRun?.agentId ??
+    tailIdentity?.agentId ??
     linkedRunMetaById.get(tailRunId ?? "")?.agentId ??
     submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
@@ -4849,6 +4849,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useLayoutEffect(() => {
     selectedPendingInputKeyRef.current = selectedPendingInput?.key ?? null;
   }, [selectedPendingInput?.key]);
+  const requestHistory = useMemo(() => ({ issueId: issueId ?? "unknown", companyId, userId: currentUserId }), [issueId, companyId, currentUserId]);
   const interactionDraftKey = selectedPendingInput
     ? `paperclip:task-input:${issueId ?? "unknown"}:${selectedPendingInput.key}`
     : undefined;
@@ -5066,7 +5067,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     startedAtMs={null}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
     agentName={requestAgent?.name}
-    state={{ label: "Getting ready", working: true }}
+    state={{ label: runnerSubmissionPending && submissionTakingLonger ? "Taking longer than usual…" : "Getting ready", working: true }}
   /> : null);
 
   const latestRun = runs.reduce<(typeof runs)[number] | undefined>((latest, run) =>
@@ -5618,7 +5619,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const thread = (
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
-    <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
+    <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>

@@ -602,6 +602,7 @@ function RunnerTurnContent({
         <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /></>}
     /> });
   }
+  // A named hold already owns the feedback, even during submission before there is a run ID.
   if (dockRunId === undefined && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
     parts.push({ key: "current-activity", content: <>
       {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
