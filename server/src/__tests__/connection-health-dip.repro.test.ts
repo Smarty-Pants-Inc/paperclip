@@ -11,6 +11,9 @@
  *      nothing it is given (config, context, instructions), nor its log or events, names the connection.
  *   4. STS recovers and a health check reads ok. The run that started inside the dip stays without the
  *      tools (its pinned assignment cannot gain one); a run started after has them again.
+ *   5. The rescue that exists today, run once: inside that live run, connection_request through the Runner
+ *      tool authority answers "A continuation with updated tools is queued", the live run yields, and the queued
+ *      continuation (refreshTools) runs with the connection's tools.
  *
  * Every assertion here describes the FAULT as it is today. The fix flips the ones marked FAULT.
  */
@@ -21,7 +24,7 @@ import { promises as fs } from "node:fs";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues, toolConnections,
+  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues, toolConnections,
 } from "@paperclipai/db";
 import type { AdapterRuntimeMcpServer } from "@paperclipai/adapter-utils";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -33,6 +36,7 @@ import { classifyAwsMcpError, type AwsMcpClients } from "../services/connectors/
 import { resetWorkloadIdentityKeyCacheForTests } from "../services/workload-identity.js";
 import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import { connectionIntentService } from "../services/connection-intents.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDb = support.supported ? describe : describe.skip;
@@ -212,7 +216,44 @@ describeDb("health-dip: a run that starts while a connection reads an attention 
     console.log(`[health-dip ${stsError}] connection_request("aws"): ${JSON.stringify({ state: requested.state, instruction: requested.instruction })}; current bindingId=${current.bindingId}; digest differs from pin: ${current.digest !== pinnedLive.digest}`);
     expect(requested.state).toBe("ready");
     expect(current.digest).not.toBe(pinnedLive.digest);
+
+    // --- The last step, run once: connection_request through the Runner tool authority inside the live
+    // run. It answers that a continuation is queued, and the continuation run gets the tools. ---
+    await db.insert(authUsers).values({ id: actor.actorId, name: "TEST user", email: `${actor.actorId}@example.test`, createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId: org!.id, principalType: "agent", principalId: agent!.id, status: "active", membershipRole: "member" }).onConflictDoNothing();
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issue!.id }).where(eq(heartbeatRuns.id, live!.id));
+    await db.update(issues).set({ executionRunId: live!.id }).where(eq(issues.id, issue!.id));
+    const heartbeat = heartbeatService(db);
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId: org!.id, issueId: issue!.id, runId: live!.id, agentId: agent!.id,
+      pinnedMcpDigest: pinnedLive.digest,
+      enqueueWakeup: (id, options) => heartbeat.wakeup(id, options as Parameters<typeof heartbeat.wakeup>[1]),
+    });
+    const viaRunner = await authority.execute({ tool: "connection_request", callId: randomUUID(), arguments: { service: "aws" } }) as { state: string; instruction: string };
+    const key = `connection-intent:tools:${live!.id}:${current.digest}`;
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key));
+    console.log(`[health-dip ${stsError}] Runner connection_request("aws") in live run ${live!.id}: ${JSON.stringify(viaRunner)}; wakeup request ${wake?.id} status=${wake?.status}`);
+    expect(viaRunner.state).toBe("ready");
+    expect(viaRunner.instruction).toContain("A continuation with updated tools is queued");
+    expect(wake).toBeDefined();
+    // The live run yields: it ends and releases the task.
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live!.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issue!.id));
+    await heartbeat.resumeQueuedRuns().catch(() => undefined);
+    const deadline = Date.now() + 20_000;
+    let cont: typeof heartbeatRuns.$inferSelect | undefined;
+    while (Date.now() < deadline) {
+      [cont] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake!.id));
+      if (cont && !(["queued", "running"] as string[]).includes(cont.status)) break;
+      if (cont?.status === "queued") await heartbeat.resumeQueuedRuns().catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const seenCont = captured.find((entry) => entry.runId === cont?.id);
+    const snap = (cont?.contextSnapshot ?? {}) as Record<string, unknown>;
+    console.log(`[health-dip ${stsError}] continuation run ${cont?.id}: status=${cont?.status} refreshTools=${snap.refreshTools} source=${snap.source} assigned MCP servers=${seenCont?.mcpServers.length}`);
+    expect(cont?.status).toBe("succeeded");
+    expect(snap.refreshTools).toBe(true);
+    expect(seenCont?.mcpServers).toHaveLength(1);
 
     // --- Run C starts after recovery and has the tools again ---
     const c = await runOnce(agent!.id);
