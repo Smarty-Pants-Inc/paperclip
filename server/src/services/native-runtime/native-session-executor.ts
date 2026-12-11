@@ -828,6 +828,8 @@ type WarmNativeSession = {
   sandboxLeaseDb?: Db;
   sandboxRunner?: { runner: CommandManagedRuntimeRunner; remoteCwd: string };
   closeFailureEvidenceLogged?: boolean;
+  /** Closes of this owner that failed (each one recorded on the owner run). */
+  failedCloses?: number;
   /** A successor's retirement of this owner failed; it stays registered for its own sandbox. */
   retirementUnproven?: boolean;
   observabilityCompatibilityKey?: string;
@@ -970,6 +972,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         "warm native session close did not settle; its Runner was stopped and the session discarded");
       }
       if (!retiredWithoutCheckpoint) {
+        entry.failedCloses = (entry.failedCloses ?? 0) + 1;
+        void recordWarmCloseFailure(entry, error, reason, entry.failedCloses);
         try { await entry.instructionWorkingCopy?.retirementFailed?.(); }
         catch (receiptError) { throw new AggregateError([error, receiptError], "Warm instruction retirement and receipt both failed"); }
         throw error;
@@ -978,6 +982,20 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
     await collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId);
   }
   finally { await stopping; }
+}
+
+/** Every failed close of a host-held warm session, from any caller, leaves one error event on
+ * the owner run: the run's log is sealed by then, and a failed close means its last turn is not
+ * saved yet. The payload carries an allowlisted code and the recovery stage, never the text. */
+async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, reason: string, closeAttempt: number): Promise<void> {
+  if (!entry.sandboxLeaseDb) return;
+  await appendHeartbeatRunEvent(entry.sandboxLeaseDb, {
+    companyId: entry.companyId, runId: entry.runId, agentId: entry.agentId,
+    eventType: "native.warm_session_close_failed", stream: "system", level: "error",
+    message: "The warm session's close failed, so its last turn is not saved yet.",
+    payload: { reason, ...warmCloseFailureFields(error), closeAttempt,
+      environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
+  }).catch(() => undefined);
 }
 
 function warmSandboxRunner(target?: AdapterExecutionTarget | null): WarmNativeSession["sandboxRunner"] {
