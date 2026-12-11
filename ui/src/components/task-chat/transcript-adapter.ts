@@ -1747,6 +1747,7 @@ export function paperclipRunnerTimelineItems(
         : activityIds.has(item.id)) ||
       item.kind === "plan_document" ||
       item.kind === "task_handoff" ||
+      item.kind === "task_created" ||
       (item.kind === "protocol" && item.surface === "runtime_request"),
   ));
 }
@@ -2405,7 +2406,7 @@ export function buildTurnTimelineRows(
     ) {
       current = null;
       rows.push(item);
-    } else if (item.kind === "plan_document" || item.kind === "task_handoff") {
+    } else if (item.kind === "plan_document" || item.kind === "task_handoff" || item.kind === "task_created") {
       current = null;
       rows.push(item);
     } else if (item.kind === "marker" && item.variant === "context_compacted") {

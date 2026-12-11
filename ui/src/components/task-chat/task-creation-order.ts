@@ -1,16 +1,18 @@
 import type { TaskChatItem } from "./task-chat-model";
 
-type HandoffItem = Extract<TaskChatItem, { kind: "task_handoff" }>;
+type CreationCard = Extract<TaskChatItem, { kind: "task_handoff" | "task_created" }>;
+const issueIdFor = (card: CreationCard) => card.kind === "task_handoff" ? card.handoff.issueId : card.task.id;
+const timeFor = (card: CreationCard) => Date.parse(card.kind === "task_handoff" ? card.handoff.createdAt : card.timestamp);
+const keyFor = (card: CreationCard) => `${card.kind === "task_handoff" ? card.handoff.sourceRunId : card.originRunId}:${issueIdFor(card)}`;
 export type TaskCreationAnchors = Map<string, { id: string; atMs: number }>;
 
 /** Resolve against the whole run so steering never resets creation ordinals. */
 export function embedTaskHandoffsAtCreateBoundaries(
   segments: readonly (readonly TaskChatItem[])[],
-  cards: readonly HandoffItem[],
+  cards: readonly CreationCard[],
   anchors: TaskCreationAnchors = new Map(),
 ): TaskChatItem[][] {
-  const unique = [...new Map(cards.map(card => [card.handoff.issueId, card])).values()]
-    .sort((a, b) => Date.parse(a.handoff.createdAt) - Date.parse(b.handoff.createdAt));
+  const unique = [...new Map(cards.map(card => [keyFor(card), card])).values()].sort((a, b) => timeFor(a) - timeFor(b));
   const cardIds = new Set(unique.map(card => card.id));
   const clean = segments.map(items => items.filter(item => !cardIds.has(item.id)));
   const positions = clean.flatMap((items, segment) => items.map((item, index) => {
@@ -27,18 +29,17 @@ export function embedTaskHandoffsAtCreateBoundaries(
   const firstDated = positions.find(position => position.start != null);
   const calls = positions.filter(position => position.tool);
   const creations = calls.filter(call => call.creation);
-  const keyFor = (card: HandoffItem) => `${card.handoff.sourceRunId}:${card.handoff.issueId}`;
   const matched = unique.map(card => {
     const retained = anchors.get(keyFor(card));
     return retained ? calls.find(call => call.id === retained.id)
-      : calls.find(call => (call.start == null || call.start <= Date.parse(card.handoff.createdAt))
-        && call.result.includes(card.handoff.issueId));
+      : calls.find(call => (call.start == null || call.start <= timeFor(card))
+        && call.result.includes(issueIdFor(card)));
   });
   const used = new Set(matched.filter(call => !!call));
-  const after = new Map<string, HandoffItem[]>();
+  const after = new Map<string, CreationCard[]>();
   unique.forEach((card, ordinal) => {
     const retained = anchors.get(keyFor(card));
-    const at = Date.parse(card.handoff.createdAt);
+    const at = timeFor(card);
     let call = matched[ordinal];
     if (!call && !retained) {
       const available = creations.filter(candidate => !used.has(candidate) && (candidate.start == null || candidate.start <= at));
@@ -51,6 +52,7 @@ export function embedTaskHandoffsAtCreateBoundaries(
     // A bounded log can start after earlier creations. Their cards belong
     // before the first surviving dated row, not after later creation cards.
     const before = !anchor && firstDated?.start != null && placementAt < firstDated.start ? firstDated : undefined;
+    if (card.kind === "task_created" && (!card.originRunId || !calls.length || (!anchor && !before))) return;
     const segment = anchor?.segment ?? before?.segment ?? Math.max(0, clean.length - 1);
     const index = anchor?.index ?? (before?.index ?? clean[segment]?.length ?? 0) - 1;
     const key = `${segment}:${index}`;

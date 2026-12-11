@@ -33,6 +33,7 @@ import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunH
 import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { CoordinatorChatTaskHandoff } from "../coordinator/CoordinatorChatTaskHandoffs";
+import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatShimmerScope, useTaskChatShimmer } from "./TaskChatShimmer";
 import {
@@ -54,6 +55,7 @@ function currentActivityStatusItems(
       item.kind === "message" ||
       item.kind === "plan_document" ||
       item.kind === "task_handoff" ||
+      item.kind === "task_created" ||
       (item.kind === "protocol" &&
         (item.surface === "runtime_request" ||
           item.surface === "run_result" ||
@@ -450,7 +452,7 @@ function RunnerTurnContent({
     Boolean(final),
   ));
   // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
-  const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff");
+  const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff" || row.kind === "task_created");
   const completedDisclosure = !failed && !personStopped && !carriesTaskCards && Boolean(response || savedResponses?.length);
   const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
@@ -465,6 +467,7 @@ function RunnerTurnContent({
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
+      : row.kind === "task_created" ? <TaskChatTaskCreatedCard item={row} />
       : row.kind === "marker" ? <TaskChatMarker item={row} />
       : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
       : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null;
