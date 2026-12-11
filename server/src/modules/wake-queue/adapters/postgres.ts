@@ -1830,10 +1830,10 @@ export function createFreshIssueRunStore(
       return notifyChatRunMilestones(tx, { companyId, issueId });
     },
     async insertQueuedRun(seed) {
+      await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
       const [run] = await tx.insert(heartbeatRuns).values({
         ...seed, companyId, status: "queued",
       }).returning();
-      await notifyQueuedRunCommitted(tx, { companyId, agentId: run.agentId });
       return run;
     },
     async bindReceipts({ wakeId, runId, failedChatRetryReceiptId, adopted }) {

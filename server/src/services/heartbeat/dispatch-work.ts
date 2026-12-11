@@ -7,6 +7,9 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { createQueuedRunRedriveSchedule, queuedRunScopeKey, type UndispatchedQueuedRun } from "../queued-run-dispatch-liveness.js";
 import { nextAutomaticRunWakeAt, takeDueAutomaticRunWakes } from "../recovery/automatic-run-brake.js";
 import type { processRunDispatch } from "./process-run-dispatch.js";
+import { logger } from "../../middleware/logger.js";
+
+const MAX_IMMEDIATE_DISPATCHES = 8;
 
 export function registerRunDispatchWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -39,6 +42,17 @@ export function registerRunDispatchWork(
   const redrive = createQueuedRunRedriveSchedule();
   let dispatched: "all" | Set<string> = new Hints();
   let unsubscribeRefresh: (() => void) | undefined;
+  const immediate = new Set<string>();
+  const dispatchAtOnce = (hint: string) => {
+    const scope = scoped && canRun() ? dispatchScope(hint) : undefined;
+    if (!scope || !(scope.agentId || scope.runId) || immediate.has(hint) || immediate.size >= MAX_IMMEDIATE_DISPATCHES) return;
+    immediate.add(hint);
+    void (async () => {
+      const agentId = scope.agentId ?? await owner.resolveQueuedRunAgent?.(scope.companyId, scope.runId!);
+      if (agentId) await owner.resumeQueuedRunsAfterDrain({ companyId: scope.companyId, agentId });
+    })().catch(err => logger.warn({ err, hint }, "Immediate queued-run dispatch failed; the batched pass retries it"))
+      .finally(() => immediate.delete(hint));
+  };
   const queue = registerDeadlineWork(coordinator, DELIVERY_QUEUES.queuedRunDispatch, {
     retryMs: 30_000,
     notificationCoalesceMs: 1_000,
@@ -46,8 +60,7 @@ export function registerRunDispatchWork(
     onSettled: hints => {
       for (const hint of hints ?? ["*"]) {
         scopes.add(hint);
-        const scope = scoped && canRun() ? dispatchScope(hint) : undefined;
-        if (scope?.agentId || scope?.runId) void owner.resumeQueuedRunsAfterDrain(scope).catch(() => undefined);
+        dispatchAtOnce(hint);
       }
     },
     onStop: () => { unsubscribeRefresh?.(); unsubscribeRefresh = undefined; },
