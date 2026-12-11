@@ -20,6 +20,12 @@ import {
   githubBotRepositoryClient,
   githubBotRequest,
 } from "./chat-github-client.js";
+import {
+  githubReviewAllowsBoardMetadata,
+  githubReviewCheckTarget,
+  type GitHubReviewCheckRun,
+  type GitHubReviewPullHead,
+} from "./chat-github-review-check-target.js";
 
 export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
@@ -144,7 +150,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             path: string,
             options?: Parameters<typeof githubBotRequest>[3],
           ) => github<T>(`${prefix}${path}`, options);
-          const current = await request<{ head: { sha: string } }>(
+          const current = await request<GitHubReviewPullHead>(
             `/pulls/${event.pullNumber}`,
           );
           if (current.head.sha !== event.headSha) {
@@ -174,29 +180,28 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             return;
           }
           if (fresh.result?.state !== state) {
-            const origin = runtimePublicOrigin();
-            const detailsPath = review
-              ? `issues/${review.issueId}`
-              : `apps/chat/${source.endpoint.id}/reviews`;
-            const detailsUrl = origin
-              ? `${origin}/${encodeURIComponent(source.companyPrefix)}/${detailsPath}`
-              : null;
-            const externalId = `${action.endpointId}:${event.pullNumber}:${event.headSha}`;
-            const checks = await request<{
-              check_runs: Array<{
-                id: number;
-                status?: string;
-                external_id?: string;
-                app?: { id?: number };
-              }>;
-            }>(
+            const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
               `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
             );
-            const check = checks.check_runs.find(
-              (check) =>
-                check.external_id === externalId &&
-                String(check.app?.id) === source.endpoint.botExternalId,
-            );
+            const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
+            const { check, externalId, pullUrl } = githubReviewCheckTarget({
+              repository: event.repository,
+              repositoryId: event.repositoryId,
+              endpointId: action.endpointId,
+              number: event.pullNumber,
+              headSha: event.headSha,
+              appId: source.endpoint.botExternalId,
+            }, allowBoardMetadata, checks.check_runs);
+            let detailsUrl: string | null = pullUrl;
+            if (allowBoardMetadata) {
+              const origin = runtimePublicOrigin();
+              const detailsPath = review
+                ? `issues/${review.issueId}`
+                : `apps/chat/${source.endpoint.id}/reviews`;
+              detailsUrl = origin
+                ? `${origin}/${encodeURIComponent(source.companyPrefix)}/${detailsPath}`
+                : null;
+            }
             // GitHub retains a completed check's conclusion when PATCHed back to
             // queued/in_progress. A fresh attempt needs a new check run with the
             // same stable name; otherwise a prior success still looks passing.

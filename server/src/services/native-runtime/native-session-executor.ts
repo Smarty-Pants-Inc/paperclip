@@ -17127,10 +17127,15 @@ export function isTransientRemoteCheckpointReadFailure(error: unknown): boolean 
 export { boatCommandUnconfirmedEvidence };
 
 /** A recovery's reason is a driver's String(error): true when that error was
- * the add-on's unconfirmed Boat command answer as the plug-in RPC carries it. */
+ * the add-on's unconfirmed Boat command answer as the plug-in RPC carries it,
+ * or a provider-pack read that stayed unconfirmed after its second attempt
+ * (RemoteProviderCommandUnconfirmedError, recognized by its class and code). */
 export function isBoatCommandUnconfirmedReason(reason: string | undefined): boolean {
-  const message = /^(?:JsonRpcCallError|Error): (.*)$/s.exec(reason ?? "")?.[1];
-  return message !== undefined && BOAT_COMMAND_UNCONFIRMED.test(message);
+  const match = /^(JsonRpcCallError|Error|RemoteProviderCommandUnconfirmedError): (.*)$/s.exec(reason ?? "");
+  if (!match) return false;
+  const message = match[2];
+  return BOAT_COMMAND_UNCONFIRMED.test(message)
+    || /^runner_remote_provider_verification_unavailable: .* unconfirmed \(/s.test(message);
 }
 
 /** The refusal `inspectRemoteHarnessState` throws when the provider state

@@ -20,6 +20,7 @@ export interface CaseExecutionContext {
   taskId: string;
   issueStatusVersion: number;
   incomingHandoff: { id: string; commentId: string | null; fromAgentId: string | null; fromAgentName: string | null; instructions: string; sourceCommentDeleted?: boolean } | null;
+  currentOutgoingHandoff?: { version: number; phase: string; state: string } | null;
   factsSha256: string;
   data: string;
   omitted: boolean;
@@ -93,11 +94,14 @@ export async function getCaseExecutionContext(db: Db, input: {
       .where(and(eq(caseIssueLinks.companyId, input.companyId), eq(caseIssueLinks.caseId, caseRow.case.id),
         await issueReadSqlCondition(db, actor)))
       .orderBy(caseIssueLinks.createdAt, caseIssueLinks.id).limit(21),
-    db.select({ version: caseHandoffs.version, phase: caseHandoffs.phase, state: caseHandoffs.state,
-      destinationKind: caseHandoffs.destinationKind, toAgentId: caseHandoffs.toAgentId, workflowTransition: caseHandoffs.workflowTransition })
+    db.select({ id: caseHandoffs.id, version: caseHandoffs.version, phase: caseHandoffs.phase, state: caseHandoffs.state,
+      fromAgentId: caseHandoffs.fromAgentId, destinationKind: caseHandoffs.destinationKind, toAgentId: caseHandoffs.toAgentId,
+      workflowTransition: caseHandoffs.workflowTransition })
       .from(caseHandoffs).where(and(eq(caseHandoffs.companyId, input.companyId), eq(caseHandoffs.caseId, caseRow.case.id)))
       .orderBy(desc(caseHandoffs.version)).limit(6),
   ]);
+  const currentOutgoingHandoff = history.find(handoff => handoff.version === caseRow.case.handoffVersion &&
+    handoff.fromAgentId === input.agentId && handoff.id !== incoming?.handoff.id);
   const access = authorizationService(db);
   const relatedDecisions = await access.decideReads(actor, related.map(issue => ({
     type: "issue" as const, companyId: input.companyId, issueId: issue.id,
@@ -139,7 +143,7 @@ export async function getCaseExecutionContext(db: Db, input: {
   const facts = { title: caseRow.case.title, summary: caseRow.case.summary, fields: caseRow.case.fields, workflow,
     documents: documentRefs.slice(0, 20), relatedTasks: permittedRelated, workProducts: permittedWorkProducts };
   const rawData = JSON.stringify({ ...facts,
-    recentHandoffs: history.slice(0, 5) });
+    recentHandoffs: history.slice(0, 5).map(({ id: _id, fromAgentId: _fromAgentId, ...handoff }) => handoff) });
   return {
     id: caseRow.case.id, identifier: caseRow.case.identifier, title: caseRow.case.title,
     phase: caseRow.case.phase, workflow, handoffVersion: caseRow.case.handoffVersion,
@@ -147,6 +151,8 @@ export async function getCaseExecutionContext(db: Db, input: {
     incomingHandoff: incoming ? { id: incoming.handoff.id, commentId: incoming.handoff.commentId, fromAgentId: incoming.handoff.fromAgentId,
       fromAgentName: incoming.fromAgentName, instructions: instructions ?? "Read the incoming handoff through the task's authorized comments.",
       ...(sourceCommentDeleted ? { sourceCommentDeleted: true } : {}) } : null,
+    currentOutgoingHandoff: currentOutgoingHandoff ? { version: currentOutgoingHandoff.version,
+      phase: currentOutgoingHandoff.phase, state: currentOutgoingHandoff.state } : null,
     factsSha256: caseFactsFingerprint(facts),
     data: rawData.slice(0, CASE_DATA_BUDGET),
     omitted: rawData.length > CASE_DATA_BUDGET || documentRefs.length > 20 || taskDocumentRefs.taskDocumentsOmitted
@@ -155,7 +161,7 @@ export async function getCaseExecutionContext(db: Db, input: {
   };
 }
 
-/** Routing/history changes do not make unchanged case facts new provider input. */
+/** Routing/history stay outside the facts hash and travel in the compact projection. */
 export function caseFactsFingerprint(facts: unknown): string {
   return createHash("sha256").update(JSON.stringify(facts, (_key, value) =>
     value && typeof value === "object" && !Array.isArray(value)
@@ -169,6 +175,7 @@ export interface CaseProjectionMarker {
   factsSha256: string;
   incomingHandoffId: string | null;
   incomingInstructionsSha256: string | null;
+  currentOutgoingHandoff?: { version: number; phase: string; state: string } | null;
 }
 
 const CASE_PROJECTION_PREFIX = "Paperclip workflow case projection: ";
@@ -180,6 +187,7 @@ function caseProjectionMarker(context: CaseExecutionContext): CaseProjectionMark
     incomingInstructionsSha256: context.incomingHandoff
       ? createHash("sha256").update(JSON.stringify({ instructions: context.incomingHandoff.instructions,
           deleted: context.incomingHandoff.sourceCommentDeleted === true })).digest("hex") : null,
+    currentOutgoingHandoff: context.currentOutgoingHandoff ?? null,
   };
 }
 
@@ -210,7 +218,10 @@ export function readCaseProjectionMarker(execution: {
     if (!value || value.schema !== "paperclip.case-projection.v1" || typeof value.caseId !== "string" ||
       !/^[a-f0-9]{64}$/.test(value.factsSha256) ||
       (value.incomingHandoffId !== null && typeof value.incomingHandoffId !== "string") ||
-      (value.incomingInstructionsSha256 !== null && !/^[a-f0-9]{64}$/.test(value.incomingInstructionsSha256))) return null;
+      (value.incomingInstructionsSha256 !== null && !/^[a-f0-9]{64}$/.test(value.incomingInstructionsSha256)) ||
+      (value.currentOutgoingHandoff !== undefined && value.currentOutgoingHandoff !== null &&
+        (typeof value.currentOutgoingHandoff !== "object" || !Number.isInteger(value.currentOutgoingHandoff.version) ||
+          typeof value.currentOutgoingHandoff.phase !== "string" || typeof value.currentOutgoingHandoff.state !== "string"))) return null;
     return value;
   } catch { return null; }
 }

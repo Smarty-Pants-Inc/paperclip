@@ -152,38 +152,28 @@ function ordinalSuffix(n: number): string {
 
 export { describeSchedule };
 
+function getScheduleCronError(cron: string): string | null {
+  const trimmed = cron.trim();
+  if (!trimmed) return "Enter a 5-field cron expression.";
+
+  const fields = trimmed.split(/\s+/);
+  if (fields.length !== 5) return `Use exactly 5 fields; this has ${fields.length}.`;
+
+  if (!parseCronExpression(trimmed)) {
+    return "Cron fields must use valid numbers, ranges, lists, wildcards, or steps.";
+  }
+  return null;
+}
+
 export function getScheduleCronValidation(cron: string): {
   valid: boolean;
   message: string;
   nextFires: Date[];
 } {
-  const trimmed = cron.trim();
-  if (!trimmed) {
-    return {
-      valid: false,
-      message: "Enter a 5-field cron expression.",
-      nextFires: [],
-    };
-  }
+  const error = getScheduleCronError(cron);
+  if (error !== null) return { valid: false, message: error, nextFires: [] };
 
-  const fields = trimmed.split(/\s+/);
-  if (fields.length !== 5) {
-    return {
-      valid: false,
-      message: `Use exactly 5 fields; this has ${fields.length}.`,
-      nextFires: [],
-    };
-  }
-
-  if (!parseCronExpression(trimmed)) {
-    return {
-      valid: false,
-      message: "Cron fields must use valid numbers, ranges, lists, wildcards, or steps.",
-      nextFires: [],
-    };
-  }
-
-  const nextFires = nextCronFires(trimmed, 3, { timeZone: "UTC" });
+  const nextFires = nextCronFires(cron, 3, { timeZone: "UTC" });
   return {
     valid: true,
     message: nextFires.length > 0 ? "Valid cron." : "Valid cron, but no upcoming fires were found.",
@@ -276,9 +266,9 @@ export function ScheduleEditor({
               // their submit affordance in the same render. Relying solely on the
               // effect below leaves a one-tick window where an invalid draft still
               // reads as valid to the parent.
-              const nextValidation = getScheduleCronValidation(nextCron);
-              onValidityChange?.(nextValidation.valid);
-              if (nextValidation.valid) {
+              const valid = getScheduleCronError(nextCron) === null;
+              onValidityChange?.(valid);
+              if (valid) {
                 emitChange("custom", hour, minute, dayOfWeek, dayOfMonth, nextCron);
               }
             }}
