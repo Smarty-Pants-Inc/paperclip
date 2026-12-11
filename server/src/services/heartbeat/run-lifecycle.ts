@@ -344,6 +344,8 @@ interface MaxTurnContinuationPolicy {
   delayMs: number;
 }
 
+const runResultHashSql = sql<string>`md5(coalesce(${heartbeatRuns.resultJson}::text, ''))`;
+
 export function isHeartbeatRunTerminalStatus(
   status: string | null | undefined,
 ): status is (typeof HEARTBEAT_RUN_TERMINAL_STATUSES)[number] {
@@ -1301,7 +1303,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // an idempotent "still failed" patch), so the write below is not always a
     // genuine transition. Read the pre-write status to tell the two apart.
     const previous = await db
-      .select({ run: heartbeatRuns, rowVersion: sql<string>`${heartbeatRuns}.xmin::text` })
+      .select({ run: heartbeatRuns, rowVersion: sql<string>`${heartbeatRuns}.xmin::text`, resultHash: runResultHashSql })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
@@ -1345,7 +1347,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     }
     const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);
     const rowFence = previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
-      ? sql`${heartbeatRuns}.xmin::text = ${previous.rowVersion}` : undefined;
+      ? sql`${runResultHashSql} = ${previous.resultHash}` : undefined;
     const write = () => writeRunStatus(status, previousStatus, async writer => {
       if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
@@ -1446,18 +1448,22 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     }
 
     const current = await db
-      .select({ run: heartbeatRuns, rowVersion: sql<string>`${heartbeatRuns}.xmin::text` })
+      .select({ run: heartbeatRuns, resultHash: runResultHashSql })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
     const rowFenceAttempts = options?.rowFenceAttempts ?? 0;
-    if (rowFence && current && current.rowVersion !== previous?.rowVersion && fromStatuses.includes(current.run.status)
-      && !isHeartbeatRunTerminalStatus(current.run.status)) {
-      if (rowFenceAttempts < 3) {
-        return setRunStatusFromLive(runId, status, fromStatuses, inputPatch, failureReport, cancellationCondition,
-          { ...options, rowFenceAttempts: rowFenceAttempts + 1 });
+    if (rowFence && current && fromStatuses.includes(current.run.status) && current.resultHash !== previous?.resultHash) {
+      if (rowFenceAttempts >= 3) {
+        logger.warn({ runId, status, attempts: rowFenceAttempts + 1 }, "run status write kept losing to concurrent result writes");
+        throw Object.assign(new Error("run status write kept losing to concurrent result writes"), { code: "40001" });
       }
-      logger.warn({ runId, status, attempts: rowFenceAttempts + 1 }, "run status write kept losing to concurrent run writes; not written");
+      const readResult = parseObject(previousStatus?.resultJson);
+      const callerChanges = Object.fromEntries(Object.entries(parseObject(inputPatch?.resultJson))
+        .filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(readResult[key])));
+      return setRunStatusFromLive(runId, status, fromStatuses,
+        inputPatch?.resultJson === undefined ? inputPatch : { ...inputPatch, resultJson: callerChanges },
+        failureReport, cancellationCondition, { ...options, rowFenceAttempts: rowFenceAttempts + 1 });
     }
 
     return { run: current?.run ?? null, updated: false as const };
@@ -1528,7 +1534,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             run.errorCode ??
             (terminalStatus === "interrupted"
               ? "lease_released_before_terminal"
-              : stopRequested ? "cancelled" : null),
+              : hasAcknowledgedNativeReassignmentStopIntent(run) ? "issue_reassigned"
+                : stopRequested ? "cancelled" : null),
         },
         undefined,
         terminalStatus === "cancelled" ? undefined : not(recordedUserStopRequestSql()),
