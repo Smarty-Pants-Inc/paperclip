@@ -1,0 +1,40 @@
+import { createHash } from "node:crypto";
+
+export type GitHubReviewPullHead = {
+  head: { sha: string };
+  base?: { repo?: { id?: number; private?: boolean; visibility?: string } | null } | null;
+};
+
+export function githubReviewAllowsBoardMetadata(pull: GitHubReviewPullHead, repositoryId: string) {
+  // A fork's head may have different visibility. Only the bound base repo can authorize Board metadata.
+  const repo = pull.base?.repo;
+  return repo?.private === true && repo.visibility === "private" &&
+    Number.isSafeInteger(repo.id) && String(repo.id) === repositoryId;
+}
+
+export type GitHubReviewCheckRun = {
+  id: number;
+  status?: string;
+  external_id?: string;
+  app?: { id?: number };
+};
+
+/** Callers list runs for the exact head in the bound repository. */
+export function githubReviewCheckTarget(
+  binding: { repository: string; repositoryId: string; endpointId: string; number: number; headSha: string; appId: string | null },
+  allowBoardMetadata: boolean,
+  checks: readonly GitHubReviewCheckRun[],
+) {
+  const { repository, repositoryId, endpointId, number, headSha, appId } = binding;
+  const legacyId = `${endpointId}:${number}:${headSha}`;
+  const externalId = allowBoardMetadata ? legacyId : createHash("sha256")
+    .update(JSON.stringify(["paperclip.github.review-check.v1", repositoryId, endpointId, number, headSha]))
+    .digest("hex");
+  const matches = (check: GitHubReviewCheckRun, key: string) =>
+    check.external_id === key && String(check.app?.id) === appId;
+  const check = checks.find(item => matches(item, externalId)) ??
+    (allowBoardMetadata ? undefined : checks.find(item =>
+      (item.status === "queued" || item.status === "in_progress") && matches(item, legacyId)));
+  const pullUrl = `https://github.com/${repository.split("/").map(encodeURIComponent).join("/")}/pull/${number}`;
+  return { check, externalId, pullUrl };
+}
