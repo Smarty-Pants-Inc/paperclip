@@ -1590,6 +1590,24 @@ export async function closeIdleWarmNativeSessionsForRestart(input: {
   });
 }
 
+/** Idle warm owners still registered here: no turn, preparation or close in flight. */
+export function idleWarmNativeSessionOwners() {
+  return [...warmNativeSessions].filter(([sessionId, entry]) => !entry.busy && !entry.preparingRunId
+    && !executingRunnerdSessionScopes.has(sessionId) && !closingWarmNativeSessions.has(sessionId))
+    .map(([, entry]) => ({ companyId: entry.companyId, agentId: entry.agentId, runId: entry.runId, issueId: entry.issueId,
+      normalizedSessionId: entry.normalizedSessionId, environmentId: entry.environmentId,
+      providerLeaseId: entry.providerLeaseId ?? null, released: entry.released === true }));
+}
+
+/** After a shutdown close, names every idle owner it left: a failed close, or an owner that went idle after
+ * the sweep took its list (scheduler work still running). Their conversations exit without a checkpoint. */
+export function warnIdleWarmNativeSessionsLeftAtShutdown(): number {
+  const left = idleWarmNativeSessionOwners();
+  if (left.length > 0) logger.warn({ leftCount: left.length, left },
+    "idle warm native sessions left unclosed at shutdown; their conversations were not checkpointed");
+  return left.length;
+}
+
 export async function prepareIdleWarmNativeSessionsForSleep(input: {
   canRetire: () => boolean;
 }): Promise<WarmNativeSessionCloseResult> {

@@ -24,10 +24,12 @@ import {
   companies,
   closeDedicatedDbConnections,
   completionContracts,
+  controllerInstances,
   createDb,
   environmentLeases,
   environments,
   executionWorkspaces,
+  executionWorkspaceSnapshots,
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
@@ -41,7 +43,7 @@ import {
   statusDecisions,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
+import { attemptNativeWorkspaceFinalization, resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
 import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
 import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
@@ -238,6 +240,46 @@ describe("native workspace finalization recovery", () => {
       actorId: "operator", controllerAndCopybackStopped: true as const,
       stopEvidence: "Deployment platform confirms the exact old container and all its processes exited." };
   }
+
+  /** A remote save's receipt left by a server that is gone (seedAbandonedCopyback's owner: another host,
+   * unless `owner` names this one). `committed`: its final save committed and cleanup cleared the location. */
+  async function seedRemoteSave(input: { owner?: Record<string, unknown>; authority?: Record<string, unknown>;
+    hostCopyback?: boolean; committed?: boolean } = {}) {
+    const seed = await seedAbandonedCopyback();
+    const owner = { ...seed.owner, ...input.owner };
+    const workspaceId = randomUUID(), leaseId = randomUUID(), environmentId = randomUUID();
+    const location = { environmentId, leaseId, providerLeaseId: "sandbox-of-stopped-server", remoteCwd: "/workspace" };
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, projectId, name: "Remote save in flight",
+      mode: "isolated_workspace", strategyType: "project_primary" });
+    let snapshotId: string | null = null;
+    if (input.committed) {
+      const [save] = await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspaceId, heartbeatRunId: seed.runId,
+        issueId: seed.issueId, phase: "remote_workspace_snapshot", status: "succeeded", metadata: { boundary: "final", epoch: 1 } }).returning();
+      const [snapshot] = await db.insert(executionWorkspaceSnapshots).values({ companyId, executionWorkspaceId: workspaceId,
+        sourceOperationId: save.id, sourceRunId: seed.runId, generation: 1, epoch: 1, status: "committed",
+        objectKey: `workspace-snapshots/${workspaceId}/1`, sha256: "c".repeat(64), byteSize: 1, manifestDigest: "d".repeat(64) }).returning();
+      snapshotId = snapshot.id;
+      await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, seed.issueId));
+    }
+    await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId,
+      source: { kind: "empty" }, location: input.committed ? null : location, writerRunId: input.committed ? null : seed.runId,
+      dirty: !input.committed, ...input.authority } } }).where(eq(executionWorkspaces.id, workspaceId));
+    const remoteWorkspace = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId,
+      providerLeaseId: location.providerLeaseId, remoteCwd: location.remoteCwd, epoch: 1,
+      state: input.committed ? "saved" : "prepared", snapshotId };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceFinalizationOwner: owner, remoteWorkspace,
+      ...(input.hostCopyback ? { nativeWorkspaceSync: { schema: "paperclip.native-workspace-sync/v3", state: "prepared" } } : {}) } })
+      .where(eq(heartbeatRuns.id, seed.runId));
+    if (input.owner) await db.update(issueRecoveryActions).set({ fingerprint: nativeSha256({ runId: seed.runId, owner }),
+      evidence: { runId: seed.runId, owner } }).where(eq(issueRecoveryActions.id, seed.actionId));
+    return { ...seed, owner, workspaceId, remoteWorkspace,
+      input: { db, companyId, runId: seed.runId, recoverAcceptedRemoteSnapshot: true } };
+  }
+  const recordBoot = (owner: { controllerBootId: string; pid: number }, state: Partial<typeof controllerInstances.$inferInsert>) =>
+    db.insert(controllerInstances).values({ bootId: owner.controllerBootId, processSpace: "previous-server-space", pid: owner.pid,
+      leaseExpiresAt: new Date(), ...state });
+  const stopVerified = async (runId: string) => (await db.select().from(activityLog).where(and(eq(activityLog.runId, runId),
+    eq(activityLog.action, "issue.workspace_owner_stop_verified"))))[0]?.details;
 
   it("retains copyback-specific instructions after repeated recovery sweeps", async () => {
     const seed = await seedAbandonedCopyback();
@@ -604,6 +646,36 @@ describe("native workspace finalization recovery", () => {
     } } }).where(eq(heartbeatRuns.id, seeded.runId));
     expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async () => "recovered"))
       .toEqual({ acquired: true, value: "recovered" });
+
+    // A remote save's receipt from another server boot in this PID space (one process): a dead PID, or one that
+    // now reads as a later process, is the proof, but never over that boot's live lease (a clock step moves
+    // /proc/stat btime and with it every start time read later), and never without a recorded PID space.
+    const identity = await currentNativeControllerIdentity();
+    const live = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    await once(live, "spawn");
+    try {
+      // This live process, read after btime moved 2 s forward: it seems to have started 2 s after its stamp.
+      const shifted = new Date(Date.parse((await readProcessStartedAt(live.pid!))!) - 2_000).toISOString();
+      const here = { hostname: os.hostname(), hostHash: identity.hostHash };
+      for (const [owner, lease, expected] of [
+        [{ ...here, pid: child.pid, processStartedAt: startedAt }, false, "pid_dead"],
+        [{ ...here, pid: child.pid, processStartedAt: startedAt }, true, "busy"],
+        [{ ...here, pid: live.pid, processStartedAt: shifted }, true, "busy"],
+        [{ ...here, pid: live.pid, processStartedAt: shifted }, false, "pid_reused"],
+        [{ hostname: os.hostname(), pid: child.pid, processStartedAt: startedAt }, false, "owner_unverified"],
+      ] as const) {
+        const save = await seedRemoteSave({ owner });
+        if (lease) await recordBoot(save.owner, { processSpace: identity.hostHash, leaseExpiresAt: new Date(Date.now() + 60_000) });
+        const outcome = await withNativeWorkspaceFinalizationOwnership(save.input, async () => "saved");
+        if (expected === "busy" || expected === "owner_unverified") {
+          expect(outcome).toEqual({ acquired: false, reason: expected });
+          expect(await stopVerified(save.runId)).toBeUndefined();
+        } else {
+          expect(outcome).toEqual({ acquired: true, value: "saved" });
+          expect(await stopVerified(save.runId)).toEqual({ controllerProof: { reason: expected, previousBootId: save.owner.controllerBootId } });
+        }
+      }
+    } finally { live.kill("SIGKILL"); }
   });
 
   it("automatically adopts a proven stopped deployment without another agent turn", async () => {
@@ -752,6 +824,77 @@ describe("native workspace finalization recovery", () => {
       .rejects.toThrow("native_workspace_finalization_binding_missing");
     const [held] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
     expect(held.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toEqual(owner);
+
+    // A remote save left running by a server that stopped on another host (one process here):
+    // the board waits only until that boot is proven gone; its own clean-stop record settles it.
+    const remote = await seedRemoteSave();
+    const { remoteWorkspace } = remote;
+    // No record of that boot yet: still the board's.
+    expect(await withNativeWorkspaceFinalizationOwnership(remote.input, work)).toEqual({ acquired: false, reason: "owner_unverified" });
+    await recordBoot(remote.owner, { leaseExpiresAt: new Date(Date.now() + 60_000) });
+    expect(await withNativeWorkspaceFinalizationOwnership(remote.input, work)).toEqual({ acquired: false, reason: "busy" });
+    // A lapsed lease alone, with no stop record and no fence, proves nothing.
+    await db.update(controllerInstances).set({ leaseExpiresAt: new Date(Date.now() - 60_000) })
+      .where(eq(controllerInstances.bootId, remote.owner.controllerBootId));
+    expect(await withNativeWorkspaceFinalizationOwnership(remote.input, work)).toEqual({ acquired: false, reason: "owner_unverified" });
+    await db.update(controllerInstances).set({ stoppedAt: new Date() }).where(eq(controllerInstances.bootId, remote.owner.controllerBootId));
+    expect(await withNativeWorkspaceFinalizationOwnership(remote.input, async () => "saved again")).toEqual({ acquired: true, value: "saved again" });
+    expect(work).not.toHaveBeenCalled();
+    expect(await stopVerified(remote.runId)).toEqual({ controllerProof: { reason: "controller_stopped", previousBootId: remote.owner.controllerBootId } });
+    const [resuming] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, remote.actionId));
+    expect(resuming.evidence?.workspaceOwnerRecovery).toEqual({ state: "resuming" });
+    const [released] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, remote.runId));
+    expect(released.runnerProfileJson).toEqual({ remoteWorkspace });
+
+    // A boot another server fenced after its lease lapsed is gone as well.
+    const fenced = await seedRemoteSave();
+    await recordBoot(fenced.owner, { fencedAt: new Date(), fencedByEpoch: 1 });
+    expect(await withNativeWorkspaceFinalizationOwnership(fenced.input, async () => "saved")).toEqual({ acquired: true, value: "saved" });
+    expect(await stopVerified(fenced.runId)).toEqual({ controllerProof: { reason: "controller_fenced", previousBootId: fenced.owner.controllerBootId } });
+
+    // The proof stands only for a remote save whose workspace still holds this run's authority (same epoch, this
+    // run writing), and never for a host copyback: those stay with the board even after the boot stopped.
+    for (const changed of [{ authority: { epoch: 2 } }, { authority: { writerRunId: randomUUID() } }, { hostCopyback: true }]) {
+      const other = await seedRemoteSave(changed);
+      await recordBoot(other.owner, { stoppedAt: new Date() });
+      expect(await withNativeWorkspaceFinalizationOwnership(other.input, work)).toEqual({ acquired: false, reason: "owner_unverified" });
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, other.runId)))[0].runnerProfileJson?.nativeWorkspaceFinalizationOwner)
+        .toEqual(other.owner);
+    }
+
+    // The claim rechecks that authority under the workspace row lock: a writer that takes the workspace
+    // while the proof is being decided wins, and the old receipt stays.
+    const raced = await seedRemoteSave();
+    await recordBoot(raced.owner, { stoppedAt: new Date() });
+    const holder = createDb(connectionString, { maxConnections: 1 });
+    let claim!: Promise<unknown>;
+    try {
+      await holder.transaction(async tx => {
+        const [row] = await tx.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, raced.workspaceId)).for("update");
+        let settled = false;
+        claim = withNativeWorkspaceFinalizationOwnership(raced.input, work).finally(() => { settled = true; });
+        // Wait until the claim queues behind this row lock (or ends without taking it).
+        while (!settled && (await db.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+          and wait_event_type = 'Lock' and query like '%execution_workspaces%' and pid <> pg_backend_pid()`)).length === 0) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        await tx.update(executionWorkspaces).set({ metadata: { remoteWorkspace: {
+          ...(row.metadata?.remoteWorkspace as Record<string, unknown>), epoch: 2, writerRunId: randomUUID() } } })
+          .where(eq(executionWorkspaces.id, raced.workspaceId));
+      });
+      expect(await claim).toEqual({ acquired: false, reason: "binding_changed" });
+      expect(work).not.toHaveBeenCalled();
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, raced.runId)))[0].runnerProfileJson?.nativeWorkspaceFinalizationOwner)
+        .toEqual(raced.owner);
+    } finally { await claim?.catch(() => undefined); await holder.$client.end({ timeout: 1 }); }
+
+    // A save that committed before its server stopped, whose sandbox and location are gone since: the next
+    // owner records that committed save as the receipt (one process, as with several).
+    const committed = await seedRemoteSave({ committed: true });
+    await recordBoot(committed.owner, { stoppedAt: new Date() });
+    expect(await resumeNativeWorkspaceFinalization({ db, runId: committed.runId })).toMatchObject({ status: "succeeded",
+      metadata: { remoteWorkspace: { snapshotId: committed.remoteWorkspace.snapshotId, sha256: "c".repeat(64) } } });
+    expect(await stopVerified(committed.runId)).toEqual({ controllerProof: { reason: "controller_stopped", previousBootId: committed.owner.controllerBootId } });
   });
 
   it("does not start another recovery while workspace finalization is still running", async () => {
@@ -908,16 +1051,57 @@ describe("native workspace finalization recovery", () => {
       failureCode: "native_workspace_sync_out_failed", failureDetail: { workspaceFinalizeAttempt: 1 },
     });
 
-    const onWorkspaceSettled = vi.fn(async () => {});
-    const work = nativeWorkspaceFinalizationWork(db, { onWorkspaceSettled });
-    for (const attempt of [2, 3]) {
+    let settling: { entered: () => void; held: Promise<void> } | null = null;
+    const onWorkspaceSettled = vi.fn(async () => { if (settling) { settling.entered(); await settling.held; } });
+    let inFlight: { started: () => void; held: Promise<void> } | null = null;
+    const tracked: Array<Promise<unknown>> = [];
+    const work = nativeWorkspaceFinalizationWork(db, { onWorkspaceSettled, track: attempt => { tracked.push(attempt); },
+      attempt: async input => {
+        if (inFlight) { inFlight.started(); await inFlight.held; }
+        return attemptNativeWorkspaceFinalization(input);
+      } });
+    const due = async () => {
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, blocked.runId));
-      const [entry] = await work.load({ companyId, runId: blocked.runId });
-      expect(await work.check(entry)).toEqual(attempt === 2 ? expect.objectContaining({ id: blocked.runId }) : null);
-      expect(await coordinator()).toMatchObject({
-        phase: attempt === 2 ? "retryable_failure" : "terminal_failure", failureDetail: { workspaceFinalizeAttempt: attempt },
-      });
-    }
+      return (await work.load({ companyId, runId: blocked.runId }))[0];
+    };
+    expect(await work.check(await due())).toEqual(expect.objectContaining({ id: blocked.runId }));
+    expect(await coordinator()).toMatchObject({ phase: "retryable_failure", failureDetail: { workspaceFinalizeAttempt: 2 } });
+
+    // A stop while the last attempt is in flight: the worker stops waiting at once. The attempt goes on,
+    // but a failure it ends with after the stop is not counted (the stop itself can cause it): the run
+    // keeps its last attempt for the next owner, and shutdown can see the attempt end.
+    let release!: () => void, started!: () => void;
+    const begun = new Promise<void>(resolve => { started = resolve; });
+    inFlight = { started, held: new Promise<void>(resolve => { release = resolve; }) };
+    const stopping = new AbortController();
+    const stopped = work.check(await due(), stopping.signal);
+    await begun;
+    stopping.abort();
+    await expect(stopped).rejects.toThrow("Native workspace finalization stopped");
+    release();
+    expect(tracked).toHaveLength(2);
+    await expect(tracked[1]).resolves.toBeNull();
+    expect(onWorkspaceSettled).not.toHaveBeenCalled();
+    expect(await coordinator()).toMatchObject({ phase: "retryable_failure", failureDetail: { workspaceFinalizeAttempt: 2 } });
+    inFlight = null;
+
+    // The next attempt ends before a stop: a stop that arrives while it records its failure and settles
+    // the run stops waiting, but shutdown still waits for that settlement (the tracked work).
+    let settled!: () => void, entered!: () => void;
+    const settlementBegun = new Promise<void>(resolve => { entered = resolve; });
+    settling = { entered, held: new Promise<void>(resolve => { settled = resolve; }) };
+    const stoppingAgain = new AbortController();
+    const last = work.check(await due(), stoppingAgain.signal);
+    await settlementBegun;
+    stoppingAgain.abort();
+    await expect(last).rejects.toThrow("Native workspace finalization stopped");
+    let trackedSettled = false;
+    void tracked[2]!.then(() => { trackedSettled = true; });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(trackedSettled).toBe(false);
+    settled();
+    await expect(tracked[2]).resolves.toBeNull();
+    expect(await coordinator()).toMatchObject({ phase: "terminal_failure", failureDetail: { workspaceFinalizeAttempt: 3 } });
     expect(onWorkspaceSettled).toHaveBeenCalledExactlyOnceWith({ runId: blocked.runId, companyId, agentId, succeeded: false });
     expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, blocked.runId))).toHaveLength(0);
   });
