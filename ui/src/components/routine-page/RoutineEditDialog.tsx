@@ -253,6 +253,7 @@ export function RoutineEditDialog({
               <div className="flex flex-col gap-3">
                 <ScheduleEditor
                   inline
+                  timeZone={draft.schedule.timezone}
                   value={draft.schedule.cronExpression}
                   onChange={(cronExpression) =>
                     setDraft((current) => (current.schedule ? { ...current, schedule: { ...current.schedule, cronExpression } } : current))

@@ -223,15 +223,11 @@ function nextUtcFires(cron: ParsedCron, count: number, cursor: Date): Date[] {
   return fires;
 }
 
-/**
- * Compute up to `count` upcoming fire instants for a cron expression, strictly
- * after `after`, interpreting the cron fields in `timeZone`.
- */
-export function nextCronFires(
+function* walkCronFires(
   expression: string | null | undefined,
   count: number,
-  options: { after?: Date; timeZone?: string } = {},
-): Date[] {
+  options: { after?: Date; timeZone?: string },
+): Generator<void, Date[], void> {
   const cron = parseCronExpression(expression);
   if (!cron || count <= 0) return [];
   const timeZone = options.timeZone ?? "UTC";
@@ -253,11 +249,52 @@ export function nextCronFires(
         fires.push(new Date(cursor.getTime()));
       }
       cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+      // Check the time budget in batches, not on every candidate.
+      if ((i + 1) % 32 === 0) yield;
     }
   } catch {
     // Invalid zones or dates cannot produce any more preview fires.
   }
   return fires;
+}
+
+/**
+ * Compute up to `count` upcoming fire instants for a cron expression, strictly
+ * after `after`, interpreting the cron fields in `timeZone`.
+ */
+export function nextCronFires(
+  expression: string | null | undefined,
+  count: number,
+  options: { after?: Date; timeZone?: string } = {},
+): Date[] {
+  const walk = walkCronFires(expression, count, options);
+  for (;;) {
+    const result = walk.next();
+    if (result.done) return result.value;
+  }
+}
+
+/** Schedule a preview anchored at invocation; cleanup cancels pending work. */
+export function scheduleZonedCronFires(
+  expression: string,
+  count: number,
+  timeZone: string,
+  onComplete: (fires: Date[]) => void,
+): () => void {
+  const walk = walkCronFires(expression, count, { after: new Date(), timeZone });
+  const run = () => {
+    const deadline = performance.now() + 6;
+    do {
+      const result = walk.next();
+      if (result.done) {
+        onComplete(result.value);
+        return;
+      }
+    } while (performance.now() < deadline);
+    timer = setTimeout(run, 0);
+  };
+  let timer = setTimeout(run, 0);
+  return () => clearTimeout(timer);
 }
 
 export type FireDisposition = "queued" | "coalesced" | "skipped";
