@@ -12,11 +12,13 @@ from road_canary_refresh import refresh
 from road_canary_verdict import verify
 
 REPO = "Smarty-Pants-Inc/paperclip"
-ROLES = ("refuse", "pass")
+ROLES = ("refuse", "pass", "advisory")
 FIXTURES = {
-    "refuse": (1040, "ci-canary/refuse"),
-    "pass": (1077, "ci-canary/pass"),
+    "refuse": (1095, "ci-canary/named-refuse"),
+    "pass": (1103, "ci-canary/pass-marker"),
+    "advisory": (1040, "ci-canary/refuse"),
 }
+REFUSE_JOURNEY = "child-needs-person"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -58,6 +60,8 @@ def main(stage):
         raise RuntimeError("Expected the canary workflow on the default branch")
 
     if stage == "refresh":
+        if set(FIXTURES) != set(ROLES) or not REFUSE_JOURNEY:
+            raise RuntimeError("All three held fixtures and the named refusal journey must be pinned")
         started = datetime.now(timezone.utc).replace(microsecond=0)
         run_key = f'{os.environ["GITHUB_RUN_ID"]}-{os.environ["GITHUB_RUN_ATTEMPT"]}'
         tip, refreshed, failures = refresh(api, run_key, FIXTURES)
@@ -71,9 +75,15 @@ def main(stage):
     receipt = json.loads(os.environ["REFRESH_RECEIPT"])
     started = datetime.fromisoformat(receipt["started"])
     heads = receipt["heads"]
-    verdicts, failures = verify(api, heads, started)
+    verdicts, failures, policy = verify(api, heads, started, refuse_journey=REFUSE_JOURNEY)
     failures = failures | receipt["failures"]
-    lines = ["### Road gate canary", "", f"fix-line tip: `{receipt['tip']}`", ""]
+    lines = ["### Road gate canary", "", f"fix-line tip: `{receipt['tip']}`",
+             f"Journey policy observed on the advisory fixture: `{policy or 'unverified'}`", ""]
+    expected = {
+        "refuse": f"blocked because `{REFUSE_JOURNEY}` failed on head",
+        "pass": "passed paired journeys",
+        "advisory": "reported no journey without blocking" if policy == "report-only" else "blocked for no journey",
+    }
     for role in ROLES:
         identity = ""
         if role in heads:
@@ -81,8 +91,7 @@ def main(stage):
             identity = f" [#{number}](https://github.com/{REPO}/pull/{number}) at " \
                        f"[`{head}`](https://github.com/{REPO}/commit/{head}) —"
         if role in verdicts and role not in failures:
-            expected = "refused for no journey" if role == "refuse" else "passed paired journeys"
-            result = f"{expected} (status `{verdicts[role]}`)"
+            result = f"{expected[role]} (status `{verdicts[role]}`)"
         else:
             result = f"MISS: {failures.get(role, 'no verified verdict')}"
         lines.append(f"- **{role.upper()}:**{identity} {result}")

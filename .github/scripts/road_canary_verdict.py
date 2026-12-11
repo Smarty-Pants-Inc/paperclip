@@ -1,11 +1,15 @@
-"""Verify the normal road's commit statuses for the two held canary PRs."""
+"""Verify the normal road's commit statuses for the three held canary PRs."""
 
 import re
 import time
 from datetime import datetime, timezone
 
 
-_ROLES = ("refuse", "pass")
+_ROLE_BRANCHES = {
+    "refuse": "ci-canary/named-refuse",
+    "pass": "ci-canary/pass-marker",
+    "advisory": "ci-canary/refuse",
+}
 _REPOSITORY = "Smarty-Pants-Inc/paperclip"
 _CONTEXT = "boat-real-run"
 _PUBLISHER = "smarty-fleet-write[bot]"
@@ -16,6 +20,9 @@ _PASS_DESCRIPTION = re.compile(
     r"Headed chat: success; [1-9][0-9]* paired journey\(s\); "
     r"[0-9]+ library failure\(s\) on base"
 )
+_NAMED_FAILURE_REASON = re.compile(r"[a-z0-9-]{1,48}")
+_QUARANTINE_NOTICES = re.compile(r"(?:; [a-z0-9-]+: quarantined \(#[1-9][0-9]*\), not run)+\Z")
+_NO_JOURNEY_ADVISORY = "report-only: no journey named (not a journey verdict)"
 _PAGE_SIZE = 100
 _MAX_STATUS_PAGES = 10  # Bound each role's poll even if history is unexpectedly large.
 _POLL_SECONDS = 60
@@ -68,7 +75,7 @@ def _check_pr(api, role, number, sha, deadline):
     base = _object(pr.get("base"))
     if head.get("sha") != sha:
         raise RuntimeError("canary PR head changed after refresh")
-    if head.get("ref") != f"ci-canary/{role}" or base.get("ref") != "fix-line":
+    if head.get("ref") != _ROLE_BRANCHES[role] or base.get("ref") != "fix-line":
         raise RuntimeError("canary PR branches changed after refresh")
     for side in (head, base):
         name = _object(side.get("repo")).get("full_name")
@@ -82,7 +89,7 @@ def _check_pr(api, role, number, sha, deadline):
         raise RuntimeError("canary PR is missing its hold label")
 
 
-def _poll(api, role, number, sha, started_at, deadline):
+def _poll(api, role, number, sha, started_at, deadline, *, refuse_journey):
     status = _latest_status(api, sha, deadline)
     if status is None or status.get("state") == "pending":
         return None
@@ -106,28 +113,47 @@ def _poll(api, role, number, sha, started_at, deadline):
     state, description = status.get("state"), status.get("description")
     if not isinstance(description, str):
         raise RuntimeError("road status has no description")
+    # The road appends whole quarantine notices after the verdict, not as part of it.
+    description = _QUARANTINE_NOTICES.sub("", description)
+    policy = None
     if role == "refuse":
-        if state != "failure" or not description.startswith("no journey: "):
-            raise RuntimeError("road status did not record the required no-journey refusal")
-    elif state != "success" or not _PASS_DESCRIPTION.fullmatch(description):
-        raise RuntimeError("road status did not record the required headed-chat success with paired journeys")
+        marker = f"Named journey {refuse_journey} failed on head: "
+        if (state != "failure" or not description.startswith(marker)
+                or not _NAMED_FAILURE_REASON.fullmatch(description[len(marker):])):
+            raise RuntimeError("road status did not identify the configured named journey as failed on head")
+    elif role == "pass":
+        if state != "success" or not _PASS_DESCRIPTION.fullmatch(description):
+            raise RuntimeError("road status did not record the required headed-chat success with paired journeys")
+    elif state == "success" and description == _NO_JOURNEY_ADVISORY:
+        policy = "report-only"
+    elif state == "failure" and description.startswith("no journey: "):
+        policy = "blocking"
+    else:
+        raise RuntimeError("road status did not record a recognized no-journey policy outcome")
 
     status_id = status.get("id")
     if type(status_id) is not int or status_id <= 0:
         raise RuntimeError("road status has no valid immutable ID")
     _check_pr(api, role, number, sha, deadline)
-    return status_id
+    return status_id, policy
 
 
-def verify(api, refreshed, started_at):
-    """Return ({role: status ID}, {role: safe failure}) using only API reads.
+def verify(api, refreshed, started_at, *, refuse_journey):
+    """Return ({role: status ID}, {role: safe failure}, advisory policy or None).
 
-    Both roles share a 95-minute budget measured from the start of the refresh.
+    All three roles share a 95-minute budget from refresh start. The verifier
+    only reads the API and reports policy only for verified advisory evidence.
     """
     elapsed = max(0.0, (datetime.now(timezone.utc) - started_at).total_seconds())
     deadline = time.monotonic() + _TIMEOUT_SECONDS - elapsed
     verdicts, failures, waiting = {}, {}, {}
-    for role in _ROLES:
+    policy = None
+    for role in _ROLE_BRANCHES:
+        if role == "refuse" and (
+            not isinstance(refuse_journey, str) or not refuse_journey.strip()
+        ):
+            failures[role] = "named refusal journey is not configured"
+            continue
         entry = refreshed.get(role)
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
             failures[role] = "missing refreshed canary PR and head"
@@ -147,26 +173,44 @@ def verify(api, refreshed, started_at):
         next_poll = time.monotonic() + _POLL_SECONDS
         for role, (number, sha) in list(waiting.items()):
             try:
-                status_id = _poll(api, role, number, sha, started_at, deadline)
+                result = _poll(
+                    api, role, number, sha, started_at, deadline, refuse_journey=refuse_journey
+                )
             except RuntimeError as exc:
                 failures[role] = str(exc)
                 del waiting[role]
             else:
-                if status_id is not None:
+                if result is not None:
+                    status_id, observed_policy = result
                     verdicts[role] = status_id
+                    if role == "advisory":
+                        policy = observed_policy
                     del waiting[role]
         if waiting:
             delay = min(next_poll, deadline) - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
-    # A fast refusal can finish long before the paired run. Do not pass if
-    # either completed fixture lost its hold or moved while waiting for the other.
-    if set(verdicts) == set(_ROLES):
-        for role in _ROLES:
+    # A fixture may move, lose its hold, or get a new status while the other
+    # fixtures are still running. Recheck the newest immutable status IDs last.
+    if verdicts.keys() == _ROLE_BRANCHES.keys():
+        for role in _ROLE_BRANCHES:
             number, sha = refreshed[role]
             try:
                 _check_pr(api, role, number, sha, deadline)
             except RuntimeError as exc:
                 failures[role] = str(exc)
                 del verdicts[role]
-    return verdicts, failures
+        for role, status_id in list(verdicts.items()):
+            _, sha = refreshed[role]
+            try:
+                latest_id = _object(_latest_status(api, sha, deadline)).get("id")
+                if type(latest_id) is not int or latest_id != status_id:
+                    raise RuntimeError("road status changed after initial verification")
+            except RuntimeError as exc:
+                failures[role] = str(exc)
+                del verdicts[role]
+    if "advisory" not in verdicts:
+        policy = None
+    verdicts = {role: verdicts[role] for role in _ROLE_BRANCHES if role in verdicts}
+    failures = {role: failures[role] for role in _ROLE_BRANCHES if role in failures}
+    return verdicts, failures, policy
