@@ -2,6 +2,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
+import { nativeSha256 } from "./canonical.js";
 import {
   caseExecutionMarkdown,
   caseProjectionBootstrapPrefix,
@@ -69,6 +70,7 @@ export interface BuildNativeExecutionInput {
    * a failed resume with the bootstrap envelope after this point.
    */
   onDeliveredContinuationMessages?: (prompt: string, delivered: Record<string, string>, bootstrapDelivered: Record<string, string>) => void;
+  onOpeningHumanResponses?: (prompt: string, responses: Record<"bootstrap" | "resume", Record<string, string>>) => void;
   companyId: string;
   runId: string;
   issue: {
@@ -457,6 +459,20 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       delivered = bootstrapDelivered;
     }
     input.onDeliveredContinuationMessages(prepared.task.prompt, delivered, bootstrapDelivered);
+  }
+  if (input.onOpeningHumanResponses) {
+    const resumePrompt = (prepared as { continuationPrompt?: string | null }).continuationPrompt;
+    const revisions = (responses: ExecutionContinuationEnvelope["humanResponses"], bootstrap: boolean) =>
+      Object.fromEntries((responses ?? []).filter(({ kind, result }) => result && typeof result === "object"
+        && !("resultOmitted" in result && result.resultOmitted === true)
+        && (kind !== "ask_user_questions" || ("answers" in result && Array.isArray(result.answers))))
+        .map(response => [response.id, nativeSha256(bootstrap
+          ? JSON.parse(JSON.stringify(response, (_key, value) => typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : value))
+          : response)]));
+    input.onOpeningHumanResponses(prepared.task.prompt, {
+      bootstrap: revisions((renderedContinuation as ExecutionContinuationEnvelope | null)?.humanResponses, true),
+      resume: revisions(resumePrompt ? JSON.parse(resumePrompt).humanResponses : undefined, false),
+    });
   }
   return parseNativeExecutionInput(input.provider === "muse" ? { ...prepared,
     schema: "paperclip.native-execution-input.v8", provider: { kind: "muse", model: null, binding: input.museBinding, bridgeRevision: "muse-v1" },
