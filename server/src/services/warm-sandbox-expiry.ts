@@ -150,6 +150,9 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
       const scope = { environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId,
         ...(lease.heartbeatRunId ? { ownerRunId: lease.heartbeatRunId } : {}) };
       if (executor.warmNativeSessionHeldOnSandbox(scope)) {
+        // Right before the close: still an expiry candidate (no successor run on the task,
+        // no other lease on the sandbox). A successor may be resuming this sandbox.
+        if (!await stillExpiryCandidate(db, lease)) continue;
         const closing = await executor.closeWarmNativeSessionsForEnvironment({ ...scope,
           reason: "warm window ended", forceStopUnsettled: false, retryIdleCloseOnFailure: true, db })
           .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
@@ -186,9 +189,11 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
     }
     // The stop intent is a compare-and-swap on the exact retained row, so a run
     // that reacquired the sandbox since this read keeps it.
+    // The candidate test is part of the stop's own compare-and-swap, so a successor that
+    // started (or reacquired the sandbox) after the read or during the close keeps it.
     const prepared = await prepareSupersededWarmSandboxStop(db, lease, {
       [WARM_WINDOW_EXPIRED_KEY]: true, warmWindowEndedAt: new Date(Number(endsAt)).toISOString(),
-    });
+    }, warmSandboxExpiryCandidateCondition());
     if (prepared) stopping++;
   }
   return { stopping };
@@ -205,6 +210,14 @@ async function currentGeneration(db: Db, listed: typeof environmentLeases.$infer
     || row.providerLeaseId !== listed.providerLeaseId) return null;
   if (!options.allowMetadataChange && JSON.stringify(row.metadata) !== JSON.stringify(listed.metadata)) return null;
   return row;
+}
+
+/** The lease still passes the expiry's candidate test: no live run of its own, no successor
+ * run on its task, no other lease on the sandbox. */
+async function stillExpiryCandidate(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<boolean> {
+  const [row] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
+    .where(and(eq(environmentLeases.id, lease.id), warmSandboxExpiryCandidateCondition())).limit(1);
+  return Boolean(row);
 }
 
 /**
