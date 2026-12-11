@@ -277,8 +277,6 @@ const WORKSPACE_COMMAND_TIMEOUT_MS = 300_000;
 export const REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_ENV = "PAPERCLIP_REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_MS";
 const DEFAULT_REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_MS = 30 * 60_000;
 const MAX_REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_MS = 24 * 60 * 60_000;
-/** Passes an archive command's budget to the archive helper, which gives each Git child what remains of it. */
-const ARCHIVE_BUDGET_ENV = "PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS";
 
 /**
  * The budget for one workspace capture or restore command. The command walks, hashes and verifies
@@ -295,31 +293,22 @@ export function remoteWorkspaceArchiveTimeoutMs(byteSize: number | null, env: No
   return Math.min(ceiling, Math.max(WORKSPACE_COMMAND_TIMEOUT_MS, 60_000 + Math.ceil(byteSize / 1024 ** 2) * 1_000));
 }
 
-/**
- * Sums the sizes of the workspace's regular files without reading them or following a link, and
- * stops once the total already reaches the archive ceiling. Returns null when the sandbox cannot
- * say, so the capture takes the ceiling.
- */
-async function remoteWorkspaceTreeBytes(target: RemoteWorkspaceTarget, remoteCwd: string): Promise<number | null> {
-  const ceiling = remoteWorkspaceArchiveTimeoutMs(null);
-  const limit = Math.floor(Math.max(0, ceiling - 60_000) / 1_000) * 1024 ** 2;
-  const script = String.raw`const fs=require('node:fs/promises'),path=require('node:path');(async()=>{
-   const [root,limitText]=process.argv.slice(1),limit=Number(limitText);let bytes=0;const pending=[root];
-   while(pending.length&&bytes<limit){const dir=pending.pop();
-    for(const entry of await fs.readdir(dir,{withFileTypes:true}).catch(()=>[])){
-     if(dir===root&&entry.name==='.paperclip-runtime')continue;const file=path.join(dir,entry.name);
-     if(entry.isDirectory())pending.push(file);
-     else if(entry.isFile())bytes+=(await fs.lstat(file).catch(()=>({size:0}))).size;}}
-   process.stdout.write(JSON.stringify({bytes:Math.min(bytes,limit)}));
-  })().catch(()=>{process.stderr.write('remote_workspace_tree_size_unavailable');process.exitCode=1});`;
-  try {
-    const value = JSON.parse(await command(target, "capture", ["-e", script, remoteCwd, String(limit)], undefined, 120_000)) as { bytes?: unknown };
-    return typeof value.bytes === "number" && Number.isSafeInteger(value.bytes) && value.bytes >= 0 ? value.bytes : null;
-  } catch (error) {
-    logger.warn({ err: error }, "Workspace size could not be measured; the capture takes the archive ceiling");
-    return null;
-  }
+/** Once the tree holds this many bytes, its archive budget is already the ceiling. */
+function remoteWorkspaceTreeSizeLimit() {
+  return Math.floor(Math.max(0, remoteWorkspaceArchiveTimeoutMs(null) - 60_000) / 1_000) * 1024 ** 2;
 }
+
+/**
+ * Sums the sizes of the workspace's regular files without reading them or following a link. It stops
+ * once the total reaches the limit. Any entry it cannot read, or a walk longer than 60 s, makes the
+ * size unknown (null), so the capture takes the ceiling instead of a budget sized from part of the tree.
+ */
+const TREE_SIZE_SCRIPT = String.raw`const treeBytes=async(root,limit)=>{let bytes=0;const pending=[root],until=Date.now()+60000;
+ try{while(pending.length&&bytes<limit){if(Date.now()>until)return null;const dir=pending.pop();
+  for(const entry of await fs.readdir(dir,{withFileTypes:true})){
+   if(dir===root&&entry.name==='.paperclip-runtime')continue;const file=path.join(dir,entry.name);
+   if(entry.isDirectory())pending.push(file);else if(entry.isFile())bytes+=(await fs.lstat(file)).size;}}}
+ catch{return null}return Math.min(bytes,limit);};`;
 
 async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspaceOperation,
   args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) {
@@ -682,12 +671,13 @@ export async function prepareRemoteRepository(input: {
   return value;
 }
 
-async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string) {
+async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
+  options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const directory = path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-snapshots", operationId);
   const helper = path.posix.join(directory, "archive.cjs");
-  const install = String.raw`const fs=require('node:fs/promises'),path=require('node:path');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}(async()=>{
-   const [root,dir,file,body]=process.argv.slice(1);let p='/';
+  const install = String.raw`const fs=require('node:fs/promises'),path=require('node:path');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${TREE_SIZE_SCRIPT}(async()=>{
+   const [root,dir,file,body,limitText]=process.argv.slice(1);let p='/';
    for(const s of root.split('/').filter(Boolean)){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    for(const s of path.relative(root,dir).split('/')){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    const existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(existing&&(!existing.isFile()||existing.isSymbolicLink()))throw Error('unsafe');
@@ -695,10 +685,20 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
    // A failed write can leave partial bytes. Remove only the temporary file this run created.
    try{await fs.writeFile(temp,Buffer.from(body,'base64'),{mode:0o600,flag:'wx'});await fs.rename(temp,file);}
    catch(e){if(e?.code!=='EEXIST')await fs.rm(temp,{force:true}).catch(()=>{});throw e;}
+   if(limitText)process.stdout.write(JSON.stringify({treeBytes:await treeBytes(root,Number(limitText))}));
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
-  await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64")]);
-  return { directory, helper, archive: path.posix.join(directory, "workspace.pcws"), receipt: path.posix.join(directory, "receipt.json") };
+  const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"),
+    ...(options.measureTree ? [String(remoteWorkspaceTreeSizeLimit())] : [])]);
+  let treeBytes: number | null = null;
+  if (options.measureTree) {
+    try {
+      const value = (JSON.parse(installed) as { treeBytes?: unknown }).treeBytes;
+      treeBytes = typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+    } catch { treeBytes = null; }
+    if (treeBytes === null) logger.warn({ cause: "remote_workspace_tree_size_unknown" }, "Workspace capture takes the archive ceiling");
+  }
+  return { directory, helper, archive: path.posix.join(directory, "workspace.pcws"), receipt: path.posix.join(directory, "receipt.json"), treeBytes };
 }
 
 /** Only immutable operation staging is removed; working files are never a target. */
@@ -838,11 +838,11 @@ async function captureSandboxWorkspaceArchive(input: {
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
-  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId);
+  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, { measureTree: true });
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}(async()=>{
-   const [helper,root,directory]=process.argv.slice(1),canonical=path.join(directory,'captured');
+   const [helper,root,directory,budget]=process.argv.slice(1),canonical=path.join(directory,'captured');
    const readPair=async(dir,layout,required)=>{
     const st=await fs.lstat(dir).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(!st)return null;
     if(!st.isDirectory()||st.isSymbolicLink()||await fs.realpath(dir)!==dir)throw Error('unsafe_capture');
@@ -858,7 +858,7 @@ async function captureSandboxWorkspaceArchive(input: {
    try{if(!result){
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576});
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}});
     await fs.writeFile(receipt,JSON.stringify(JSON.parse(captured.stdout)),{mode:0o600,flag:'wx'});
     await readPair(attempt,'captured',true);
     try{await fs.rename(attempt,canonical);attempt=undefined}catch(e){if(!['EEXIST','ENOTEMPTY'].includes(e.code))throw e;}
@@ -880,9 +880,9 @@ async function captureSandboxWorkspaceArchive(input: {
     })());process.exitCode=1;
   });`;
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
-  const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(await remoteWorkspaceTreeBytes(input.target, input.remoteCwd));
-  const { layout, availableBytes, ...receipt } = JSON.parse(await command(input.target, "capture", ["-e", capture, staged.helper, input.remoteCwd, staged.directory],
-    { [ARCHIVE_BUDGET_ENV]: String(captureTimeoutMs) }, captureTimeoutMs)) as {
+  const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
+  const { layout, availableBytes, ...receipt } = JSON.parse(await command(input.target, "capture",
+    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs)) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
   };
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
@@ -1001,7 +1001,7 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   // reply can then adopt the same files without repeating a destructive restore.
   const restore = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process'),crypto=require('node:crypto');
   ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
-  (async()=>{const [helper,archive,root,digest,identity,allowEmpty,rawFiles,replaceRetired,rawEpoch,phase]=process.argv.slice(1),files=JSON.parse(rawFiles);
+  (async()=>{const [helper,archive,root,digest,identity,allowEmpty,rawFiles,replaceRetired,rawEpoch,budget,phase]=process.argv.slice(1),files=JSON.parse(rawFiles);
    // The reclaim phase runs before the upload: it frees what this root's
    // earlier attempts and proven retired files hold, then stops before extraction.
    const reclaimOnly=phase==='reclaim';
@@ -1194,7 +1194,7 @@ export async function restoreRemoteWorkspaceDirectory(input: {
    const consuming=archive+'.'+crypto.randomUUID()+'.consuming';
    try{
     await fs.rename(archive,consuming);
-    await require('node:util').promisify(cp.execFile)(process.execPath,[helper,'restore',consuming,staged,digest,'consume'],{maxBuffer:1048576});
+    await require('node:util').promisify(cp.execFile)(process.execPath,[helper,'restore',consuming,staged,digest,'consume'],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}});
     stage='write_receipt';const runtime=path.join(staged,'.paperclip-runtime');await fs.mkdir(runtime,{mode:0o700});
     for(const file of retained)await fs.writeFile(path.join(runtime,file.name),file.content,{flag:'wx',mode:0o600});
     await fs.writeFile(path.join(runtime,'workspace-restored.json'),JSON.stringify(completedReceipt(identity,digest,restorationEpoch)),{flag:'wx',mode:0o600});
@@ -1213,9 +1213,10 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   // attempt with the same identity never removes or consumes this upload.
   const directory = path.posix.join(parent, ".paperclip-runtime", "workspace-snapshots", operationId);
   const archive = path.posix.join(directory, `workspace-${String(Date.now()).padStart(16, "0")}-${randomUUID()}.pcws`);
-  const args = (phase: "reclaim" | "extract") => ["-e", restore, path.posix.join(directory, "archive.cjs"), archive, input.remoteCwd,
+  const args = (phase: "reclaim" | "extract", budgetMs?: number) => ["-e", restore, path.posix.join(directory, "archive.cjs"), archive, input.remoteCwd,
     input.manifestDigest, input.restorationIdentity, String(input.allowEmptyRoot === true), JSON.stringify(input.allocationFiles ?? []),
-    String(input.replaceRetiredRoot === true), input.restorationEpoch === undefined ? "" : String(input.restorationEpoch), phase];
+    String(input.replaceRetiredRoot === true), input.restorationEpoch === undefined ? "" : String(input.restorationEpoch),
+    budgetMs === undefined ? "" : String(budgetMs), phase];
   // Free what this root's earlier attempts left before anything new needs space.
   await command(input.target, "restore", args("reclaim"));
   const staged = await installArchiveHelper(input.target, parent, operationId).catch((error: unknown) => {
@@ -1234,8 +1235,8 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   });
   // Extraction writes and verifies every file of the archive: its budget follows the archive's size.
   const extractTimeoutMs = remoteWorkspaceArchiveTimeoutMs(archiveBytes);
-  await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract"),
-    { [ARCHIVE_BUDGET_ENV]: String(extractTimeoutMs) }, extractTimeoutMs));
+  await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract", extractTimeoutMs),
+    undefined, extractTimeoutMs));
   // Publish the restored location before cleanup can fail, stall, or lose its
   // reply. The owner journals this receipt and then reclaims disposable staging.
   return { operationId, stagingRoot: parent, cleanupPending: true };

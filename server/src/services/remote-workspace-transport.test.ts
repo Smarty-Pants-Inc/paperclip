@@ -1295,7 +1295,7 @@ return result};`);
     const { remote, execute } = target({}, outputMode), operationId = randomUUID();
     await expect(captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId }))
       .rejects.toThrow(/^remote_workspace_archive_unsupported_filename$/);
-    expect(execute).toHaveBeenCalledTimes(3); // helper install, tree size, capture
+    expect(execute).toHaveBeenCalledTimes(2);
     expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained source bytes\n");
     expect(await fs.readFile(path.join(workspace, privateName), "utf8")).toBe("private bytes\n");
     const directory = path.join(workspace, ".paperclip-runtime", "workspace-snapshots", operationId);
@@ -1366,7 +1366,7 @@ return result};`);
     const { remote, execute } = target({}, outputMode);
     await expect(captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId }))
       .rejects.toThrow(/^remote_workspace_archive_fs_enoent$/);
-    expect(execute).toHaveBeenCalledTimes(3); // helper install, tree size, capture
+    expect(execute).toHaveBeenCalledTimes(2);
     expect(await fs.readFile(path.join(canonical, "receipt.json"), "utf8")).toBe(receipt);
     expect(await fs.readdir(canonical)).toEqual(["receipt.json"]);
     expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained unsaved source bytes\n");
