@@ -3170,10 +3170,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           interaction.sourceRunId === source.id &&
           !isSuppressedThreadInteraction(interaction),
       );
-      const sourceAcceptedResponseWake =
-        source.status === "succeeded" &&
+      // The native transcript can prove this answer before the run row settles.
+      // Use that proof for reply placement, not to advance the run's status.
+      const responseWakeForSavedReply =
+        (source.status === "succeeded" || (openSegments && !isTerminalRunStatus(source.status))) &&
         !sourceHasAttentionCard &&
         paperclipRunnerAcceptedResponseWake(parsedSource, source.id);
+      const sourceAcceptedResponseWake = source.status === "succeeded" && responseWakeForSavedReply;
       const sourceYielded =
         (acceptedSemanticResultDisposition(meta?.resultJson) === "yielded" ||
           entries.some(
@@ -3729,9 +3732,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const lastSegment = segmentIndex === lastPopulatedSegmentIndex;
         // A Board response-wake can save the completed final and accepted summary
         // in one unkeyed comment. Match that exact body, not a prose prefix.
-        if (!conversationMode && timelineAnchors.length === 0 && sourceAcceptedResponseWake &&
+        if (!conversationMode && timelineAnchors.length === 0 && responseWakeForSavedReply &&
             final && finalEntry?.kind === "assistant" && finalEntry.channel === "final" && !finalEntry.delta && meta?.agentId) {
-          const summary = sourceAcceptedResponseWake.summary.trim();
+          const summary = responseWakeForSavedReply.summary.trim();
           // The writer does not append a summary already present in the final.
           if (!normalizedMessageText(final.text).includes(normalizedMessageText(summary))) {
             const body = `${final.text.trim()}\n\n${summary}`;
