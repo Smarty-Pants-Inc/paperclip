@@ -21,7 +21,7 @@ import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
-import { unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
+import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
@@ -945,7 +945,7 @@ async function ownRetryTheDrainPromotes(tx: Db, deps: WakeQueuePostgresAdapterDe
   const agent = await buildTransaction(tx, deps, db, run).findInvokableAgent({ companyId: run.companyId, agentId: run.agentId });
   if (agent?.invokable !== true || await issueTreeControlService(tx).getActivePauseHoldGate(run.companyId, issue.id)) return null;
   if ((await resolveChatOriginPublicationBindings(tx, run.companyId, issue.id, run.id)).length) return null;
-  return w.id;
+  return await personStoppedRun(tx, run) ? null : w.id;
 }
 
 async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
