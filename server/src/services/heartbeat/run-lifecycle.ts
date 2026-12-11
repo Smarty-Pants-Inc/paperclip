@@ -1452,9 +1452,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .then((rows) => rows[0] ?? null);
     const rowFenceAttempts = options?.rowFenceAttempts ?? 0;
     if (rowFence && current && current.rowVersion !== previous?.rowVersion && fromStatuses.includes(current.run.status)
-      && rowFenceAttempts < 5) {
-      return setRunStatusFromLive(runId, status, fromStatuses, inputPatch, failureReport, cancellationCondition,
-        { ...options, rowFenceAttempts: rowFenceAttempts + 1 });
+      && !isHeartbeatRunTerminalStatus(current.run.status)) {
+      if (rowFenceAttempts < 3) {
+        return setRunStatusFromLive(runId, status, fromStatuses, inputPatch, failureReport, cancellationCondition,
+          { ...options, rowFenceAttempts: rowFenceAttempts + 1 });
+      }
+      logger.warn({ runId, status, attempts: rowFenceAttempts + 1 }, "run status write kept losing to concurrent run writes; not written");
     }
 
     return { run: current?.run ?? null, updated: false as const };
