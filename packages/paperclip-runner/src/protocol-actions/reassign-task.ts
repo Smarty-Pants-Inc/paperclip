@@ -1,3 +1,4 @@
+import { piTaskChoices } from "./hire-agent.js";
 /** Canonical definition and documentation for `reassign_task`. */
 export const reassignTaskAction = {
   "id": "reassign_task",
@@ -102,6 +103,7 @@ export const reassignTaskAction = {
             "type": ["string", "null"],
             "description": "New company agent ID from list_agents; null when assigning a person."
           },
+          ...piTaskChoices,
           "expectedAssigneeUserId": { "type": ["string", "null"], "description": "Current assigneeUserId from search_tasks; omit only when there is no person assigned." },
           "expectedAssigneeActorId": {
             "type": [
@@ -203,6 +205,7 @@ export const reassignTaskAction = {
             "type": ["string", "null"],
             "description": "New company agent ID from list_agents; null when assigning a person."
           },
+          ...piTaskChoices,
           "expectedAssigneeUserId": { "type": ["string", "null"], "description": "Current assigneeUserId from search_tasks; omit only when there is no person assigned." },
           "expectedAssigneeActorId": {
             "type": [
