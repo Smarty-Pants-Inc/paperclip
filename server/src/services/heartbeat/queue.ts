@@ -5704,13 +5704,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // one post-commit door. admitIssueWake awaits its transaction before
             // executing these effects; comment creation has already committed.
             // Never steer under admission's issue lock: this use case owns it.
-            if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot)) {
+            if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot) &&
+                !opts.idempotencyKey?.startsWith(CONVERSATION_COMMENT_KEY_PREFIX)) {
               try {
-                const { steerCommittedQueuedComment } = await import("../../modules/wake-queue/index.js");
-                await steerCommittedQueuedComment(db, { companyId: agent.companyId, issueId: issueId!, agentId, commentId: wakeCommentId });
+                const { reconsiderQueuedCommentSteering } = await import("../../modules/wake-queue/index.js");
+                await reconsiderQueuedCommentSteering(db, { companyId: agent.companyId, issueId: issueId!, agentId });
               } catch (err) {
-                // Closing/Stop/configuration and delivery races retain the exact
-                // durable wake, just as a failed page steer does.
                 logger.warn({ err, issueId, commentId: wakeCommentId }, "automatic comment steering left message queued");
               }
             }

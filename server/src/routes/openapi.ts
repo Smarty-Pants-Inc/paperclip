@@ -8724,14 +8724,19 @@ registry.registerPath({
   method: "post",
   path: "/api/issues/{id}/queued-comments/interrupt",
   tags: ["issues"],
-  summary: "Interrupt the active legacy run and continue its queued comments",
+  summary: "Interrupt the active run and continue its queued comments",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
         revision: z.string().min(1),
-        targetRunId: z.string().min(1),
+        target: z.object({
+          commentId: z.string().uuid(),
+          revision: z.string().min(1),
+          targetRunId: z.string().uuid().nullable(),
+        }).strict().optional(),
+        targetRunId: z.string().uuid().nullable().optional(),
       }),
     ),
   },

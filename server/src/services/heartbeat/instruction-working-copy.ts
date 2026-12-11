@@ -10,6 +10,7 @@ import { collectStoppedInstructionCopyWithRetries, instructionWorkingCopyGuidanc
 import { claimWarmNativeInstructionCopy, nativeSessionWorkspaceScope, reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { supportsNativeWarmFiles } from "../native-runtime/native-warm-capability.js";
+import { captureRunAttemptScope } from "../run-attempt-owner.js";
 import type { HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
@@ -81,6 +82,10 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
   let instructionCopy: Awaited<ReturnType<typeof instructionCopies.prepare>> = null;
   let instructionSave: Record<string, unknown> | null = null;
   const task = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" ? executionTarget.runnerTask : undefined;
+  // A warm session's close saves the copy after this attempt, from whatever context closes it. Its receipt is
+  // still this attempt's write: once the attempt's claim bound an owner, the receipt commits only while that
+  // owner holds the run.
+  const asAttempt = captureRunAttemptScope();
   const instructionPreparationKey = createHash("sha256").update(JSON.stringify({
     adapterType: agent.adapterType, adapterConfig: agent.adapterConfig, runtimeConfig: agent.runtimeConfig, sessionConfigMetadata,
     duplexBridge: adapterExecutionTargetEnablesSandboxDuplexBridge(executionTarget),
@@ -94,14 +99,14 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
     const storageWarning = readNonEmptyString(receipt.storageWarning);
     const state = saved.errorCode === "AGENT_FILES_CHECKPOINT_UNSTABLE" ? "pending_collection"
       : saved.state === "warm_saved" ? readNonEmptyString(receipt.checkpointState) ?? "saved" : saved.state;
-    instructionSave = { state, entryFile: saved.entryFile,
+    const payload = instructionSave = { state, entryFile: saved.entryFile,
       ...(isAgentDirectoryCopy(saved) ? { contract: "agent_files", appliedCandidateHash: saved.candidateHash, checkpointStats: receipt.checkpointStats }
         : { revisionId: parseObject(receipt.revision).id ?? null }), storageWarning, errorCode: saved.errorCode, errorMessage: saved.errorMessage };
-    await appendRunEvent(readRun(), { eventType: "instruction_save", stream: "system",
+    await asAttempt(() => appendRunEvent(readRun(), { eventType: "instruction_save", stream: "system",
       level: !saved.errorCode && !storageWarning && ["saved", "unchanged", "resolved"].includes(state) ? "info" : "warn",
       message: storageWarning ?? (state === "saved" ? "Agent files saved."
         : state === "unchanged" ? "Instruction working copy is unchanged."
-          : saved.errorMessage ?? "Instruction edits were not saved."), payload: instructionSave });
+          : saved.errorMessage ?? "Instruction edits were not saved."), payload }));
   };
   const collectStoppedInstructions = async () => {
     if (!instructionCopy) return;

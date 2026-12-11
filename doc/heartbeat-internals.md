@@ -270,10 +270,20 @@ They read only the queued run's runtime mode. Mutation locks retain complete
 wake and run rows, so edits, ordering, interruption, and saved execution inputs
 keep their existing write contract.
 
-Wake-queue also handles automatic steering for a saved task comment when an
-active session goal is working. It suppresses the assignee's comment wake after
-the live runner acknowledges delivery. When the live command cannot deliver the
-comment, the comment follows the route's normal wake rules.
+Wake-queue also handles automatic steering for a saved comment while its
+assignee's task run is active, whether or not that task is open in a chat pane.
+Agent Chat steering is enabled by default; setting
+`PAPERCLIP_AGENT_CHAT_STEERING=false` explicitly disables it. It suppresses the
+assignee's comment wake after the live runner acknowledges delivery or its
+successful run records a sourced `userMessage` input item naming that comment
+after its latest edit. When neither receipt exists, the comment follows the
+route's normal wake rules. With `enableQueuedMessageSteerCountdown` enabled,
+the originating browser owns the opt-in window: server automatic steering skips
+person-authored messages, and Cancel leaves the saved row queued for later
+ordinary admission. A successful, revision-matched live receiver record settles
+that message in a parked pre-dispatch receipt before any later opening. A manual
+Steer is locked against the oldest steerable message
+and returns `queued_comment_order_mismatch` if it targets a later one.
 
 The task composer offers Steer when the native session has an active provider
 turn that accepts steering. Wake-queue locks the task and receipt for the click,
