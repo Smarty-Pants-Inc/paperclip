@@ -100,6 +100,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const interruptedReadsRef = useRef(new Set<string>());
   // Runs whose terminal status the socket delivered before the run list caught up.
   const endedRunsRef = useRef(new Set<string>());
+  // Live runs whose socket dropped, resynced or woke since their last full read: rows sent in
+  // the meantime may never arrive, so the next catch-up reads through to a short page.
+  const readThroughRef = useRef(new Set<string>());
   const refreshByRunRef = useRef(new Map<string, (force?: boolean) => void>());
   const previousCompanyRef = useRef(options.companyId);
   const refreshContextRef = useRef<readonly unknown[]>([]);
@@ -116,7 +119,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     setEventsByRun(new Map()); setErrorsByRun(new Map()); setHydratedRunIds(new Set()); setHydratedStatusByRun(new Map());
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
     persistedEventsByRunRef.current.clear(); pendingEventsByRunRef.current.clear();
-    sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear(); endedRunsRef.current.clear();
+    sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear(); endedRunsRef.current.clear(); readThroughRef.current.clear();
   }, [options.companyId]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
     const runId = event.payload.runId;
@@ -173,6 +176,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     const context = [stream.healthy, stream.epoch, retryGeneration, options.enabled, options.companyId, queryClient];
     const changed = context.map((value, index) => value !== refreshContextRef.current[index]);
     const streamChanged = changed[0] || changed[1];
+    if (streamChanged) for (const run of nativeRuns) if (isLive(run.status)) readThroughRef.current.add(run.id);
     const refreshExisting = changed.slice(2).some(Boolean);
     refreshContextRef.current = context;
     const runsById = new Map(nativeRuns.map(run => [run.id, run]));
@@ -210,6 +214,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     const retainedIds = new Set(nativeRuns.map((run) => run.id));
     for (const id of interruptedReadsRef.current) if (!retainedIds.has(id)) interruptedReadsRef.current.delete(id);
     for (const id of endedRunsRef.current) if (!retainedIds.has(id)) endedRunsRef.current.delete(id);
+    for (const id of readThroughRef.current) if (!retainedIds.has(id)) readThroughRef.current.delete(id);
     const retainMap = <T,>(previous: Map<string, T>) => {
       const next = new Map([...previous].filter(([id]) => retainedIds.has(id)));
       return next.size === previous.size ? previous : next;
@@ -290,7 +295,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
               cursor = nextCursor;
               covered = cursor;
               while (held.has(covered + 1)) covered += 1;
-              if (!isLive(run.status) || endedRunsRef.current.has(run.id) || [...held.keys()].some(seq => seq > covered)) continue;
+              if (!isLive(run.status) || endedRunsRef.current.has(run.id) || readThroughRef.current.has(run.id)
+                || [...held.keys()].some(seq => seq > covered)) continue;
               break;
             }
             if (page.length < limit || nextCursor === cursor || limit < EVENT_PAGE_SIZE) {
@@ -301,6 +307,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           }
           // Commit this run's cursor with its rows. A slow sibling must neither
           // hold its readiness hostage nor stall live polling for this run.
+          readThroughRef.current.delete(run.id);
           const historyCursor = run.conversationOnly ? Math.max(cursor, observedBeforeRead) : cursor;
           cursorByRunRef.current.set(run.id, historyCursor);
           tracked.confirm(historyCursor);
