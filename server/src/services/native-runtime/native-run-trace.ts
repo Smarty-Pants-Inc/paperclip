@@ -17,6 +17,7 @@ import {
   type SpeedBudgetStart,
 } from "./native-speed-budgets.js";
 import { noteRunStartupStep } from "../run-startup-stage.js";
+import { captureRunAttemptScope } from "../run-attempt-owner.js";
 
 export const NATIVE_RUN_SPAN_EVENT_TYPE = "run.performance.span";
 export const NATIVE_RUN_SPAN_SCHEMA = "paperclip.run-performance-span.v1";
@@ -292,6 +293,14 @@ export function createNativeRunTrace(input: {
     restartRecovery?: boolean;
   };
 }) {
+  // The trace writes its run rows after the caller moves on (a deferred drain, a late span), in whatever
+  // context ends them. They stay the rows of the attempt that opened the trace: once its claim bound an owner,
+  // they commit only while that owner holds the run.
+  const asAttempt = captureRunAttemptScope();
+  const inAttempt = <T,>(sink: ((value: T) => Promise<void>) | undefined) =>
+    sink && ((value: T) => asAttempt(() => sink(value)));
+  input = { ...input, onEvent: inAttempt(input.onEvent), onSpanEvent: inAttempt(input.onSpanEvent),
+    onDeferredSpanEvents: inAttempt(input.onDeferredSpanEvents) };
   const tracing =
     input.traceContext ?? getStartupTraceContext("paperclip.native-runner");
   const traceStartedAtMs = finiteMs(input.startedAtMs ?? Date.now());

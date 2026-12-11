@@ -9,6 +9,7 @@ import { settleReattachRun } from "../heartbeat/run-admission.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statuses.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease } from "./native-session-diagnostics.js";
@@ -30,7 +31,7 @@ import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { bindRunAttemptOwner, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
+import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
@@ -308,7 +309,7 @@ import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
-import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
 import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
@@ -834,6 +835,8 @@ type WarmNativeSession = {
   retirementUnproven?: boolean;
   observabilityCompatibilityKey?: string;
   runId: string;
+  /** Re-enters the scope of the attempt that set runId: what this owner writes to that run is that attempt's write. */
+  inRunAttempt?: <T>(fn: () => Promise<T>) => Promise<T>;
   issueId: string;
   instructionWorkingCopy?: NativeInstructionWorkingCopy;
   instructionPreparationRunId?: string;
@@ -920,12 +923,17 @@ export type WarmNativeSessionCloseResult = {
 // closes initiated outside the restart sweep. The DB/directory locks still fence
 // other controllers, and a rejected save must not poison the next owner's turn.
 const warmNativeInstructionCollections = new Map<string, Promise<void>>();
+// Each copy's save receipt is written as the attempt that made the copy. With cross-process work, an attempt
+// that lost its run has the receipt refused: it writes nothing more, and the close goes on.
+const collectWarmCopy = (copy: { collectStopped: () => Promise<void> } | undefined) => copy?.collectStopped().catch(error => {
+  if (!(error instanceof RunEventOwnerLostError)) throw error;
+});
 async function collectWarmNativeInstructions(entry: WarmNativeSession, preserveInstructionsForRunId?: string): Promise<void> {
   const key = canonicalJson([entry.companyId, entry.agentId]);
   const previous = warmNativeInstructionCollections.get(key);
   const collecting = Promise.resolve(previous).catch(() => undefined).then(async () => {
-    await entry.instructionWorkingCopy?.collectStopped();
-    if (entry.instructionCopy?.runId !== preserveInstructionsForRunId) await entry.instructionCopy?.collectStopped();
+    await collectWarmCopy(entry.instructionWorkingCopy);
+    if (entry.instructionCopy?.runId !== preserveInstructionsForRunId) await collectWarmCopy(entry.instructionCopy);
   });
   warmNativeInstructionCollections.set(key, collecting);
   try { await collecting; }
@@ -988,14 +996,18 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
  * the owner run: the run's log is sealed by then, and a failed close means its last turn is not
  * saved yet. The payload carries an allowlisted code and the recovery stage, never the text. */
 async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, reason: string, closeAttempt: number): Promise<void> {
-  if (!entry.sandboxLeaseDb) return;
-  await appendHeartbeatRunEvent(entry.sandboxLeaseDb, {
+  const db = entry.sandboxLeaseDb;
+  if (!db) return;
+  // A close can fail after the owner run's attempt ended, in any context. The event is still that attempt's write:
+  // with cross-process work it commits only while the attempt's owner holds the run.
+  const append = () => appendHeartbeatRunEvent(db, {
     companyId: entry.companyId, runId: entry.runId, agentId: entry.agentId,
     eventType: "native.warm_session_close_failed", stream: "system", level: "error",
     message: "The warm session's close failed, so its last turn is not saved yet.",
     payload: { reason, ...warmCloseFailureFields(error), closeAttempt,
       environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
-  }).catch(() => undefined);
+  });
+  await (entry.inRunAttempt ? entry.inRunAttempt(append) : append()).catch(() => undefined);
 }
 
 function warmSandboxRunner(target?: AdapterExecutionTarget | null): WarmNativeSession["sandboxRunner"] {
@@ -12374,6 +12386,8 @@ async function executePaperclipNativeSessionAttempt(
     Date.now(),
   );
   const traceRunId = input.execution.binding.runId;
+  // This attempt's scope, for its warm session's writes to this run after the attempt (a failed close).
+  const inRunAttempt = captureRunAttemptScope();
   const flushRecovery = () => {
     if (nativeRunRecoveryFlushers.get(traceRunId) === flushRecovery) nativeRunRecoveryFlushers.delete(traceRunId);
     trace.flushRestartRecovery();
@@ -14464,6 +14478,7 @@ async function executePaperclipNativeSessionAttempt(
                   existing.sandboxRunner = warmSandboxRunner(input.runnerExecutionTarget);
                   existing.closeFailureEvidenceLogged = false;
                   existing.runId = input.execution.binding.runId;
+                  existing.inRunAttempt = inRunAttempt;
                   existing.issueId = input.execution.binding.issueId;
                 } else
                   warmNativeSessions.set(warmSessionId, {
@@ -14484,6 +14499,7 @@ async function executePaperclipNativeSessionAttempt(
                     sandboxLeaseDb: input.db,
                     sandboxRunner: warmSandboxRunner(input.runnerExecutionTarget),
                     runId: input.execution.binding.runId,
+                    inRunAttempt,
                     issueId: input.execution.binding.issueId,
                     instructionWorkingCopy: input.instructionWorkingCopy?.checkpointWarm ? undefined : input.instructionWorkingCopy,
                     agentId: input.execution.binding.agentId,
@@ -14816,36 +14832,50 @@ async function executePaperclipNativeSessionAttempt(
       }
     };
     const stoppedLeaseRenewal = leaseRenewal.stop().catch(() => undefined);
-    let configurationTurnTimedOut = false;
+    const { runId, companyId, issueId, agentId } = input.execution.binding;
+    const boundFailureRun = and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId));
+    const runningFailureRun = sql`exists (select 1 from ${heartbeatRuns}
+      where ${heartbeatRuns.id} = ${nativeRunFinalizations.runId}
+        and ${heartbeatRuns.companyId} = ${nativeRunFinalizations.companyId}
+        and ${heartbeatRuns.nativeIssueId} = ${nativeRunFinalizations.issueId}
+        and ${heartbeatRuns.agentId} = ${agentId}
+        and ${heartbeatRuns.status} = 'running')`;
+    const failureCoordinatorOwner = and(
+      eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.leaseOwner, leaseOwner),
+      eq(nativeRunFinalizations.attempt, attempt), eq(nativeRunFinalizations.controllerGeneration, controllerGeneration),
+      eq(nativeRunFinalizations.controllerBootId, controller.bootId), eq(nativeRunFinalizations.controllerPid, controller.pid),
+      eq(nativeRunFinalizations.controllerProcessStartedAt, controller.processStartedAt),
+    );
+    const noFailureSettlement = new Error("native failure settlement skipped");
+    // A refused settlement on a still-running run must not fall through to
+    // heartbeat's ordinary provider-failure handler and terminalize it there.
+    const unsettledFailure = new NativeControllerDetachedForRestartError();
     try {
-      if (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true &&
-          input.turnTimeoutMs !== undefined && input.turnTimeoutMs > 0 &&
-          error instanceof Error && error.message === `native session timed out after ${input.turnTimeoutMs}ms`) {
-        configurationTurnTimedOut = (await readHeldNativeTurnWork(input.db, input.execution.binding))?.endRequested === true;
-        if (configurationTurnTimedOut) {
-          // The stock execution timeout already ended provider work. Do not
-          // send a configuration interrupt or retry the obsolete admission.
-          await recordHeldNativeTurnClose(input.db, input.execution.binding);
-          await appendHeartbeatRunEvent(input.db, { companyId: input.execution.binding.companyId,
-            agentId: input.execution.binding.agentId, runId: input.execution.binding.runId,
-            eventType: "lifecycle", stream: "system", level: "warn",
-            message: "This answer reached the native turn time limit. Saved configuration will apply to the next message.",
-            payload: { reason: "configuration_retire_turn_timeout", turnTimeoutMs: input.turnTimeoutMs } });
-        }
-      }
-      await writeExecutionControl(input.db, DELIVERY_QUEUES.executionFinalization, tx => tx
-        .update(nativeRunFinalizations)
-        .set({
-          controlDeadlineAt: new Date(
-            Date.now() + EXECUTION_CONTROL_DEADLINE_MS,
-          ),
-        })
-        .where(
-          and(
-            eq(nativeRunFinalizations.runId, input.execution.binding.runId),
-            eq(nativeRunFinalizations.leaseOwner, leaseOwner),
-          ),
-        ), { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId });
+      const deadlineArmed = await input.db.transaction(async tx => {
+        const deadlineOwner = and(failureCoordinatorOwner, runningFailureRun);
+        const [owned] = await tx.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
+          .where(deadlineOwner).for("no key update");
+        if (!owned) return false;
+        // The run may have stopped while the coordinator lock was pending.
+        // Lock in coordinator → run order and register no intent unless both
+        // still qualify, so a late catch cannot rearm a cancelled run.
+        const [running] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(boundFailureRun, eq(heartbeatRuns.status, "running"))).for("share");
+        if (!running) return false;
+        const [armed] = await tx.update(nativeRunFinalizations)
+          .set({ controlDeadlineAt: new Date(Date.now() + EXECUTION_CONTROL_DEADLINE_MS) })
+          .where(deadlineOwner)
+          .returning({ runId: nativeRunFinalizations.runId });
+        if (!armed) return false;
+        await notifyExecutionRunWork(tx, { companyId, runId });
+        return true;
+      });
+      const configurationTurnTimedOut = deadlineArmed && input.execution.provider.kind === "pi_rpc" &&
+        input.execution.provider.conversationMode === true && input.turnTimeoutMs !== undefined && input.turnTimeoutMs > 0 &&
+        error instanceof Error && error.message === `native session timed out after ${input.turnTimeoutMs}ms` &&
+        (await readHeldNativeTurnWork(input.db, input.execution.binding))?.endRequested === true;
 
       const failedAtMs = Date.now();
       const executionFailureMessage = redactOutputText(
@@ -14987,7 +15017,7 @@ async function executePaperclipNativeSessionAttempt(
       // A timed-out session.open may still have opened a provider session
       // before its runner stopped. The same-run retry must not reuse it.
       const classifiedFailureCode = startupClassifiedFailureCode === "provider_session_open_timeout" &&
-        !prepareNativeSessionOpenTimeoutRetry(input.execution, input.runnerExecutionTarget?.kind !== "remote")
+        (!deadlineArmed || !prepareNativeSessionOpenTimeoutRetry(input.execution, input.runnerExecutionTarget?.kind !== "remote"))
         ? "native_session_interrupted" as const
         : startupClassifiedFailureCode;
       // The previous attempt's saved failure survives the retry claim; a
@@ -15051,7 +15081,7 @@ async function executePaperclipNativeSessionAttempt(
         recoveryEvidence.recoveryMode === "ambiguous_state"
           ? sourceFailureCode
           : disposition.failureCode;
-      const providerRefusedResume = sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE && !input.restartRecovery
+      const providerRefusedResume = deadlineArmed && sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE && !input.restartRecovery
         && error instanceof Error && runAttachRefusedSavedSession(error.message)
         && await controlPlane.provesNoRunProviderWork({ signal: AbortSignal.timeout(30_000) }).catch(() => false);
       const providerFailure = providerFailureFromError(error);
@@ -15063,8 +15093,6 @@ async function executePaperclipNativeSessionAttempt(
         ? { ...error.providerCrash, providerLeaseId: error.providerCrash.providerLeaseId ?? sandboxProviderLeaseId(input.runnerExecutionTarget) } : null;
       // The run's message says only "Provider request failed": the server log names the typed refusal.
       const providerRefusal = nativeProviderRefusalEvidence({ providerFailure: providerFailure ?? recoveryProviderFailure, providerFailedStage });
-      if (providerRefusal) logger.warn({ runId: input.execution.binding.runId, failureCode: sourceFailureCode,
-        ...providerRefusal.attributes }, "native run failed on a typed provider failure");
       const startupFailureSignature = recoveryEvidence.recoveryMode === "bootstrap_retry" || remoteStartupRejection
         ? nativeStartupFailureSignature(providerFailure) : null;
       const startupRejectedAction = repeatedRemoteStartupFailure && providerFailure
@@ -15112,7 +15140,7 @@ async function executePaperclipNativeSessionAttempt(
       // failure. The hold keeps it: the run row keeps an earlier attempt's failure.
       const startupProviderLimit = sourceFailureCode === "native_provider_usage_limit" && providerFailure?.phase === "startup"
         ? { failure: providerFailure, observedAt: now } : undefined;
-      const providerLimit = sourceFailureCode === "native_provider_usage_limit" && phase === "terminal_failure"
+      const providerLimit = deadlineArmed && sourceFailureCode === "native_provider_usage_limit" && phase === "terminal_failure"
         ? await import("./provider-limit-resume.js").then(async ({ planProviderLimitResume, providerLimitNextAction }) => {
           const plan = await planProviderLimitResume(input.db, input.execution.binding.runId, startupProviderLimit);
           return { plan, nextAction: providerLimitNextAction(plan) };
@@ -15160,13 +15188,139 @@ async function executePaperclipNativeSessionAttempt(
             ),
           )
           .for("update");
-        // Issue → coordinator → run, as below. A lease that lapsed untouched
-        // (host sleep) is still this owner's to settle; see the held condition.
-        await lockNativeExecutionLeaseForReacquire(tx, { ...input.execution.binding, leaseOwner, preResultOnly: true });
-        await notifyExecutionRunWork(tx, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId });
-        await notifyNativeFinalizationWork(tx, input.execution.binding);
-        const updated = await tx
-          .update(nativeRunFinalizations)
+        const preResultFailureOwner = and(failureCoordinatorOwner, isNull(nativeRunFinalizations.resultId));
+        // Issue → coordinator → run. Lock only our pre-result coordinator;
+        // a current accepted-result owner is diagnosed separately with NOWAIT.
+        const [failureCoordinator] = await tx.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
+          .where(preResultFailureOwner).for("update");
+        const rejectStaleFailureOwner = (): never => {
+          // The remote Runner stays with the next owner; end as a hand-over.
+          if (input.runnerExecutionTarget?.kind === "remote") {
+            loseRunToSuccessor();
+            throw new NativeRemoteRunLostError();
+          }
+          throw new Error("native_session_lease_lost");
+        };
+        if (!failureCoordinator) {
+          // Sample run status without locking it ahead of the accepted-result coordinator.
+          const [refusedRun] = await tx.select({ status: heartbeatRuns.status })
+            .from(heartbeatRuns).where(boundFailureRun);
+          const [acceptedUnderCurrentAuthority] = await tx
+            .select({ runId: nativeRunFinalizations.runId })
+            .from(nativeRunFinalizations)
+            .innerJoin(nativeRunResults, and(
+              eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+              eq(nativeRunResults.runId, runId),
+              eq(nativeRunResults.companyId, companyId),
+              eq(nativeRunResults.issueId, issueId),
+              eq(nativeRunResults.schemaStatus, "accepted"),
+            ))
+            .where(and(
+              failureCoordinatorOwner,
+              gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
+              isNotNull(nativeRunFinalizations.resultId),
+            ))
+            .for("update", { of: nativeRunFinalizations, noWait: true })
+            // A failed diagnostic read must retain the existing control error.
+            .catch(() => []);
+          if (acceptedUnderCurrentAuthority) throw new NativePostResultFailureError(error);
+          if (HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === refusedRun?.status)) {
+            throw noFailureSettlement;
+          }
+          rejectStaleFailureOwner();
+        }
+        const [runBeforeWrite] = await tx
+          .select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
+            nativePhase: heartbeatRuns.nativePhase, resultJson: heartbeatRuns.resultJson,
+            runnerInstanceId: heartbeatRuns.runnerInstanceId, nativeSessionId: heartbeatRuns.nativeSessionId,
+            costAccountedAt: heartbeatRuns.costAccountedAt })
+          .from(heartbeatRuns)
+          .where(boundFailureRun)
+          .for("update");
+        const unusedTerminal = !!recoveryEvidence.unclaimedBootstrap && phase === "terminal_failure"
+          && !runBeforeWrite?.costAccountedAt;
+        const executionStatusDeliveryId = ownershipUnverified ? null : randomUUID();
+        // Check the lease on the running version: an untouched lapsed local
+        // lease can still settle, but its predicate stops matching once we write.
+        const writableFailureOwner = and(preResultFailureOwner, nativeExecutionLeaseHeldCondition({
+          remote: input.runnerExecutionTarget?.kind === "remote", controllerGeneration,
+        }));
+        let [updatedRun] = await tx
+          .update(heartbeatRuns)
+          .set({
+            // An authentication timeout does not prove the retained runner or
+            // its provider stopped. Preserve physical ownership until verified.
+            ...(executionStatusDeliveryId !== null ? {
+              status: "failed",
+              executionStatusDeliveryId,
+              finishedAt: now,
+            } : {}),
+            nativePhase: phase,
+            nativePhaseUpdatedAt: now,
+            ...(unusedTerminal ? {
+              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingProviderWorkStarted":false}'::jsonb`,
+              costAccountingPending: true,
+            } : {}),
+            error: message,
+            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError')
+              || ${JSON.stringify({
+                ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
+                ...(pluginTaskError ? { pluginTaskError } : {}),
+              })}::jsonb
+              || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
+              || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
+              || ${startupProviderLimit && phase === "terminal_failure"
+                // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.
+                ? sql`jsonb_build_object('providerLimitStartup', ${JSON.stringify({
+                  failure: outputRedactor.redact(startupProviderLimit.failure),
+                  observedAt: startupProviderLimit.observedAt.toISOString(),
+                })}::jsonb)`
+                : sql`'{}'::jsonb`}`,
+            errorCode: ownershipUnverified
+              ? NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE
+              : sourceFailureCode,
+            updatedAt: now,
+          })
+          .where(and(boundFailureRun, eq(heartbeatRuns.status, "running"),
+            sql`exists (select 1 from ${nativeRunFinalizations} where ${writableFailureOwner})`))
+          .returning();
+        if (!updatedRun) {
+          if (HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === runBeforeWrite?.status)) {
+            throw noFailureSettlement;
+          }
+          // For a miss, distinguish an expired or fenced lease from an
+          // otherwise writable owner whose run update was refused.
+          const [stillWritable] = await tx.select({ runId: nativeRunFinalizations.runId })
+            .from(nativeRunFinalizations).where(writableFailureOwner);
+          if (!stillWritable) rejectStaleFailureOwner();
+          throw unsettledFailure;
+        }
+        if (recoveryEvidence.unclaimedBootstrap && bootstrap) {
+          const currentEvidence = await nativeProviderRecoveryEvidence({ db: tx as unknown as Db,
+            runId, executionTargetKind: input.runnerExecutionTarget?.kind ?? "local", sourceFailureCode, bootstrap });
+          if (!runBeforeWrite || runBeforeWrite.status !== "running"
+            || Object.keys(record(runBeforeWrite.resultJson?.nativeCancellation)).length > 0
+            || runBeforeWrite.runnerInstanceId !== bootstrap.identity.runnerInstanceId
+            || runBeforeWrite.nativeSessionId !== bootstrap.identity.normalizedSessionId
+            || currentEvidence.unclaimedBootstrap?.fingerprint !== recoveryEvidence.unclaimedBootstrap.fingerprint
+            || currentEvidence.recoveryMode !== recoveryEvidence.recoveryMode) {
+            throw new Error("native_runner_bootstrap_evidence_changed");
+          }
+        }
+        const writtenFailureRun = and(
+          eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+          eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId),
+          eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
+          eq(heartbeatRuns.agentId, agentId),
+          executionStatusDeliveryId !== null ? and(
+            eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.executionStatusDeliveryId, executionStatusDeliveryId),
+          ) : and(
+            eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.nativePhase, phase),
+            eq(heartbeatRuns.nativePhaseUpdatedAt, now), eq(heartbeatRuns.errorCode, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE),
+            eq(heartbeatRuns.error, message),
+          ),
+        );
+        const [updated] = await tx.update(nativeRunFinalizations)
           .set({
             phase,
             controlDeadlineAt: null,
@@ -15310,141 +15464,28 @@ async function executePaperclipNativeSessionAttempt(
             )`,
             updatedAt: now,
           })
-          .where(
-            and(
-              eq(nativeRunFinalizations.runId, input.execution.binding.runId),
-              eq(
-                nativeRunFinalizations.companyId,
-                input.execution.binding.companyId,
-              ),
-              eq(
-                nativeRunFinalizations.issueId,
-                input.execution.binding.issueId,
-              ),
-              eq(nativeRunFinalizations.leaseOwner, leaseOwner),
-              eq(nativeRunFinalizations.attempt, attempt),
-              eq(nativeRunFinalizations.controllerGeneration, controllerGeneration),
-              isNull(nativeRunFinalizations.resultId),
-              eq(nativeRunFinalizations.controllerBootId, controller.bootId),
-              eq(nativeRunFinalizations.controllerPid, controller.pid),
-              eq(
-                nativeRunFinalizations.controllerProcessStartedAt,
-                controller.processStartedAt,
-              ),
-              nativeExecutionLeaseHeldCondition({ remote: input.runnerExecutionTarget?.kind === "remote",
-                controllerGeneration }),
-            ),
-          )
-          .returning({ runId: nativeRunFinalizations.runId, resultId: nativeRunFinalizations.resultId })
-          .then((rows) => rows[0] ?? null);
-        if (!updated) {
-          // Result acceptance intentionally prevents the failure transition.
-          // Diagnose that case only under the same still-current authority;
-          // stale or expired owners must retain the ordinary fencing error.
-          const [acceptedUnderCurrentAuthority] = await tx
-            .select({ runId: nativeRunFinalizations.runId })
-            .from(nativeRunFinalizations)
-            .innerJoin(nativeRunResults, and(
-              eq(nativeRunResults.id, nativeRunFinalizations.resultId),
-              eq(nativeRunResults.runId, input.execution.binding.runId),
-              eq(nativeRunResults.companyId, input.execution.binding.companyId),
-              eq(nativeRunResults.issueId, input.execution.binding.issueId),
-              eq(nativeRunResults.schemaStatus, "accepted"),
-            ))
-            .where(and(
-              eq(nativeRunFinalizations.runId, input.execution.binding.runId),
-              eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
-              eq(nativeRunFinalizations.issueId, input.execution.binding.issueId),
-              eq(nativeRunFinalizations.leaseOwner, leaseOwner),
-              eq(nativeRunFinalizations.attempt, attempt),
-              eq(nativeRunFinalizations.controllerGeneration, controllerGeneration),
-              eq(nativeRunFinalizations.controllerBootId, controller.bootId),
-              eq(nativeRunFinalizations.controllerPid, controller.pid),
-              eq(nativeRunFinalizations.controllerProcessStartedAt, controller.processStartedAt),
-              gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
-              isNotNull(nativeRunFinalizations.resultId),
-            ))
-            .for("update", { of: nativeRunFinalizations, noWait: true })
-            // A failed diagnostic read must retain the existing control error.
-            .catch(() => []);
-          if (acceptedUnderCurrentAuthority) throw new NativePostResultFailureError(error);
-          // The refused write shows this attempt lost the run. A remote Runner
-          // stays with the next owner, so the attempt ends as a hand-over.
-          if (input.runnerExecutionTarget?.kind === "remote") {
-            loseRunToSuccessor();
-            throw new NativeRemoteRunLostError();
-          }
-          throw new Error("native_session_lease_lost");
-        }
-        const [runBeforeWrite] = await tx
-          .select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
-            nativePhase: heartbeatRuns.nativePhase, resultJson: heartbeatRuns.resultJson,
-            runnerInstanceId: heartbeatRuns.runnerInstanceId, nativeSessionId: heartbeatRuns.nativeSessionId,
-            costAccountedAt: heartbeatRuns.costAccountedAt })
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, input.execution.binding.runId))
-          .for("update");
-        if (recoveryEvidence.unclaimedBootstrap && bootstrap) {
-          const currentEvidence = await nativeProviderRecoveryEvidence({ db: tx as unknown as Db,
-            runId: input.execution.binding.runId, executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
-            sourceFailureCode, bootstrap });
-          if (!runBeforeWrite || ["cancelled", "succeeded"].includes(runBeforeWrite.status)
-            || Object.keys(record(runBeforeWrite.resultJson?.nativeCancellation)).length > 0
-            || runBeforeWrite.runnerInstanceId !== bootstrap.identity.runnerInstanceId
-            || runBeforeWrite.nativeSessionId !== bootstrap.identity.normalizedSessionId
-            || currentEvidence.unclaimedBootstrap?.fingerprint !== recoveryEvidence.unclaimedBootstrap.fingerprint
-            || currentEvidence.recoveryMode !== recoveryEvidence.recoveryMode) {
-            throw new Error("native_runner_bootstrap_evidence_changed");
-          }
-        }
-        const unusedTerminal = !!recoveryEvidence.unclaimedBootstrap && phase === "terminal_failure"
-          && !runBeforeWrite?.costAccountedAt;
-        if (unusedTerminal) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, input.execution.binding.companyId);
+          .where(and(preResultFailureOwner,
+            sql`exists (select 1 from ${heartbeatRuns} where ${writtenFailureRun})`))
+          .returning({ runId: nativeRunFinalizations.runId, resultId: nativeRunFinalizations.resultId });
+        // A refused coordinator write rolls back the run write in this same
+        // transaction. Only register work once both writes returned a row.
+        if (!updated) throw unsettledFailure;
+        await notifyExecutionRunWork(tx, { companyId, runId });
+        await notifyNativeFinalizationWork(tx, input.execution.binding);
+        if (unusedTerminal) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
         if (!ownershipUnverified) await notifyExternalAgentSettlement(tx, input.execution.binding);
-        if (!ownershipUnverified) await notifyInstructionCollection(tx, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId });
-        if (!ownershipUnverified) await notifyCancelledWorkspacePreservation(tx, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId });
-        if (!ownershipUnverified) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId });
-        let [updatedRun] = await tx
-          .update(heartbeatRuns)
-          .set({
-            // An authentication timeout does not prove the retained runner or
-            // its provider stopped. Preserve physical ownership until verified.
-            ...(!ownershipUnverified
-              ? {
-                  status: "failed",
-                  executionStatusDeliveryId: randomUUID(),
-                  finishedAt: now,
-                }
-              : {}),
-            nativePhase: phase,
-            nativePhaseUpdatedAt: now,
-            ...(unusedTerminal ? {
-              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingProviderWorkStarted":false}'::jsonb`,
-              costAccountingPending: true,
-            } : {}),
-            error: message,
-            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError')
-              || ${JSON.stringify({
-                ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
-                ...(pluginTaskError ? { pluginTaskError } : {}),
-              })}::jsonb
-              || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
-              || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
-              || ${startupProviderLimit && phase === "terminal_failure"
-                // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.
-                ? sql`jsonb_build_object('providerLimitStartup', ${JSON.stringify({
-                  failure: outputRedactor.redact(startupProviderLimit.failure),
-                  observedAt: startupProviderLimit.observedAt.toISOString(),
-                })}::jsonb)`
-                : sql`'{}'::jsonb`}`,
-            errorCode: ownershipUnverified
-              ? NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE
-              : sourceFailureCode,
-            updatedAt: now,
-          })
-          .where(eq(heartbeatRuns.id, input.execution.binding.runId))
-          .returning();
-        if (updatedRun && exhausted && !ownershipUnverified && !updated.resultId) {
+        if (!ownershipUnverified) await notifyInstructionCollection(tx, { companyId, runId });
+        if (!ownershipUnverified) await notifyCancelledWorkspacePreservation(tx, { companyId, runId });
+        if (!ownershipUnverified) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
+        if (configurationTurnTimedOut) {
+          // The stock timeout ended provider work; don't interrupt or retry the obsolete admission.
+          await recordHeldNativeTurnClose(tx as unknown as Db, input.execution.binding);
+          await appendHeartbeatRunEvent(tx as unknown as Db, { companyId, agentId, runId,
+            eventType: "lifecycle", stream: "system", level: "warn",
+            message: "This answer reached the native turn time limit. Saved configuration will apply to the next message.",
+            payload: { reason: "configuration_retire_turn_timeout", turnTimeoutMs: input.turnTimeoutMs } });
+        }
+        if (exhausted && !ownershipUnverified && !updated.resultId) {
           updatedRun = await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun) ?? updatedRun;
         }
         if (
@@ -15608,6 +15649,18 @@ async function executePaperclipNativeSessionAttempt(
             recoveryProjection.supersedeOnIdentityChange,
         });
       })).catch(async (failure: unknown) => {
+        if (failure === noFailureSettlement || failure === unsettledFailure) {
+          // Preserve the existing warm cleanup for an already-terminal run.
+          // A refused settlement on a live run grants no teardown authority.
+          await boundedExecutionCleanup(async () => {
+            await stoppedLeaseRenewal;
+            if (failure === noFailureSettlement && !ownershipUnverified && warmSessionId !== null &&
+                lifecyclePolicy.mode === "warm" && !nativeRunsDetachingForRestart.has(runId)) {
+              await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
+            }
+          });
+          throw failure === noFailureSettlement ? error : failure;
+        }
         // Emit after rollback so the diagnostic sink cannot deadlock on the
         // coordinator transaction. Reporting failure cannot change fencing.
         if (failure instanceof NativePostResultFailureError) {
@@ -15644,6 +15697,8 @@ async function executePaperclipNativeSessionAttempt(
         }
         throw failure;
       });
+      if (providerRefusal) logger.warn({ runId, failureCode: sourceFailureCode,
+        ...providerRefusal.attributes }, "native run failed on a typed provider failure");
       // Pass the raw error only for closed settlement labels: its text bypasses
       // the identity redactor applied to the persisted message above.
       if (terminalRunToReport) {
@@ -15694,7 +15749,7 @@ async function executePaperclipNativeSessionAttempt(
       });
       throw error;
     } finally {
-      // Even a secondary logging/recovery-write failure cannot authorize
+      // Neither a refused settlement nor a secondary error can authorize
       // heartbeat to release the retained process or its task ownership.
       if (ownershipUnverified) throw new NativeRunnerOwnershipUnverifiedError();
       if (protocolIntegrityFailure !== null) throw protocolIntegrityFailure;
@@ -17054,10 +17109,15 @@ export function isTransientRemoteCheckpointReadFailure(error: unknown): boolean 
 export { boatCommandUnconfirmedEvidence };
 
 /** A recovery's reason is a driver's String(error): true when that error was
- * the add-on's unconfirmed Boat command answer as the plug-in RPC carries it. */
+ * the add-on's unconfirmed Boat command answer as the plug-in RPC carries it,
+ * or a provider-pack read that stayed unconfirmed after its second attempt
+ * (RemoteProviderCommandUnconfirmedError, recognized by its class and code). */
 export function isBoatCommandUnconfirmedReason(reason: string | undefined): boolean {
-  const message = /^(?:JsonRpcCallError|Error): (.*)$/s.exec(reason ?? "")?.[1];
-  return message !== undefined && BOAT_COMMAND_UNCONFIRMED.test(message);
+  const match = /^(JsonRpcCallError|Error|RemoteProviderCommandUnconfirmedError): (.*)$/s.exec(reason ?? "");
+  if (!match) return false;
+  const message = match[2];
+  return BOAT_COMMAND_UNCONFIRMED.test(message)
+    || /^runner_remote_provider_verification_unavailable: .* unconfirmed \(/s.test(message);
 }
 
 /** The refusal `inspectRemoteHarnessState` throws when the provider state

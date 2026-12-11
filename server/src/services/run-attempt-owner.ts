@@ -1,9 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { nativeRunFinalizations, type Db } from "@paperclipai/db";
 
-/** The controller that claimed a remote native run: the run's coordinator names this boot and generation. */
-export type RunAttemptOwner = { authorityRunId: string; bootId: string; generation: number };
+/**
+ * The controller that claimed a remote native run: the run's coordinator names this boot and generation. A null
+ * boot is a coordinator that named no boot when the writer read it (a shutdown hand-off of an unclaimed run).
+ */
+export type RunAttemptOwner = { authorityRunId: string; bootId: string | null; generation: number };
+
+/** The coordinator row's boot as the owner read it: that boot, or none. */
+export function ownerBootHeldSql(bootId: string | null): SQL {
+  return bootId === null ? sql`owner_row.controller_boot_id is null` : sql`owner_row.controller_boot_id = ${bootId}::text`;
+}
 
 const attemptScope = new AsyncLocalStorage<{ owner?: RunAttemptOwner }>();
 
@@ -14,6 +22,22 @@ const attemptScope = new AsyncLocalStorage<{ owner?: RunAttemptOwner }>();
  */
 export function runInRunAttemptScope<T>(fn: () => Promise<T>): Promise<T> {
   return attemptScope.run({}, fn);
+}
+
+/**
+ * Work the current attempt leaves behind (its instruction copy's save receipt, its trace's span rows) can run
+ * later, from a warm session's close or a deferred drain in another context. Run it through the returned
+ * function: it re-enters this attempt's scope, so once the attempt's claim bound an owner, the work's run writes
+ * require that owner, as they would inside the attempt. Outside an attempt scope the work runs as called.
+ */
+export function captureRunAttemptScope(): <T>(fn: () => Promise<T>) => Promise<T> {
+  const scope = attemptScope.getStore();
+  return scope ? fn => attemptScope.run(scope, fn) : fn => fn();
+}
+
+/** Runs `fn` as the controller the run's coordinator named: its run writes require that owner. */
+export function runAsRunAttemptOwner<T>(owner: RunAttemptOwner, fn: () => Promise<T>): Promise<T> {
+  return attemptScope.run({ owner }, fn);
 }
 
 /** Binds the current attempt scope to the owner its claim committed. */
@@ -37,7 +61,7 @@ export class RunAttemptOwnerLostError extends Error {
 export async function assertRunAttemptOwnerHeld(db: Db, owner: RunAttemptOwner, companyId: string): Promise<void> {
   const [held] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.runId, owner.authorityRunId), eq(nativeRunFinalizations.companyId, companyId),
-    eq(nativeRunFinalizations.controllerBootId, owner.bootId),
+    owner.bootId === null ? isNull(nativeRunFinalizations.controllerBootId) : eq(nativeRunFinalizations.controllerBootId, owner.bootId),
     eq(nativeRunFinalizations.controllerGeneration, owner.generation))).limit(1);
   if (!held) throw new RunAttemptOwnerLostError();
 }
@@ -46,6 +70,6 @@ export async function assertRunAttemptOwnerHeld(db: Db, owner: RunAttemptOwner, 
 export function runAttemptOwnerHeldSql(owner: RunAttemptOwner, companyId: string): SQL {
   return sql`exists (select 1 from native_run_finalizations owner_row
     where owner_row.run_id = ${owner.authorityRunId}::uuid and owner_row.company_id = ${companyId}::uuid
-      and owner_row.controller_boot_id = ${owner.bootId}::text
+      and ${ownerBootHeldSql(owner.bootId)}
       and owner_row.controller_generation = ${owner.generation}::integer for share)`;
 }

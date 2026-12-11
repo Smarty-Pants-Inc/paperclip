@@ -15,7 +15,7 @@ import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { trackRunIntake } from "./run-intake-stall-watch.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
-import { runAttemptOwner } from "./run-attempt-owner.js";
+import { ownerBootHeldSql, runAttemptOwner } from "./run-attempt-owner.js";
 
 export const RETRY_EXHAUSTION_MESSAGE_PREFIX = "Bounded retry exhausted";
 
@@ -69,12 +69,13 @@ export interface AppendHeartbeatRunEventInput {
   owner?: RunEventOwner;
 }
 
-export type RunEventOwner = { authorityRunId: string; bootId: string; generation: number };
+/** A null boot: the coordinator named no boot when the writer read it, and must still name none. */
+export type RunEventOwner = { authorityRunId: string; bootId: string | null; generation: number };
 
 function ownerHeldSql({ owner, companyId }: AppendHeartbeatRunEventInput): SQL {
   return owner ? sql` and exists (select 1 from native_run_finalizations owner_row
     where owner_row.run_id = ${owner.authorityRunId}::uuid and owner_row.company_id = ${companyId}::uuid
-      and owner_row.controller_boot_id = ${owner.bootId}::text
+      and ${ownerBootHeldSql(owner.bootId)}
       and owner_row.controller_generation = ${owner.generation}::integer for share)` : sql.empty();
 }
 

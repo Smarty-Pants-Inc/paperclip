@@ -17,6 +17,7 @@ import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskC
 import { taskChatAnswerClock } from "@/components/task-chat/answer-clock";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
+import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
@@ -26,6 +27,7 @@ import {
   recordIssueDetailReadiness,
 } from "@/lib/issue-detail-performance";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
@@ -67,6 +69,7 @@ import {
   type RunTranscriptSource,
 } from "@/components/transcript/useLiveRunTranscripts";
 import { useNativeRunTranscripts } from "@/components/transcript/useNativeRunTranscripts";
+import type { NativeRunTranscriptSource } from "@/components/transcript/useNativeRunTranscripts";
 import { readTranscriptRequest } from "@/components/transcript/read-transcript-request";
 import { TaskChatLiveTail } from "@/components/task-chat/TaskChatLiveTail";
 import { TaskChatMarker } from "@/components/task-chat/TaskChatMarker";
@@ -687,6 +690,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   creationActivity?: ActivityEvent[];
   createdTasks?: Issue[];
   compactHistory?: boolean;
+  earlierNativeFailedRunId?: string;
   scrollingHistory?: ScrollingHistory;
   historyControl?: ReactNode;
   onExpandHistory?: () => void;
@@ -929,6 +933,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onOpenSkill,
     onRestoreStoppedMessages,
   } = props;
+  const companyPrefix = useOptionalCompany()?.companies.find(company => company.id === companyId)?.issuePrefix ?? null;
   const queryClient = useQueryClient();
   const { userId: reasoningViewerId } = useResolvedViewerId();
   // The draft key is stable even before the chat has its backing issue.
@@ -1689,6 +1694,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     })),
     [transcriptRuns, compactNativeRunIds],
   );
+  const predecessorSources = useMemo<readonly NativeRunTranscriptSource[]>(() => {
+    const id = props.earlierNativeFailedRunId;
+    return id && !nativeRuns.some(run => run.id === id)
+      ? [{ id, status: "failed", runtimeMode: "native", conversationOnly: true }]
+      : [];
+  }, [nativeRuns, props.earlierNativeFailedRunId]);
+  const { transcriptByRun: predecessorTranscriptByRun } = useNativeRunTranscripts(predecessorSources, { companyId });
   const {
     transcriptByRun: nativeTranscriptByRun,
     activityLabelByRun: nativeActivityLabelByRun,
@@ -1700,6 +1712,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     terminalFullRunIds,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
+  const providerRefusalByRun = useMemo(() => {
+    const refusals = new Map<string, TranscriptEntry>();
+    for (const transcripts of [predecessorTranscriptByRun, nativeTranscriptByRun]) {
+      for (const [runId, entries] of transcripts) {
+        const refusal = entries.find(entry => entry.providerPolicyRefusal);
+        if (refusal) refusals.set(runId, refusal);
+      }
+    }
+    return refusals;
+  }, [predecessorTranscriptByRun, nativeTranscriptByRun]);
   const logRuns = useMemo(() => transcriptRuns.filter(run => {
     const nativeRun = nativeRuns.find(candidate => candidate.id === run.id);
     const nativeHistoryEmpty = hydratedNativeRunIds?.has(run.id) && (nativeTranscriptByRun.get(run.id)?.length ?? 0) === 0;
@@ -2977,6 +2999,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (runId) sourceRunByItemId.set(item.id, runId);
     }
     const entriesWithFailures = [...orderedEntries];
+    for (const [runId, refusal] of providerRefusalByRun) {
+      const id = `${runId}:provider-policy-refusal`;
+      sourceRunByItemId.set(id, runId);
+      entriesWithFailures.push({ id, ms: toMs(refusal.ts), order: 3, item: {
+        id, kind: "marker", variant: "interrupted", tone: "neutral", runId,
+        label: "Provider refused the request", retryable: false, createdAtIso: refusal.ts,
+      } });
+    }
     for (const question of pendingQuestions.questions) {
       const id = `pending-question:${question.subject.id}`;
       entriesWithFailures.push({ id, ms: toMs(question.createdAt), order: 4, item: { id, kind: "pending_question", question } });
@@ -3262,7 +3292,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const finishedAt =
           meta?.finishedAt ?? meta?.startedAt ?? meta?.createdAt;
         const diskFullBesideInterruption = Boolean(props.interruption) && code === "sandbox_disk_full" && source.status === "failed";
-        if (source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
+        const duplicateHistoricalRefusal = historical && source.status === "failed" && !credentialAccess && !failure &&
+          (code === "native_run_failed" || !meta?.errorCode) && providerRefusalByRun.has(source.id);
+        if (!duplicateHistoricalRefusal && source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
             (keepFailure && !(props.interruption.state === "failed" && props.interruption.observedRunId === source.id)) ||
             (props.interruption.responsibility === "user" &&
               ["native_provider_model_rejected", "native_provider_approval_required"].includes(code)))) entriesWithFailures.push({
@@ -3340,7 +3372,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             id,
             kind: "marker",
             variant: "interrupted",
-            label: failure?.title ?? (branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : isUserStop(source.id) ? "Stopped" : "Couldn't finish"),
+            label: failure?.title ?? (branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : isUserStop(source.id) ? "Stopped"
+              : source.status === "cancelled" && !aiRequest && code !== "execution_reconciliation_required" ? "Run cancelled" : "Couldn't finish"),
             runId: source.status === "cancelled" ? undefined : source.id,
             retryable: source.status === "failed" || source.status === "timed_out",
             ...(branchUnavailable || aiRequest?.status === "pending" ? { retryable: false } : {}),
@@ -3409,6 +3442,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? sourcePresentationItem.createdAtIso : meta?.finishedAt);
           const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment ? savedSealMs : finishedAtMs;
           const failed = !sourcePendingWait && (source.status !== "succeeded" || personStopped);
+          const cancelled = failed && source.status === "cancelled";
           const awaitingRunFinish = useFinalRunClock && savedSealMs !== undefined && finalRunClock?.finishedAtMs == null;
           const durationMs = replyEndMs !== undefined && replyEndMs > 0
             ? finalRunClock?.finishedAtMs != null
@@ -3429,7 +3463,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             agentKey: meta?.agentId ?? "",
             agentName: meta?.agentName,
             anchorCommentId: null,
-            parts: [{ entries, durationMs, failed, personStopped }],
+            parts: [{ entries, durationMs, failed, cancelled, personStopped }],
           });
           settledTurns.push({
             sourceRunId: source.id,
@@ -3456,7 +3490,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 agentName: meta?.agentName,
                 fallbackSummary: acceptedSummary,
               }),
-              summary: buildTurnSummary(entries, { durationMs, failed, personStopped }),
+              summary: buildTurnSummary(entries, { durationMs, failed, cancelled, personStopped }),
             },
             anchorCommentId: null,
             startMs: Math.max(
@@ -3688,11 +3722,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // The writer does not append a summary already present in the final.
           if (!normalizedMessageText(final.text).includes(normalizedMessageText(summary))) {
             const body = `${final.text.trim()}\n\n${summary}`;
-            const matches = sourceReplies.filter(comment => comment.createdByRunId === source.id &&
+            const candidates = sourceReplies.filter(comment => comment.createdByRunId === source.id &&
               comment.authorAgentId === meta.agentId && !comment.presentation && !comment.clientRequestId &&
               !progressCommentIds.has(comment.id) &&
               !replyPlacementByCommentId.has(comment.id) &&
-              (decidedCommentId === undefined || decidedCommentId === comment.id) && comment.body === body);
+              (decidedCommentId === undefined || decidedCommentId === comment.id));
+            let matches = candidates.filter(comment => comment.body === body);
+            // Saving can turn made-up-host links into app routes. Keep the
+            // original match first; otherwise require the exact rewritten body.
+            if (matches.length === 0 && candidates.length > 0) {
+              const rewritten = relativizeInventedHostLinks(body, { companyPrefix, ownOrigin: null });
+              if (rewritten !== body) matches = candidates.filter(comment => comment.body === rewritten);
+            }
             const comment = matches.length === 1 ? matches[0] : undefined;
             const saved = comment && messageItemsById.get(comment.id);
             if (comment && saved) {
@@ -3759,6 +3800,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const markerEnd = personStopped && (nativeStopMarkerId || savedFinalIsStopMarker)
           ? entries.findLast(entry => entry.kind === "run_terminal") : undefined;
         const failed = !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
+        const cancelled = failed && source.status === "cancelled";
         const stableRunnerSegment = sourceIsPaperclipRunner;
         if (segment.entries.length === 0 && !stableRunnerSegment) continue;
         const finalEntry = segment.entries.findLast(entry => entry.kind === "assistant" && entry.channel === "final");
@@ -3869,7 +3911,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           agentName: meta?.agentName,
           anchorCommentId,
           parts: [
-            { entries: segment.entries, durationMs: segmentDurationMs, failed, personStopped },
+            { entries: segment.entries, durationMs: segmentDurationMs, failed, cancelled, personStopped },
           ],
         });
         settledTurns.push({
@@ -3899,6 +3941,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             summary: buildTurnSummary(segment.entries, {
               durationMs: sourceIsPaperclipRunner ? segmentDurationMs : durationMs,
               failed,
+              cancelled,
               personStopped,
             }),
           },
@@ -4076,6 +4119,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     compactNativeRunIds,
     compactReasoningByRun,
     visibleAgentCommentIdsByRun,
+    providerRefusalByRun,
     inspectedRunIds,
     inspectRun,
     nativeTranscriptErrorsByRun,
@@ -4085,6 +4129,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     hydratedLogRunIds,
     coordinatorEnabled,
     conversationMode,
+    companyPrefix,
     conversationWindowStart,
     decisionReceipts.receipts,
     pendingQuestions.questions,
@@ -5850,10 +5895,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                                 : "Waiting for transcript...")
                                         }
                                       />
-                                      {isTerminalRunStatus(tailStatus) ? <TaskChatAnswerFooter runId={tailRunId} failed={tailStatus !== "succeeded" && !isUserStop(tailRunId ?? "")}
+                                      {isTerminalRunStatus(tailStatus) ? <TaskChatAnswerFooter runId={tailRunId} failed={tailStatus !== "succeeded" && !isUserStop(tailRunId ?? "")} cancelled={tailStatus === "cancelled"}
                                         duration={formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs)}
                                         state={answerEndState({ duration: formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs),
-                                          failed: tailStatus !== "succeeded", personStopped: isUserStop(tailRunId ?? "") })}
+                                          failed: tailStatus !== "succeeded", cancelled: tailStatus === "cancelled", personStopped: isUserStop(tailRunId ?? "") })}
                                         at={tailFinishedAtMs} copyText={answerCopyText(tailItems)} /> : null}
                                     </TaskChatShimmerScope>
                                   )}

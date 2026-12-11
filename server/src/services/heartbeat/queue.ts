@@ -26,7 +26,8 @@ import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
-import { assignmentWakePayloadSql, isAssignmentWakePayload, notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
+import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
+  notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
@@ -3094,7 +3095,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { saved(): void }) {
+    admission?: { saved?(): void; onCompanyPaused?(): void }) {
     const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -3558,6 +3559,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (!company || company.status !== "active") {
       if (caseRequest) return null;
       const companyStatus = company?.status ?? "missing";
+      if (companyStatus === "paused" && admission?.onCompanyPaused) {
+        admission.onCompanyPaused();
+        return null;
+      }
       if (opts.requestedByActorType === "user") {
         // A paused company is a temporary hold; an archived one is not.
         if (companyStatus === "paused" && (await canSaveDeferredMessage()))
@@ -5690,7 +5695,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           return { kind: "queued" as const, run: newRun };
         },
         {
-          saved: () => admission?.saved(),
+          saved: () => admission?.saved?.(),
           publishIssueActivity() {
             for (const publication of issueActivityPublications) publishActivity(publication);
           },
@@ -5703,13 +5708,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // one post-commit door. admitIssueWake awaits its transaction before
             // executing these effects; comment creation has already committed.
             // Never steer under admission's issue lock: this use case owns it.
-            if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot)) {
+            if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot) &&
+                !opts.idempotencyKey?.startsWith(CONVERSATION_COMMENT_KEY_PREFIX)) {
               try {
-                const { steerCommittedQueuedComment } = await import("../../modules/wake-queue/index.js");
-                await steerCommittedQueuedComment(db, { companyId: agent.companyId, issueId: issueId!, agentId, commentId: wakeCommentId });
+                const { reconsiderQueuedCommentSteering } = await import("../../modules/wake-queue/index.js");
+                await reconsiderQueuedCommentSteering(db, { companyId: agent.companyId, issueId: issueId!, agentId });
               } catch (err) {
-                // Closing/Stop/configuration and delivery races retain the exact
-                // durable wake, just as a failed page steer does.
                 logger.warn({ err, issueId, commentId: wakeCommentId }, "automatic comment steering left message queued");
               }
             }
@@ -5961,7 +5965,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
 
     if (queueOutcome.kind === "skipped") return null;
-    admission?.saved();
+    admission?.saved?.();
     const newRun = queueOutcome.run;
 
     publishLiveEvent({
@@ -6026,7 +6030,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const now = new Date();
     const staleClaimMs = Math.max(1_000, input.staleClaimMs ?? 60_000);
     const candidates = await db
-      .select()
+      .select({ candidate: agentWakeupRequests, nativeReviewRepair: nativeReviewRepairIntentSql })
       .from(agentWakeupRequests)
       .where(
         and(
@@ -6038,6 +6042,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
           inArray(agentWakeupRequests.status, ["queued", "claimed"]),
           isNull(agentWakeupRequests.runId),
+          nativeStatusWakeNotHeldByCompanyPauseSql,
         ),
       )
       .orderBy(asc(agentWakeupRequests.requestedAt))
@@ -6047,7 +6052,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let recovered = 0;
     let deferred = 0;
 
-    for (const candidate of candidates) {
+    for (const { candidate, nativeReviewRepair } of candidates) {
       const payload = parseObject(candidate.payload);
       const wakeContext = parseObject(payload._paperclipWakeContext);
       const issueId =
@@ -6217,6 +6222,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
       }
 
+      const claimedIntent = and(
+        eq(agentWakeupRequests.id, candidate.id),
+        eq(agentWakeupRequests.status, "claimed"),
+        isNull(agentWakeupRequests.runId),
+      );
+      const matchingClaim = and(claimedIntent,
+        eq(agentWakeupRequests.companyId, candidate.companyId), eq(agentWakeupRequests.claimedAt, now));
+      let heldForCompanyPause = false;
       try {
         const wakeRun = await enqueueWakeup(candidate.agentId, {
           allowRunCoalescing: false,
@@ -6237,7 +6250,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             statusDecisionSource: "native_status_decision",
             nativeStatusWakeIntentId: candidate.id,
           },
-        }, undefined, candidate.payload?.interactionOrigin);
+        }, undefined, candidate.payload?.interactionOrigin, nativeReviewRepair
+          ? { onCompanyPaused: () => { heldForCompanyPause = true; } }
+          : undefined);
+
+        if (heldForCompanyPause) {
+          await db.transaction(async tx => {
+            await notifyNativeStatusWakeWork(tx, { companyId: candidate.companyId, requestId: candidate.id });
+            await tx.update(agentWakeupRequests)
+              .set({ status: "queued", claimedAt: null, finishedAt: null, error: null, updatedAt: new Date() })
+              .where(matchingClaim);
+          });
+          deferred += 1;
+          continue;
+        }
 
         const delivered = await db
           .select()
@@ -6304,7 +6330,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         else deferred += 1;
       } catch (error) {
         input.onError?.(error);
-        await db
+        if (!heldForCompanyPause) await db
           .update(agentWakeupRequests)
           .set({
             status: "queued",
@@ -6315,13 +6341,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 : String(error).slice(0, 1_000),
             updatedAt: new Date(),
           })
-          .where(
-            and(
-              eq(agentWakeupRequests.id, candidate.id),
-              eq(agentWakeupRequests.status, "claimed"),
-              isNull(agentWakeupRequests.runId),
-            ),
-          );
+          .where(claimedIntent);
         logger.warn(
           {
             err: error,
