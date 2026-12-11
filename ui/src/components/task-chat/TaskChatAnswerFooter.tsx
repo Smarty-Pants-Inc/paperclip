@@ -26,12 +26,12 @@ export function TaskChatAnswerFooterScope({ questionId, children }: { questionId
 
 export { formatAnswerDuration };
 
-export function answerEndState({ duration, failed, personStopped, waitingLabel }: {
-  duration?: string | null; failed?: boolean; personStopped?: boolean; waitingLabel?: string | null;
+export function answerEndState({ duration, failed, cancelled, personStopped, waitingLabel }: {
+  duration?: string | null; failed?: boolean; cancelled?: boolean; personStopped?: boolean; waitingLabel?: string | null;
 }) {
-  if (!failed && !personStopped && waitingLabel != null) return waitingLabel;
-  const label = personStopped ? "Stopped" : failed ? "Couldn't finish" : "Worked";
-  return duration ? `${label} ${personStopped || failed ? "after" : "for"} ${duration}` : label;
+  if (!failed && !cancelled && !personStopped && waitingLabel != null) return waitingLabel;
+  const label = personStopped ? "Stopped" : cancelled ? "Run cancelled" : failed ? "Couldn't finish" : "Worked";
+  return duration ? `${label} ${personStopped || cancelled || failed ? "after" : "for"} ${duration}` : label;
 }
 
 /** Authored reply/progress text is copyable; tools and reasoning are not prose. */
@@ -42,10 +42,11 @@ export function answerCopyText(items: readonly TaskChatItem[]): string {
 }
 
 /** A sealed answer or a recovery notice owns its complete ending line. */
-export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
+export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelled, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
   runId?: string | null;
   answerId?: string;
   failed?: boolean;
+  cancelled?: boolean;
   waiting?: boolean;
   state: string;
   duration?: string | null;
@@ -58,7 +59,7 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting 
   placedWithAnswer?: boolean;
 }) {
   // A pending question survives independently; it cannot repaint a failed run.
-  if (failed && waiting) state = answerEndState({ failed, duration });
+  if (failed && waiting && !cancelled) state = answerEndState({ failed, duration });
   waiting = waiting && !failed;
   const placeAt = useTaskChatRunItemPlacement(runId, true);
   const recordedAtMs = at == null ? undefined : typeof at === "number" ? at : Date.parse(at);
@@ -80,7 +81,8 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting 
   const expandable = Boolean(detail || sections.length || marker?.runHref || marker?.planHref);
   const recordedAt = at == null ? null : typeof at === "number" ? new Date(at).toISOString() : at;
   const wrap = failed || waiting;
-  const errorTone = waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failed);
+  const failedTone = failed && (!cancelled || noticeLabel != null || override !== undefined);
+  const errorTone = waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failedTone);
   const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
   const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
   // No padding-only ending or detached time line while the seal/time is absent.
