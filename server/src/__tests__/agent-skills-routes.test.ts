@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+const nativeCodexHireChoices = { model: "gpt-5.4", modelReasoningEffort: "medium" };
 const runnerTarget = vi.hoisted(() => ({ driver: "local", platform: "linux", architecture: "x64" }));
 vi.mock("../services/agent-runner-selection.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/agent-runner-selection.js")>();
@@ -1102,7 +1103,9 @@ describe("agent skill routes", () => {
         role: "ceo",
         adapterType,
         ...(adapterType === "claude_local" ? { runner: "legacy" } : {}),
-        adapterConfig: adapterType === "paperclip_runner" ? { provider: "codex" } : {},
+        adapterConfig: adapterType === "paperclip_runner"
+          ? { provider: "codex", ...(route === "agent-hires" ? nativeCodexHireChoices : {}) }
+          : {},
       }));
 
     expect(res.status, JSON.stringify(res.body)).toBe(201);
@@ -1133,7 +1136,9 @@ describe("agent skill routes", () => {
         role: "ceo",
         adapterType,
         ...(adapterType === "claude_local" ? { runner: "legacy" } : {}),
-        adapterConfig: adapterType === "paperclip_runner" ? { provider: "codex" } : {},
+        adapterConfig: adapterType === "paperclip_runner"
+          ? { provider: "codex", ...(route === "agent-hires" ? nativeCodexHireChoices : {}) }
+          : {},
         instructionsBundle: { entryFile: "AGENTS.md", files: customFiles },
       }));
 
@@ -1366,7 +1371,7 @@ describe("agent skill routes", () => {
         name: "Native Lead",
         role: "ceo",
         adapterType: "paperclip_runner",
-        adapterConfig: { provider: "codex" },
+        adapterConfig: { provider: "codex", ...nativeCodexHireChoices },
       });
 
     expect(res.status, JSON.stringify(res.body)).toBe(201);

@@ -1118,7 +1118,10 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
     const environmentId = randomUUID();
     await db.insert(environments).values({ id: environmentId, name: `Local ${environmentId}`, driver: "local" });
-    await db.update(agents).set({ defaultEnvironmentId: environmentId }).where(eq(agents.id, parent.id));
+    await db.update(agents).set({
+      defaultEnvironmentId: environmentId,
+      adapterConfig: { ...parent.adapterConfig, provider: "codex", model: "gpt-5.4", modelReasoningEffort: "medium" },
+    }).where(eq(agents.id, parent.id));
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Invalid Environment Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
     });
