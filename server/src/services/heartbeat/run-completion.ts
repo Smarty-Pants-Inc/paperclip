@@ -1444,7 +1444,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
   async function schedulePredecessorRetirementFallbackRetry(run: Run, agent: Agent, fallback: PredecessorRetirementFallback,
     defer?: (schedule: (cleanupSettled: boolean) => Promise<{ outcome: string } | null>) => void) {
     if (run.status !== "failed") return null;
-    const settled = await settlePredecessorRetirementFallback(run, fallback);
+    // A deferral is supplied only for the canonical native Task Retry candidate.
+    const settled = await settlePredecessorRetirementFallback(run, fallback, defer ? run.issueId : null);
     if (settled && "run" in settled) {
       const schedule = async (cleanupSettled: boolean) => {
         const result = cleanupSettled ? await schedulePredecessorRetirementContinuation(settled.run, agent) : null;
@@ -1461,11 +1462,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     return settled;
   }
 
-  async function settlePredecessorRetirementFallback(run: Run, fallback: PredecessorRetirementFallback):
+  async function settlePredecessorRetirementFallback(run: Run, fallback: PredecessorRetirementFallback, candidateIssueId: string | null):
     Promise<{ run: Run } | { outcome: "workspace_preservation_required" } | null> {
     // Files this run's setup may have written are never dropped: without the
     // shared unchanged-files proof the workspace stays dirty and preserved.
-    const released = await releaseUnchangedFallbackWorkspace(db, run).catch((error) => {
+    const nativeCandidate = candidateIssueId ? { issueId: candidateIssueId, fallback } : undefined;
+    const released = await releaseUnchangedFallbackWorkspace(db, run, nativeCandidate).catch((error) => {
       logger.warn({ err: error, runId: run.id }, "could not prove the failed run left its workspace unchanged");
       return false;
     });
