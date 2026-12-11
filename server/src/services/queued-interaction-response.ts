@@ -3,7 +3,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
-import { deriveCommentId } from "../modules/run-dispatch/domain/wake-context.js";
+import { deriveCommentId } from "../modules/run-dispatch/index.js";
 import { projectHumanInteractionResponse } from "./execution-continuation.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-input.js";
