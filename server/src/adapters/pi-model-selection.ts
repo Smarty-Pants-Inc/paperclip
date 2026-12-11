@@ -9,11 +9,23 @@ import { assertModelPolicy, loadModelPolicy, type ModelPolicyPoint } from "../se
 
 export const PI_MODEL_PROVIDER_REQUIRED = "pi_model_provider_required";
 
-export function piHireChoiceError(fields: string[], reason = "") {
+function hireChoiceError(fields: string[], harness: "Pi" | "Codex", requirement: string) {
   return unprocessable(
-    `Pi requires an explicit provider/model and reasoning level (off, minimal, low, medium, high, xhigh, max).${reason} Board: see Company settings → Connections (/company/settings/connections) or GET /api/companies/{companyId}/ai-connections. Agents: read the company skill hiring-models. If unavailable, use GET /api/agents/{id} to copy the choices from a working Pi agent you can read, or ask your manager.`,
+    `${requirement} Board: see Company settings → Connections (/company/settings/connections) or GET /api/companies/{companyId}/ai-connections. Agents: read the company skill hiring-models. If unavailable, use GET /api/agents/{id} to copy the choices from a working ${harness} agent you can read, or ask your manager.`,
     { code: "agent_runner_config_incompatible", fields },
   );
+}
+
+export function piHireChoiceError(fields: string[], reason = "") {
+  return hireChoiceError(
+    fields,
+    "Pi",
+    `Pi requires an explicit provider/model and reasoning level (off, minimal, low, medium, high, xhigh, max).${reason}`,
+  );
+}
+
+export function nativeCodexHireChoiceError(fields: string[]) {
+  return hireChoiceError(fields, "Codex", "Paperclip Runner Codex requires explicit `model` and `modelReasoningEffort` fields.");
 }
 
 export function normalizePiHireConfig(adapterConfig: Record<string, unknown>, config = adapterConfig, setupOnly = false) {

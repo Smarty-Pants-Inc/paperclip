@@ -706,6 +706,16 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       name: "Reasoning Child", role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: { ...kind, [key]: level },
     });
+    if (kind.provider === "codex" && (!kind.model || level !== "high")) {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.details).toMatchObject({
+        code: "agent_runner_config_incompatible",
+        fields: [...(!kind.model ? ["model"] : []), ...(level !== "high" ? [key] : [])],
+      });
+      expect(res.body.error).toContain("hiring-models");
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+      return;
+    }
     if (level === "unknown" || typeof level === "number") {
       expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
@@ -764,7 +774,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       const res = await hire(agentActor(companyId, parent.id), companyId, {
         name: "Environment Child", role: "engineer", adapterType: "paperclip_runner",
         adapterConfig: { provider, ...(provider === "pi_rpc" ? { model: "paperclip/claude-opus-5-5", piRpcThinkingLevel: requestedEnvironment === environmentId ? "high" : "medium" }
-          : requestedEnvironment === environmentId ? { model: "gpt-6.1-sol", modelReasoningEffort: "high" } : {}) },
+          : { model: "gpt-6.1-sol", modelReasoningEffort: requestedEnvironment === environmentId ? "high" : "medium" }) },
         defaultEnvironmentId: requestedEnvironment,
       });
       expect(res.status, JSON.stringify(res.body)).toBe(201);
@@ -772,8 +782,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       const expectedEnvironment = requestedEnvironment === undefined ? environmentId : requestedEnvironment;
       expect(child!.defaultEnvironmentId).toBe(expectedEnvironment);
       expect(res.body.agent.defaultEnvironmentId).toBe(expectedEnvironment);
-      if (provider === "codex") expect(child!.adapterConfig.model)
-        .toBe(requestedEnvironment === environmentId ? "gpt-6.1-sol" : "claude-opus-5-5");
+      if (provider === "codex") expect(child!.adapterConfig.model).toBe("gpt-6.1-sol");
       expect(child!.adapterConfig[provider === "codex" ? "modelReasoningEffort" : "piRpcThinkingLevel"])
         .toBe(requestedEnvironment === environmentId ? "high" : "medium");
     }
@@ -828,14 +837,16 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const payload = { name: "Alias Child", role: "engineer", adapterType: "paperclip_runner" };
     const app = createApp(db, userActor());
     const res = await request(app).post(`/api/companies/${companyId}/agents`).send({
-      ...payload, adapterConfig: { provider: "codex", [key]: "high" },
+      ...payload, adapterConfig: { provider: "codex", model: "gpt-6.1-sol", [key]: "high" },
     });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.adapterConfig.modelReasoningEffort).toBe("high");
     const invalid = await request(app).post(`/api/companies/${companyId}/agents`).send({
-      ...payload, adapterConfig: { provider: "codex", modelReasoningEffort: "low", [key]: "unknown" },
+      ...payload, adapterConfig: { provider: "codex", model: "gpt-6.1-sol", modelReasoningEffort: "low", [key]: "unknown" },
     });
     expect(invalid.status, JSON.stringify(invalid.body)).toBe(422);
+    expect(invalid.body.details).toMatchObject({ code: "agent_runner_config_incompatible", fields: [key] });
+    expect(invalid.body.error).toContain("hiring-models");
     expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
   });
 

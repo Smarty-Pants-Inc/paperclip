@@ -347,7 +347,7 @@ import { managedAgentProfileService } from "../services/managed-agent-profiles.j
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
 import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
-import { assertPiHireModelPolicy, normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
+import { assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -2553,8 +2553,7 @@ export function agentRoutes(
     adapterConfig: Record<string, unknown> = {},
     requestedConfig: Record<string, unknown> = adapterConfig,
   ): Record<string, unknown> {
-    const codex = adapterType === "codex_local"
-      || (adapterType === "paperclip_runner" && adapterConfig.provider === "codex");
+    const codex = adapterType === "codex_local";
     const claude = adapterType === "claude_local";
     if (!codex && !claude) return adapterConfig;
     const model = requestedConfig.model;
@@ -2572,6 +2571,7 @@ export function agentRoutes(
     requestedConfig: Record<string, unknown> = adapterConfig,
     setupOnly = false,
     role?: unknown,
+    explicitNativeCodex = false,
   ): Record<string, unknown> {
     const native = adapterType === "paperclip_runner";
     if (native && adapterConfig.provider === "pi_rpc") {
@@ -2580,7 +2580,8 @@ export function agentRoutes(
       if (!setupOnly) assertPiHireModelPolicy(role, normalized);
       return normalized;
     }
-    const codex = native ? adapterConfig.provider === "codex" : adapterType === "codex_local";
+    const strictNativeCodex = explicitNativeCodex && native && agentHarnessType(adapterType, adapterConfig) === "codex_local";
+    const codex = strictNativeCodex || (native ? adapterConfig.provider === "codex" : adapterType === "codex_local");
     const claude = native
       ? adapterConfig.provider === "acpx" && adapterConfig.acpxAgent === "claude"
       : adapterType === "claude_local";
@@ -2591,12 +2592,19 @@ export function agentRoutes(
     const ownKey = grok ? "reasoningEffort" : claude && !native ? "effort" : "modelReasoningEffort";
     const keys = native ? ["modelReasoningEffort", "reasoningEffort", "effort"]
       : [ownKey, ...["modelReasoningEffort", "reasoningEffort", "effort"].filter(key => key !== ownKey)];
+    const fields: string[] | undefined = strictNativeCodex ? [] : undefined;
+    const model = requestedConfig.model;
+    if (fields && (typeof model === "string" ? !setupOnly && !model.trim() : !setupOnly || model != null)) {
+      fields.push("model");
+    }
     let selected: string | undefined;
+    let attemptedEffort = false;
     for (const key of keys) {
       const value = requestedConfig[key];
       if (value === undefined || value === null || (typeof value === "string" && !value.trim())) continue;
       const level = typeof value === "string" ? value.trim() : value;
       if (level === "auto") continue;
+      attemptedEffort = true;
       try {
         if (codex) {
           resolvePaperclipRunnerNativeProviderInput({ backend: "codex_app_server", adapterConfig: {
@@ -2614,16 +2622,24 @@ export function agentRoutes(
           }
         }
       } catch (error) {
+        if (fields) {
+          fields.push(key);
+          continue;
+        }
         throw unprocessable(`Invalid reasoning level ${JSON.stringify(value)} (${key}): ${error instanceof Error ? error.message : String(error)}`);
       }
       selected ??= level as string;
+    }
+    if (fields) {
+      if (!setupOnly && !attemptedEffort) fields.push("modelReasoningEffort");
+      if (fields.length) throw nativeCodexHireChoiceError(fields);
     }
     if (claude && !native && !claudeLocalReasoningEffortsForModel(asNonEmptyString(adapterConfig.model) ?? DEFAULT_CLAUDE_LOCAL_MODEL).includes(selected ?? "medium")) {
       throw unprocessable("Claude reasoning effort is not supported for this model");
     }
     const next = { ...adapterConfig };
     for (const key of keys) delete next[key];
-    next[ownKey] = selected ?? "medium";
+    if (!(strictNativeCodex && setupOnly && selected === undefined)) next[ownKey] = selected ?? "medium";
     return next;
   }
 
@@ -4877,6 +4893,7 @@ export function agentRoutes(
         throw unprocessable("The caller must use the paperclip_runner adapter");
       }
       if (nativeRunnerHireProvider(caller.adapterConfig) === "pi_rpc") throw piHireChoiceError(["model", "piRpcThinkingLevel"]);
+      if (agentHarnessType(caller.adapterType, caller.adapterConfig) === "codex_local") throw nativeCodexHireChoiceError(["model", "modelReasoningEffort"]);
       if (Object.keys(requestedHireConfig).length || Object.keys(hireInput.runtimeConfig ?? {}).length || hireInput.defaultEnvironmentId !== undefined) {
         throw unprocessable("inheritRuntimeFrom=caller cannot be combined with adapterConfig, runtimeConfig, or defaultEnvironmentId");
       }
@@ -4887,16 +4904,21 @@ export function agentRoutes(
     }
     if (inheritRuntimeFrom === "caller" && hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
     let configurationWarnings: AgentConfigurationWarning[] = [];
-    if (inheritRuntimeFrom !== "caller")
-    hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
-    if (hireInput.adapterType === "paperclip_runner" && hireInput.adapterConfig?.provider === "pi_rpc") {
-      if (inheritRuntimeFrom !== "caller")
-      hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role);
+    const submittedNativeHire = hireInput.adapterType === "paperclip_runner";
+    if (inheritRuntimeFrom !== "caller") {
+      hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
+      if (submittedNativeHire && hireInput.adapterConfig?.provider === "pi_rpc") {
+        hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role);
+      }
     }
     Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner, pluginWorkers: options.pluginWorkerManager,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
-    if (inheritRuntimeFrom !== "caller")
-    hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role);
+    if (inheritRuntimeFrom !== "caller") {
+      if (submittedNativeHire && hireInput.adapterType === "codex_local" && requestedHireConfig.provider === "codex") {
+        hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
+      }
+      hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role, submittedNativeHire);
+    }
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
@@ -5260,14 +5282,18 @@ export function agentRoutes(
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
     assertExternalInstructionsAdmin(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
     let configurationWarnings: AgentConfigurationWarning[] = [];
+    const submittedNativeCreate = createInput.adapterType === "paperclip_runner";
     createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
-    if (createInput.adapterType === "paperclip_runner" && createInput.adapterConfig?.provider === "pi_rpc") {
+    if (submittedNativeCreate && createInput.adapterConfig?.provider === "pi_rpc") {
       createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId), createInput.role);
     }
     await inheritCallerEnvironment(req, companyId, createInput);
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
       pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
-    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId), createInput.role);
+    if (submittedNativeCreate && createInput.adapterType === "codex_local" && requestedCreateConfig.provider === "codex") {
+      createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
+    }
+    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId), createInput.role, submittedNativeCreate);
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
