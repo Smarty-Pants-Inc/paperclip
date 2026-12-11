@@ -91,8 +91,26 @@ describePostgres("new task for a manually paused assignee", () => {
     expect(await runs(f)).toHaveLength(0);
   }, 180_000);
 
-  it("explains a stopped task in plain words when the assignee cannot run", async () => {
-    const f = await seed(["budget"], "in_progress");
+  it.each([
+    { lifecycleState: "paused" as const, holds: ["budget"], settling: false },
+    { lifecycleState: "paused" as const, holds: ["company_paused", "budget"], settling: false },
+    { lifecycleState: "paused" as const, holds: ["company_paused"], settling: true },
+    { lifecycleState: "pausing" as const, holds: [], settling: true },
+  ])("explains a stopped task only after any company hold settles ($lifecycleState, $holds)", async ({ lifecycleState, holds, settling }) => {
+    const f = await seed(holds, "in_progress");
+    if (settling) {
+      const resumedAt = new Date();
+      await db.update(companies).set({ status: "active", updatedAt: resumedAt }).where(eq(companies.id, f.companyId));
+      await db.update(agents).set({ lifecycleState }).where(eq(agents.id, f.agentId));
+      const deadlines: number[] = [];
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, onDeferredDeadline: at => deadlines.push(at) });
+      const [waiting] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(waiting.status).toBe("in_progress");
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).toHaveLength(0);
+      expect(await runs(f)).toHaveLength(0);
+      expect(deadlines).toEqual([resumedAt.getTime() + 5 * 60_000]);
+      await db.update(companies).set({ updatedAt: new Date(resumedAt.getTime() - 5 * 60_000) }).where(eq(companies.id, f.companyId));
+    }
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
     const [saved] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(saved.status).toBe("blocked");
