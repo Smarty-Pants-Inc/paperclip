@@ -55,6 +55,7 @@
     "packages/shared/src/agent-eligibility.test.ts": "ee85624d2ec13b50fb75bc675bf27b40fe2c8115",
     "packages/shared/src/agent-eligibility.ts": "bf658da7e9de17719fd1cf1e151c5d231e766805",
     "packages/shared/src/agent-interaction-permissions.ts": "cdcca2078580c0774807bdee62753bea73044840",
+    "packages/shared/src/agent-invented-host-links.ts": "98c16ccfd59e54730c630010382ec1487ddcf8cd",
     "packages/shared/src/agent-observability.test.ts": "36cd74a8a8d1947364ec96fa30deabff14658df2",
     "packages/shared/src/agent-observability.ts": "a78541c71f2a46be9b8d5c11efceced6d67cd520",
     "packages/shared/src/agent-runner.test.ts": "d02d0bba0cf57838011d4ec5f1304b65c15cff56",
