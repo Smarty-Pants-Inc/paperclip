@@ -266,7 +266,11 @@ export async function validatePiGatewayModelSelection(
   const selection = await getPiGatewaySelection(db, agent, responsibleUserId, effectiveOverrides, initialSend?.credentialDb ?? db);
   if (!selection) return;
   const { config, model, protocol, url, connectionId, headers } = selection;
-  const models = cachedGatewayModels(url, connectionId, headers);
+  // Sends never wait on the gateway. Explicit settings writes retain the
+  // bounded preflight before persistence; a failed catalog still allows them.
+  const models = initialSend
+    ? cachedGatewayModels(url, connectionId, headers)
+    : await listGatewayModels(url, headers, connectionId);
   if (!models) return;
   // Strip only the managed provider prefix. A namespaced gateway ID retains
   // all subsequent slashes (for example paperclip/qwen/qwen3 -> qwen/qwen3).
