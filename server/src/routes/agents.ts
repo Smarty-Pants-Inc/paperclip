@@ -2731,19 +2731,24 @@ export function agentRoutes(
       || Boolean(asNonEmptyString(adapterConfig.agentsMdPath));
   }
 
-  // The company instructions prefix makes a new agent's entry file longer. The composed entry is checked against
-  // the instructions size limit before the agent row is created, so an over-limit result creates nothing.
-  async function assertNewAgentEntryFitsCompanyPrefix(
+  // The bundle a new agent's managed instructions are written from, with the company instructions prefix (Board-owned;
+  // empty = off) first in its entry file, for supplied and default text alike. Composed once, before the agent row is
+  // created, and checked against the instructions size limit there, so an over-limit result creates nothing; the
+  // same bundle is then written by materializeDefaultInstructionsBundleForNewAgent. Without a prefix, or where the
+  // bundle is not written (adapters without bundles, explicit instruction paths), the input is returned as it was.
+  async function composeNewAgentInstructionsBundle(
     company: { instructionsPrefix?: string | null },
     agent: { role: string; adapterType: string; adapterConfig?: unknown },
     input?: { files: Record<string, string>; entryFile?: string },
-  ): Promise<void> {
-    if (!company.instructionsPrefix?.trim() || !adapterSupportsInstructionsBundle(agent.adapterType)) return;
-    if (hasExplicitInstructionsBundle(asRecord(agent.adapterConfig) ?? {})) return;
+  ): Promise<{ files: Record<string, string>; entryFile?: string } | undefined> {
+    if (!company.instructionsPrefix?.trim() || !adapterSupportsInstructionsBundle(agent.adapterType)) return input;
+    if (hasExplicitInstructionsBundle(asRecord(agent.adapterConfig) ?? {})) return input;
     const entryFile = input?.entryFile ?? "AGENTS.md";
     const files = input?.files
       ?? await loadDefaultAgentInstructionsBundle(resolveDefaultAgentInstructionsBundleRole(agent.role));
-    instructionBytes(withCompanyInstructionsPrefix(files[entryFile] ?? "", company.instructionsPrefix));
+    const entry = withCompanyInstructionsPrefix(files[entryFile] ?? "", company.instructionsPrefix);
+    instructionBytes(entry);
+    return { files: { ...files, [entryFile]: entry }, entryFile };
   }
 
   async function materializeDefaultInstructionsBundleForNewAgent<T extends {
@@ -2777,20 +2782,12 @@ export function agentRoutes(
       return (updated as T | null) ?? { ...agent, adapterConfig: nextAdapterConfig };
     }
 
-    const entryFile = input?.entryFile ?? "AGENTS.md";
-    const suppliedOrDefault = input?.files
+    const files = input?.files
       ?? await loadDefaultAgentInstructionsBundle(resolveDefaultAgentInstructionsBundleRole(agent.role));
-    // The company's instructions prefix (Board-owned; empty = off) goes first in the entry file, for supplied and
-    // default text alike, in this request before the new agent can be given work.
-    const [company] = await db.select({ instructionsPrefix: companies.instructionsPrefix }).from(companies)
-      .where(eq(companies.id, agent.companyId));
-    const files = company?.instructionsPrefix?.trim()
-      ? { ...suppliedOrDefault, [entryFile]: withCompanyInstructionsPrefix(suppliedOrDefault[entryFile] ?? "", company.instructionsPrefix) }
-      : suppliedOrDefault;
     const materialized = await instructions.materializeManagedBundle(
       agent,
       files,
-      { entryFile, replaceExisting: false },
+      { entryFile: input?.entryFile ?? "AGENTS.md", replaceExisting: false },
     );
     const nextAdapterConfig = { ...materialized.adapterConfig };
     delete nextAdapterConfig.promptTemplate;
@@ -5086,8 +5083,15 @@ export function agentRoutes(
           return agent;
         }
         : svcLifecycle.requestHire;
-      await assertNewAgentEntryFitsCompanyPrefix(company, { role: normalizedHireInput.role ?? "general",
-        adapterType: normalizedHireInput.adapterType ?? "process", adapterConfig: normalizedHireInput.adapterConfig }, instructionsBundle);
+      // The instructions this hire is written with, composed (and size-checked) before its row exists.
+      const newAgentBundle = await composeNewAgentInstructionsBundle(company, { role: normalizedHireInput.role ?? "general",
+        adapterType: normalizedHireInput.adapterType ?? "process", adapterConfig: normalizedHireInput.adapterConfig },
+        await resolveOnboardingFirstAgentBundle({
+          onboardingFirstAgent: hireOnboardingFirstAgent,
+          actorType: req.actor.type,
+          agentName: normalizedHireInput.name,
+          organizationName: company.name ?? null,
+        }) ?? instructionsBundle);
       const createdAgent = await requestHire(
         companyId,
         {
@@ -5125,16 +5129,7 @@ export function agentRoutes(
           },
         },
       );
-      const onboardingFirstAgentBundle = await resolveOnboardingFirstAgentBundle({
-        onboardingFirstAgent: hireOnboardingFirstAgent,
-        actorType: req.actor.type,
-        agentName: createdAgent.name,
-        organizationName: company.name ?? null,
-      });
-      const agent = await materializeDefaultInstructionsBundleForNewAgent(
-        createdAgent,
-        onboardingFirstAgentBundle ?? instructionsBundle,
-      );
+      const agent = await materializeDefaultInstructionsBundleForNewAgent(createdAgent, newAgentBundle);
 
       let approval: Awaited<ReturnType<typeof approvalsSvc.getById>> | null = null;
       const actor = getActorInfo(req);
@@ -5400,8 +5395,16 @@ export function agentRoutes(
 
     const managedBinding = normalizedRuntimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedRuntimeConfig.aiConnection) : undefined;
     const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true) : undefined;
-    await assertNewAgentEntryFitsCompanyPrefix(company, { role: createInput.role ?? "general", adapterType: createInput.adapterType ?? "process",
-      adapterConfig: normalizedAdapterConfig }, instructionsBundle);
+    // The instructions this agent is written with, composed (and size-checked) before its row exists. A setup-only
+    // create writes no instructions.
+    const newAgentBundle = setupId ? undefined : await composeNewAgentInstructionsBundle(company, {
+      role: createInput.role ?? "general", adapterType: createInput.adapterType ?? "process", adapterConfig: normalizedAdapterConfig },
+      await resolveOnboardingFirstAgentBundle({
+        onboardingFirstAgent: createOnboardingFirstAgent,
+        actorType: req.actor.type,
+        agentName: createInput.name,
+        organizationName: company.name ?? null,
+      }) ?? instructionsBundle);
     const createdAgent = await svcLifecycle.requestHire(
       companyId,
       {
@@ -5441,16 +5444,7 @@ export function agentRoutes(
       res.status(201).json({ ...redactAgentRowForResponse(createdAgent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
       return;
     }
-    const onboardingFirstAgentBundle = await resolveOnboardingFirstAgentBundle({
-      onboardingFirstAgent: createOnboardingFirstAgent,
-      actorType: req.actor.type,
-      agentName: createdAgent.name,
-      organizationName: company.name ?? null,
-    });
-    const agent = await materializeDefaultInstructionsBundleForNewAgent(
-      createdAgent,
-      onboardingFirstAgentBundle ?? instructionsBundle,
-    );
+    const agent = await materializeDefaultInstructionsBundleForNewAgent(createdAgent, newAgentBundle);
 
     const actor = getActorInfo(req);
     await logActivity(db, {
