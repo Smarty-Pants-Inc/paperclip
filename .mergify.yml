@@ -15,6 +15,7 @@ queue_rules:
       - base = fix-line
       - -draft
       - -label = hold
+      - '-title ~= (?i)^\s*\[?wip\b'
       - label = revert
       - head ~= ^revert[-/]
       - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
@@ -30,6 +31,7 @@ queue_rules:
       - base = fix-line
       - -draft
       - -label = hold
+      - '-title ~= (?i)^\s*\[?wip\b'
       - label = solo
       - check-success = boat-image
       - check-success = size
@@ -48,6 +50,7 @@ queue_rules:
       - base = fix-line
       - -draft
       - -label = hold
+      - '-title ~= (?i)^\s*\[?wip\b'
       - &review_first
         or:
           - label = full-check
@@ -70,6 +73,7 @@ queue_rules:
       - base = fix-line
       - -draft
       - -label = hold
+      - '-title ~= (?i)^\s*\[?wip\b'
       - not: *review_first
       - check-success = boat-image
       - check-success = size
