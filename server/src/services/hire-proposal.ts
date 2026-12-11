@@ -1,7 +1,7 @@
 import { agents, type Db } from "@paperclipai/db";
 import { createAgentHireSchema } from "@paperclipai/shared";
 import { and, eq } from "drizzle-orm";
-import { normalizePiHireConfig, piHireChoiceError } from "../adapters/pi-model-selection.js";
+import { assertPiHireModelPolicy, normalizePiHireConfig, piHireChoiceError } from "../adapters/pi-model-selection.js";
 import { unprocessable } from "../errors.js";
 import { isPlainRecord, type AgentHireRecord } from "../lib/agent-records.js";
 import { secretService } from "./secrets.js";
@@ -38,11 +38,24 @@ function toActivate(payload: Payload, target: Target | undefined, fresh: boolean
  * Validates the choices a hire decision will activate: a native Pi configuration needs an explicit model and reasoning
  * level (#346). Nothing is selected or projected here: the proposal is activated as written.
  */
-export async function resolveApprovedHireRunner(_db: Db, _companyId: string, payload: Payload, target?: Target | null, fresh = false) {
+export async function resolveApprovedHireRunner(db: Db, companyId: string, payload: Payload, target?: Target | null, fresh = false) {
   // A linked proposal whose agent is gone cannot be decided, whatever its adapter. The decision also refuses any
   // approval that does not activate its pending agent.
   if (target === null) throw unavailableTarget();
-  if (classify(payload, target) === "native") normalizePiHireConfig(toActivate(payload, target, fresh).config);
+  if (classify(payload, target) !== "native") return;
+  const { config } = toActivate(payload, target, fresh);
+  const normalized = normalizePiHireConfig(config);
+  // Approval activates an agent: the same model policy as a direct hire, against the role activation uses (the
+  // proposal's, else the pending agent's saved role).
+  let role = typeof payload.role === "string" && payload.role.trim() ? payload.role : null;
+  const targetId: unknown = target ? (target as Record<string, unknown>).id : undefined;
+  const pendingId = typeof targetId === "string" ? targetId : typeof payload.agentId === "string" ? payload.agentId : null;
+  if (!role && pendingId) {
+    role = (await db.select({ role: agents.role }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, pendingId))))[0]?.role ?? null;
+  }
+  // A new agent saved with no role gets the schema's default role.
+  assertPiHireModelPolicy(role ?? "general", normalized);
 }
 
 /**

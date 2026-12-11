@@ -18,7 +18,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -5429,10 +5429,14 @@ export function issueRoutes(
   /** An agent's SUBMITTED task override is checked here against the assignee that will hold the task
    * (create, child, plan decomposition, PATCH), whatever runner or key the agent uses; Board requests keep
    * stock behavior (smarty-dev#22761). */
-  async function assertAgentTaskPiLevel(req: Request, companyId: string, assigneeAgentId: string | null | undefined, overrides: unknown) {
-    if (req.actor.type !== "agent" || overrides == null || !assigneeAgentId) return;
+  async function assertAgentTaskPiLevel(req: Request, companyId: string, assigneeAgentId: string | null | undefined, overrides: unknown,
+    point: "task_create" | "task_reassign" = "task_create") {
+    if (req.actor.type !== "agent" || !assigneeAgentId) return;
     const assignee = await agentsSvc.getById(assigneeAgentId);
-    if (assignee?.companyId === companyId) assertAgentPiTaskLevel(assignee, overrides);
+    if (assignee?.companyId !== companyId) return;
+    // Under a deployment model policy, the agent names both choices for a native Pi assignee (none inherited).
+    assertAgentTaskModelPolicy(assignee, overrides, point);
+    if (overrides != null) assertAgentPiTaskLevel(assignee, overrides);
   }
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
@@ -15719,6 +15723,15 @@ export function issueRoutes(
       // applied below in its own order. Resending the stored level keys unchanged to the same holder is no new
       // level choice (other keys such as the model may change), so unrelated edits and comments work as before
       // (smarty-dev#22761).
+      // A new holder chosen by an agent: under a deployment model policy, the request names both choices for a
+      // native Pi assignee, checked before anything is saved, woken or stopped.
+      if (req.actor.type === "agent" && typeof normalizedAssigneeAgentId === "string"
+        && normalizedAssigneeAgentId !== existing.assigneeAgentId) {
+        const newHolder = await agentsSvc.getById(normalizedAssigneeAgentId);
+        if (newHolder?.companyId === existing.companyId) {
+          assertAgentTaskModelPolicy(newHolder, updateFields.assigneeAdapterOverrides, "task_reassign");
+        }
+      }
       if (req.actor.type === "agent" && updateFields.assigneeAdapterOverrides !== undefined
         && piTaskLevelUnchosen(updateFields.assigneeAdapterOverrides)) {
         // For an agent, the route below adds status "todo" only to a commented reopen/resume of a closed task or
@@ -15768,7 +15781,7 @@ export function issueRoutes(
         if (!storedLevelsResent && req.actor.agentId && piCheckRunId && isUuidLike(piCheckRunId) && (await db.select({ id: heartbeatRuns.id })
           .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, piCheckRunId), eq(heartbeatRuns.companyId, existing.companyId),
             eq(heartbeatRuns.agentId, req.actor.agentId))).limit(1)).length > 0) {
-          await assertAgentTaskPiLevel(req, existing.companyId, resultingHolderAgentId, updateFields.assigneeAdapterOverrides);
+          await assertAgentTaskPiLevel(req, existing.companyId, resultingHolderAgentId, updateFields.assigneeAdapterOverrides, "task_reassign");
         }
       }
       if (updateFields.assigneeAdapterOverrides !== undefined && modelAssigneeId) {

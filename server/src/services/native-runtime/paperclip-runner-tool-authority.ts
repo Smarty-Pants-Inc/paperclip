@@ -168,6 +168,7 @@ import {
   type SchemaBlocksResponseBudget,
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
+import { assertNativeToolModelPolicy } from "../../adapters/pi-model-selection.js";
 
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
@@ -2615,6 +2616,12 @@ export class PaperclipRunnerToolAuthority {
           },
         };
       }
+      if (assigneeAgentId) {
+        // Under a deployment model policy this tool cannot give a native Pi agent work: it names no model or level.
+        const [assignee] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
+          .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
+        assertNativeToolModelPolicy(assignee ?? null, "task_create");
+      }
       const resolvedChannel = authorizedChannel
         ? await materializeRunnerTaskChannel(tx, this.binding.companyId, channelActor, authorizedChannel)
         : null;
@@ -2870,6 +2877,14 @@ export class PaperclipRunnerToolAuthority {
       if (await priorReceipt(tx as unknown as Db)) return null;
       validate(target);
       await assertReassignmentComment(tx as unknown as Db, target);
+      if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
+        // After a retry's receipt is found (that retry only repairs a committed handoff) and before the old holder
+        // is stopped: under a deployment model policy this tool cannot give a native Pi agent work, since it names
+        // no model or level.
+        const [assignee] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
+          .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
+        assertNativeToolModelPolicy(assignee ?? null, "task_reassign");
+      }
       return target;
     });
     // Cancellation and ownership commit cannot share locks. If the second
