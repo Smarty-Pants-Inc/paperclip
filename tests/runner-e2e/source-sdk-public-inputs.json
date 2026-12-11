@@ -1,6 +1,6 @@
 {
   "inputs": {
-    "package.json": "c07063ff4bebeff35fc024ff91975188daf22cea",
+    "package.json": "0c9f467322e8ba899e56d253393ce75c218beb8f",
     "packages/plugins/sdk/package.json": "b7a4936e2803fd0d3b32dd7f17fc1ea86609ead0",
     "packages/plugins/sdk/src/bundlers.ts": "883bf3d9f2bd42877cfc0c3707cd882a6f6248d0",
     "packages/plugins/sdk/src/define-plugin.ts": "a99e07ce77ef72fcf1df1347346aacb8ba12e284",
@@ -463,7 +463,7 @@
     "packages/shared/src/types/email.ts": "556ff6a0dcefa01eb704d6d00d3b191de81ff4dc",
     "packages/shared/src/types/environment.ts": "62e62afcb3d5b7f246db1e8910a34fb0091f54db",
     "packages/shared/src/types/execution-continuation.ts": "4066f0d07b6f208867c2903185567b393c387cdb",
-    "packages/shared/src/types/execution-projection.ts": "eecd95d134da5eb5b802c8274e037cc9dcc83205",
+    "packages/shared/src/types/execution-projection.ts": "59bc78538113ed44bb48d6532b0f1662337f6dc6",
     "packages/shared/src/types/external-object.ts": "7a225e0f5a6777d449019a30530c858b753eb4c1",
     "packages/shared/src/types/feedback.ts": "c5eb31545c7f67c04ad9afd9db45a6b4774bcb35",
     "packages/shared/src/types/finance.ts": "5c2208c7950020f1005aa0dd86a1680c54dd4354",
