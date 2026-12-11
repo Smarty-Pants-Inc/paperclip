@@ -346,9 +346,10 @@ export function heldForBoard(facts: AssignedWorkFacts, verdict: AssignedWorkVerd
   if (hold && hold.ownerType === "board" && !hold.continuedBySweep) return true;
   if (verdict.kind !== "ok" || verdict.clause !== "waiting") return false;
   // A block names the board as its unblock owner only when the invariant reads
-  // it so; a person's own stop or a dependency is not the board's move.
+  // it so; a person's own stop or a dependency is not the board's move, even
+  // when an earlier run's handoff still shows the task's Unblock.
   return BOARD_WAITS.has(verdict.reason) || (verdict.reason === "assignee_declared_block"
-    && facts.issue.status === "blocked" && facts.issue.unblockOwner === "board");
+    && facts.issue.status === "blocked" && facts.issue.unblockOwner === "board" && facts.blockedBy !== "user");
 }
 
 /** For a pause wait, the pause that holds the task: the company's pause, or
