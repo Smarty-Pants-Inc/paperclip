@@ -4314,6 +4314,12 @@
           "maxItems": 64,
           "type": "array"
         },
+        "model": {
+          "description": "For a native Pi assignee: the provider/model its run uses for this task, chosen with the company skill hiring-models. Give it with reasoningLevel; when the deployment pins a model policy, both are required.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "critical",
@@ -4329,6 +4335,19 @@
             "string",
             "null"
           ]
+        },
+        "reasoningLevel": {
+          "description": "For a native Pi assignee: the reasoning level its run uses for this task, chosen with the company skill hiring-models. Give it with model; when the deployment pins a model policy, both are required.",
+          "enum": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "type": "string"
         },
         "requiredQualityReview": {
           "additionalProperties": false,
