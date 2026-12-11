@@ -964,6 +964,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
 
     if (event.eventType === "turn.completed" || event.eventType === "turn.failed" || event.eventType === "turn.cancelled") {
       append({ kind: "system", text: "", ts, steeringEvent: { kind: "end", turnId: text(envelope.turnId) } });
+      if (event.eventType === "turn.failed" && record(payload.error)?.code === "provider_policy_refusal") {
+        entries[entries.length - 1]!.providerPolicyRefusal = true;
+      }
       continue;
     }
 

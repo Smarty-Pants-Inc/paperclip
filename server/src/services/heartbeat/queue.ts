@@ -4064,8 +4064,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const statusRetryIntentId = statusRetryDispatch.startsWith("native-status-wake-dispatch:")
               ? statusRetryDispatch.slice("native-status-wake-dispatch:".length) : null;
             if (!executionWaitRequestId && statusRetryIntentId && isUuidLike(statusRetryIntentId) &&
-                await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryTakenOver(
-                  tx as unknown as Db, { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId })) {
+                (await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryTakenOver(
+                  tx as unknown as Db, { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId })
+                || await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryStopped(tx as unknown as Db,
+                  { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId, idempotencyKey: opts.idempotencyKey ?? null }))) {
               await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason,
                 payload, status: "cancelled", error: "native_status_retry_superseded", requestedByActorType: "system",
                 requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
