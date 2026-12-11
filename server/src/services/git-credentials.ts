@@ -405,6 +405,8 @@ export async function resolveManagedGitHubIdentitySelection(
     explicitGrantId?: string;
     repository?: string;
   },
+  // Separate from run context: only the gateway supplies this after matching an operator binding.
+  gatewayIssueReadConnectionId?: string,
 ): Promise<{
   configured: boolean;
   identitySource?: "personal" | "dedicated";
@@ -414,6 +416,7 @@ export async function resolveManagedGitHubIdentitySelection(
 }> {
   const connections = await db.select().from(toolConnections).where(and(
     eq(toolConnections.companyId, companyId),
+    gatewayIssueReadConnectionId ? eq(toolConnections.id, gatewayIssueReadConnectionId) : undefined,
     or(
       sql`${toolConnections.config}->'sourceTemplateKey' = '"github"'::jsonb`,
       sql`${toolConnections.transportConfig}->'sourceTemplateKey' = '"github"'::jsonb`,
@@ -500,6 +503,14 @@ export async function resolveManagedGitHubIdentitySelection(
   const shared = appSharedGrants.filter(grant => (!context.responsibleUserId || members.length > 0) &&
     (!audience.some(member => member.grantId === grant.id) || audience.some(member =>
       member.grantId === grant.id && member.subjectType === "user" && member.subjectId === context.responsibleUserId)));
+  if (gatewayIssueReadConnectionId) {
+    const eligible = shared.filter(grant => grant.status === "active");
+    if (eligible.length === 1) {
+      const grant = eligible[0]!;
+      return { configured: true, identitySource: "dedicated", grant, connection: connectionsById.get(grant.connectionId)! };
+    }
+    return { configured: true, error: "The GitHub issue read requires one active shared App grant" };
+  }
   let candidates = dedicated.length > 0 ? dedicated : disabledDedicated ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
   const identitySource = dedicated.length > 0 || (shared.length > 0 && candidates === shared) ? "dedicated" as const : "personal" as const;
   // Shared App installations authorize repositories, not GitHub user identities.

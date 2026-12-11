@@ -44,6 +44,23 @@ credentials, query strings, fragments, and wildcards are ignored. Matching is
 by exact normalized origin, so allowing one port does not allow another.
 Link-local destinations remain denied even when explicitly listed.
 
+## Managed GitHub issue reads
+
+An instance operator can let a specific agent use an existing shared GitHub
+App connection for issue reads without replacing the agent's normal GitHub
+identity. Set `PAPERCLIP_GITHUB_ISSUE_READ_BINDINGS` to a JSON array of objects
+with `companyId`, `agentId`, `connectionId` (UUIDs), and `repository` (`owner/repo`).
+Omit the setting for normal routing. The gateway reads it at startup.
+
+The binding applies only to a managed run calling that connection's MCP
+`issue_read` with `method: "get"` and explicit matching `owner` and `repo`.
+The install, shared grant, and usual tool policy must still permit the call.
+The App must already list the repository and allow issue reads. The gateway
+asks GitHub for one repository and `issues:read`, then checks the returned
+scope. It does not use the App's regular token if the scoped request fails.
+Successful calls record the grant, repository and permission in the tool call
+event. The binding does not affect shell Git, `gh`, other tools or other agents.
+
 ## Company Deletion Toggle
 
 Company deletion is intended as a dev/debug capability and can be disabled at runtime:
