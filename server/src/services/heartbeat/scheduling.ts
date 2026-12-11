@@ -976,6 +976,37 @@ export function createHeartbeatScheduling(
     }
   }
 
+  /** A person paused the agent this check would wake (a `manual` hold). The
+   * wake waits, as for a monitor parked on a recovery hold: dispatch would
+   * refuse it and clear the check. The check's deadline stays scheduled, and a
+   * Board deadline (escalate_to_board, create_recovery_issue) still runs, at its
+   * timeoutAt or, with its attempts used up, at once. Other pauses keep
+   * dispatching. Resume re-notifies the monitor queue.
+   * The target is the one dispatchClaimedIssueMonitor wakes: the pending review
+   * participant for a provider-quota review monitor, else the assignee. */
+  function monitorWakeHeldByManualPause() {
+    // Qualified by hand: inside the agents subquery a bare column name binds to
+    // agents first, and an UPDATE renders issue columns without their table.
+    const issue = (column: string) => sql.raw(`"issues"."${column}"`);
+    const monitor = sql`${issue("execution_policy")}->'monitor'`;
+    const participant = sql`${issue("execution_state")}->'currentParticipant'`;
+    const boardAttemptsUsedUp = sql`coalesce((coalesce(${monitor}->>'recoveryPolicy', 'wake_owner') in ('escalate_to_board', 'create_recovery_issue')
+      and (${monitor}->>'maxAttempts') ~ '^[0-9]+$'
+      and coalesce(${issue("monitor_attempt_count")}, 0) + 1 > (${monitor}->>'maxAttempts')::int), false)`;
+    // Never NULL: it is negated and used in CASE WHEN.
+    return sql`coalesce((not ${boardAttemptsUsedUp} and exists (select 1 from ${agents} monitor_target
+      where monitor_target.id = (case
+          when ${issue("status")} = 'in_review'
+            and ${monitor}->>'serviceName' = ${PROVIDER_QUOTA_MONITOR_SERVICE_NAME}
+            and ${issue("execution_state")}->>'status' = 'pending'
+            and ${participant}->>'type' = 'agent'
+            and (${participant}->>'agentId') ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          then (${participant}->>'agentId')::uuid
+          else ${issue("assignee_agent_id")} end)
+        and monitor_target.status = 'paused'
+        and monitor_target.lifecycle_holds @> '["manual"]'::jsonb)), false)`;
+  }
+
   function noActiveNativeMonitorRun() {
     return sql`not exists (select 1 from ${heartbeatRuns} monitor_run
       where monitor_run.company_id = ${issues.companyId}
@@ -1096,7 +1127,7 @@ export function createHeartbeatScheduling(
           noActiveNativeMonitorRun(),
           sql`${issues.monitorNextCheckAt} is not null`,
           lte(issues.monitorNextCheckAt, now),
-          eligibleDeferredMonitorCondition(now),
+          eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
           isNull(issues.assigneeUserId),
           sql`${issues.assigneeAgentId} is not null`,
           inArray(issues.status, ["in_progress", "in_review"]),
@@ -1128,7 +1159,7 @@ export function createHeartbeatScheduling(
               noActiveNativeMonitorRun(),
               sql`${issues.monitorNextCheckAt} is not null`,
               lte(issues.monitorNextCheckAt, now),
-              eligibleDeferredMonitorCondition(now),
+              eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
               isNull(issues.assigneeUserId),
               sql`${issues.assigneeAgentId} is not null`,
               inArray(issues.status, ["in_progress", "in_review"]),
@@ -1181,10 +1212,10 @@ export function createHeartbeatScheduling(
 
   async function nextIssueMonitorAt(): Promise<number | null> {
     if ((await getSchedulingSuppression(true)).suppressed) return null;
-    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql() })
+    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql(monitorWakeHeldByManualPause()) })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
       .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
-        sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(),
+        sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(monitorWakeHeldByManualPause()),
         isNull(issues.assigneeUserId),
         sql`${issues.assigneeAgentId} is not null`, inArray(issues.status, ["in_progress", "in_review"])));
 
