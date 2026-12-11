@@ -595,9 +595,11 @@ describe("createPreDrainShutdownBudget", () => {
               if (preparation.outcome === "completed") return preparation.value;
               throw new Error("hot-restart shutdown preparation timed out");
             },
-            // As the server wires it: the close needs the scheduler idle within the stops slice.
+            // As the server wires it: the snapshot needs the scheduler idle within the stops slice;
+            // without it only the idle sessions are closed, in the close's own part of the budget.
             waitForHeartbeatSchedulerIdle: async () =>
               (await budget.stops.run("scheduler_idle", schedulerIdle)).outcome === "completed",
+            closeIdleSessions: async () => { await budget.run("idle_session_close", hang); },
           });
           return { coordinated, drained: await drain() };
         })();
@@ -618,10 +620,13 @@ describe("createPreDrainShutdownBudget", () => {
       const idle = await stop(async () => undefined);
       expect(idle.step("hot_restart_prepare")?.timeoutMs).toBeGreaterThanOrEqual(495);
       expect(idle.coordinated.waitedForSchedulerIdle).toBe(true);
-      // A scheduler still busy when the slice ends: no close while it can claim; the full run drain follows.
+      expect(idle.step("idle_session_close")).toBeUndefined();
+      // A scheduler still busy when the slice ends: no snapshot while it can claim, but the idle sessions are
+      // still closed with the close's half of the budget; the full run drain follows.
       const busy = await stop(hang);
       expect(busy.step("scheduler_idle")?.timeoutMs).toBe(0);
       expect(busy.step("hot_restart_prepare")).toBeUndefined();
+      expect(busy.step("idle_session_close")?.timeoutMs).toBeGreaterThanOrEqual(495);
       expect(busy.coordinated).toMatchObject({ hotRestart: null, waitedForSchedulerIdle: false });
       expect(String(busy.coordinated.preparationError)).toContain("did not become idle");
     } finally {
@@ -741,8 +746,10 @@ describe("coordinateHeartbeatSchedulerShutdown", () => {
       waitedForSchedulerIdle: true,
     });
 
-    // Scheduler work that did not settle within its bound leaves no safe snapshot: no capture.
+    // Scheduler work that did not settle within its bound leaves no safe snapshot: no capture, so no
+    // drain is skipped. The idle sessions are still closed, after the wait.
     snapshotCaptured = false;
+    const closeIdleSessions = vi.fn(async () => { expect(snapshotCaptured).toBe(false); });
     const busy = await coordinateHeartbeatSchedulerShutdown({
       signal: "SIGTERM",
       prepareHotRestartShutdown: vi.fn(async () => {
@@ -750,8 +757,10 @@ describe("coordinateHeartbeatSchedulerShutdown", () => {
         return { mode: "prepared" as const, skipDrain: true };
       }),
       waitForHeartbeatSchedulerIdle: async () => false,
+      closeIdleSessions,
     });
     expect(snapshotCaptured).toBe(false);
+    expect(closeIdleSessions).toHaveBeenCalledExactlyOnceWith("SIGTERM");
     expect(busy).toMatchObject({ hotRestart: null, waitedForSchedulerIdle: false });
     expect(busy.preparationError).toBeInstanceOf(Error);
   });
@@ -1129,6 +1138,8 @@ describe("warm restart sweep custody and speed", () => {
   }, 30_000);
 
   it("retains a failed agent save without poisoning later saves on that agent", async () => {
+    const { logger } = await import("./middleware/logger.js");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
     const collected = new Set<string>();
     let fail = true, active = 0, maxActive = 0;
     const f = await fixture(5, { close: async () => undefined, collect: async id => {
@@ -1140,12 +1151,26 @@ describe("warm restart sweep custody and speed", () => {
       } finally { active--; }
     } });
     try {
-      expect(await f.runtime.closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 4, failed: 1 });
+      // Shutdown with scheduler work still in flight: no snapshot, but the real sweep still closes the idle
+      // owners, and the one it could not close is named.
+      let swept: unknown;
+      const prepareHotRestartShutdown = vi.fn(async () => ({ skipDrain: true }));
+      expect(await coordinateHeartbeatSchedulerShutdown({ signal: "SIGTERM", prepareHotRestartShutdown,
+        waitForHeartbeatSchedulerIdle: async () => false,
+        closeIdleSessions: async () => {
+          swept = await f.runtime.closeIdleWarmNativeSessionsForRestart();
+          f.runtime.warnIdleWarmNativeSessionsLeftAtShutdown();
+        } })).toMatchObject({ hotRestart: null, waitedForSchedulerIdle: false });
+      expect(prepareHotRestartShutdown).not.toHaveBeenCalled();
+      expect(swept).toMatchObject({ closed: 4, failed: 1 });
       expect(collected).toEqual(new Set(["owner-1", "owner-2", "owner-3", "owner-4"]));
       expect(maxActive).toBe(1);
+      expect(warn).toHaveBeenCalledWith({ leftCount: 1, left: [expect.objectContaining(f.owners[0])] },
+        "idle warm native sessions left unclosed at shutdown; their conversations were not checkpointed");
       fail = false;
       expect(await f.runtime.closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
       expect(collected.size).toBe(5);
-    } finally { fail = false; await f.cleanup(); }
+      expect(f.runtime.warnIdleWarmNativeSessionsLeftAtShutdown()).toBe(0);
+    } finally { fail = false; await f.cleanup(); warn.mockRestore(); }
   }, 30_000);
 });

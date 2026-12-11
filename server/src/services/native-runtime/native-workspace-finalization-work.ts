@@ -20,10 +20,9 @@ const OWNERSHIP_RECHECK_MS = 30_000;
 /**
  * A copy-back has no wall-clock bound and does not observe this worker stop, so
  * a stopping worker stops waiting for it instead of holding shutdown for the
- * rest of a sandbox export. The work goes on: an attempt that ends before the
- * process exits still records its outcome. One still running at exit is left
- * exactly as a controller exit leaves it: its lock and receipt end with this
- * process, and the next owner settles it once it proves this boot gone.
+ * rest of a sandbox export. The work goes on (see `check`). One still running at
+ * exit is left exactly as a controller exit leaves it: its lock and receipt end
+ * with this process, and the next owner settles it once it proves this boot gone.
  */
 function untilWorkerStops<T>(work: Promise<T>, signal: AbortSignal | undefined, runId: string): Promise<T> {
   if (!signal) return work;
@@ -48,6 +47,8 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
   pluginWorkerManager?: AttemptInput["pluginWorkerManager"];
   attempt?: typeof attemptNativeWorkspaceFinalization;
   onWorkspaceSettled(input: { runId: string; companyId: string; agentId: string; succeeded: boolean }): Promise<void>;
+  /** Receives each attempt together with its settlement, so shutdown can wait for both before the database closes. */
+  track?(work: Promise<unknown>): void;
 }) {
   function candidates(scope?: NativeWorkspaceFinalizationScope, after?: string) {
     const projection = { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
@@ -110,11 +111,25 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
       return { ...due, dueAt: Date.now() + OWNERSHIP_RECHECK_MS };
     }
     if (signal?.aborted) throw new Error("Native workspace finalization stopped");
-    // The outcome is recorded with the attempt, so an attempt that ends after the
-    // worker stopped waiting still records its failure and settles its run.
-    return untilWorkerStops(measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
+    // The settlement follows the attempt itself, so one that ends while the worker still runs records
+    // its outcome even if the worker stops during that record. An attempt that ends after its worker
+    // stopped records no failure: the stop itself (an aborted upload, a closing pool) can be its cause,
+    // and it must not use up the run's attempts. It is left as an exit leaves it, for the next owner.
+    const work = measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
       db, runId: current.id, environmentRuntime: options.environmentRuntime, pluginWorkerManager: options.pluginWorkerManager,
-    })).then(outcome => settle(row, due, outcome)), signal, current.id);
+    })).then(outcome => {
+      if (signal?.aborted && failed(outcome)) {
+        logger.info({ runId: current.id }, "native workspace finalization attempt failed after its worker stopped; left for the next owner");
+        return null;
+      }
+      return settle(row, due, outcome);
+    });
+    options.track?.(work);
+    return untilWorkerStops(work, signal, current.id);
+  }
+  function failed(outcome: Awaited<ReturnType<typeof attemptNativeWorkspaceFinalization>>): boolean {
+    return outcome.kind !== "retry" && outcome.kind !== "waiting" && outcome.kind !== "inactive"
+      && !(outcome.kind === "completed" && outcome.operation.status === "succeeded");
   }
   async function settle(row: Awaited<ReturnType<typeof candidates>>[number], due: Entry,
     outcome: Awaited<ReturnType<typeof attemptNativeWorkspaceFinalization>>): Promise<Entry | null> {

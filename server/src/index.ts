@@ -243,6 +243,7 @@ import {
   finalizeServerShutdown,
   loadWithoutCoordinatedShutdownSignalHooks,
   runBoundedShutdownStep,
+  WORKSPACE_REPAIR_JOIN_TIMEOUT_MS,
 } from "./shutdown.js";
 import {
   releaseOwnedSettledNativeRunProcessesAtShutdown,
@@ -1420,6 +1421,7 @@ async function startServerWithDatabaseTeardown(
     skipDrain: boolean;
     drainRunIds?: string[];
   }>) | null = null;
+  let closeIdleWarmSessionsForShutdown: ((abort?: AbortSignal) => Promise<unknown>) | null = null;
   let heartbeatSchedulerStopped = false;
   const heartbeatSchedulerInFlight = new Set<Promise<void>>();
   const trackHeartbeatSchedulerWork = (work: Promise<unknown>) => {
@@ -1786,6 +1788,7 @@ async function startServerWithDatabaseTeardown(
     handOffNativeRunsForShutdown = signal => heartbeat.handOffNativeRunsForShutdown(signal);
     releaseSettledNativeProcessesForShutdown = () => releaseOwnedSettledNativeRunProcessesAtShutdown(db as any);
     prepareHotRestartShutdown = heartbeat.prepareHotRestartShutdown;
+    closeIdleWarmSessionsForShutdown = heartbeat.closeIdleWarmSessionsForShutdown;
     const routines = routineService(db as any, { pluginWorkerManager });
     const statusCardEvaluation = statusCardEvaluationService(db as any, heartbeat);
     const issues = issueService(db as any);
@@ -2444,9 +2447,13 @@ async function startServerWithDatabaseTeardown(
           throw new Error("hot-restart shutdown preparation timed out");
         }
         : null,
-      // A scheduler that is still busy at the end of the slice skips the close (see the coordinator).
+      // A scheduler that is still busy at the end of the slice gets no snapshot (see the coordinator);
+      // its idle sessions are still closed, in the close's own part of the budget.
       waitForHeartbeatSchedulerIdle: async () =>
         (await preDrain.stops.run("scheduler_idle", waitForHeartbeatSchedulerIdle)).outcome === "completed",
+      closeIdleSessions: closeIdleWarmSessionsForShutdown
+        ? async () => { await preDrain.run("idle_session_close", abort => closeIdleWarmSessionsForShutdown!(abort)); }
+        : null,
     });
     const skipHeartbeatDrain = heartbeatShutdown.hotRestart?.skipDrain === true;
     const selectiveDrainRunIds = heartbeatShutdown.hotRestart?.drainRunIds ?? null;
@@ -2490,7 +2497,9 @@ async function startServerWithDatabaseTeardown(
       });
     }
 
-    await workspaceRecoveryStop;
+    // Repairs are joined before teardown, as before, but bounded: a stalled one must not hold the exit.
+    await runBoundedShutdownStep({ step: "workspace_recovery_stop_join", signal, timeoutMs: WORKSPACE_REPAIR_JOIN_TIMEOUT_MS,
+      run: () => workspaceRecoveryStop, log: logger });
 
     const releaseSettledNativeProcesses = releaseSettledNativeProcessesForShutdown;
     if (releaseSettledNativeProcesses) {
