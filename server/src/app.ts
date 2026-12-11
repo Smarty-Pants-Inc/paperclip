@@ -1449,9 +1449,11 @@ export async function createApp(
   startMcpRevocationIndexSync(db, deliveryWork);
   startMcpIngressHandoffExpiry(db, deliveryWork);
   // Upload sessions and cleanup deadlines live in the process that serves the upload.
-  // API-only processes cannot hand this maintenance to a run controller.
+  // API-only processes cannot hand this maintenance to a run controller. Like every
+  // coordinator, it subscribes on the database work scope; it registers no
+  // cross-process defaults, so only this process's upload deadlines wake it.
   const computerUploadLocalWork = mayOwnRuns ? null : createDeliveryWorkCoordinator({
-    owner: computerFileUploadService,
+    owner: db,
     canRun: () => !isWarmStandby() && !isIdleTaskDrainActive(),
     canReconcile: () => !isWarmStandby(),
     onError: (err, queue) => logger.error({ err, queue }, "Delivery reconciliation failed"),
