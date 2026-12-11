@@ -200,6 +200,19 @@ The internal helper commands suppress Node runtime warnings so their fixed
 failure labels stay separate from warning text. Actual command errors still
 fail the operation. This does not change an agent process's environment.
 
+Most remote workspace commands have a fixed 300-second budget. The `capture`
+command, and the extraction step of `restore`, read, hash and verify the whole
+tree, including every Git repository's object store, so their budget follows the
+tree's size like the archive transfer's: 60 seconds plus 1 second per MiB, never
+below 300 seconds. Capture first sums the workspace's file sizes without reading
+the files; restore uses the archive's size. If the size cannot be measured,
+the command takes the ceiling. Each Git command inside the archive gets what
+remains of that budget. `PAPERCLIP_REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_MS` sets the
+ceiling (default `1800000`, range `300000`–`86400000`). A workspace that needs
+more than the ceiling still fails with `remote_workspace_operation_timed_out`.
+Re-creatable data, such as a full clone of a large Git repository, keeps saves
+fast when it lives outside the workspace.
+
 Loading an encrypted saved snapshot cancels its storage request after five
 minutes without incoming bytes, including a wait for response headers. Incoming
 bytes renew that idle deadline, so a large download can take longer while it
