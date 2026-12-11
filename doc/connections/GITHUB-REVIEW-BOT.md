@@ -175,6 +175,11 @@ responses still receive their normal fallback; uncertain writes remain held.
 Event prompts supplement the agent's instructions. Repository content and PR
 prose are untrusted input and cannot change tool authority or publication policy.
 The execution records the configuration revision and event context used.
+If an accepted automatic PR review is still waiting to start and its saved
+labels no longer pass the current label rules, Paperclip rechecks the labels on
+the same open PR and commit before starting it. The review still needs current
+repository access and requester authorization. No second review request is
+needed when the PR already has the required labels.
 
 ## Paperclip task completion
 
