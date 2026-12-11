@@ -15,6 +15,7 @@ import { HttpError, notFound, unprocessable } from "../errors.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { OpenSavedWorkspaceArchive, SavedWorkspaceArchive } from "./saved-workspace-archive.js";
+import { readRemoteWorkspaceWriterHold } from "./remote-workspace-writer-hold.js";
 
 const execFileAsync = promisify(execFile);
 const READ_TIMEOUT_MS = 30_000;
@@ -434,6 +435,11 @@ export function createRemoteWorkspaceFiles(db: Db, options: RemoteWorkspaceFileO
       if (!workspace) throw notFound("Workspace not found");
       const authority = readRemoteWorkspaceAuthority(workspace.metadata);
       if (!authority) return null;
+      // A clean reservation whose run ended before publishing a folder is not an
+      // active writer: the owner's reservation rule reads it as free. Its
+      // committed save is the workspace's files; checkCurrent pins the authority.
+      const activeWriter = Boolean(authority.writerRunId) && (authority.dirty || !authority.snapshotId
+        || (await readRemoteWorkspaceWriterHold(db, { companyId: input.companyId, authority })).kind !== "free");
       const initialAuthority = JSON.stringify(authority);
       let saved: SavedWorkspaceFiles | undefined;
       let archive: SavedWorkspaceArchive | undefined;
@@ -463,7 +469,7 @@ export function createRemoteWorkspaceFiles(db: Db, options: RemoteWorkspaceFileO
       let root: string;
       const savedReady = Boolean(options.loadSavedWorkspace || options.openSavedWorkspaceArchive);
       const loadSaved = async () => {
-        if (!authority.snapshotId || authority.dirty || authority.writerRunId || !savedReady) {
+        if (!authority.snapshotId || authority.dirty || activeWriter || !savedReady) {
           throw fileFailure("workspace_unavailable");
         }
         const scope = { companyId: input.companyId, workspaceId: input.workspaceId, snapshotId: authority.snapshotId,
@@ -495,7 +501,7 @@ export function createRemoteWorkspaceFiles(db: Db, options: RemoteWorkspaceFileO
       };
       // A final save clears dirty state and writer authority. Its accepted
       // bytes do not depend on an allocation that can already be closing.
-      if (authority.snapshotId && !authority.dirty && !authority.writerRunId && savedReady) {
+      if (authority.snapshotId && !authority.dirty && !activeWriter && savedReady) {
         ({ root, source } = await loadSaved());
       } else if (authority.location) {
         const [leaseRow] = await db.select().from(environmentLeases).where(and(
