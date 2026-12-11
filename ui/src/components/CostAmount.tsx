@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { CostByAgent } from "@paperclipai/shared";
-import { formatCents, usageCompletenessLabel } from "../lib/utils";
+import { formatCents } from "../lib/utils";
+import { usageCompletenessLabel } from "../lib/utils";
 import { CostEstimateLabel } from "./CostEstimateLabel";
 import { Badge } from "./ui/badge";
 
@@ -12,7 +13,8 @@ export function CostAmount({
   unpricedEventCount,
   showUnavailableCount = false,
   suffix,
-}: Pick<CostByAgent, "costCents"> & Partial<Pick<CostByAgent, "eventCount" | "estimatedEventCount" | "accountingUsageLost">> & {
+}: Pick<CostByAgent, "costCents"> & Partial<Pick<CostByAgent, "eventCount" | "estimatedEventCount">> & {
+  accountingUsageLost?: boolean;
   unpricedEventCount?: number;
   showUnavailableCount?: boolean;
   suffix?: ReactNode;

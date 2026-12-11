@@ -668,13 +668,13 @@ export async function createRunUsageRecorder(db: Db, input: { companyId: string;
     const liveCostCents = projectLiveUsage(attempt, priced);
     const parts = [...attempts.values()];
     const latest = attempts.get(currentAttempt)!;
-    const receipt: AdapterUsageCheckpoint = { ...latest, complete: latest.complete && !captureFailed,
-      ...(parts.some(part => part.accountingUsageLost === true) ? { accountingUsageLost: true } : {}), usage: {
+    const receipt: AdapterUsageCheckpoint = { ...latest, complete: latest.complete && !captureFailed, usage: {
       inputTokens: parts.reduce((sum, item) => sum + (item.usage?.inputTokens ?? 0), 0),
       cachedInputTokens: parts.reduce((sum, item) => sum + (item.usage?.cachedInputTokens ?? 0), 0),
       ...(parts.some(item => item.usage?.cacheWriteTokens !== undefined) ? { cacheWriteTokens: parts.reduce((sum, item) => sum + (item.usage?.cacheWriteTokens ?? 0), 0) } : {}),
       outputTokens: parts.reduce((sum, item) => sum + (item.usage?.outputTokens ?? 0), 0),
     } };
+    if (parts.some(part => part.accountingUsageLost === true)) receipt.accountingUsageLost = true;
     if (parts.length > 1) {
       let total = 0n, priced = true;
       for (const part of parts) {
@@ -765,7 +765,8 @@ const producerAccountingProjectionFields = [
   "accountingSourceReceiptPending", "accountingLateReceiptPending", "accountingLateReceiptId",
   "accountingLateReceiptAttemptedId", "accountingReconciledReceiptId", "accountingLateReceiptDebts", "accountingLateDeltas",
   "accountingReconciledReceiptSourceId", "accountingReconciledReceiptSequence",
-  "inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens", "accountingUsageLost",
+  "inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens",
+  "accountingUsageLost",
   "provider", "biller", "model", "billingType", "usageSource", "providerRequestId", "usageByModel",
   "costUsd", "costUsdExact", "cacheAdjustedCostUsd", "costStatus", "pricingProvenance", "budgetExposure",
 ];

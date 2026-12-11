@@ -1,4 +1,3 @@
-import type { HeartbeatRunUsage } from "./heartbeat.js";
 import type { AgentAppearance } from "../agent-appearance.js";
 import type { BillingType, CostStatus } from "../constants.js";
 
@@ -31,7 +30,8 @@ export interface CostEvent {
   createdAt: Date;
 }
 
-export interface CostSummary extends Pick<HeartbeatRunUsage, "accountingUsageLost"> {
+export interface CostSummary {
+  accountingUsageLost?: boolean;
   eventCount: number;
   pendingRunCount: number;
   unpricedEventCount: number;
@@ -70,7 +70,8 @@ export interface CostDataQualityReport {
   hasMoreRuns: boolean;
 }
 
-export interface IssueCostSummary extends Pick<HeartbeatRunUsage, "accountingUsageLost"> {
+export interface IssueCostSummary {
+  accountingUsageLost?: boolean;
   issueId: string;
   issueCount: number;
   includeDescendants: boolean;
@@ -86,7 +87,8 @@ export interface IssueCostSummary extends Pick<HeartbeatRunUsage, "accountingUsa
   runtimeMs: number;
 }
 
-export interface CostByUser extends Pick<HeartbeatRunUsage, "accountingUsageLost"> {
+export interface CostByUser {
+  accountingUsageLost?: boolean;
   /** The run's recorded responsible user; null means unattributed. */
   userId: string | null;
   userName: string | null;
@@ -111,7 +113,8 @@ export interface CostByUserReport {
   rows: CostByUser[];
 }
 
-export interface CostByAgent extends Pick<HeartbeatRunUsage, "accountingUsageLost"> {
+export interface CostByAgent {
+  accountingUsageLost?: boolean;
   agentId: string | null;
   agentName: string | null;
   agentAppearance?: AgentAppearance | null;
@@ -132,7 +135,8 @@ export interface CostByAgent extends Pick<HeartbeatRunUsage, "accountingUsageLos
   subscriptionOutputTokens: number;
 }
 
-export interface CostByProviderModel extends Pick<HeartbeatRunUsage, "accountingUsageLost"> {
+export interface CostByProviderModel {
+  accountingUsageLost?: boolean;
   provider: string;
   biller: string;
   billingType: BillingType;
@@ -152,7 +156,8 @@ export interface CostByProviderModel extends Pick<HeartbeatRunUsage, "accounting
   subscriptionOutputTokens: number;
 }
 
-export interface CostByBiller extends Pick<HeartbeatRunUsage, "accountingUsageLost"> {
+export interface CostByBiller {
+  accountingUsageLost?: boolean;
   biller: string;
   costCents: number;
   costCentsExact?: string;
@@ -172,7 +177,8 @@ export interface CostByBiller extends Pick<HeartbeatRunUsage, "accountingUsageLo
 }
 
 /** per-agent breakdown by provider + model, for identifying token-hungry agents */
-export interface CostByAgentModel extends Pick<HeartbeatRunUsage, "accountingUsageLost"> {
+export interface CostByAgentModel {
+  accountingUsageLost?: boolean;
   agentId: string | null;
   agentName: string | null;
   agentAppearance?: AgentAppearance | null;
@@ -192,7 +198,8 @@ export interface CostByAgentModel extends Pick<HeartbeatRunUsage, "accountingUsa
 }
 
 /** spend per provider for a fixed rolling time window */
-export interface CostWindowSpendRow extends Pick<HeartbeatRunUsage, "accountingUsageLost"> {
+export interface CostWindowSpendRow {
+  accountingUsageLost?: boolean;
   provider: string;
   biller: string;
   /** duration label, e.g. "5h", "24h", "7d" */
@@ -207,7 +214,8 @@ export interface CostWindowSpendRow extends Pick<HeartbeatRunUsage, "accountingU
 }
 
 /** cost attributed to a project via heartbeat run → activity log → issue → project chain */
-export interface CostByProject extends Pick<HeartbeatRunUsage, "accountingUsageLost"> {
+export interface CostByProject {
+  accountingUsageLost?: boolean;
   projectId: string | null;
   projectName: string | null;
   /** Ledger events in this project and selected date range, not distinct runs. */
