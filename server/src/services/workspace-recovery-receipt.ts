@@ -103,8 +103,11 @@ export function workspaceRecoveryDisplay(evidence: Record<string, unknown>, runI
   const state = readWorkspaceRecovery(evidence);
   if (!state) {
     const restore = evidence.workspaceRestoreRecovery as { schema?: unknown } | undefined;
+    const automaticRecovery = evidence.automaticRecovery as { policy?: unknown; replay?: unknown; runId?: unknown } | undefined;
     if (evidence.workspaceRecovery == null && !("systemRecovery" in evidence) && runId && UUID_RE.test(runId)
-      && evidence.runId === runId && restore?.schema === LEGACY_WORKSPACE_RECOVERY_SCHEMA) {
+      && evidence.runId === runId && restore?.schema === LEGACY_WORKSPACE_RECOVERY_SCHEMA
+      && automaticRecovery?.policy === "preserve_without_replay_v1" && automaticRecovery.replay === "blocked"
+      && automaticRecovery.runId === runId) {
       return { status: "queued", stage: "verifying_stop", canRetry: false, message: "Recovering saved work…" };
     }
     return undefined;
