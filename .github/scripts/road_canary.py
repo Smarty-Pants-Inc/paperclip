@@ -1,0 +1,97 @@
+"""Glue for the scheduled road canary. Only this module handles the job token."""
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.request import build_opener, HTTPRedirectHandler, Request
+
+from road_canary_refresh import refresh
+from road_canary_verdict import verify
+
+REPO = "Smarty-Pants-Inc/paperclip"
+ROLES = ("refuse", "pass")
+FIXTURES = {"refuse": (1040, "ci-canary/refuse")}
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def api(method, path, body=None):
+    request = Request(
+        f"https://api.github.com/repos/{REPO}/{path}",
+        method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "road-gate-canary",
+        },
+    )
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=20) as response:
+            if method == "POST" and path == "merges" and response.status == 204:
+                return None
+            return json.load(response)
+    except HTTPError as error:
+        # Never include response bodies in the public workflow logs.
+        raise RuntimeError(f"GitHub {method}: HTTP {error.code}") from None
+    except (URLError, OSError, ValueError):
+        raise RuntimeError(f"GitHub {method}: response unavailable") from None
+
+
+def main(stage):
+    if (
+        os.environ.get("GITHUB_REPOSITORY") != REPO
+        or os.environ.get("GITHUB_REF") != "refs/heads/master"
+        or os.environ.get("GITHUB_EVENT_NAME") != "schedule"
+    ):
+        raise RuntimeError("Expected the scheduled default-branch workflow")
+
+    if stage == "refresh":
+        started = datetime.now(timezone.utc).replace(microsecond=0)
+        run_key = f'{os.environ["GITHUB_RUN_ID"]}-{os.environ["GITHUB_RUN_ATTEMPT"]}'
+        tip, refreshed, failures = refresh(api, run_key, FIXTURES)
+        data = json.dumps({"started": started.isoformat(), "tip": tip, "heads": refreshed, "failures": failures})
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+            print(f"receipt={data}", file=stream)
+        for role, reason in failures.items():
+            print(f"{role.upper()}: {reason}", file=sys.stderr)
+        return int(bool(failures) or set(refreshed) != set(ROLES))
+
+    receipt = json.loads(os.environ["REFRESH_RECEIPT"])
+    started = datetime.fromisoformat(receipt["started"])
+    heads = receipt["heads"]
+    verdicts, failures = verify(api, heads, started)
+    failures = failures | receipt["failures"]
+    lines = ["### Road gate canary", "", f"fix-line tip: `{receipt['tip']}`", ""]
+    for role in ROLES:
+        identity = ""
+        if role in heads:
+            number, head = heads[role]
+            identity = f" [#{number}](https://github.com/{REPO}/pull/{number}) at " \
+                       f"[`{head}`](https://github.com/{REPO}/commit/{head}) —"
+        if role in verdicts and role not in failures:
+            expected = "refused for no journey" if role == "refuse" else "passed paired journeys"
+            result = f"{expected} (status `{verdicts[role]}`)"
+        else:
+            result = f"MISS: {failures.get(role, 'no verified verdict')}"
+        lines.append(f"- **{role.upper()}:**{identity} {result}")
+    summary = "\n".join(lines)
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
+        print(summary, file=stream)
+    print(summary)
+    return int(bool(failures) or set(verdicts) != set(ROLES))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1]))
+    except RuntimeError as error:
+        sys.exit(str(error))
