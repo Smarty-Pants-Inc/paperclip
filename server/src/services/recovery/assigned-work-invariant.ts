@@ -337,14 +337,18 @@ const BOARD_WAITS: ReadonlySet<WaitingReason> = new Set<WaitingReason>(["board_c
  * Whether the board holds the task: an active recovery action the board owns,
  * whatever its kind or cause and whatever the task's status, that the sweep
  * does not continue by itself; or, for a wait, a move that is the board's (a
- * confirmation, a response, or a block whose unblock owner is the board).
+ * confirmation, a response, or a declared block whose unblock owner is the
+ * board; not a person's own stop or a dependency).
  * Read only by the report.
  */
 export function heldForBoard(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
   const hold = facts.activeRecoveryAction;
   if (hold && hold.ownerType === "board" && !hold.continuedBySweep) return true;
   if (verdict.kind !== "ok" || verdict.clause !== "waiting") return false;
-  return BOARD_WAITS.has(verdict.reason) || (facts.issue.status === "blocked" && facts.issue.unblockOwner === "board");
+  // A block names the board as its unblock owner only when the invariant reads
+  // it so; a person's own stop or a dependency is not the board's move.
+  return BOARD_WAITS.has(verdict.reason) || (verdict.reason === "assignee_declared_block"
+    && facts.issue.status === "blocked" && facts.issue.unblockOwner === "board");
 }
 
 /** For a pause wait, the pause that holds the task: the company's pause, or
