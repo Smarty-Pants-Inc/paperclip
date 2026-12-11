@@ -299,16 +299,24 @@ function remoteWorkspaceTreeSizeLimit() {
 }
 
 /**
- * Sums the sizes of the workspace's regular files without reading them or following a link. It stops
- * once the total reaches the limit. Any entry it cannot read, or a walk longer than 60 s, makes the
- * size unknown (null), so the capture takes the ceiling instead of a budget sized from part of the tree.
+ * Sums the sizes of the workspace's regular files without reading them or following a link. It skips
+ * what the capture skips (`.paperclip-runtime`, `node_modules` beside a `package.json`, and Python
+ * virtual environments), and checks its time and byte limits after every entry. It stops once the
+ * total reaches the limit. An entry it cannot read, or a walk longer than its own short bound, makes
+ * the size unknown (null), so the capture takes the ceiling instead of a budget sized from part of the
+ * tree. The bound is far below the helper-install command's budget, and the install then exits at once.
  */
-const TREE_SIZE_SCRIPT = String.raw`const treeBytes=async(root,limit)=>{let bytes=0;const pending=[root],until=Date.now()+60000;
- try{while(pending.length&&bytes<limit){if(Date.now()>until)return null;const dir=pending.pop();
-  for(const entry of await fs.readdir(dir,{withFileTypes:true})){
-   if(dir===root&&entry.name==='.paperclip-runtime')continue;const file=path.join(dir,entry.name);
-   if(entry.isDirectory())pending.push(file);else if(entry.isFile())bytes+=(await fs.lstat(file)).size;}}}
- catch{return null}return Math.min(bytes,limit);};`;
+const TREE_SIZE_BOUND_MS = 20_000;
+const TREE_SIZE_SCRIPT = String.raw`const treeBytes=(root,limit,ms)=>new Promise(resolve=>{let bytes=0,stop=false;const pending=[root];
+ const timer=setTimeout(()=>{stop=true;resolve(null);},ms);const done=v=>{clearTimeout(timer);resolve(v);};
+ (async()=>{while(pending.length){if(stop)return;const dir=pending.pop(),entries=await fs.readdir(dir,{withFileTypes:true});
+   const dependencies=entries.some(e=>e.name==='package.json'&&e.isFile());
+   for(const entry of entries){if(stop)return;if(bytes>=limit)return done(limit);const file=path.join(dir,entry.name);
+    if(dir===root&&entry.name==='.paperclip-runtime')continue;
+    if(entry.isDirectory()){if(entry.name==='node_modules'&&dependencies)continue;
+     if(await fs.lstat(path.join(file,'pyvenv.cfg')).then(s=>s.isFile(),()=>false))continue;pending.push(file);}
+    else if(entry.isFile())bytes+=(await fs.lstat(file)).size;}}
+  done(Math.min(bytes,limit));})().catch(()=>done(null));});`;
 
 async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspaceOperation,
   args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) {
@@ -685,7 +693,8 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
    // A failed write can leave partial bytes. Remove only the temporary file this run created.
    try{await fs.writeFile(temp,Buffer.from(body,'base64'),{mode:0o600,flag:'wx'});await fs.rename(temp,file);}
    catch(e){if(e?.code!=='EEXIST')await fs.rm(temp,{force:true}).catch(()=>{});throw e;}
-   if(limitText)process.stdout.write(JSON.stringify({treeBytes:await treeBytes(root,Number(limitText))}));
+   if(limitText){const treeSize=await treeBytes(root,Number(limitText),${TREE_SIZE_BOUND_MS});
+    await new Promise(done=>process.stdout.write(JSON.stringify({treeBytes:treeSize}),done));process.exit(0);}
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
   const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"),

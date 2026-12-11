@@ -205,9 +205,9 @@ command, and the extraction step of `restore`, read, hash and verify the whole
 tree, including every Git repository's object store, so their budget follows the
 tree's size like the archive transfer's: 60 seconds plus 1 second per MiB, never
 below 300 seconds. When it installs the archive helper, capture also sums the
-workspace's file sizes without reading the files; restore uses the archive's
-size. If an entry cannot be read, or the sizing walk takes over 60 seconds, the
-size is unknown and the capture takes the ceiling. The size is a guide, not a
+sizes of the files the archive will read, without reading them; restore uses the
+archive's size. If an entry cannot be read, or the sizing walk takes over 20
+seconds, the size is unknown and the capture takes the ceiling. The size is a guide, not a
 guarantee: a tree of very many small files can need more than its sized budget.
 Each Git command inside the archive gets what remains of that budget. `PAPERCLIP_REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_MS` sets the
 ceiling (default `1800000`, range `300000`–`86400000`). A workspace that needs
