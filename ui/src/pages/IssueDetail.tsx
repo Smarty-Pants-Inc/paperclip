@@ -4236,20 +4236,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     companyId: selectedCompanyId,
     userId: currentUserId,
   });
+  // A fresh agent chat has a synthetic id, not a task that plugins can read.
+  const hasPluginIssue = isUuidLike(issue?.id);
   const { slots: issuePluginDetailSlots } = usePluginSlots({
     slotTypes: ["detailTab"],
     entityType: "issue",
     companyId: resolvedCompanyId,
-    enabled: !!resolvedCompanyId,
+    enabled: !!resolvedCompanyId && hasPluginIssue,
   });
   const issuePluginTabItems = useMemo(
     () =>
-      issuePluginDetailSlots.map((slot) => ({
+      hasPluginIssue ? issuePluginDetailSlots.map((slot) => ({
         value: `plugin:${slot.pluginKey}:${slot.id}`,
         label: slot.displayName,
         slot,
-      })),
-    [issuePluginDetailSlots],
+      })) : [],
+    [hasPluginIssue, issuePluginDetailSlots],
   );
   const activePluginTab =
     issuePluginTabItems.find((item) => item.value === detailTab) ?? null;
@@ -8892,7 +8894,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </div>
   );
 
-  const pluginOutletsBlock = (
+  const pluginOutletsBlock = hasPluginIssue ? (
     <>
       <PluginSlotOutlet
         slotTypes={["toolbarButton", "contextMenuItem"]}
@@ -8935,7 +8937,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         missingBehavior="placeholder"
       />
     </>
-  );
+  ) : null;
 
   const activeRecoveryAction = issue.activeRecoveryAction;
   // The task's own title and description stay at the top of the chat-style
