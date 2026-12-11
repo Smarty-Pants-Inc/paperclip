@@ -12406,7 +12406,7 @@ export function createToolGatewayService(
       } catch { return false; }
     },
 
-    /** Standing instructions use exactly the same authorization as tool discovery. */
+    /** Standing instructions keep discovery policy and require the run's grant. */
     async resolveConnectionInstructionsForRun(binding: { companyId: string; agentId: string; runId: string }) {
       const candidates = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true),
@@ -12429,6 +12429,7 @@ export function createToolGatewayService(
         (decision.allowed || decision.decision === "require_approval") && tool.connectionId ? [tool.connectionId] : [],
       ));
       const sources: Parameters<typeof composeConnectionInstructions>[0] = [];
+      const omissions: Array<{ id: string; name: string; reason: string }> = [];
       for (const connection of candidates) {
         if (!visible.has(connection.id)) continue;
         try {
@@ -12439,9 +12440,18 @@ export function createToolGatewayService(
           // opening an interaction or blocking unrelated work at prompt assembly.
           if (!(error instanceof ToolGatewayHttpError) && !(error instanceof HttpError)) throw error;
           if (error.status >= 500) throw error;
+          if (error instanceof ToolGatewayHttpError && error.reasonCode === "github_identity_unavailable") {
+            logger.warn({ ...binding, connectionId: connection.id, reasonCode: error.reasonCode },
+              "Connection instructions omitted for unavailable GitHub identity");
+            omissions.push({
+              id: connection.id,
+              name: connection.name,
+              reason: "Instructions were omitted because this connection is not available to this run's managed GitHub identity.",
+            });
+          }
         }
       }
-      return composeConnectionInstructions(sources);
+      return composeConnectionInstructions(sources, omissions);
     },
 
     /**
