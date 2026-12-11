@@ -26,7 +26,7 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - name: Advance the two held fixtures
+      - name: Advance the three held fixtures
         id: refresh
         env:
           GH_TOKEN: ${{ github.token }}

@@ -6,13 +6,18 @@ import time
 
 _REPO = "Smarty-Pants-Inc/paperclip"
 _BASE = "fix-line"
-_ROLES = ("refuse", "pass")
+_BRANCHES = {
+    "refuse": "ci-canary/named-refuse",
+    "pass": "ci-canary/pass-marker",
+    "advisory": "ci-canary/refuse",
+}
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def _same_branch(endpoint, branch):
     repo = endpoint["repo"]
-    return repo and repo["full_name"].lower() == _REPO.lower() and endpoint["ref"] == branch
+    name = repo["full_name"] if repo else None
+    return isinstance(name, str) and name.lower() == _REPO.lower() and endpoint["ref"] == branch
 
 
 def _eligible(pr, branch):
@@ -45,7 +50,8 @@ def _parents(commit):
 def _refresh_one(api, number, branch, tip, message):
     def read_pr():
         pr = api("GET", f"pulls/{number}")
-        if pr["number"] != number or not _eligible(pr, branch):
+        seen_number = pr["number"]
+        if type(seen_number) is not int or seen_number != number or not _eligible(pr, branch):
             raise RuntimeError("pull request no longer a held fixture")
         return pr
 
@@ -98,18 +104,17 @@ def refresh(api, run_key, fixtures):
     fixtures as a trusted allowlist of role to (PR number, exact branch).
     """
     if not isinstance(run_key, str) or not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run_key):
-        return None, {}, dict.fromkeys(_ROLES, "invalid GitHub run key")
+        return None, {}, dict.fromkeys(_BRANCHES, "invalid GitHub run key")
     try:
         tip = _read_ref(api, _BASE)
     except RuntimeError as exc:
-        return None, {}, dict.fromkeys(_ROLES, str(exc))
+        return None, {}, dict.fromkeys(_BRANCHES, str(exc))
     except (KeyError, TypeError):
-        return None, {}, dict.fromkeys(_ROLES, "invalid fix-line ref response")
+        return None, {}, dict.fromkeys(_BRANCHES, "invalid fix-line ref response")
 
     run_id, attempt = run_key.split("-")
-    message = f"Refresh road canary (GitHub run {run_id}, attempt {attempt})"
     refreshed, failures = {}, {}
-    for role in _ROLES:
+    for role, branch in _BRANCHES.items():
         target = fixtures.get(role)
         if target is None:
             failures[role] = "fixture not configured"
@@ -119,13 +124,15 @@ def refresh(api, run_key, fixtures):
             or len(target) != 2
             or type(target[0]) is not int
             or target[0] <= 0
-            or target[1] != f"ci-canary/{role}"
+            or target[1] != branch
         ):
             failures[role] = "invalid fixture allowlist entry"
             continue
-        number, branch = target
+        # Different old parents keep the heads distinct; also distinguish the
+        # commits by role in case two local fixture branches ever converge.
+        message = f"Refresh road canary (GitHub run {run_id}, attempt {attempt}): {role}"
         try:
-            refreshed[role] = _refresh_one(api, number, branch, tip, message)
+            refreshed[role] = _refresh_one(api, target[0], branch, tip, message)
         except RuntimeError as exc:
             failures[role] = str(exc)
         except (KeyError, TypeError):
