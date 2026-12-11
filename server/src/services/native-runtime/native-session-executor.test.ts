@@ -20223,6 +20223,84 @@ describe("runnerd provider runtime wiring", () => {
       }
     });
 
+  // #24487 part (1): the server died while a warm Runner sat idle and settled (lifecycle "ready"), before its
+  // idle close suspended it. The kept box was stopped, so the Runner process is gone, but its state and the
+  // provider session are still on the box. The next run must resume that provider session, not fail on the
+  // missing process and then start a fresh conversation.
+  it("resumes the provider session of a settled warm Runner whose process died idle before its idle close", async () => {
+    const first = scopedNativeExecution("exited-idle-warm-owner");
+    first.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
+    const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-next` } };
+    const identity = { runId: first.binding.runId, normalizedSessionId: first.session.normalizedSessionId!,
+      runnerInstanceId: "retained-runner", environmentLeaseId: "retained-lease", turnId: "prior-turn", itemId: "prior-item" };
+    const root = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+    await writeRunnerAuthority(root, identity, "ready");
+    const snapshot = { backendKind: "runner", driverKind: first.session.driverKind,
+      identity: { ...first.binding, sessionId: identity.normalizedSessionId }, providerSessionId: "same-provider-session",
+      activeTurnId: null, pendingRuntimeRequests: [] };
+    const previousSession = { close: vi.fn(async () => undefined) };
+    const result = { result: { summary: "completed" }, terminal: { runTerminalState: "succeeded" }, turnId: "provider-turn",
+      normalizedSessionId: identity.normalizedSessionId, providerSessionId: snapshot.providerSessionId,
+      driverKind: "test", driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    let resumed: unknown;
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onCheckpoint?.(snapshot);
+      await options.onSession?.(previousSession);
+      return result;
+    }).mockImplementationOnce(async options => {
+      resumed = options.persistedSession ?? options.existingSession;
+      return result;
+    });
+    const target = { kind: "remote" as const, transport: "sandbox" as const, environmentId: "retained-environment",
+      remoteCwd: "/workspace", runner: { execute: vi.fn() } };
+    const revalidate = vi.fn(async () => undefined);
+    const createBackend = state.createBackend.getMockImplementation()!;
+    const inspect = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery").mockImplementation(async request => ({
+      identity, checkpoint: request.loadCheckpoint(first)!, previousExecution: first, reuseProcess: true,
+      remote: { providerLeaseId: "retained-sandbox", remoteCwd: target.remoteCwd }, revalidate,
+    }));
+    const retainedBinding = vi.spyOn(controllerRecovery, "assertNativeRetainedSandboxBinding")
+      .mockResolvedValue({ remoteCwd: target.remoteCwd } as never);
+    const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+    const issueProjection = vi.spyOn(issueServiceModule, "issueService")
+      .mockReturnValue({ update: vi.fn(async () => null) } as never);
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(first), execution: first, runnerInstanceId: identity.runnerInstanceId,
+        useRunnerd: true, runnerExecutionTarget: target as never });
+      await closeIdleWarmNativeSessionsForRestart();
+      // The dead server saved no suspension receipt, and the box kept the Runner's idle, settled state.
+      await rm(join(root, "runner/runner-state.json"));
+      target.runner.execute.mockImplementation(async (request: { args: string[] }) => {
+        const script = request.args[1]!;
+        if (request.args[2] === "paperclip-runner-port-holders") return { exitCode: 0, timedOut: false, stderr: "",
+          stdout: `END\t0\t${createHash("sha256").update("").digest("hex")}\n` };
+        // The box was stopped and started again: the recorded Runner process no longer runs.
+        if (request.args[2] === "paperclip-runner-recovery-check") return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+        if (script.includes("base64")) {
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify({
+            ...durableRunnerState(identity, "ready"), outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null,
+          })).toString("base64") };
+        }
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: script.includes("cat --")
+          ? "nonce\n123\n2026-09-19T10:00:00.000Z\nretained-runner\nlinux:abcd-1234:100\n" : "" };
+      });
+      const db = leaseDb(next), select = db.select.bind(db);
+      db.select = ((fields?: Record<string, unknown>) => fields?.status === heartbeatRuns.status
+        && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson
+        ? priorNativeRunDb(first).select(fields as never) : select(fields as never)) as Db["select"];
+      const following = executePaperclipNativeSession({ db, execution: next, runnerInstanceId: identity.runnerInstanceId,
+        useRunnerd: true, runnerExecutionTarget: { ...target, providerKey: "daytona", leaseId: "next-lease",
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" } } as never });
+      await expect(following).resolves.toMatchObject({ exitCode: 0, sessionId: identity.normalizedSessionId });
+      expect(state.execute).toHaveBeenCalledTimes(2);
+      expect(resumed).toMatchObject({ providerSessionId: snapshot.providerSessionId });
+    } finally {
+      await closeIdleWarmNativeSessionsForRestart();
+      inspect.mockRestore(); retainedBinding.mockRestore(); restore.mockRestore(); issueProjection.mockRestore();
+      state.createBackend.mockReset().mockImplementation(createBackend);
+    }
+  });
+
   it("recovers retained system instructions on reattach_remote_runner after an authorized MCP-only tool refresh", async () => {
     const priorContext = nativeRuntimeContextFixture();
     const refreshedContext = structuredClone(priorContext);
