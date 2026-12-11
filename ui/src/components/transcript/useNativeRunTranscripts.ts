@@ -260,11 +260,15 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             covered = Math.max(covered, tracked.persisted);
             const afterSeq = run.conversationOnly ? cursor : Math.max(cursor, covered);
             if (afterSeq > cursor) persistedEventsByRunRef.current.set(run.id, null);
-            // Rows the socket delivered after a gap are already held: read only the gap.
+            // Rows the socket delivered after a gap are already held: read only up to the
+            // last missing row below them, in one request even when several gaps remain.
             const held = run.conversationOnly ? undefined : pendingEventsByRunRef.current.get(run.id);
             let limit = EVENT_PAGE_SIZE;
-            for (const seq of held?.keys() ?? []) {
-              if (seq > afterSeq) limit = Math.min(limit, Math.max(1, seq - afterSeq - 1));
+            const top = held?.size ? Math.max(...held.keys()) : 0;
+            if (held && top > afterSeq + 1) {
+              let end = top - 1;
+              while (end > afterSeq && held.has(end)) end -= 1;
+              if (end > afterSeq) limit = Math.min(limit, end - afterSeq);
             }
             const page = await readTranscriptRequest(
               (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, afterSeq, limit, { signal }),
@@ -274,13 +278,15 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             const last = page.at(-1);
             const nextCursor = last && last.seq > afterSeq ? last.seq : cursor;
             incoming.push(...page.filter((event) => event.seq > afterSeq));
-            if (held && limit < EVENT_PAGE_SIZE && page.length === limit && nextCursor > cursor && !isLive(run.status)) {
-              // The gap is filled and the run has ended, so no socket row will follow:
-              // take the held rows after the gap, then read on past them to the end.
+            if (held && limit < EVENT_PAGE_SIZE && page.length === limit && nextCursor > cursor) {
+              // The gap is filled: skip the held rows after it and fill the next gap at once.
+              // A finished run also reads on past its last held row, since no socket row
+              // will follow; a live run stops there and the socket delivers the rest.
               cursor = nextCursor;
               covered = cursor;
               while (held.has(covered + 1)) covered += 1;
-              continue;
+              if (!isLive(run.status) || [...held.keys()].some(seq => seq > covered)) continue;
+              break;
             }
             if (page.length < limit || nextCursor === cursor || limit < EVENT_PAGE_SIZE) {
               cursor = nextCursor;
