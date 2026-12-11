@@ -91,6 +91,7 @@ export function normalizeIssueQueuedCommentQueue(
             } } : {}),
           canEdit: entry?.canEdit === true,
           canDiscard: entry?.canDiscard === true,
+          ...(entry?.steeringPending === true ? { steeringPending: true as const } : {}),
         },
       ];
     })

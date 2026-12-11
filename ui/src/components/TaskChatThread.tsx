@@ -6017,10 +6017,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                               revision,
                             );
                           }}
-                          onSteer={async (commentId, revision) => {
+                          onSteer={async (commentId, revision, automatic) => {
                             if (!onSteerQueuedComment)
                               throw new Error("Steering is unavailable.");
-                            await onSteerQueuedComment(commentId, revision);
+                            return onSteerQueuedComment(commentId, revision, automatic);
                           }}
                           onInterrupt={
                             onInterruptQueued && queuedMessageQueue?.queueId
