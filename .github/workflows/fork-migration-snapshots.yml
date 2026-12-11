@@ -1,7 +1,8 @@
 name: Fork migration snapshots
 
 # Fork-only workflow: upstream has no file of this name, so upstream merges never conflict with it.
-# Fails a PR whose diff deletes or renames a migration snapshot; see .github/scripts/check-pr-migration-snapshots.mjs.
+# Checks migration snapshot preservation; see .github/scripts/check-pr-migration-snapshots.mjs.
+# Verified fork renumbers must also pass the schema/snapshot drift test.
 # The label events re-run it when `upstream-merge` is added or removed.
 on:
   pull_request:
@@ -22,15 +23,43 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Fetch upstream master
         run: git fetch --no-tags --quiet https://github.com/paperclipai/paperclip.git master
 
-      - name: Check that no migration snapshot is deleted or renamed
+      - name: Check migration snapshot preservation
+        id: preservation
         run: >-
           node .github/scripts/check-pr-migration-snapshots.mjs
           "${{ github.event.pull_request.base.sha }}"
           "${{ github.event.pull_request.head.sha }}"
           "$(git rev-parse FETCH_HEAD)"
+
+      - name: Setup Node.js
+        if: steps.preservation.outputs.fork_renumber == 'true'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        if: steps.preservation.outputs.fork_renumber == 'true'
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        env:
+          NPM_CONFIG_AUDIT: "false"
+          NPM_CONFIG_FUND: "false"
+          NPM_CONFIG_UPDATE_NOTIFIER: "false"
+        with:
+          version: 9.15.4
+          run_install: false
+
+      - name: Install database test dependencies
+        if: steps.preservation.outputs.fork_renumber == 'true'
+        run: pnpm --filter @paperclipai/db... --fail-if-no-match install --frozen-lockfile --ignore-scripts
+
+      - name: Check migration snapshot drift
+        if: steps.preservation.outputs.fork_renumber == 'true'
+        run: pnpm --filter @paperclipai/db --fail-if-no-match exec vitest run src/migration-snapshot-drift.test.ts
