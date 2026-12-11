@@ -465,6 +465,11 @@ export function TaskChatComposer({
   };
   const heldSendRef = useRef<HeldSend | null>(null);
   const [heldSend, setHeldSend] = useState<HeldSend | null>(null);
+  function stopResponse() {
+    // Stop cancels a pending Enter, not the draft it was meant to send.
+    heldSendRef.current = null;
+    return stopControl.stop();
+  }
   function setAttachments(
     update:
       | ComposerAttachment[]
@@ -1965,7 +1970,7 @@ export function TaskChatComposer({
               <ComposerStopButton
                 stopping={stopControl.stopping}
                 disabled={disabled}
-                onStop={() => void stopControl.stop()}
+                onStop={() => void stopResponse()}
                 variant="secondary"
                 testId="task-chat-composer-stop"
               />
@@ -1973,7 +1978,7 @@ export function TaskChatComposer({
             <SendControlGroup {...(offerDelivery ? { className: "flex shrink-0 items-center" } : {})}>
             <button
               type="button"
-              onClick={() => void (showStop ? stopControl.stop() : submit())}
+              onClick={() => void (showStop ? stopResponse() : submit())}
               disabled={showStop ? disabled || stopControl.stopping : sendDisabled}
               title={
                 showStop
