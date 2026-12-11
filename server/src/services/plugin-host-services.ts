@@ -43,6 +43,9 @@ import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { issueService } from "./issues.js";
+import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
+import { HttpError } from "../errors.js";
+import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { goalService } from "./goals.js";
 import { documentService } from "./documents.js";
@@ -934,6 +937,32 @@ export function buildHostServices(
       throw new Error("Issue not found");
     }
     return issue as Issue;
+  };
+  const assertPluginTaskModelPolicy = async (
+    companyId: string,
+    assigneeAgentId: unknown,
+    overrides: unknown,
+    point: Exclude<ModelPolicyPoint, "hire">,
+  ): Promise<void> => {
+    if (typeof assigneeAgentId !== "string" || !assigneeAgentId || !isModelPolicyConfigured() || !hasPiTaskModelChoice(overrides)) return;
+    const [assignee] = await db.select({
+      id: agentsTable.id,
+      role: agentsTable.role,
+      adapterConfig: agentsTable.adapterConfig,
+      adapterType: agentsTable.adapterType,
+    }).from(agentsTable).where(and(eq(agentsTable.companyId, companyId), eq(agentsTable.id, assigneeAgentId)));
+    try {
+      assertAgentTaskModelPolicy(assignee ?? null, overrides, point);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        const code = (error.details as { code?: unknown } | undefined)?.code;
+        if (code === "model_policy_required" || code === "model_policy_unavailable") {
+          // The worker bridge logs host errors; don't forward the original message or details.
+          throw new HttpError(error.status, code, { code });
+        }
+      }
+      throw error;
+    }
   };
   // Redact a relation summary so blocker/blocked edges pointing at an issue the
   // plugin cannot read are dropped, recursing into nested terminal blockers. An
@@ -2179,6 +2208,7 @@ export function buildHostServices(
             await requirePluginReadableIssue(sourceRun.issueId, companyId);
           }
         }
+        await assertPluginTaskModelPolicy(companyId, issueInput.assigneeAgentId, issueInput.assigneeAdapterOverrides, "task_create");
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
           originKind: normalizedOriginKind,
@@ -2220,6 +2250,13 @@ export function buildHostServices(
         delete patch.actorRunId;
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
+        }
+        const assigneeAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : existing.assigneeAgentId;
+        if (patch.assigneeAdapterOverrides !== undefined || assigneeAgentId !== existing.assigneeAgentId) {
+          // Omission carries the saved override to a new assignee; an explicit clear does not.
+          const overrides = patch.assigneeAdapterOverrides !== undefined
+            ? patch.assigneeAdapterOverrides : existing.assigneeAdapterOverrides;
+          await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign");
         }
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
