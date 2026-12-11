@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
@@ -222,15 +222,18 @@ export function ScheduleEditor({
     [customCron, preset],
   );
   const customValid = customError === null;
+  const previewCron = preset === "custom"
+    ? (customValid ? customCron : null)
+    : buildCron(preset, hour, minute, dayOfWeek, dayOfMonth);
   const preview = useMemo(() => {
-    if (preset !== "custom" || !customValid) return null;
-    if (shouldSkipScheduleCronPreview(customCron, timeZone)) return { kind: "unavailable" } as const;
+    if (previewCron === null) return null;
+    if (shouldSkipScheduleCronPreview(previewCron, timeZone)) return { kind: "unavailable" } as const;
     if (timeZone === "UTC") {
-      return { kind: "utc", fires: nextCronFires(customCron, 3, { timeZone }) } as const;
+      return { kind: "utc", fires: nextCronFires(previewCron, 3, { timeZone }) } as const;
     }
     // A return to the same cron and zone after an intervening draft gets a new identity.
-    return { kind: "zoned", cron: customCron, timeZone } as const;
-  }, [customCron, customValid, preset, timeZone]);
+    return { kind: "zoned", cron: previewCron, timeZone } as const;
+  }, [previewCron, timeZone]);
   const zonedRequest = preview?.kind === "zoned" ? preview : null;
   const [zonedResult, setZonedResult] = useState<{
     request: NonNullable<typeof zonedRequest>;
@@ -253,32 +256,36 @@ export function ScheduleEditor({
     : zonedResult && zonedResult.request === zonedRequest
       ? zonedResult.fires
       : null;
+  const nextLabel = nextFires?.length
+    ? `Next: ${nextFires.map((fire) => fire.toLocaleString(undefined, { timeZone })).join(", ")}.`
+    : null;
   const customMessage = customError ?? (
     preview?.kind === "unavailable" ? PREVIEW_UNAVAILABLE
       : nextFires ? getScheduleCronPreviewMessage(nextFires)
         : "Valid cron. Finding upcoming runs…"
   );
 
-  // Sync from external value changes
+  const emittedCron = useRef<string | null>(null);
   useEffect(() => {
+    const ownChange = value === emittedCron.current;
+    emittedCron.current = null;
     const p = parseCronToPreset(value);
-    setPreset(p.preset);
+    // A valid prefix can look like a preset. Only infer the mode on external changes.
+    if (!ownChange) setPreset(p.preset);
     setHour(p.hour);
     setMinute(p.minute);
     setDayOfWeek(p.dayOfWeek);
     setDayOfMonth(p.dayOfMonth);
-    if (p.preset === "custom") setCustomCron(value);
+    if (!ownChange && p.preset === "custom") setCustomCron(value);
   }, [value]);
 
   const emitChange = useCallback(
     (p: SchedulePreset, h: string, m: string, dow: string, dom: string, custom: string) => {
-      if (p === "custom") {
-        onChange(custom);
-      } else {
-        onChange(buildCron(p, h, m, dow, dom));
-      }
+      const cron = p === "custom" ? custom : buildCron(p, h, m, dow, dom);
+      emittedCron.current = cron === value ? null : cron;
+      onChange(cron);
     },
-    [onChange],
+    [onChange, value],
   );
 
   const handlePresetChange = (newPreset: SchedulePreset) => {
@@ -335,9 +342,7 @@ export function ScheduleEditor({
             aria-live="polite"
           >
             {customMessage}
-            {nextFires && nextFires.length > 0
-              ? ` Next: ${nextFires.map((fire) => fire.toLocaleString(undefined, { timeZone })).join(", ")}.`
-              : null}
+            {nextLabel ? ` ${nextLabel}` : null}
           </p>
         </div>
       ) : (
@@ -459,6 +464,12 @@ export function ScheduleEditor({
         </div>
       )}
       {trailing}
+      {preset !== "custom" && (
+        <p className={`text-xs text-muted-foreground${inline ? " basis-full" : ""}`} aria-live="polite">
+          {nextLabel ?? (preview?.kind === "unavailable" ? "Preview unavailable for this schedule."
+            : nextFires ? "No upcoming runs were found." : "Finding upcoming runs…")}
+        </p>
+      )}
     </div>
   );
 }
