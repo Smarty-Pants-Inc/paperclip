@@ -175,10 +175,12 @@ function stopOnlyAttempt(lease: Lease, attemptId: string) {
 /** A warm sandbox kept running for reuse whose task moved to another workspace:
  * stop it through the stop-only contract so the provider confirms the stop
  * before anything destroys it. The ownership settle verifies the move. */
-export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect, recovery: Record<string, unknown>) {
+export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect, recovery: Record<string, unknown>,
+  /** Checked in the same atomic update as the stop intent (for example, no successor run started meanwhile). */
+  condition?: SQL) {
   if (lease.status !== "retained" || lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId
     || !lease.providerLeaseId || lease.metadata?.pendingCleanupInFlight === true) return null;
-  return prepareStopAndRetain(db, lease, "retained", recovery);
+  return prepareStopAndRetain(db, lease, "retained", recovery, undefined, condition);
 }
 
 /** An ended run still owes unsaved files from this sandbox, and no stop-and-retain

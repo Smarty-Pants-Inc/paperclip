@@ -1367,10 +1367,11 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   } };
 }
 
-/** Whether a host-held warm session lives on this sandbox, so a stop of it owes that session's close first. */
-export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; providerLeaseId: string }): boolean {
+/** Whether a host-held warm session lives on this sandbox, so a stop of it owes that session's close first.
+ * With ownerRunId, only the session that run owns counts. */
+export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; providerLeaseId: string; ownerRunId?: string }): boolean {
   for (const entry of warmNativeSessions.values()) {
-    if (warmSessionMatchesCloseScope(entry, input)) return true;
+    if (warmSessionMatchesCloseScope(entry, input) && (input.ownerRunId === undefined || entry.runId === input.ownerRunId)) return true;
   }
   return false;
 }
@@ -1386,6 +1387,8 @@ export async function closeWarmNativeSessionsForEnvironment(input: {
   environmentId: string;
   providerLeaseId?: string;
   runId?: string;
+  /** Close only the session this run owns (the exact retained lease generation), never a successor's on the same sandbox. */
+  ownerRunId?: string;
   reason: string;
   forceStopUnsettled?: boolean;
   /** Arm the bounded idle-close retry after a first failed close, so a temporary failure can still save. */
@@ -1569,6 +1572,7 @@ async function closeIdleWarmNativeSessions(input: {
   environmentId?: string;
   providerLeaseId?: string;
   runId?: string;
+  ownerRunId?: string;
   reason: string;
   closeBusyOnRelease?: boolean;
   detachReleased?: boolean;
@@ -1653,7 +1657,8 @@ async function closeIdleWarmNativeSessions(input: {
     closingWarmNativeSessions.set(sessionId, closing);
     await closing;
   };
-  const owners = [...warmNativeSessions].filter(([, entry]) => warmSessionMatchesCloseScope(entry, input));
+  const owners = [...warmNativeSessions].filter(([, entry]) => warmSessionMatchesCloseScope(entry, input)
+    && (input.ownerRunId === undefined || entry.runId === input.ownerRunId));
   if (input.parallelSandboxes || input.abort) {
     // Restart admission is fair: each agent's newest owner first, round-robin
     // across company+agent groups ordered by their newest activity; then each

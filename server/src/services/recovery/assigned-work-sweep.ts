@@ -19,7 +19,7 @@ import {
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -65,6 +65,9 @@ import {
   CONTINUATION_REVIEW_MESSAGE,
   CONTINUATION_CAP_WINDOW_MS,
   evaluateAssignedWork,
+  liftablePause,
+  type PauseWait,
+  violationBehindPause,
   STALE_BLOCK_MS,
   NATIVE_STALL_MS,
   type AssignedWorkFacts,
@@ -173,6 +176,16 @@ function createPassLog() {
     },
     flush,
   };
+}
+
+/** The lifecycle holds a pause writes: the company's pause, and an agent's
+ * own pause by a person. Setup, budget and every other hold still hold. */
+const PAUSE_LIFECYCLE_HOLDS: ReadonlySet<string> = new Set(["company_paused", "manual"]);
+
+/** The invariant's view of a task's interruption presentation. */
+function interruptionFact(presentation: TaskInterruptionPresentation | null | undefined): AssignedWorkFacts["interruption"] {
+  return presentation ? { responsibility: presentation.responsibility, state: presentation.state,
+    userAction: presentation.userAction, nextRetryAt: presentation.nextRetryAt, canRetry: presentation.canRetry } : null;
 }
 
 function leftToWorkspaceWriterHold(status: string, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
@@ -385,14 +398,25 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           await readRemoteWorkspaceWriterHold(database, { companyId, authority }), at.getTime())) writerRefusedIssueIds.add(row.issueId);
       }
     }
-    const agentsById = new Map<string, typeof agents.$inferSelect & { invokable: boolean }>();
+    const agentsById = new Map<string, typeof agents.$inferSelect & { invokable: boolean; invokableUnpaused?: boolean }>();
     const companyAgents = agentRows.length ? await database.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
       reportsTo: agents.reportsTo, status: agents.status }).from(agents).where(eq(agents.companyId, companyId)) : [];
     for (const agent of agentRows as Array<typeof agents.$inferSelect>) {
       // An agent still being set up, or held by a lifecycle hold, takes no work
       // yet; its setup or release is the next move, not a continuation.
-      const ready = !isAgentAwaitingSetup(agent) && (agent.lifecycleHolds ?? []).length === 0;
-      agentsById.set(agent.id, { ...agent, invokable: ready && evaluateAgentInvokability(agent, companyAgents).invokable });
+      const holds = agent.lifecycleHolds ?? [];
+      const ready = !isAgentAwaitingSetup(agent) && holds.length === 0;
+      // Only the report reads this: what an agent held by a pause could do with
+      // the pause lifted. A pause writes its own hold, so lift those holds too.
+      // Lifted, a pause resumes the agent to the state it saved: one paused
+      // while still being set up goes back to its setup, not to work.
+      const otherHolds = holds.filter(hold => !PAUSE_LIFECYCLE_HOLDS.has(hold));
+      const pausedBy = agent.status === "paused" || otherHolds.length < holds.length;
+      const unpausedState = agent.lifecycleState === "paused" || agent.lifecycleState === "pausing"
+        ? agent.lifecycleOperation?.resumeState ?? "ready" : agent.lifecycleState;
+      agentsById.set(agent.id, { ...agent, invokable: ready && evaluateAgentInvokability(agent, companyAgents).invokable,
+        ...(pausedBy ? { invokableUnpaused: !isAgentAwaitingSetup({ lifecycleState: unpausedState, lifecycleHolds: otherHolds }) && otherHolds.length === 0
+          && evaluateAgentInvokability({ ...agent, status: agent.status === "paused" ? "idle" : agent.status }, companyAgents).invokable } : {}) });
     }
     const company = companyRows[0];
     const companyBudget = company?.pauseReason === "budget" || company?.pauseReason === "budget_exceeded";
@@ -529,8 +553,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         // Only a goal that is running and still wanted running starts turns by
         // itself; a paused, blocked or stopped goal waits for its person.
         sessionGoal: goal ? (goal.goalStatus === "active" && goal.goalDesiredState !== "paused" ? "active" : "paused") : null,
-        interruption: interruption ? { responsibility: interruption.responsibility, state: interruption.state,
-          userAction: interruption.userAction, nextRetryAt: interruption.nextRetryAt, canRetry: interruption.canRetry } : null,
+        interruption: interruptionFact(interruption),
         pendingInteractions: interactionCounts.get(issue.id) ?? 0,
         pendingApprovals: approvalCounts.get(issue.id) ?? 0,
         openBlockers: blockerCounts.get(issue.id) ?? 0,
@@ -541,7 +564,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           resumeAt: PROVIDER_LIMIT_CAUSES.includes(action.cause) && interruption?.nextRetryAt ? new Date(interruption.nextRetryAt) : null,
           continuedBySweep: !writerRefusedIssueIds.has(issue.id) && strandedHoldContinuesAutomatically(action,
             strandedRuns.get(String(action.evidence?.latestRunId ?? "")) ?? null, issue.assigneeAgentId, at) } : null,
-        agent: agent ? { status: agent.status, invokable: agent.invokable, updatedAt: agent.updatedAt, configDigest: agentConfigDigest(agent) } : null,
+        agent: agent ? { status: agent.status, invokable: agent.invokable, updatedAt: agent.updatedAt, configDigest: agentConfigDigest(agent),
+          ...(agent.invokableUnpaused === undefined ? {} : { invokableUnpaused: agent.invokableUnpaused }) } : null,
         companyPaused: company?.status === "paused",
         pauseHold,
         budgetStop: companyBudget || agent?.pauseReason === "budget" || agent?.pauseReason === "budget_exceeded",
@@ -1137,15 +1161,39 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const summary = { checked: rows.length, openTasks: Number(total?.count ?? rows.length), truncated,
       violationCountIsLowerBound: truncated, ok: {} as Record<string, number>,
       violations: {} as Record<string, number>, violationCount: 0, heldByRecoveryOwner: 0, staleBlocked: 0, settling: 0,
-      sample: [] as Array<{ identifier: string | null; status: string; reason: string }> };
+      sample: [] as Array<{ identifier: string | null; status: string; reason: string }>,
+      violationsBehindPause: 0, violationsBehindPauseByReason: {} as Record<string, number>, heldByRecoveryOwnerBehindPause: 0,
+      violationsBehindPauseSample: [] as Array<{ identifier: string | null; status: string; reason: string; behindPause: PauseWait }> };
     for (let index = 0; index < rows.length; index += 200) {
       const batch = rows.slice(index, index + 200);
       const facts = await loadFacts(companyId, batch);
+      const verdicts = new Map(batch.map(issue => [issue.id, evaluateAssignedWork(facts.get(issue.id)!, at)]));
+      // A task stuck behind a pause stays a pause wait (the sweep leaves it,
+      // so no paused agent is woken) and is counted apart here. The pause also
+      // shows on the task as a Resume, so project those tasks again unpaused.
+      const paused = batch.filter(issue => liftablePause(facts.get(issue.id)!, verdicts.get(issue.id)!));
+      const unpaused = paused.length ? await taskInterruptionPresentations(db, companyId, paused.map(issue => ({ id: issue.id,
+        companyId: issue.companyId, status: issue.status, assigneeAgentId: issue.assigneeAgentId, projectId: issue.projectId })),
+      { liftPause: true }) : new Map<string, TaskInterruptionPresentation | null>();
       for (const issue of batch) {
-        const verdict = evaluateAssignedWork(facts.get(issue.id)!, at);
+        const verdict = verdicts.get(issue.id)!;
         if (verdict.kind === "ok") {
           const key = verdict.clause === "live_run" ? "live_run" : verdict.clause === "pending_intent" ? `pending:${verdict.intent}` : `waiting:${verdict.reason}`;
           summary.ok[key] = (summary.ok[key] ?? 0) + 1;
+          const behind = unpaused.has(issue.id)
+            ? violationBehindPause(facts.get(issue.id)!, verdict, at, interruptionFact(unpaused.get(issue.id) ?? null)) : null;
+          if (behind) {
+            summary.violationsBehindPause += 1;
+            const reason = behind.verdict.reason;
+            summary.violationsBehindPauseByReason[reason] = (summary.violationsBehindPauseByReason[reason] ?? 0) + 1;
+            // A pause changes neither count: a block the hold's owner keeps is
+            // still held, as in heldByRecoveryOwner.
+            const hold = facts.get(issue.id)!.activeRecoveryAction;
+            if (issue.status === "blocked" && hold && !hold.continuedBySweep) summary.heldByRecoveryOwnerBehindPause += 1;
+            if (summary.violationsBehindPauseSample.length < 20) {
+              summary.violationsBehindPauseSample.push({ identifier: issue.identifier, status: issue.status, reason, behindPause: behind.pause });
+            }
+          }
         } else if (verdict.kind === "settling") summary.settling += 1;
         else if (verdict.kind === "violation") {
           if (verdict.stale) { summary.staleBlocked += 1; continue; }
