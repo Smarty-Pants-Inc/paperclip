@@ -3,6 +3,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 
 /**
  * Warm sandbox expiry.
@@ -42,6 +43,16 @@ export const WARM_WINDOW_EXPIRED_KEY = "warmWindowExpired";
 
 export const WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS = 2 * 60_000;
 
+/**
+ * Lease metadata: when the expiry next looks at a sandbox whose warm session this
+ * server still holds (epoch ms). That session saves only when it closes, and its
+ * idle close can run after the window ends (a person's Stop followed by a workspace
+ * copy-back retry keeps it busy). The expiry waits for it, at most WARM_CLOSE_HOLD_MS
+ * after the window end, then stops and keeps the sandbox as before.
+ */
+export const WARM_EXPIRY_RECHECK_AT_KEY = "warmExpiryRecheckAt";
+export const WARM_EXPIRY_RECHECK_MS = 15_000;
+
 const STOP_PAGE_SIZE = 25;
 
 function positiveWindowSql(value: ReturnType<typeof sql>) {
@@ -55,6 +66,12 @@ export function warmWindowEndsAtSql() {
     ${positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`)},
     ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS}), ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})`;
   return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS})`;
+}
+
+/** Epoch ms when the expiry next looks at the lease: its window end, or later while it waits for a held warm session's close. */
+function warmExpiryDueAtSql() {
+  return sql`greatest(${warmWindowEndsAtSql()},
+    coalesce(${positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_EXPIRY_RECHECK_AT_KEY}`)}, 0))`;
 }
 
 /**
@@ -95,7 +112,7 @@ export function warmSandboxExpiryCandidateCondition() {
 
 /** When the next retained warm sandbox's window ends, or null when none waits. */
 export async function nextWarmSandboxStopAt(db: Db): Promise<number | null> {
-  const [row] = await db.select({ next: sql<string | null>`min(${warmWindowEndsAtSql()})` })
+  const [row] = await db.select({ next: sql<string | null>`min(${warmExpiryDueAtSql()})` })
     .from(environmentLeases).where(warmSandboxExpiryCandidateCondition());
   return row?.next == null ? null : Number(row.next);
 }
@@ -108,10 +125,23 @@ export async function nextWarmSandboxStopAt(db: Db): Promise<number | null> {
 export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Promise<{ stopping: number }> {
   const ends = warmWindowEndsAtSql();
   const due = await db.select({ lease: environmentLeases, endsAt: sql<string>`${ends}` }).from(environmentLeases)
-    .where(and(warmSandboxExpiryCandidateCondition(), sql`${ends} <= ${now.getTime()}`))
+    .where(and(warmSandboxExpiryCandidateCondition(), sql`${warmExpiryDueAtSql()} <= ${now.getTime()}`))
     .orderBy(asc(environmentLeases.lastUsedAt)).limit(STOP_PAGE_SIZE);
   let stopping = 0;
   for (const { lease, endsAt } of due) {
+    // A warm session this server still holds on the sandbox saves only when it
+    // closes. Wait for that close (bounded), as the release path does, rather
+    // than stop the sandbox under it. The recheck time is a compare-and-swap on
+    // the exact retained row.
+    if (lease.environmentId && lease.providerLeaseId && Number(endsAt) + WARM_CLOSE_HOLD_MS > now.getTime()
+      && (await import("./native-runtime/native-session-executor.js")).warmNativeSessionHeldOnSandbox({
+        environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId })) {
+      await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+        || ${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS,
+          Number(endsAt) + WARM_CLOSE_HOLD_MS) })}::jsonb` })
+        .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "retained")));
+      continue;
+    }
     // The stop intent is a compare-and-swap on the exact retained row, so a run
     // that reacquired the sandbox since this read keeps it.
     const prepared = await prepareSupersededWarmSandboxStop(db, lease, {
