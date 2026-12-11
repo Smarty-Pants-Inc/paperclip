@@ -23,6 +23,7 @@ _PASS_DESCRIPTION = re.compile(
 _NAMED_FAILURE_REASON = re.compile(r"[a-z0-9-]{1,48}")
 _QUARANTINE_NOTICES = re.compile(r"(?:; [a-z0-9-]+: quarantined \(#[1-9][0-9]*\), not run)+\Z")
 _NO_JOURNEY_ADVISORY = "report-only: no journey named (not a journey verdict)"
+_RETIRED_ADVISORY = "report-only: no journey named (counted)"
 _PAGE_SIZE = 100
 _MAX_STATUS_PAGES = 10  # Bound each role's poll even if history is unexpectedly large.
 _POLL_SECONDS = 60
@@ -126,6 +127,8 @@ def _poll(api, role, number, sha, started_at, deadline, *, refuse_journey):
             raise RuntimeError("road status did not record the required headed-chat success with paired journeys")
     elif state == "success" and description == _NO_JOURNEY_ADVISORY:
         policy = "report-only"
+    elif state == "success" and description == _RETIRED_ADVISORY:
+        raise RuntimeError("stale advisory: retired road wording; refresh the fixture for a current verdict")
     elif state == "failure" and description.startswith("no journey: "):
         policy = "blocking"
     else:
