@@ -17,6 +17,7 @@ import {
   matchesAbandonedPreparedRemoteWorkspace,
   matchesReleasedUnchangedRemoteWorkspace,
 } from "./remote-workspace-abandoned-preparation.js";
+import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 
 export const workspaceRecoverySchema = z.object({
   schema: z.literal("paperclip.workspace-recovery.v1"),
@@ -100,7 +101,15 @@ export function savedWorkOffersRetry(state: { status: string; canRetry: boolean 
 export function workspaceRecoveryDisplay(evidence: Record<string, unknown>, runId: string | null,
   run?: { status: string | null; retryOffered: boolean }): ExecutionBlocker["workspaceRecovery"] {
   const state = readWorkspaceRecovery(evidence);
-  if (!state || state.runId !== runId) return undefined;
+  if (!state) {
+    const restore = evidence.workspaceRestoreRecovery as { schema?: unknown } | undefined;
+    if (evidence.workspaceRecovery == null && !("systemRecovery" in evidence) && runId && UUID_RE.test(runId)
+      && evidence.runId === runId && restore?.schema === LEGACY_WORKSPACE_RECOVERY_SCHEMA) {
+      return { status: "queued", stage: "verifying_stop", canRetry: false, message: "Recovering saved work…" };
+    }
+    return undefined;
+  }
+  if (state.runId !== runId) return undefined;
   return { status: state.status, stage: state.stage,
     canRetry: state.status === "blocked" && state.retryable === true,
     message: state.status === "queued" || state.status === "recovering" ? "Recovering saved work…"
