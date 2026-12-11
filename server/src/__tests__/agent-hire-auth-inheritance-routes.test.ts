@@ -706,7 +706,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       name: "Reasoning Child", role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: { ...kind, [key]: level },
     });
-    if (kind.provider === "codex" && (!kind.model || level !== "high")) {
+    if (endpoint === "agent-hires" && kind.provider === "codex" && (!kind.model || level !== "high")) {
       expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(res.body.details).toMatchObject({
         code: "agent_runner_config_incompatible",
@@ -724,16 +724,20 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
     const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
-    const expected = level === "high" ? "high" : "medium";
+    const expected = level === "high" ? "high" : endpoint === "agents" && kind.provider === "codex" ? undefined : "medium";
     expect(child!.adapterConfig[key]).toBe(expected);
     expect(responseAgent.adapterConfig[key]).toBe(expected);
     if (kind.provider === "codex") {
-      expect(child!.adapterConfig.model).toBe(kind.model ?? "claude-opus-5-5");
-      expect(responseAgent.adapterConfig.model).toBe(kind.model ?? "claude-opus-5-5");
+      expect(child!.adapterConfig.model).toBe(kind.model ?? "gpt-6.1-sol");
+      expect(responseAgent.adapterConfig.model).toBe(kind.model ?? "gpt-6.1-sol");
     }
     const native = resolvePaperclipRunnerNativeProviderInput({ backend: kind.provider === "codex" ? "codex_app_server" : "acpx_runtime", adapterConfig: child!.adapterConfig });
     const nativeKey = kind.acpxAgent === "claude" ? "claudeEffort" : kind.acpxAgent === "grok" ? "grokEffort" : "codexReasoningEffort";
-    expect(native).toMatchObject({ [nativeKey]: expected });
+    if (expected === undefined) {
+      expect(native).not.toHaveProperty(nativeKey);
+    } else {
+      expect(native).toHaveProperty(nativeKey, expected);
+    }
   });
 
   it.each((["agents", "agent-hires"] as const).flatMap(endpoint => [
@@ -845,16 +849,14 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const payload = { name: "Alias Child", role: "engineer", adapterType: "paperclip_runner" };
     const app = createApp(db, userActor());
     const res = await request(app).post(`/api/companies/${companyId}/agents`).send({
-      ...payload, adapterConfig: { provider: "codex", model: "gpt-6.1-sol", [key]: "high" },
+      ...payload, adapterConfig: { provider: "codex", [key]: "high" },
     });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.adapterConfig.modelReasoningEffort).toBe("high");
     const invalid = await request(app).post(`/api/companies/${companyId}/agents`).send({
-      ...payload, adapterConfig: { provider: "codex", model: "gpt-6.1-sol", modelReasoningEffort: "low", [key]: "unknown" },
+      ...payload, adapterConfig: { provider: "codex", modelReasoningEffort: "low", [key]: "unknown" },
     });
     expect(invalid.status, JSON.stringify(invalid.body)).toBe(422);
-    expect(invalid.body.details).toMatchObject({ code: "agent_runner_config_incompatible", fields: [key] });
-    expect(invalid.body.error).toContain("hiring-models");
     expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
   });
 

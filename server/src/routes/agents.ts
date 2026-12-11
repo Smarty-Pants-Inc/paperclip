@@ -2552,6 +2552,7 @@ export function agentRoutes(
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown> = {},
     requestedConfig: Record<string, unknown> = adapterConfig,
+    codexDefaultModel = "claude-opus-5-5", // Preserve the default for genuine legacy Codex submissions.
   ): Record<string, unknown> {
     const codex = adapterType === "codex_local";
     const claude = adapterType === "claude_local";
@@ -2561,7 +2562,7 @@ export function agentRoutes(
     if (model != null && (typeof model !== "string" || model.trim())) return adapterConfig;
     return {
       ...adapterConfig,
-      model: codex ? "claude-opus-5-5" : DEFAULT_CLAUDE_LOCAL_MODEL,
+      model: codex ? codexDefaultModel : DEFAULT_CLAUDE_LOCAL_MODEL,
     };
   }
 
@@ -2571,7 +2572,7 @@ export function agentRoutes(
     requestedConfig: Record<string, unknown> = adapterConfig,
     setupOnly = false,
     role?: unknown,
-    explicitNativeCodex = false,
+    nativeCodexChoices?: "required" | "provider-default",
   ): Record<string, unknown> {
     const native = adapterType === "paperclip_runner";
     if (native && adapterConfig.provider === "pi_rpc") {
@@ -2580,8 +2581,10 @@ export function agentRoutes(
       if (!setupOnly) assertPiHireModelPolicy(role, normalized);
       return normalized;
     }
-    const strictNativeCodex = explicitNativeCodex && native && agentHarnessType(adapterType, adapterConfig) === "codex_local";
-    const codex = strictNativeCodex || (native ? adapterConfig.provider === "codex" : adapterType === "codex_local");
+    const codex = native
+      ? adapterConfig.provider === "codex" || (nativeCodexChoices !== undefined && agentHarnessType(adapterType, adapterConfig) === "codex_local")
+      : adapterType === "codex_local";
+    const strictNativeCodex = native && codex && nativeCodexChoices === "required";
     const claude = native
       ? adapterConfig.provider === "acpx" && adapterConfig.acpxAgent === "claude"
       : adapterType === "claude_local";
@@ -2639,7 +2642,8 @@ export function agentRoutes(
     }
     const next = { ...adapterConfig };
     for (const key of keys) delete next[key];
-    if (!(strictNativeCodex && setupOnly && selected === undefined)) next[ownKey] = selected ?? "medium";
+    const leaveEffortUnset = (strictNativeCodex && setupOnly) || (codex && nativeCodexChoices === "provider-default");
+    if (selected !== undefined || !leaveEffortUnset) next[ownKey] = selected ?? "medium";
     return next;
   }
 
@@ -4915,12 +4919,12 @@ export function agentRoutes(
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     if (inheritRuntimeFrom !== "caller") {
       if (submittedNativeHire && hireInput.adapterType === "codex_local" && requestedHireConfig.provider === "codex") {
-        hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
+        hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, DEFAULT_CODEX_LOCAL_MODEL);
       }
-      hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role, submittedNativeHire);
+      hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role, submittedNativeHire ? "required" : undefined);
     } else if (inheritedHireConfig && hireInput.adapterType === "paperclip_runner" && agentHarnessType(hireInput.adapterType, hireInput.adapterConfig) === "codex_local") {
       // Validate only stored picks, without applying defaults or rewriting inherited settings.
-      applyReasoningCreateDefaults(hireInput.adapterType, inheritedHireConfig, inheritedHireConfig, false, hireInput.role, true);
+      applyReasoningCreateDefaults(hireInput.adapterType, inheritedHireConfig, inheritedHireConfig, false, hireInput.role, "required");
     }
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
@@ -5294,9 +5298,12 @@ export function agentRoutes(
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
       pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     if (submittedNativeCreate && createInput.adapterType === "codex_local" && requestedCreateConfig.provider === "codex") {
-      createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
+      createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, DEFAULT_CODEX_LOCAL_MODEL);
     }
-    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId), createInput.role, submittedNativeCreate);
+    const nativeCodexChoices = submittedNativeCreate
+      ? req.actor.type === "agent" ? "required" : "provider-default"
+      : undefined;
+    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId), createInput.role, nativeCodexChoices);
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
