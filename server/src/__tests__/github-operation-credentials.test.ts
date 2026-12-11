@@ -329,6 +329,62 @@ process.stdout.write(process.env.GH_TOKEN || '');
       expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: input.agentId, responsibleUserId: "A", repository: "second-org/app" }))
         .toMatchObject({ identitySource: "personal", grant: { id: personal.id } });
     });
+    async function dedicatedApp(input: Awaited<ReturnType<typeof seed>>, repositories: string) {
+      const selected = await grant(input, "robot", true);
+      vault.installations.set(selected.connectionId, { account: { login: repositories.trim().split("/")[0] }, repository_selection: "selected" });
+      await db.update(toolConnections).set({
+        config: { sourceTemplateKey: "github", connectionMethodKey: "app-installation", methodConfig: { repositories } },
+      }).where(eq(toolConnections.id, selected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: {},
+        credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.privateKey", versionSelector: "latest" }],
+      }).where(eq(connectionGrants.id, selected.id));
+      return selected;
+    }
+    it("uses an agent's own App grant only for repositories its connection serves", async () => {
+      const input = await seed();
+      const own = await dedicatedApp(input, "example-org/app,example-org/tools");
+      const fleet = await sharedApp(input, "second-org/app");
+      const select = (repository?: string) => resolveManagedGitHubIdentitySelection(db, input.companyId,
+        { agentId: input.agentId, responsibleUserId: "A", allowStandingDelegation: false, repository });
+      expect(await select("second-org/app")).toMatchObject({ identitySource: "dedicated", grant: { id: fleet.id } });
+      expect(await select("Second-Org/new")).toMatchObject({ identitySource: "dedicated", grant: { id: fleet.id } });
+      expect(await select("second-org")).toMatchObject({ grant: { id: fleet.id } });
+      expect(await select("example-org/app")).toMatchObject({ identitySource: "dedicated", grant: { id: own.id } });
+      expect(await select("example-org")).toMatchObject({ grant: { id: own.id } });
+      // Unchanged without a repository: the agent's own grant wins.
+      expect(await select()).toMatchObject({ identitySource: "dedicated", grant: { id: own.id } });
+      // A repository neither connection serves still fails closed and is named.
+      expect(await select("example-org/unlisted")).toMatchObject({ error: expect.stringContaining("example-org/unlisted") });
+      expect((await select("example-org/unlisted")).grant).toBeUndefined();
+      // The shell path: the broker's per-operation credential follows the same choice.
+      for (const [repository, selected] of [["second-org/app", fleet], ["example-org/tools", own]] as const) {
+        expect(await resolveGitHubOperationCredentials(db, { ...input, repository }))
+          .toMatchObject({ status: "available", grantId: selected.id, env: { GH_TOKEN: `app-token-${selected.connectionId}` } });
+      }
+      const auth = createGitRemoteAuthProvider(db, input.companyId, { agentId: input.agentId, heartbeatRunId: input.runId, responsibleUserId: "A" });
+      expect((await auth("https://github.com/second-org/app.git"))?.env.GH_TOKEN).toBe(`app-token-${fleet.connectionId}`);
+      expect((await auth("https://github.com/example-org/app.git"))?.env.GH_TOKEN).toBe(`app-token-${own.connectionId}`);
+    });
+    it("keeps an agent's own OAuth grant without a saved repository list for every repository", async () => {
+      const input = await seed();
+      const own = await grant(input, "robot", true);
+      await sharedApp(input, "second-org/app");
+      for (const repository of ["second-org/app", "example-org/app", undefined]) {
+        expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: input.agentId, responsibleUserId: "A", repository }))
+          .toMatchObject({ identitySource: "dedicated", grant: { id: own.id } });
+      }
+    });
+    it("leaves selection by repository unchanged for an agent with no grant of its own", async () => {
+      const input = await seed();
+      const other = await sharedApp(input, "example-org/app");
+      const fleet = await sharedApp(input, "second-org/app", new Date("2026-02-01"));
+      const select = (repository?: string) => resolveManagedGitHubIdentitySelection(db, input.companyId,
+        { agentId: input.agentId, responsibleUserId: "A", repository });
+      expect(await select("second-org/app")).toMatchObject({ grant: { id: fleet.id } });
+      expect(await select("example-org/app")).toMatchObject({ grant: { id: other.id } });
+      expect(await select()).toMatchObject({ grant: { id: other.id } });
+      expect(await select("elsewhere/x")).toMatchObject({ error: expect.stringContaining("elsewhere/x") });
+    });
     it.each(["config", "transportConfig"] as const)("reads only current GitHub identity connections via %s", async location => {
       const input = await seed(), selected = await grant(input, "A");
       const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, selected.connectionId));
