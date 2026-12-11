@@ -2618,7 +2618,7 @@ export class PaperclipRunnerToolAuthority {
       }
       if (assigneeAgentId) {
         // Under a deployment model policy this tool cannot give a native Pi agent work: it names no model or level.
-        const [assignee] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
+        const [assignee] = await tx.select({ id: agents.id, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
           .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
         assertNativeToolModelPolicy(assignee ?? null, "task_create");
       }
@@ -2881,7 +2881,7 @@ export class PaperclipRunnerToolAuthority {
         // After a retry's receipt is found (that retry only repairs a committed handoff) and before the old holder
         // is stopped: under a deployment model policy this tool cannot give a native Pi agent work, since it names
         // no model or level.
-        const [assignee] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
+        const [assignee] = await tx.select({ id: agents.id, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, role: agents.role })
           .from(agents).where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
         assertNativeToolModelPolicy(assignee ?? null, "task_reassign");
       }
