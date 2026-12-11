@@ -19,7 +19,8 @@ import { useSidebar } from "../context/SidebarContext";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { queryKeys } from "../lib/queryKeys";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
-import { AgentStatusBadge, AgentStatusCapsule } from "../components/StatusBadge";
+import { AgentStatusBadge } from "../components/StatusBadge";
+import { agentDisplayStatus } from "../lib/agent-status-presentation";
 import { EntityRow } from "../components/EntityRow";
 import { BuiltInLifecycleChip } from "../components/BuiltInAgentBadges";
 import { EmptyState } from "../components/EmptyState";
@@ -440,7 +441,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
           liveCount={liveRunByAgent.get(agent.id)!.liveCount}
         />
       )}
-      <AgentStatusBadge status={agent.status} />
+      <AgentStatusBadge status={agentDisplayStatus(agent)} />
     </div>
   );
 
