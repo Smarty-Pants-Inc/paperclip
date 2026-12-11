@@ -7811,8 +7811,8 @@ export function agentRoutes(
     // owns its undelivered input, not its already-recorded terminal status.
     // A Stop that carries a request id is the ordinary door's: its request-id rules decide it.
     if (!requestId && !["running", "queued"].includes(existing.status)) {
-      // A failed start's scheduled retry belongs to the stopped run: the same Stop withdraws it, on both doors.
-      // It goes first, so a Stop that is refused here has handed nothing back.
+      // A visible scheduled retry is still withdrawable. The locked startup reread below
+      // separately fences retirement renewal if the failed run still owns the task claim.
       if (existing.status === "failed") await withdrawRetry(existing);
       const settled = await settleStartupStop();
       if (settled) {
@@ -7860,10 +7860,10 @@ export function agentRoutes(
         if (typeof issueId !== "string" || !userId) return;
         await db.transaction(tx => returnQueuedStopInput(tx, { id: runId, companyId: existing.companyId, agentId: existing.agentId, issueId }, { userId, pressedAt })); };
       if (crossProcessWorkEnabled()) {
-        // One transaction records this press with its own target: the live turn, a hold for the
-        // first turn, or a no-op. The owner works from that record; this process only answers.
+        // One transaction admits against the current run and claim, not the route's initial status.
         const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
+        if (admitted.kind === "retirement_retry_stopped") await logStopActivity(admitted.run);
         // The owner that could not confirm the interrupt cancels the run: the press answers null (200)
         // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
@@ -7888,14 +7888,17 @@ export function agentRoutes(
           if (stoppedBeforeTurn.status === "running") await cancelStoppedRun();
           else {
             const settled = (await heartbeat.getRun(runId)) ?? stoppedBeforeTurn;
+            if (recordedRetirementRetryStop(settled)) await logStopActivity(settled);
             res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId));
           }
           return;
         }
         const [held] = await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))).returning({ id: heartbeatRuns.id });
-        // A hold whose own write matched no row (the run ended first) stopped nothing: no fence, no exemption.
+        // A hold whose write matched no row did not stop the turn. Only a separately
+        // admitted Stop on the failed Retry can veto retirement renewal here.
         if (!held) { await settle("missed"); const ended = (await heartbeat.getRun(runId)) ?? existing;
+          if (recordedRetirementRetryStop(ended)) await logStopActivity(ended);
           res.json(await runRedactions.redactForRun(ended.companyId, runId, withoutRunLogBookkeeping(ended), getActorInfo(req).actorId)); return; }
         await settle("confirmed");
         res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId));
@@ -7944,7 +7947,10 @@ export function agentRoutes(
       if (hold) throw conflict("Stop did not interrupt a reply. The workspace save is on hold. An owner or administrator can choose “Confirm the previous server stopped” on this task after verifying that the previous server and its file copy stopped.");
     }
     async function settleStartupStop() {
-      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null });
+      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId);
+    }
+    function recordedRetirementRetryStop(run: typeof heartbeatRuns.$inferSelect) {
+      return asRecord(run.resultJson?.retirementRetryStop)?.requestedAt === pressedAt;
     }
     async function returnWakeComments(target: Db, run: typeof heartbeatRuns.$inferSelect) {
       return returnPersonWakeComments(target, run, { pressedAt, userId: req.actor.userId ?? null });
@@ -7987,7 +7993,7 @@ export function agentRoutes(
     }
 
     if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation ||
-        (!requestId && existing.status === "failed" && run.status === "failed"))) {
+        recordedRetirementRetryStop(run) || (!requestId && existing.status === "failed" && run.status === "failed"))) {
       await logStopActivity(run);
       // Stop on a task still waiting in line: the run never started, so the
       // task should not keep looking in progress.
