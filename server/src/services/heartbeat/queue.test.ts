@@ -15,7 +15,6 @@ import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
 import { prepareConversationTurn, settleConversationTurn } from "../agent-conversations.js";
-import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -31,7 +30,7 @@ const automaticSteering = vi.hoisted(() => ({ available: false, closing: false, 
 vi.mock("../native-runtime/native-session-executor.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../native-runtime/native-session-executor.js")>();
   return { ...actual,
-    getNativeSessionSteeringState: async () => ({ disposition: automaticSteering.available && !automaticSteering.closing ? "available" : "temporarily_unavailable" }),
+    getNativeSessionSteeringState: async () => ({ disposition: automaticSteering.available ? "available" : "temporarily_unavailable" }),
     steerNativeSession: async (input: { correlationId: string }) => {
       if (automaticSteering.closing) throw new actual.NativeSessionSteeringError("steering_stale_turn", "Held turn is closing");
       automaticSteering.sent.push(input.correlationId);
@@ -256,7 +255,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     return { user, company, agent, issue, deps, queue: createHeartbeatQueue(db, deps) };
   }
 
-  it.each(["agent", "self", "person", "unavailable", "stopped", "reset", "fresh", "closing", "chat-disabled", "chat-default",
+  it.each(["agent", "self", "person", "unavailable", "stopped", "reset", "fresh", "closing", "chat-disabled", "chat-enabled",
     "system", "notice", "presentation", "completion", "stage", "unsupported"] as const)(
     "automatically steers committed comments through the existing ACK path (%s)", async scenario => {
       const f = await waitingConversationFixture();
@@ -272,10 +271,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
         resultJson: scenario === "stopped" ? { personStop: { requestedAt: new Date().toISOString() } } : {},
       }).returning();
       await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issue.id));
-      if (scenario === "agent" || scenario === "person" || scenario === "closing" || scenario === "chat-default") {
-        await appendHeartbeatRunEvent(db, { companyId: f.company.id, runId: run.id, agentId: recipient.id,
-          eventType: "turn.started", payload: { prpEvent: { turnId: "automatic-comment-turn" } } });
-      }
       const person = scenario === "person";
       const actorId = person ? f.user.id : scenario === "self" ? recipient.id : sender.id;
       const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
@@ -286,7 +281,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
         ...(scenario === "presentation" ? { metadata: { version: 1 as const, authorizationReason: "allow_chat_run_presentation", sections: [] } } : {}),
       }).returning();
       const flag = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
-      if (scenario === "chat-disabled") process.env.PAPERCLIP_AGENT_CHAT_STEERING = "false";
+      if (scenario === "chat-enabled") process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
       else delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
       automaticSteering.available = scenario !== "unavailable";
       automaticSteering.closing = scenario === "closing";
@@ -299,7 +294,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
           contextSnapshot: { issueId: f.issue.id, wakeCommentId: comment.id, wakeCommentIds: [comment.id],
             ...(scenario === "fresh" ? { forceFreshSession: true } : {}) },
         });
-        const expected = scenario === "agent" || scenario === "person" || scenario === "chat-default";
+        const expected = scenario === "agent" || scenario === "chat-enabled";
         const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
         const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, recipient.id));
         expect(automaticSteering.sent).toEqual(expected ? [comment.id] : []);
@@ -312,7 +307,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
           expect(wakes.filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
           expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, recipient.id))).toHaveLength(1);
           const activities = await db.select().from(activityLog).where(eq(activityLog.action, "issue.queued_comment_steered"));
-          expect(activities).toEqual([expect.objectContaining({ actorType: person ? "user" : "agent", actorId })]);
+          expect(activities).toEqual([expect.objectContaining({ actorType: "agent", actorId })]);
           expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.issue.id))).toHaveLength(1);
         } else expect(saved.resultJson?.queuedSteeringAcknowledgements).toBeUndefined();
         process.stdout.write(`AUTO_STEER_PG ${JSON.stringify({ scenario, runId: run.id, commentId: comment.id,
