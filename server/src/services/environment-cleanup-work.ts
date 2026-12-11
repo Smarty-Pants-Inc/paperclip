@@ -6,6 +6,7 @@ import {
   flushDeferredEnvironmentCleanup, hasDeferredEnvironmentCleanup, subscribeDeferredEnvironmentCleanup,
 } from "./environment-cleanup-notifications.js";
 import type { createInstanceScanLease } from "./instance-scan-lease.js";
+import { isIdleTaskDrainActive } from "./task-admission.js";
 
 type InstanceScanLease = ReturnType<typeof createInstanceScanLease>;
 
@@ -28,6 +29,7 @@ export function registerEnvironmentCleanupWork(
     let sweepComplete = false;
     let sharedDenied = false;
     let localPending = false;
+    let idleDrainNonemptyGeneration: number | null = null;
     const worker = coordinator.register(queue, {
       retryMs: spacing, pausePassiveMaintenance: true,
       onSettled: () => { requested++; },
@@ -61,9 +63,24 @@ export function registerEnvironmentCleanupWork(
       },
       // A sibling's acquisition cannot turn this worker's denial into admission.
       // Keep shared notification generations for the next admitted pass.
-      hasPending: async () => sharedDenied
-        ? localPending || hasDeferredEnvironmentCleanup(db)
-        : requested !== reconciled,
+      hasPending: async (runAllowed = true) => {
+        if (sharedDenied) return localPending || hasDeferredEnvironmentCleanup(db);
+        if (requested === reconciled) return false;
+        const generation = requested;
+        if (idleDrainNonemptyGeneration === generation) return true;
+        if (runAllowed || lease || !isIdleTaskDrainActive() || !sweepComplete) return true;
+        const due = await deadline();
+        if (requested !== generation || reconciled === generation || !isIdleTaskDrainActive() || !sweepComplete) {
+          return requested !== reconciled;
+        }
+        if (due !== null) {
+          idleDrainNonemptyGeneration = generation;
+          return true;
+        }
+        next = null;
+        reconciled = generation;
+        return false;
+      },
       nextRunAt: () => next,
     });
     return { ready: worker.ready, wake: () => { requested++; worker.wake(); } };
