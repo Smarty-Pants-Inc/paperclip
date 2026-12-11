@@ -2,6 +2,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { isConversationReset } from "../../../services/agent-conversations.js";
+import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
@@ -74,13 +75,19 @@ export async function steerCommittedQueuedComment(
       ? { actorType: "user" as const, actorId: comment.authorUserId, agentId: null, runId: null, agentApiKeyId: null }
       : null;
   if (!actor) return;
+  const allowLegacyAgentTurn = !crossProcessWorkEnabled() && comment.authorType === "agent" &&
+    Boolean(comment.authorAgentId) && actor.actorType === "agent" && actor.agentId === comment.authorAgentId &&
+    comment.authorAgentId !== row.issue.assigneeAgentId &&
+    (!row.issue.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "true");
   const queueState = { wake, state: "deferred" as const, queueRun: null };
   const board = await readBoardQueuedComments({ executor: db, issue: row.issue, activeRun: row.run, actor, queueState });
   if (board.state !== "deferred" || board.steeringDisposition !== "available" || board.queueId !== head.queueId ||
       board.targetRunId !== row.run.id || !board.entries.some(entry => entry.comment.id === head.commentId) ||
       board.entries.some(({ comment: item }) => isConversationReset(item.body))) return;
   if (comment.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
-  const accepted = await createBoardQueuedCommentSteering(db)({
+  const accepted = await createBoardQueuedCommentSteering(db, {
+    requireQueueHead: true, allowLegacyAgentTurn,
+  })({
     issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId,
   });
   await logActivity(db, { companyId: scope.companyId, ...actor, action: "issue.queued_comment_steered",
