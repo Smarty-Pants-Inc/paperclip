@@ -10,6 +10,7 @@ declare
   issue uuid := gen_random_uuid();
   destination_run uuid := gen_random_uuid();
   source_run uuid := gen_random_uuid();
+  later_run uuid := gen_random_uuid();
   native_session uuid := gen_random_uuid();
   pi_session uuid := gen_random_uuid();
   runner uuid := gen_random_uuid();
@@ -82,13 +83,30 @@ begin
   end if;
 
   update public.environment_leases set cleanup_status = 'success' where heartbeat_run_id = source_run;
+  insert into public.heartbeat_runs
+    (id, company_id, agent_id, status, runtime_mode, driver_kind, native_issue_id, native_session_id, started_at)
+    values (later_run, company, agent, 'failed', 'native', 'pi_rpc', issue, native_session, now() - interval '1 minute');
   insert into public.heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, created_at)
-    values (company, source_run, agent, 1, 'turn.accepted', last_admission);
+    values (company, source_run, agent, 1, 'turn.completed', source_finished),
+           (company, later_run, agent, 1, 'turn.completed', now() - interval '30 seconds');
+  if exists (select 1 from public.pi_history_restore_binding(company, destination_run, 'guard-destination')) then
+    raise exception 'A stamped destination with no owner admission must return zero rows';
+  end if;
+
+  insert into public.heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, created_at)
+    values (company, source_run, agent, 2, 'turn.accepted', last_admission - interval '1 second'),
+           (company, source_run, agent, 3, 'turn.started', last_admission);
   if (select count(*) = 1 and bool_and(
         agent_id = agent and predecessor_run_id = source_run and finished_at = source_finished
         and session_id = pi_session::text and last_admission_at = last_admission)
       from public.pi_history_restore_binding(company, destination_run, 'guard-destination')) is not true then
-    raise exception 'A complete binding must return exactly one predecessor, Pi session, and admission timestamp';
+    raise exception 'A complete binding must return exactly one predecessor, Pi session, and latest admission timestamp';
+  end if;
+
+  insert into public.heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, created_at)
+    values (company, later_run, agent, 2, 'turn.accepted', now() - interval '59 seconds');
+  if exists (select 1 from public.pi_history_restore_binding(company, destination_run, 'guard-destination')) then
+    raise exception 'An admitted later run must block a stamped binding without returning a sentinel';
   end if;
 end
 $guard$;

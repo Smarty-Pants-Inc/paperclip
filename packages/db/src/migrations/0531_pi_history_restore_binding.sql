@@ -94,12 +94,6 @@ owner as (
 owner_1 as (select * from owner where (select count(*) from owner) = 1),
 
 -- Only admitted turns count. A later run that never admitted a turn does not block restore.
-turn_events as (
-  select e.run_id, e.created_at
-    from public.heartbeat_run_events e
-   where e.company_id = p_company
-     and e.event_type in ('turn.accepted', 'turn.started')
-),
 later_runs as (
   select x.id
     from public.heartbeat_runs x, owner_1 o, dst_run_1 r
@@ -111,7 +105,12 @@ later_runs as (
      and x.id <> r.id
      and x.started_at > o.finished_at
      and x.started_at < r.started_at
-     and exists (select 1 from turn_events t where t.run_id = x.id)
+     and exists (
+       select 1 from public.heartbeat_run_events e
+        where e.run_id = x.id
+          and e.company_id = p_company
+          and e.event_type in ('turn.accepted', 'turn.started')
+     )
 ),
 
 -- Independently bind the owner run to its released source lease and matching stamp.
@@ -146,9 +145,22 @@ select o.agent_id,
          when o.session_id_after = o.native_session_id::text then null
          else o.session_id_after
        end as session_id,
-       (select max(t.created_at) from turn_events t where t.run_id = o.id) as last_admission_at
-  from owner_1 o, src_lease_1 s, dst_stamp st, allowed
- where (select count(*) from dst_stamp) = 1
+       admission.last_admission_at
+  from owner_1 o
+  cross join lateral (
+    select max(e.created_at) as last_admission_at
+      from public.heartbeat_run_events e
+     where e.run_id = o.id
+       and e.company_id = p_company
+       and e.event_type in ('turn.accepted', 'turn.started')
+     -- Aggregate only the owner's event range, not a walk of the company-wide time index.
+     group by e.run_id
+  ) admission
+  cross join src_lease_1 s
+  cross join dst_stamp st
+  cross join allowed
+ where admission.last_admission_at is not null
+   and (select count(*) from dst_stamp) = 1
    and (select count(*) from allowed) = 1
    and (select count(*) from later_runs) = 0
    and (o.session_id_after is null
