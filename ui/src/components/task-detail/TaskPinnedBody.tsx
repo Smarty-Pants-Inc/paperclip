@@ -1,4 +1,4 @@
-import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ChevronDown, ChevronUp, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -13,21 +13,23 @@ export interface TaskBriefEditor {
 
 type EditField = "subject" | "body";
 
-const compactControlClass = "text-muted-foreground hover:text-foreground max-md:size-(--sz-44px)";
+const briefControlClass = "text-muted-foreground hover:text-foreground focus-visible:ring-foreground focus-visible:[--ring:var(--foreground)]";
+const briefIconControlClass = cn(briefControlClass, "focus-visible:ring-inset max-md:size-(--sz-44px)");
+const briefScrollerClass = "overflow-y-auto rounded-sm focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-foreground";
+const editMenuItemClass = "max-md:min-h-(--sz-44px) focus-visible:outline-solid focus-visible:outline-(length:--focus-ring-stroke-width) focus-visible:outline-foreground focus-visible:-outline-offset-(--focus-ring-stroke-width)";
 const editControl = {
   type: "button",
   variant: "ghost",
   size: "sm",
-  className: "h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground max-md:min-h-(--sz-44px)",
+  className: cn(briefControlClass, "h-7 gap-1 px-2 text-xs max-md:min-h-(--sz-44px)"),
 } as const;
 
-export function TaskPinnedBody({ title, description, phone, className, expandedClassName, children }: {
+export function TaskPinnedBody({ title, description, phone, expandedClassName, children }: {
   title: string;
   description: string;
   phone: boolean;
-  className?: string;
   expandedClassName: string;
-  children: (subject: TaskBriefEditor, body: TaskBriefEditor) => { header: ReactNode; body: ReactNode };
+  children: (subject: TaskBriefEditor, body: TaskBriefEditor, collapseControl: ReactNode) => { subject: ReactNode; body: ReactNode };
 }) {
   const contentId = useId();
   const ref = useRef<HTMLDivElement>(null);
@@ -36,6 +38,7 @@ export function TaskPinnedBody({ title, description, phone, className, expandedC
   const focusDisclosure = useRef(false);
   const menuEdit = useRef<EditField | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
   const [threadHeight, setThreadHeight] = useState<number | null>(null);
   const [subjectEditSignal, setSubjectEditSignal] = useState(0);
   const [bodyEditSignal, setBodyEditSignal] = useState(0);
@@ -43,6 +46,9 @@ export function TaskPinnedBody({ title, description, phone, className, expandedC
   const [bodyEditing, setBodyEditing] = useState(false);
   const hasBody = Boolean(description.trim());
   const preview = useMemo(() => markdownToPlainText(description), [description]);
+  const editing = subjectEditing || bodyEditing;
+  // Composer focus temporarily folds the phone brief without changing the user's disclosure choice.
+  const showExpanded = expanded && (!phone || !composerFocused || editing);
 
   useLayoutEffect(() => {
     const viewport = ref.current?.closest<HTMLElement>(".task-chat-scroll-viewport");
@@ -55,11 +61,29 @@ export function TaskPinnedBody({ title, description, phone, className, expandedC
   }, []);
 
   useLayoutEffect(() => {
+    const thread = ref.current?.closest<HTMLElement>('[data-testid="task-chat-thread"]');
+    if (!phone || !thread) return;
+    const sync = (target: EventTarget | null) => {
+      const composer = target instanceof Element && target.closest(".paperclip-task-chat-composer");
+      setComposerFocused(Boolean(composer && thread.contains(composer)));
+    };
+    const onFocusIn = (event: FocusEvent) => sync(event.target);
+    const onFocusOut = (event: FocusEvent) => sync(event.relatedTarget);
+    sync(thread.ownerDocument.activeElement);
+    thread.addEventListener("focusin", onFocusIn);
+    thread.addEventListener("focusout", onFocusOut);
+    return () => {
+      thread.removeEventListener("focusin", onFocusIn);
+      thread.removeEventListener("focusout", onFocusOut);
+    };
+  }, [phone]);
+
+  useLayoutEffect(() => {
     if (!focusDisclosure.current) return;
     focusDisclosure.current = false;
-    if (expanded) collapseRef.current?.focus({ preventScroll: true });
+    if (showExpanded) collapseRef.current?.focus({ preventScroll: true });
     else expandRef.current?.focus();
-  }, [expanded]);
+  }, [showExpanded]);
 
   const onSubjectEditingChange = useCallback((editing: boolean) => {
     setSubjectEditing(editing);
@@ -79,15 +103,52 @@ export function TaskPinnedBody({ title, description, phone, className, expandedC
       setBodyEditSignal((signal) => signal + 1);
     }
   };
-  const editing = subjectEditing || bodyEditing;
-  const { header, body } = children(
+  // Keep the former FoldCurtain's 100/144px reading budget and 28px buffer,
+  // but scroll the full Markdown instead of adding another disclosure.
+  const bodyPreviewHeight = phone ? "var(--sz-100px)" : "calc(36 * var(--spacing))";
+  const readBodyLimit = `calc(${bodyPreviewHeight} + 7 * var(--spacing))`;
+  // Reserve the Collapse and edit rows plus the larger header layout's gaps.
+  const fixedHeight = phone
+    ? "calc(2 * var(--sz-44px) + 4 * var(--spacing))"
+    : "calc(var(--sz-36px) + 11 * var(--spacing))";
+  const viewportLimit = threadHeight === null
+    ? "var(--sz-50vh)"
+    : `${Math.min(threadHeight * 0.5, threadHeight - (phone && bodyEditing ? 130 : 240))}px`;
+  const viewportBudget = `max(calc(${fixedHeight} + 4 * var(--spacing)), ${viewportLimit})`;
+  const phoneReadingLimit = `calc(var(--sz-72px) + var(--sz-44px) + 4 * var(--spacing) + ${readBodyLimit})`;
+  const briefLimit = phone && !editing ? `min(${viewportBudget}, ${phoneReadingLimit})` : viewportBudget;
+  const availableForBody = `calc(var(--task-brief-height) - ${fixedHeight})`;
+
+  const { subject, body } = children(
     { editSignal: subjectEditSignal, onEditingChange: onSubjectEditingChange },
     { editSignal: bodyEditSignal, onEditingChange: onBodyEditingChange },
+    <Button
+      ref={collapseRef}
+      type="button"
+      variant="ghost"
+      size="icon-sm"
+      className={cn(briefIconControlClass, "sticky top-0 self-start aria-disabled:[&>svg]:opacity-50")}
+      aria-label="Collapse"
+      aria-expanded={true}
+      aria-controls={contentId}
+      aria-disabled={editing || undefined}
+      onPointerDown={(event) => {
+        // A disabled disclosure must not blur and commit the active editor.
+        if (editing) event.preventDefault();
+      }}
+      onClick={() => {
+        if (editing) return;
+        focusDisclosure.current = true;
+        setExpanded(false);
+      }}
+    >
+      <ChevronUp aria-hidden="true" />
+    </Button>,
   );
 
   return (
-    <div ref={ref} data-testid="issue-detail-header" className={className}>
-      {!expanded ? (
+    <div ref={ref}>
+      {!showExpanded ? (
         <div className="flex min-w-0 items-center gap-1">
           <div className={cn("min-w-0 flex-1", ANALYTICS_MASK_CLASS)}>
             <h2 className="truncate text-base font-semibold leading-5 text-foreground">{title}</h2>
@@ -104,12 +165,14 @@ export function TaskPinnedBody({ title, description, phone, className, expandedC
           ) : null}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button type="button" variant="ghost" size="icon-sm" className={compactControlClass} aria-label="Edit task brief">
+              <Button type="button" variant="ghost" size="icon-sm" className={briefIconControlClass} aria-label="Edit task brief">
                 <Pencil aria-hidden="true" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent
               align="end"
+              // Keep only the border in both default and refreshed flyout appearances.
+              className="shadow-none [--shadow-flyout:none]"
               // Open the editor after Radix releases menu focus; don't restore the trigger on selection.
               onCloseAutoFocus={(event) => {
                 const field = menuEdit.current;
@@ -119,8 +182,8 @@ export function TaskPinnedBody({ title, description, phone, className, expandedC
                 edit(field);
               }}
             >
-              <DropdownMenuItem className="max-md:min-h-(--sz-44px)" onSelect={() => { menuEdit.current = "subject"; }}>Edit subject</DropdownMenuItem>
-              <DropdownMenuItem className="max-md:min-h-(--sz-44px)" onSelect={() => { menuEdit.current = "body"; }}>Edit body</DropdownMenuItem>
+              <DropdownMenuItem className={editMenuItemClass} onSelect={() => { menuEdit.current = "subject"; }}>Edit subject</DropdownMenuItem>
+              <DropdownMenuItem className={editMenuItemClass} onSelect={() => { menuEdit.current = "body"; }}>Edit body</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
           <Button
@@ -128,7 +191,7 @@ export function TaskPinnedBody({ title, description, phone, className, expandedC
             type="button"
             variant="ghost"
             size="icon-sm"
-            className={compactControlClass}
+            className={briefIconControlClass}
             aria-label="Show more"
             aria-expanded={false}
             aria-controls={contentId}
@@ -142,10 +205,20 @@ export function TaskPinnedBody({ title, description, phone, className, expandedC
         </div>
       ) : null}
       {/* Keep the editors mounted for draft restoration, and laid out so a restored subject can measure its height. */}
-      <div id={contentId} aria-hidden={!expanded || undefined} inert={!expanded} className={expanded ? undefined : "invisible h-0 overflow-hidden"}>
-        <div className={expandedClassName}>
-          {header}
-          <div className="space-y-1">
+      <div id={contentId} aria-hidden={!showExpanded || undefined} inert={!showExpanded} className={showExpanded ? undefined : "invisible h-0 overflow-hidden"}>
+        <div
+          className={cn(expandedClassName, "flex max-h-(--task-brief-height) flex-col")}
+          style={{ "--task-brief-height": briefLimit } as CSSProperties}
+        >
+          <div
+            className={cn(briefScrollerClass, "min-h-(--sz-36px) max-md:min-h-(--sz-44px)")}
+            role="group"
+            aria-label="Task subject"
+            tabIndex={0}
+          >
+            {subject}
+          </div>
+          <div className="shrink-0 space-y-1">
             <div className="-mx-2 flex flex-wrap items-center gap-x-1">
               <Button {...editControl} onClick={() => edit("subject")}>
                 <Pencil className="size-3.5" aria-hidden="true" />
@@ -155,32 +228,11 @@ export function TaskPinnedBody({ title, description, phone, className, expandedC
                 <Pencil className="size-3.5" aria-hidden="true" />
                 Edit body
               </Button>
-              <Button
-                {...editControl}
-                ref={collapseRef}
-                className={cn(editControl.className, "aria-disabled:opacity-50")}
-                aria-expanded={true}
-                aria-controls={contentId}
-                aria-disabled={editing || undefined}
-                onClick={() => {
-                  if (editing) return;
-                  focusDisclosure.current = true;
-                  setExpanded(false);
-                }}
-              >
-                <ChevronUp className="size-3.5" aria-hidden="true" />
-                Collapse
-              </Button>
             </div>
             <div
               data-testid="task-pinned-body"
-              // The empty thread has no chat viewport to measure.
-              className="-mx-1 max-h-(--sz-50vh) overflow-y-auto rounded-sm focus-visible:ring-2 focus-visible:ring-ring max-md:[&>button]:min-h-(--sz-44px)"
-              style={{
-                maxHeight: threadHeight === null
-                  ? undefined
-                  : Math.max(96, Math.min(threadHeight * 0.5, threadHeight - (phone && bodyEditing ? 130 : 240))),
-              }}
+              className={cn(briefScrollerClass, "max-md:[&>button]:min-h-(--sz-44px)")}
+              style={{ maxHeight: bodyEditing ? availableForBody : `min(${availableForBody}, ${readBodyLimit})` }}
               role="group"
               aria-label="Task description"
               tabIndex={0}

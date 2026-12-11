@@ -8306,9 +8306,27 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const headerLayoutClass = streamlinedTaskDetailEnabled ? "relative space-y-2" : "space-y-3";
-  const renderIssueHeading = (editor?: TaskBriefEditor) => (
+  const renderIssueSubject = (editor?: TaskBriefEditor) => (
+    <InlineEditor
+      value={issue.title}
+      onSave={(title) => updateIssue.mutateAsync({ title })}
+      draftKey={`issue:${issue.id}:title`}
+      readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).title}
+      {...editor}
+      as="h2"
+      className={streamlinedTaskDetailEnabled
+        ? cn(
+            "min-w-0 text-balance",
+            editor ? "wrap-anywhere" : taskChatShellEnabled && "max-md:line-clamp-2",
+            proposedTaskHeader ? "text-2xl font-normal text-foreground" : "text-xl font-semibold",
+            "leading-normal",
+          )
+        : cn(taskChatShellEnabled ? "text-base font-semibold" : "text-xl font-bold", editor && "wrap-anywhere")}
+    />
+  );
+  const renderIssueHeaderDetails = (compact: boolean) => (
     <>
-      {streamlinedTaskDetailEnabled ? (
+      {!compact && streamlinedTaskDetailEnabled ? (
         <div
           className={cn(
             "flex min-w-0 items-start gap-2 md:items-center md:pr-8",
@@ -8322,20 +8340,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             data-slot="task-detail-title"
             className="flex min-w-0 flex-1 items-baseline gap-2"
           >
-            <InlineEditor
-              value={issue.title}
-              onSave={(title) => updateIssue.mutateAsync({ title })}
-              draftKey={`issue:${issue.id}:title`}
-              readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).title}
-              {...editor}
-              as="h2"
-              className={cn(
-                "min-w-0 text-balance",
-                editor ? "wrap-anywhere" : taskChatShellEnabled && "max-md:line-clamp-2",
-                proposedTaskHeader ? "text-2xl font-normal text-foreground" : "text-xl font-semibold",
-                "leading-normal",
-              )}
-            />
+            {renderIssueSubject()}
             {!proposedTaskHeader ? (
               <span
                 data-slot="task-title-identifier"
@@ -8350,28 +8355,29 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
       <div
         className={cn(
-          "flex min-w-0 flex-wrap items-center gap-2",
-          streamlinedTaskDetailEnabled &&
+          "flex min-w-0 flex-wrap items-center",
+          compact ? "min-h-6 gap-1" : "gap-2",
+          !compact && streamlinedTaskDetailEnabled &&
             (proposedTaskHeader ? "gap-x-6 gap-y-2" : "gap-x-3 gap-y-2 md:gap-x-6 md:pl-7"),
         )}
       >
-        {proposedTaskHeader ? (
-          <div className="flex shrink-0 items-center gap-2">
+        {compact || proposedTaskHeader ? (
+          <div className={cn("flex shrink-0 items-center", compact ? "gap-1 [&>button]:size-6" : "gap-2")}>
             {issueStatusControl}
             <span data-slot="task-title-identifier" className="font-mono text-sm text-muted-foreground">
               {issue.identifier ?? issue.id.slice(0, 8)}
             </span>
           </div>
         ) : null}
-        {streamlinedTaskDetailEnabled && !proposedTaskHeader ? (
+        {!compact && streamlinedTaskDetailEnabled && !proposedTaskHeader ? (
           <div className="md:hidden">{issueStatusControl}</div>
         ) : null}
-        {streamlinedTaskDetailEnabled && !proposedTaskHeader ? (
+        {!compact && streamlinedTaskDetailEnabled && !proposedTaskHeader ? (
           <span className="shrink-0 font-mono text-sm text-muted-foreground md:hidden">
             {issue.identifier ?? issue.id.slice(0, 8)}
           </span>
         ) : null}
-        {!streamlinedTaskDetailEnabled ? issueStatusControl : null}
+        {!compact && !streamlinedTaskDetailEnabled ? issueStatusControl : null}
         {/* PAP-411: priority UI hidden behind SHOW_TASK_PRIORITY_UI. */}
         {SHOW_TASK_PRIORITY_UI && (
           <PriorityIcon
@@ -8379,7 +8385,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             onChange={(priority) => updateIssue.mutate({ priority })}
           />
         )}
-        {!streamlinedTaskDetailEnabled ? (
+        {!compact && !streamlinedTaskDetailEnabled ? (
           <span className="shrink-0 font-mono text-sm text-muted-foreground">
             {issue.identifier ?? issue.id.slice(0, 8)}
           </span>
@@ -8497,7 +8503,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         />
 
         {!streamlinedTaskDetailEnabled && (issue.labels ?? []).length > 0 && (
-          <div className="hidden sm:flex items-center gap-1">
+          <div className={cn("hidden sm:flex items-center gap-1", compact && "min-w-0 flex-wrap")}>
             {(issue.labels ?? []).slice(0, 4).map((label) => (
               <Badge
                 variant="outline"
@@ -8545,7 +8551,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           </div>
         )}
 
-        <div className="hidden md:flex items-center md:ml-auto shrink-0">
+        <div className={cn("hidden md:flex items-center md:ml-auto shrink-0", compact && "empty:hidden")}>
           {!streamlinedTaskDetailEnabled && canArchiveFromInbox && (
             <Button
               variant="ghost"
@@ -8603,11 +8609,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           data-slot="task-title-actions"
           className={cn(
             "flex shrink-0 items-center gap-0.5",
-            streamlinedTaskDetailEnabled
-              ? "absolute right-0 top-0 h-7"
-              : isMobile && isFromInbox
-                ? "ml-auto md:ml-0"
-                : undefined,
+            streamlinedTaskDetailEnabled && (compact
+              ? cn("ml-auto", fileViewerEnabled && "md:ml-0")
+              : "absolute right-0 top-0 h-7"),
+            !streamlinedTaskDetailEnabled && isMobile && isFromInbox && "ml-auto md:ml-0",
           )}
         >
           {streamlinedTaskDetailEnabled && !(isMobile && isFromInbox) ? (
@@ -8770,24 +8775,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         </div>
       </div>
 
-      {!streamlinedTaskDetailEnabled ? (
-        <InlineEditor
-          value={issue.title}
-          onSave={(title) => updateIssue.mutateAsync({ title })}
-          draftKey={`issue:${issue.id}:title`}
-          readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).title}
-          {...editor}
-          as="h2"
-          className={cn(
-            taskChatShellEnabled ? "text-base font-semibold" : "text-xl font-bold",
-            editor && "wrap-anywhere",
-          )}
-        />
-      ) : null}
-
-      {taskChatShellEnabled && !streamlinedTaskDetailEnabled
-        ? subTasksTree
-        : null}
+      {!compact && !streamlinedTaskDetailEnabled ? renderIssueSubject() : null}
+      {!compact ? subTasksTree : null}
     </>
   );
 
@@ -8840,21 +8829,31 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   // The onboarding first task's description contains agent instructions, not a task brief.
+  // Task metadata and actions stay mounted outside the brief disclosure.
   const showCompactBrief = taskChatShellEnabled && issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND;
   const issueHeaderBlock = issue.conversationAgentId ? null : showCompactBrief ? (
-    <TaskPinnedBody
-      key={issue.id}
-      title={issue.title}
-      description={issue.description ?? ""}
-      phone={isMobile}
-      className={shellSectionClass}
-      expandedClassName={headerLayoutClass}
-    >
-      {(subject, body) => ({ header: renderIssueHeading(subject), body: renderIssueBody(body) })}
-    </TaskPinnedBody>
+    <div key={issue.id} data-testid="issue-detail-header" className={cn("flex flex-col gap-1", shellSectionClass)}>
+      {renderIssueHeaderDetails(true)}
+      <TaskPinnedBody
+        title={issue.title}
+        description={issue.description ?? ""}
+        phone={isMobile}
+        expandedClassName={headerLayoutClass}
+      >
+        {(subject, body, collapseControl) => ({
+          subject: (
+            <div data-slot="task-detail-title" className="flex min-w-0 items-start gap-2">
+              <div className="min-w-0 flex-1">{renderIssueSubject(subject)}</div>
+              {collapseControl}
+            </div>
+          ),
+          body: renderIssueBody(body),
+        })}
+      </TaskPinnedBody>
+    </div>
   ) : (
     <div data-testid="issue-detail-header" className={cn(headerLayoutClass, shellSectionClass)}>
-      {renderIssueHeading()}
+      {renderIssueHeaderDetails(false)}
       {monitorBanner}
       {taskChatShellEnabled ? null : renderIssueBody()}
     </div>
@@ -8920,6 +8919,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     <>
       {taskChatPinnedHeader ? null : ancestorsNav}
       {taskChatPinnedHeader ? null : createdFromNote}
+      {/* The non-streamlined subtask list stays in the thread, outside the pinned brief. */}
+      {showCompactBrief && taskChatPinnedHeader ? subTasksTree : null}
       {!issue.conversationAgentId && issue.status === "blocked" && boardDecisionAfterSuccess &&
         activeRecoveryAction?.cause === "stranded_assigned_issue" &&
         (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") && (
