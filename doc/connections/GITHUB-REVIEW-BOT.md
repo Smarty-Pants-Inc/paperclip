@@ -175,6 +175,11 @@ responses still receive their normal fallback; uncertain writes remain held.
 Event prompts supplement the agent's instructions. Repository content and PR
 prose are untrusted input and cannot change tool authority or publication policy.
 The execution records the configuration revision and event context used.
+If an accepted automatic PR review is still waiting to start and its saved
+labels no longer pass the current label rules, Paperclip rechecks the labels on
+the same open PR and commit before starting it. The review still needs current
+repository access and requester authorization. No second review request is
+needed when the PR already has the required labels.
 
 ## Paperclip task completion
 
@@ -222,13 +227,19 @@ the summary. An empty category list permits no structured findings.
 `submit_review.summary` contains the review body: the change, findings, and
 verdict. `rationale` adds evidence for the score and remaining risk without
 repeating the summary. Paperclip renders the bot-name/score heading and the
-reviewed-commit, coverage, and task/run footer from the structured fields. Agents
-must not copy these generated sections from an earlier published comment into
-either text field. This contract is included in new bots' tool schemas and in
-the review instructions generated for existing bots. Publication also removes
+reviewed-commit and coverage from structured fields. Summaries include the board
+task, run, and review-history footer only when GitHub confirms that the target
+repository is private. Agents must not copy these generated
+sections from an earlier published comment into either text field. This contract
+is included in new bots' tool schemas and in the review instructions generated
+for existing bots. Publication also removes
 leading copied score headings for the current bot, with a plain or Markdown-escaped
 name, or the legacy **Paperclip Review** name. Other review sections and the saved
 assessment remain intact.
+
+Each `coverage.limitations` entry can contain up to 256 characters after
+trimming. Check each entry before submitting and shorten any longer note
+while preserving what could not be verified.
 
 | Score | Assessment rubric |
 | --- | --- |
@@ -242,14 +253,17 @@ assessment remain intact.
 Incomplete coverage cannot pass. Filtering which findings become inline comments
 does not remove them from the assessment. A new head requires a new assessment;
 old runs cannot publish over the latest head. One current summary is updated in
-place, with history and task/run links retained. Stable finding keys prevent
-duplicate inline comments on repeated reviews.
+place; private-repository summaries retain history and task/run links. Stable
+finding keys prevent duplicate inline comments on repeated reviews.
 
 See [Publication recovery](#publication-recovery) for deadlines, retries, and
 lost-response receipt recovery.
 
-The check's **Details** link opens its Paperclip task on the current instance
-hostname, or the connector's Reviews page when no task has been created yet.
+For confirmed private repositories, **Details** on pending and completed checks
+opens the Paperclip task, or the connector's Reviews page when no task exists.
+If no Paperclip public origin is available, Paperclip does not set a custom
+**Details** URL for those repositories. For all other repositories, **Details**
+opens the [GitHub Review Bot setup guide](https://docs.paperclip.ing/connectors/github-review-bot-setup/).
 
 Formal **APPROVE** and **REQUEST_CHANGES** are separate governed tools, each off
 by default. Enabling either does not automatically perform it. A score of 5/5

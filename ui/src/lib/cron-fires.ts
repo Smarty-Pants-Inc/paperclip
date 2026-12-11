@@ -3,8 +3,8 @@
  *
  * Mirrors the server's timezone-aware cron tick (server/src/services/routines.ts
  * `nextCronTickInTimeZone`) closely enough for an illustrative preview: it parses
- * the same 5-field cron grammar and walks minute-by-minute, matching the cron
- * fields against wall-clock parts in the trigger's timezone via `Intl.DateTimeFormat`.
+ * the same 5-field cron grammar. UTC steps by cron field; other time zones walk
+ * eligible UTC days and match wall-clock parts via `Intl.DateTimeFormat`.
  *
  * This is preview-only — the authoritative `nextRunAt` is still computed server-side.
  */
@@ -137,7 +137,12 @@ interface ZonedParts {
   weekday: number;
 }
 
-function getZonedMinuteParts(date: Date, timeZone: string): ZonedParts {
+const zonedFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getZonedFormatter(timeZone: string): Intl.DateTimeFormat {
+  const cached = zonedFormatters.get(timeZone);
+  if (cached) return cached;
+
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone,
     year: "numeric",
@@ -148,12 +153,17 @@ function getZonedMinuteParts(date: Date, timeZone: string): ZonedParts {
     weekday: "short",
     hourCycle: "h23",
   });
+  zonedFormatters.set(timeZone, formatter);
+  return formatter;
+}
+
+function getZonedMinuteParts(date: Date, formatter: Intl.DateTimeFormat): ZonedParts {
   const map: Record<string, string> = {};
   for (const part of formatter.formatToParts(date)) {
     if (part.type !== "literal") map[part.type] = part.value;
   }
   const weekday = WEEKDAY_INDEX[map.weekday ?? ""];
-  if (weekday === undefined) throw new Error(`Unable to resolve weekday for ${timeZone}`);
+  if (weekday === undefined) throw new Error("Unable to resolve weekday");
   return {
     month: Number(map.month),
     day: Number(map.day),
@@ -163,20 +173,122 @@ function getZonedMinuteParts(date: Date, timeZone: string): ZonedParts {
   };
 }
 
-function matches(cron: ParsedCron, parts: ZonedParts): boolean {
-  const dayOfMonthMatches = cron.daysOfMonth.includes(parts.day);
-  const dayOfWeekMatches = cron.daysOfWeek.includes(parts.weekday);
-  const dayMatches =
-    !cron.daysOfMonthWildcard && !cron.daysOfWeekWildcard
-      ? dayOfMonthMatches || dayOfWeekMatches
-      : dayOfMonthMatches && dayOfWeekMatches;
+interface CronFireOptions {
+  after?: Date;
+  timeZone?: string;
+  semantics?: "routine-scheduler";
+}
 
+function matchesDay(cron: ParsedCron, day: number, weekday: number, matchScheduler: boolean): boolean {
+  const dayOfMonthMatches = cron.daysOfMonth.includes(day);
+  const dayOfWeekMatches = cron.daysOfWeek.includes(weekday);
+  return !matchScheduler && !cron.daysOfMonthWildcard && !cron.daysOfWeekWildcard
+    ? dayOfMonthMatches || dayOfWeekMatches
+    : dayOfMonthMatches && dayOfWeekMatches;
+}
+
+function matches(cron: ParsedCron, parts: ZonedParts, matchScheduler: boolean): boolean {
   return (
     cron.minutes.includes(parts.minute) &&
     cron.hours.includes(parts.hour) &&
     cron.months.includes(parts.month) &&
-    dayMatches
+    matchesDay(cron, parts.day, parts.weekday, matchScheduler)
   );
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+// nextCronTickInTimeZone searches five 366-day years for each occurrence.
+const SCHEDULER_SEARCH_WINDOW_MS = 5 * 366 * DAY_MS;
+
+function canMatchOnUtcDay(cron: ParsedCron, utcMidnight: number, matchScheduler: boolean): boolean {
+  // Zone offsets are less than 24h in either direction. Any instant on this
+  // UTC day falls on this or an adjacent local date, even across a DST change.
+  for (let offset = -1; offset <= 1; offset++) {
+    const day = new Date(utcMidnight + offset * DAY_MS);
+    if (cron.months.includes(day.getUTCMonth() + 1) && matchesDay(cron, day.getUTCDate(), day.getUTCDay(), matchScheduler)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function nextUtcFires(cron: ParsedCron, count: number, cursor: Date, matchScheduler: boolean): Date[] {
+  let end = cursor.getTime() + (matchScheduler ? SCHEDULER_SEARCH_WINDOW_MS : 3 * 366 * DAY_MS);
+  const fires: Date[] = [];
+  while (cursor.getTime() < end && fires.length < count) {
+    const month = cursor.getUTCMonth() + 1;
+    if (!cron.months.includes(month)) {
+      const nextMonth = cron.months.find((m) => m > month) ?? cron.months[0]! + 12;
+      cursor.setUTCHours(0, 0);
+      cursor.setUTCMonth(nextMonth - 1, 1);
+      continue;
+    }
+    if (!matchesDay(cron, cursor.getUTCDate(), cursor.getUTCDay(), matchScheduler)) {
+      cursor.setUTCHours(24, 0);
+      continue;
+    }
+    const hour = cursor.getUTCHours();
+    if (!cron.hours.includes(hour)) {
+      cursor.setUTCHours(cron.hours.find((h) => h > hour) ?? 24, 0);
+      continue;
+    }
+    const minute = cursor.getUTCMinutes();
+    if (!cron.minutes.includes(minute)) {
+      cursor.setUTCMinutes(cron.minutes.find((m) => m > minute) ?? 60);
+      continue;
+    }
+    fires.push(new Date(cursor.getTime()));
+    cursor.setUTCMinutes(minute + 1);
+    if (matchScheduler) end = cursor.getTime() + SCHEDULER_SEARCH_WINDOW_MS;
+  }
+  return fires;
+}
+
+function* walkCronFires(
+  expression: string | null | undefined,
+  count: number,
+  options: CronFireOptions,
+): Generator<void, Date[], void> {
+  const cron = parseCronExpression(expression);
+  if (!cron || count <= 0) return [];
+  const timeZone = options.timeZone ?? "UTC";
+  const after = options.after ?? new Date();
+  const matchScheduler = options.semantics === "routine-scheduler";
+
+  const cursor = new Date(after.getTime());
+  cursor.setUTCSeconds(0, 0);
+  cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+
+  if (timeZone === "UTC") return nextUtcFires(cron, count, cursor, matchScheduler);
+
+  const fires: Date[] = [];
+  try {
+    const formatter = getZonedFormatter(timeZone);
+    const sparseCalendar = !cron.daysOfMonthWildcard || cron.months.length !== 12;
+    let utcDayEnd = -Infinity;
+    let end = cursor.getTime() + (matchScheduler ? SCHEDULER_SEARCH_WINDOW_MS : 2 * 366 * DAY_MS);
+    for (let i = 0; cursor.getTime() < end && fires.length < count; i++) {
+      // Check the time budget in batches, including when skipping days.
+      if (i > 0 && i % 32 === 0) yield;
+      const instant = cursor.getTime();
+      if (sparseCalendar && instant >= utcDayEnd) {
+        const utcMidnight = Math.floor(instant / DAY_MS) * DAY_MS;
+        utcDayEnd = utcMidnight + DAY_MS;
+        if (!canMatchOnUtcDay(cron, utcMidnight, matchScheduler)) {
+          cursor.setTime(utcDayEnd);
+          continue;
+        }
+      }
+      // Keep the exact walk on possible days, including DST gaps and folds.
+      const matched = matches(cron, getZonedMinuteParts(cursor, formatter), matchScheduler);
+      if (matched) fires.push(new Date(instant));
+      cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+      if (matched && matchScheduler) end = cursor.getTime() + SCHEDULER_SEARCH_WINDOW_MS;
+    }
+  } catch {
+    // Invalid zones or dates cannot produce any more preview fires.
+  }
+  return fires;
 }
 
 /**
@@ -186,31 +298,36 @@ function matches(cron: ParsedCron, parts: ZonedParts): boolean {
 export function nextCronFires(
   expression: string | null | undefined,
   count: number,
-  options: { after?: Date; timeZone?: string } = {},
+  options: CronFireOptions = {},
 ): Date[] {
-  const cron = parseCronExpression(expression);
-  if (!cron || count <= 0) return [];
-  const timeZone = options.timeZone ?? "UTC";
-  const after = options.after ?? new Date();
-
-  const cursor = new Date(after.getTime());
-  cursor.setUTCSeconds(0, 0);
-  cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
-
-  const fires: Date[] = [];
-  // Preview-only bound: cap sparse or impossible schedules before they can stall the UI.
-  const maxIterations = 2 * 366 * 24 * 60;
-  for (let i = 0; i < maxIterations && fires.length < count; i++) {
-    let parts: ZonedParts;
-    try {
-      parts = getZonedMinuteParts(cursor, timeZone);
-    } catch {
-      return fires;
-    }
-    if (matches(cron, parts)) fires.push(new Date(cursor.getTime()));
-    cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+  const walk = walkCronFires(expression, count, options);
+  for (;;) {
+    const result = walk.next();
+    if (result.done) return result.value;
   }
-  return fires;
+}
+
+/** Schedule a preview anchored at invocation; cleanup cancels pending work. */
+export function scheduleZonedCronFires(
+  expression: string,
+  count: number,
+  options: Omit<CronFireOptions, "after">,
+  onComplete: (fires: Date[]) => void,
+): () => void {
+  const walk = walkCronFires(expression, count, { ...options, after: new Date() });
+  const run = () => {
+    const deadline = performance.now() + 6;
+    do {
+      const result = walk.next();
+      if (result.done) {
+        onComplete(result.value);
+        return;
+      }
+    } while (performance.now() < deadline);
+    timer = setTimeout(run, 0);
+  };
+  let timer = setTimeout(run, 0);
+  return () => clearTimeout(timer);
 }
 
 export type FireDisposition = "queued" | "coalesced" | "skipped";

@@ -218,6 +218,7 @@ import {
   systemNoticeLabelForTone,
 } from "../lib/system-notice-comment";
 import type {
+  IssueComment,
   IssueCommentMetadata,
   IssueCommentPresentation,
   SourceTrustMetadata,
@@ -658,7 +659,8 @@ interface IssueChatThreadProps {
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
     nativeCommand?: "swarm",
-  ) => Promise<void>;
+    chatDelivery?: import("@/lib/composer-draft").ChatSendDelivery,
+  ) => Promise<IssueComment | void>;
   onCancelRun?: () => Promise<void>;
   stopPending?: boolean;
   stopScope?: "leaf" | "subtree";
@@ -725,7 +727,7 @@ interface IssueChatThreadProps {
     orderedCommentIds: string[],
     revision: string,
   ) => Promise<void>;
-  onSteerQueuedComment?: (commentId: string, revision: string) => Promise<void>;
+  onSteerQueuedComment?: (commentId: string, revision: string, automatic?: boolean) => Promise<void | "pending">;
   /** Delay before an eligible queued message is steered automatically; null keeps every message queued. */
   queuedMessageAutoSteerDelayMs?: number | null;
   onDiscardQueuedComment?: (
@@ -1170,7 +1172,7 @@ function formatInteractionActorLabel(args: {
     return (
       userLabelMap?.get(userId) ??
       formatAssigneeUserLabel(userId, currentUserId, userLabelMap) ??
-      "Board"
+      "User"
     );
   }
   return "System";
@@ -6211,12 +6213,14 @@ export function IssueChatThread({
     onRefresh: onRefreshLatestComments,
   });
   const sendComposerComment = useCallback<IssueChatThreadProps["onAdd"]>(
-    async (body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand) => {
+    async (body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery) => {
       pendingSubmitScrollRef.current = true;
       clientRequestId ??= createUuid();
       const attempt = beginSubmission(clientRequestId, undefined, reopen);
       try {
-        await (nativeCommand
+        return await (chatDelivery
+          ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery)
+          : nativeCommand
           ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand)
           : runSettings
           ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings)
@@ -6231,8 +6235,9 @@ export function IssueChatThread({
   const runtime = usePaperclipIssueRuntime({
     messages,
     isRunning,
-    onSend: ({ body, reopen, reassignment, attachmentIds }) =>
-      sendComposerComment(body, reopen, reassignment, attachmentIds),
+    onSend: async ({ body, reopen, reassignment, attachmentIds }) => {
+      await sendComposerComment(body, reopen, reassignment, attachmentIds);
+    },
     onCancel: onCancelRun,
   });
 

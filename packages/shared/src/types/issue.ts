@@ -1160,8 +1160,20 @@ export type IssueCommentDerivedAuthorSource =
   | "run_id"
   | "run_log_comment_post";
 
+export type IssueCommentChatDeliveryIntent = {
+  mode: "queue" | "interrupt";
+  runId: string | null;
+  revision: string;
+  state: "pending" | "withdrawn";
+  /** Original POST outcome; its stale revision is not changed by an explicit, later handoff. */
+  submission?: { status: "unresolved" | "handled" } | { status: "stale_run"; revision: string };
+};
+
 export interface IssueComment {
   clientRequestId?: string | null;
+  chatDeliveryIntent?: IssueCommentChatDeliveryIntent | null;
+  /** The message was saved, but the named reply was no longer the current running reply. */
+  chatInterrupt?: { status: "not_applied"; reason: "stale_run" };
   conversationSessionGeneration?: number | null;
   id: string;
   companyId: string;
@@ -1226,6 +1238,8 @@ export interface IssueQueuedCommentEntry {
   position: number;
   canEdit: boolean;
   canDiscard: boolean;
+  /** An explicit Steer was recorded for this revision and is waiting for a safe send. */
+  steeringPending?: true;
 }
 
 /**

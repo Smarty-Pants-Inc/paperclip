@@ -22,6 +22,7 @@ import {
   environmentLeases,
   heartbeatRuns,
   issueRecoveryActions,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
   type Db,
@@ -59,6 +60,7 @@ import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-que
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
 const RECOVERY_CONTINUATION_PAGES_PER_PASS = 8;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
 /**
@@ -134,7 +136,7 @@ async function validateExecutionReconciliationInScope(
   let operatorContained = false;
   if (decision.controllerStopped !== undefined || decision.controllerAuthorityDigest !== undefined) {
     if (!decision.controllerStopped || !decision.controllerAuthorityDigest || !input.controllerContainment
-      || input.workspaceRepairOnly) throw conflict("Original-host controller containment requires its exact board recovery action.");
+      || input.workspaceRepairOnly) throw conflict("Original-host controller containment requires its exact user recovery action.");
     if (!telemetryDb) {
       throw new Error("controller_containment_requires_root_telemetry_db");
     }
@@ -600,7 +602,7 @@ export async function deliverReconciledExecutions(
         const inherited = parseObject(result.continuedSessionInput);
         const inheritedIds = inherited.runId === retried?.id && inherited.sessionId === retried?.nativeSessionId && Array.isArray(inherited.commentIds)
           ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [];
-        const inputIds = [...new Set([
+        const owedIds = [...new Set([
           ...queuedCommentIdsFromRunContext(retried?.contextSnapshot),
           ...(typeof wakeId === "string" ? [wakeId] : []),
           ...(retried ? readFirstTurnQueuedInputReceipt(retried)?.commentIds ?? [] : []),
@@ -608,6 +610,11 @@ export async function deliverReconciledExecutions(
             .filter(([, receipt]) => parseObject(receipt).status === "acknowledged").map(([id]) => id),
           ...inheritedIds,
         ])].filter(id => !settled.has(id));
+        const uuids = owedIds.filter(id => UUID.test(id));
+        const cardIds = new Set(uuids.length ? (await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.companyId, action.companyId), eq(issueThreadInteractions.issueId, task.id),
+          inArray(issueThreadInteractions.id, uuids)))).map(row => row.id) : []);
+        const inputIds = owedIds.filter(id => !cardIds.has(id));
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
         const run = await wake(action.returnOwnerAgentId, {

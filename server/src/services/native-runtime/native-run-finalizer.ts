@@ -1993,13 +1993,14 @@ export async function finalizeNativeRun(input: {
     // A person's Stop also starts no turn by itself: its decision carries no continuation wake.
     const stoppedContinuation = record(savedStop?.personStop).requestedAt !== undefined
       && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation");
-    if (nativeRunTurnStopRequested(savedStop)
-      && authoritativeIssue.status === "in_progress"
-      && (["done", "in_review"].includes(proposedDecision.statusAction) || stoppedContinuation))
+    const stoppedStatusOverride = nativeRunTurnStopRequested(savedStop)
+      && (proposedDecision.toStatus !== authoritativeIssue.status
+        || ["done", "in_review"].includes(proposedDecision.statusAction));
+    if (authoritativeIssue.status === "in_progress" && (stoppedStatusOverride || stoppedContinuation))
       proposedDecision = { ...proposedDecision, statusAction: "in_progress", toStatus: "in_progress",
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     // On any other status the task keeps the status and unblock note the person gave it.
-    else if (stoppedContinuation)
+    else if (stoppedStatusOverride || stoppedContinuation)
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);

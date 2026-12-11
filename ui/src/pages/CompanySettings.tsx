@@ -54,6 +54,7 @@ export function CompanySettings() {
   // General settings local state
   const [companyName, setCompanyName] = useState("");
   const [description, setDescription] = useState("");
+  const [instructionsPrefix, setInstructionsPrefix] = useState("");
   const [logoUrl, setLogoUrl] = useState("");
   const [logoUploadError, setLogoUploadError] = useState<string | null>(null);
   const [governance, setGovernance] = useState<InteractionResolverGovernance>({});
@@ -66,6 +67,10 @@ export function CompanySettings() {
   const savedDescription = selectedCompany?.description ?? "";
   const savedLogoUrl = selectedCompany?.logoUrl ?? "";
   const savedGovernance = selectedCompany?.interactionResolverGovernance;
+  const savedInstructionsPrefix = selectedCompany?.instructionsPrefix ?? "";
+  useEffect(() => {
+    setInstructionsPrefix(savedInstructionsPrefix);
+  }, [selectedCompanyId, savedInstructionsPrefix]);
   useEffect(() => {
     if (savedName === null) return;
     setCompanyName(savedName);
@@ -87,6 +92,14 @@ export function CompanySettings() {
       name: string;
       description: string | null;
     }) => companiesApi.update(selectedCompanyId!, data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    }
+  });
+
+  const instructionsPrefixMutation = useMutation({
+    mutationFn: (value: string) =>
+      companiesApi.update(selectedCompanyId!, { instructionsPrefix: value.trim() ? value : null }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     }
@@ -391,12 +404,36 @@ export function CompanySettings() {
         </div>
         <div>
           <ToggleField
-            label="Require board approval for new hires"
-            hint="New agent hires stay pending until approved by board."
+            label="Require approval for new hires"
+            hint="An authorized user must approve each hire before the agent can run."
             checked={!!selectedCompany.requireBoardApprovalForNewAgents}
             onChange={(v) => settingsMutation.mutate(v)}
             toggleTestId="company-settings-team-approval-toggle"
           />
+        </div>
+        <Field
+          label="Instructions prefix for new agents"
+          hint="Put first in every new agent's instructions file, whoever hires it. Leave empty to turn it off. It applies to agents hired or created after you save."
+        >
+          <textarea
+            className="w-full min-h-24 rounded-md border border-border bg-transparent px-2.5 py-1.5 font-mono text-xs outline-none"
+            value={instructionsPrefix}
+            placeholder="Optional text for every new agent"
+            onChange={(e) => setInstructionsPrefix(e.target.value)}
+            data-testid="company-settings-instructions-prefix"
+          />
+        </Field>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            onClick={() => instructionsPrefixMutation.mutate(instructionsPrefix)}
+            disabled={instructionsPrefixMutation.isPending || instructionsPrefix === savedInstructionsPrefix}
+          >
+            {instructionsPrefixMutation.isPending ? "Saving..." : "Save prefix"}
+          </Button>
+          {instructionsPrefixMutation.error ? (
+            <span className="text-xs text-destructive">{describeError(instructionsPrefixMutation.error).body}</span>
+          ) : null}
         </div>
       </div>
 

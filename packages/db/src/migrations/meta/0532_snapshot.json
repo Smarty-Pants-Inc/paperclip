@@ -1,6 +1,6 @@
 {
-  "id": "4a48531a-2e1d-4595-a64f-274b5d7ffb9a",
-  "prevId": "719eae4b-0d84-4b71-a2b8-de96ca10f834",
+  "id": "834aeb24-eeae-4ffb-9724-d887543bcdde",
+  "prevId": "7acb23e4-6676-4e7f-a2bd-3597f9cda7ba",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -17547,6 +17547,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "instructions_prefix": {
+          "name": "instructions_prefix",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "interaction_resolver_governance": {
           "name": "interaction_resolver_governance",
@@ -37614,6 +37620,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "log_excerpt_ref": {
+          "name": "log_excerpt_ref",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "log_span_index": {
+          "name": "log_span_index",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "log_bytes": {
           "name": "log_bytes",
           "type": "bigint",
@@ -37837,18 +37855,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "log_span_index": {
-          "name": "log_span_index",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "log_excerpt_ref": {
-          "name": "log_excerpt_ref",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -40906,6 +40912,12 @@
         },
         "metadata": {
           "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "chat_delivery_intent": {
+          "name": "chat_delivery_intent",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
@@ -49083,6 +49095,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "runner_retirement": {
+          "name": "runner_retirement",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "next_attempt_at": {
           "name": "next_attempt_at",
           "type": "timestamp with time zone",
@@ -49674,6 +49692,39 @@
           ]
         }
       },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.person_stop_receipts": {
+      "name": "person_stop_receipts",
+      "schema": "",
+      "columns": {
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "person_stop_receipts_run_id_heartbeat_runs_id_fk": {
+          "name": "person_stop_receipts_run_id_heartbeat_runs_id_fk",
+          "tableFrom": "person_stop_receipts",
+          "tableTo": "heartbeat_runs",
+          "columnsFrom": [
+            "run_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
@@ -72319,6 +72370,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "dot_device_cutover": {
+          "name": "dot_device_cutover",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         },
         "device_cutover_stack_id": {
           "name": "device_cutover_stack_id",

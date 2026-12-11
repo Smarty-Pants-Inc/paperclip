@@ -25,7 +25,7 @@ Returns agent details including chain of command.
 
 ## Read execution environment identity
 
-Board users with organization access can list environments with
+Users with organization access can list environments with
 `GET /api/companies/{companyId}/environments` or read one with
 `GET /api/environments/{environmentId}`. These routes read instance environments.
 A plugin environment includes `pluginDriver`, with `pluginKey` and `driverKey`,
@@ -212,7 +212,12 @@ The response contains:
 - `heldByRecoveryOwner`: violations that are blocked under an active recovery hold, which the hold's owner continues.
 - `staleBlocked`: tasks blocked by recovery more than 7 days ago. They are reported, not continued.
 - `settling`: tasks whose last run ended moments ago and are checked again shortly.
+- `violationsBehindPause` and `violationsBehindPauseByReason`: tasks that wait on a pause (counted in `ok` as `waiting:company_paused` or `waiting:agent_paused`) and would be violations if the pause were lifted, with counts by violation reason. Only the pause itself is lifted: the company's pause, a pause hold on the task's tree, or the agent's pause (its `paused` status and the lifecycle hold a pause writes, `company_paused` or `manual`). A task whose agent is missing, terminated, awaiting setup (including an agent paused before its setup finished) or held for another reason, such as a budget hold, still counts as a wait. These tasks are not in `violationCount`, and Paperclip does not continue them, so a pause never wakes an agent. While a company or agent is paused, `violationCount` can drop to 0 while tasks are still stuck; add `violationsBehindPause` to count them. Blocks older than 7 days are left out, as in `staleBlocked`.
 - `sample`: up to 20 violations with the task identifier, status and reason.
+- `heldByRecoveryOwnerBehindPause`: the tasks in `violationsBehindPause` that are blocked under an active recovery hold, which the hold's owner continues, as in `heldByRecoveryOwner`. A pause changes neither count: add it to `heldByRecoveryOwner` to count every held task, paused or not.
+- `heldForBoardWaits` and `heldForBoardWaitsByReason`: tasks that wait (counted in `ok`, read with any pause lifted) and that the board holds: an active recovery action the board owns, whatever its kind or cause and whatever the task's status, or a wait that is the board's move (`board_confirmation`, `board_response`, or a declared block whose unblock owner is the board; a person's own stop and a dependency wait are not). They are not violations. To count every task held for the board, add them to both the violations and the held tasks you count.
+- `heldForBoardInViolations`: violations (in `violationCount` or `violationsBehindPause`) under a board-owned hold that `heldByRecoveryOwner` and `heldByRecoveryOwnerBehindPause` leave out, for example an `in_progress` task. Add them to the held tasks only.
+- `violationsBehindPauseSample`: up to 20 tasks counted in `violationsBehindPause`, with the task identifier, status, violation reason and `behindPause` (`company_paused` or `agent_paused`). It is kept apart from `sample`, so a pause does not push violations out of `sample`.
 
 ## Org Chart
 
@@ -276,3 +281,63 @@ Any other value returns `422`. Only the current content is kept for a save
 record. When a save's content is no longer current, a read of that save returns
 `404` with code `INSTRUCTION_REVISION_CONTENT_NOT_RETAINED`. The save stays in
 the history list.
+
+## Computer File Uploads
+
+Upload large files directly into an agent's Paperclip Computer without buffering
+payloads through Node.js or hitting the 10 MB attachment limit. All endpoints
+require **board authentication** and company access. Cross-company requests
+return `404` to avoid revealing agent or session existence.
+
+```
+POST /api/agents/{agentId}/computer/files/upload-sessions
+PUT  /api/computer-transfers/{transferId}/content
+POST /api/agents/{agentId}/computer/files/upload-sessions/{transferId}/commit
+```
+
+### 1. Create an Upload Session
+
+```
+POST /api/agents/{agentId}/computer/files/upload-sessions
+```
+
+Body fields:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `remotePath` | string | yes | Destination path relative to `$HOME` (`data/archive.sqlite` or `~/data/archive.sqlite`). Rejects absolute paths, `..` traversal, control characters, and URIs. |
+| `sizeBytes` | integer | yes | Uncompressed file size in bytes. Capped at `PAPERCLIP_COMPUTER_UPLOAD_MAX_BYTES` (default 10 GiB). |
+| `transferSizeBytes` | integer | no | Compressed transfer size in bytes when `contentEncoding` is `"gzip"`. Defaults to `sizeBytes`. |
+| `sha256` | string | yes | 64-character hex SHA-256 digest of the uncompressed file. |
+| `contentEncoding` | `"identity" \| "gzip"` | no | Transfer encoding (default `"identity"`). |
+| `overwrite` | boolean | no | Replace an existing file at `remotePath` (default `false`). |
+
+Returns `201 Created` with `{ transferId, uploadUrl, uploadMethod, uploadHeaders, uploadTarget, remotePath, sizeBytes, sha256, contentEncoding, overwrite, expiresAt }`.
+
+- When S3 storage is configured (`uploadTarget: "s3_presigned"`), `uploadUrl` is a short-lived SigV4 presigned `PUT` URL bound to the exact `Content-Length`. Send only `uploadHeaders` (never Paperclip's `Authorization` header) to S3.
+- When local disk storage is configured (`uploadTarget: "local_stream"`), `uploadUrl` is `/api/computer-transfers/{transferId}/content`. Stream raw bytes via `PUT` with board credentials.
+- Sessions expire after 15 minutes; abandoned staged objects are deleted automatically. Per-company quotas bound concurrent active sessions and staged bytes (`429`).
+
+### 2. Commit the Upload
+
+```
+POST /api/agents/{agentId}/computer/files/upload-sessions/{transferId}/commit
+```
+
+Delivers the staged object into the agent's Paperclip Computer, decompresses if
+`contentEncoding` is `"gzip"`, verifies uncompressed `sizeBytes` and `sha256`,
+atomically installs the file at `$HOME/{remotePath}`, logs an
+`agent.computer_file_uploaded` activity event, and deletes all versions of the
+temporary staging object. Re-calling `commit` on an already-committed session
+returns the cached `200 OK` response idempotently.
+
+Common error responses:
+- `400`: Invalid `remotePath`, symlink escape, or missing staged object.
+- `401` / `403`: Unauthenticated or non-board actor.
+- `404`: Agent or transfer session not found (or belongs to another company).
+- `409`: Target file already exists with `overwrite: false`, or commit already in progress.
+- `410`: Upload session expired.
+- `413`: File exceeds maximum upload size.
+- `422`: Agent does not have an active Paperclip Computer environment, checksum/size mismatch, or invalid gzip stream.
+- `429`: Per-company active upload session or byte quota exceeded.
+

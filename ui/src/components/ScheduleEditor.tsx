@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
-import { nextCronFires, parseCronExpression } from "../lib/cron-fires";
+import { nextCronFires, parseCronExpression, scheduleZonedCronFires } from "../lib/cron-fires";
 
 export type SchedulePreset = "every_minute" | "every_hour" | "every_day" | "weekdays" | "weekly" | "monthly" | "custom";
 
@@ -152,55 +152,31 @@ function ordinalSuffix(n: number): string {
 
 export { describeSchedule };
 
-export function getScheduleCronValidation(cron: string): {
-  valid: boolean;
-  message: string;
-  nextFires: Date[];
-} {
+function getScheduleCronError(cron: string): string | null {
   const trimmed = cron.trim();
-  if (!trimmed) {
-    return {
-      valid: false,
-      message: "Enter a 5-field cron expression.",
-      nextFires: [],
-    };
-  }
+  if (!trimmed) return "Enter a 5-field cron expression.";
 
   const fields = trimmed.split(/\s+/);
-  if (fields.length !== 5) {
-    return {
-      valid: false,
-      message: `Use exactly 5 fields; this has ${fields.length}.`,
-      nextFires: [],
-    };
-  }
+  if (fields.length !== 5) return `Use exactly 5 fields; this has ${fields.length}.`;
 
   if (!parseCronExpression(trimmed)) {
-    return {
-      valid: false,
-      message: "Cron fields must use valid numbers, ranges, lists, wildcards, or steps.",
-      nextFires: [],
-    };
+    return "Cron fields must use valid numbers, ranges, lists, wildcards, or steps.";
   }
-
-  const nextFires = nextCronFires(trimmed, 3, { timeZone: "UTC" });
-  return {
-    valid: true,
-    message: nextFires.length > 0 ? "Valid cron." : "Valid cron, but no upcoming fires were found.",
-    nextFires,
-  };
+  return null;
 }
 
 export function ScheduleEditor({
   value,
   onChange,
   onValidityChange,
+  timeZone = "UTC",
   inline = false,
   trailing,
 }: {
   value: string;
   onChange: (cron: string) => void;
   onValidityChange?: (valid: boolean) => void;
+  timeZone?: string;
   /** Lay the frequency and its time controls out on one wrapping line. */
   inline?: boolean;
   /** Extra control placed after the time controls, such as a time zone picker. */
@@ -213,11 +189,45 @@ export function ScheduleEditor({
   const [dayOfWeek, setDayOfWeek] = useState(parsed.dayOfWeek);
   const [dayOfMonth, setDayOfMonth] = useState(parsed.dayOfMonth);
   const [customCron, setCustomCron] = useState(preset === "custom" ? value : "");
-  const customValidation = useMemo(() => getScheduleCronValidation(customCron), [customCron]);
+  const customError = useMemo(
+    () => (preset === "custom" ? getScheduleCronError(customCron) : null),
+    [customCron, preset],
+  );
+  const customValid = customError === null;
+  const preview = useMemo(() => {
+    if (preset !== "custom" || !customValid) return null;
+    // The routines scheduler (nextCronTickInTimeZone) requires both day fields to match.
+    const options = { timeZone, semantics: "routine-scheduler" } as const;
+    if (timeZone === "UTC") {
+      return { kind: "utc", fires: nextCronFires(customCron, 3, options) } as const;
+    }
+    // A return to the same cron and zone after an intervening draft gets a new identity.
+    return { kind: "zoned", cron: customCron, options } as const;
+  }, [customCron, customValid, preset, timeZone]);
+  const zonedRequest = preview?.kind === "zoned" ? preview : null;
+  const [zonedResult, setZonedResult] = useState<{
+    request: NonNullable<typeof zonedRequest>;
+    fires: Date[];
+  } | null>(null);
 
   useEffect(() => {
-    onValidityChange?.(preset !== "custom" || customValidation.valid);
-  }, [customValidation.valid, onValidityChange, preset]);
+    onValidityChange?.(customValid);
+  }, [customValid, onValidityChange, preset]);
+
+  useEffect(() => {
+    if (zonedRequest === null) return;
+    return scheduleZonedCronFires(zonedRequest.cron, 3, zonedRequest.options, (fires) => {
+      setZonedResult({ request: zonedRequest, fires });
+    });
+  }, [zonedRequest]);
+
+  const nextFires = preview?.kind === "utc"
+    ? preview.fires
+    : zonedResult && zonedResult.request === zonedRequest
+      ? zonedResult.fires
+      : null;
+  const customMessage = customError ?? (nextFires === null ? "Valid cron. Finding upcoming runs…"
+    : nextFires.length ? "Valid cron." : "Valid cron, but no upcoming fires were found.");
 
   // Sync from external value changes
   useEffect(() => {
@@ -276,27 +286,27 @@ export function ScheduleEditor({
               // their submit affordance in the same render. Relying solely on the
               // effect below leaves a one-tick window where an invalid draft still
               // reads as valid to the parent.
-              const nextValidation = getScheduleCronValidation(nextCron);
-              onValidityChange?.(nextValidation.valid);
-              if (nextValidation.valid) {
+              const valid = getScheduleCronError(nextCron) === null;
+              onValidityChange?.(valid);
+              if (valid) {
                 emitChange("custom", hour, minute, dayOfWeek, dayOfMonth, nextCron);
               }
             }}
             placeholder="0 10 * * *"
             aria-label="Cron expression"
-            aria-invalid={!customValidation.valid}
+            aria-invalid={!customValid}
             className="font-mono text-sm"
           />
           <p className="text-xs text-muted-foreground">
             Five fields: minute hour day-of-month month day-of-week
           </p>
           <p
-            className={customValidation.valid ? "text-xs text-muted-foreground" : "text-xs text-destructive"}
+            className={customValid ? "text-xs text-muted-foreground" : "text-xs text-destructive"}
             aria-live="polite"
           >
-            {customValidation.message}
-            {customValidation.valid && customValidation.nextFires.length > 0
-              ? ` Next: ${customValidation.nextFires.map((fire) => fire.toLocaleString()).join(", ")}.`
+            {customMessage}
+            {nextFires && nextFires.length > 0
+              ? ` Next: ${nextFires.map((fire) => fire.toLocaleString(undefined, { timeZone })).join(", ")}.`
               : null}
           </p>
         </div>

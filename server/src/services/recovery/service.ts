@@ -134,6 +134,7 @@ import {
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -698,6 +699,9 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  // A low-trust secret binding denial repeats until a person changes the
+  // agent's secrets or its trust preset.
+  "binding_not_allowed",
   ...TRUST_PRESET_DENY_REASONS,
 ]);
 
@@ -980,6 +984,13 @@ function isStrandedIssueRecoveryIssue(
   issue: Pick<RecoveryIssue, "originKind">,
 ) {
   return isStrandedIssueRecoveryOriginKind(issue.originKind);
+}
+
+function isManualPauseStop(latestRun: NonNullable<LatestIssueRun>): boolean {
+  const evidence = parseObject(parseObject(latestRun.resultJson).pauseStopEvidence);
+  const holds = parseObject(evidence.pauseStop).holds;
+  return isGovernancePauseStop({ status: latestRun.status, resultJson: evidence })
+    && Array.isArray(holds) && holds.includes("manual");
 }
 
 /**
@@ -4107,7 +4118,7 @@ export function recoveryService(
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
-        "- Recovery owner: board",
+        "- Recovery requires user input",
         "- Source ownership: unchanged; reassignment requires an explicit decision or a policy-defined serious failure.",
         "",
         "Next action: mark the task done if it is, or press Retry to let the agent continue from the saved work.",
@@ -5269,7 +5280,8 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         latestRun?.agentId === agentId &&
         latestRun.status === "cancelled" &&
-        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
+        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId)
+          || (agent.lifecycleHolds.includes("manual") && isManualPauseStop(latestRun)))
       ) {
         result.skipped += 1;
         continue;
@@ -5279,7 +5291,12 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         agent.lifecycleHolds.includes("manual") &&
         (issue.status === "todo" || issue.status === "in_progress") &&
-        !latestRun
+        (!latestRun ||
+          // A task waiting on its own durable path (a check its agent scheduled,
+          // a committed wait) is not stranded by a person's pause either: it
+          // keeps waiting, and the resumed agent's pass handles it as before.
+          (latestRun.agentId === agentId && latestRun.status === "succeeded" &&
+            await hasPersistedDurableWaitPath(issue, latestRun, pass)))
       ) {
         result.skipped += 1;
         continue;
@@ -5496,7 +5513,7 @@ export function recoveryService(
             // Name the actual gate: unpriced or unrecorded usage is not spend over the limit.
             comment:
               `Paperclip cannot safely continue automatic recovery because the budget does not allow new work: ${budgetBlock.reason} ` +
-              "The source assignment is unchanged and the board must choose the next action.",
+              "The source assignment is unchanged and a user must choose the next action.",
           });
           if (updated) {
             result.escalated += 1;
@@ -7150,6 +7167,7 @@ export function recoveryService(
                     inArray(nativeRunFinalizations.phase, [
                       "observed", "workspace_finalizing", "ready_for_assessment",
                       "arbitrating", "retryable_failure",
+                      ...(crossProcessWorkEnabled() ? ["committed"] : []),
                     ]),
                   ),
                   and(

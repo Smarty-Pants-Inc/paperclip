@@ -178,7 +178,8 @@ async function currentWorkspace(tx: Transaction, companyId: string, workspaceId:
   return workspace;
 }
 
-async function lockWorkspaceRunParents(tx: Transaction, companyId: string, runId: string, expectedIssueId?: string | null) {
+/** Acquire company → task → run before the caller locks the workspace. */
+export async function lockWorkspaceRunParents(tx: Transaction, companyId: string, runId: string, expectedIssueId?: string | null) {
   const fields = { nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
     contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'` };
   const [selected] = await tx.select(fields).from(heartbeatRuns).where(and(

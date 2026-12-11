@@ -33,6 +33,7 @@ import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunH
 import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { CoordinatorChatTaskHandoff } from "../coordinator/CoordinatorChatTaskHandoffs";
+import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatShimmerScope, useTaskChatShimmer } from "./TaskChatShimmer";
 import {
@@ -54,6 +55,7 @@ function currentActivityStatusItems(
       item.kind === "message" ||
       item.kind === "plan_document" ||
       item.kind === "task_handoff" ||
+      item.kind === "task_created" ||
       (item.kind === "protocol" &&
         (item.surface === "runtime_request" ||
           item.surface === "run_result" ||
@@ -376,6 +378,7 @@ function RunnerTurnContent({
   const acceptedWake = paperclipRunnerAcceptedResponseWake(turnItems, runId ?? undefined);
   const pendingWait = pendingWaitLabel ?? pendingRunWaitLabel(status, execution);
   const failed = terminalStatusFailed(status) && !pendingWait;
+  const cancelled = failed && status === "cancelled";
   const waitingForContinuation = !failed && !personStopped && (awaitingContinuation || (yielded && !acceptedWake));
   const observedFinal = paperclipRunnerFinalResponse(turnItems, {
     runId: runId ?? undefined,
@@ -450,7 +453,7 @@ function RunnerTurnContent({
     Boolean(final),
   ));
   // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
-  const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff");
+  const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff" || row.kind === "task_created");
   const completedDisclosure = !failed && !personStopped && !carriesTaskCards && Boolean(response || savedResponses?.length);
   const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
@@ -465,6 +468,7 @@ function RunnerTurnContent({
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
+      : row.kind === "task_created" ? <TaskChatTaskCreatedCard item={row} />
       : row.kind === "marker" ? <TaskChatMarker item={row} />
       : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
       : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null;
@@ -580,10 +584,10 @@ function RunnerTurnContent({
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
         runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse} /> : null;
-  const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
+  const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} cancelled={cancelled} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
-      ? "" : answerEndState({ duration, failed, personStopped,
+      ? "" : answerEndState({ duration, failed, cancelled, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
@@ -602,6 +606,7 @@ function RunnerTurnContent({
         <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /></>}
     /> });
   }
+  // The header owns named waits, including submission delays before a run ID exists.
   if (dockRunId === undefined && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
     parts.push({ key: "current-activity", content: <>
       {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}

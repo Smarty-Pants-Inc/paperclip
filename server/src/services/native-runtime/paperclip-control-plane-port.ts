@@ -686,6 +686,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       } catch {
       }
       await this.#onCommittedEvent?.(event, persisted.row.seq);
+      if (event.eventType === "turn.started" || event.eventType === "turn.accepted" || (event.eventType === "item.completed"
+        && (event.payload as { kind?: unknown } | null)?.kind === "steering_acknowledgement")) {
+        void import("../../modules/wake-queue/index.js").then(({ reconsiderQueuedCommentSteering }) =>
+          reconsiderQueuedCommentSteering(this.#db, { companyId: this.#binding.companyId,
+            issueId: this.#binding.issueId, agentId: this.#binding.agentId }),
+        ).catch(() => {});
+      }
       const diagnosticCodes = extractRunPlatformDiagnosticsFromEvent(
         persisted.row.eventType,
         persisted.row.message,

@@ -18,7 +18,7 @@ export async function deliverSteeredMessage(db: Db, input: {
 }) {
   return await storedSteeringAcknowledgement(input.executor ?? db, input.identity ?? {
     companyId: input.companyId, runId: input.runId, messageId: input.messageId,
-  }) ?? await steerNativeSession({
+  }, input.expectedTurnId) ?? await steerNativeSession({
     runId: input.runId, correlationId: input.messageId, message: input.message, expectedTurnId: input.expectedTurnId,
     onAcknowledged: input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined),
   });

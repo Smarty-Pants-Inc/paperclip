@@ -171,7 +171,6 @@ function uniqueAttachmentRefs(refs: AttachmentRef[]): AttachmentRef[] {
 export function TaskChatMessageBody({ item, text = item.text, testId, onImageClick, replayPartial = false, children, unheard = false }: {
   item: TaskChatMessageItem;
   text?: string;
-  /** The text on screen is not whole yet, so replays mask it (see `chatReplayContent`). */
   replayPartial?: boolean;
   testId?: string;
   unheard?: boolean;
@@ -542,7 +541,6 @@ function TaskChatBubbleContent({
           </div>
         )
       ) : timestamp || footerNotes.length > 0 ? (
-        // Timestamps are always visible (round 9) — no longer hover-revealed.
         <span className="px-1 text-(length:--text-micro) text-muted-foreground">
           {footerLine}
         </span>

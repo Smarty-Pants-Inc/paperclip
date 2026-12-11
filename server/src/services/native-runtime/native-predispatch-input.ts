@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
@@ -6,7 +7,7 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQu
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
-import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql } from "../queued-comment-delivery.js";
+import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql, steeredInputDeliveryRecords } from "../queued-comment-delivery.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
@@ -15,8 +16,7 @@ import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
 async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update">,
   issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
   const person = issue.conversationUserId ?? run.responsibleUserId;
-  if (!person || run.responsibleUserId !== person || issue.assigneeAgentId !== run.agentId ||
-      issue.executionRunId && issue.executionRunId !== run.id ||
+  if (issue.assigneeAgentId !== run.agentId || issue.executionRunId && issue.executionRunId !== run.id ||
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
         run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration)) return;
   const wakes = await pendingParkedReceipts(tx, issue, run).for("update");
@@ -25,7 +25,7 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   // Requested opening IDs, an unaccepted seal, and an uncited history read
   // do not prove delivery. A later Stop does not revoke an accepted seal,
   // whether its own release or a later run's release settles the receipt.
-  const delivered = await tx.selectDistinctOn([issueComments.id], { id: issueComments.id, runId: heartbeatRuns.id })
+  const delivered = person ? await tx.selectDistinctOn([issueComments.id], { id: issueComments.id, runId: heartbeatRuns.id })
     .from(heartbeatRuns).innerJoin(issueComments, and(
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
       eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
@@ -40,8 +40,25 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
         ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
       sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
         or ${readAndCitedCommentSql(heartbeatRuns)})`,
-    )).orderBy(issueComments.id, heartbeatRuns.id);
+    )).orderBy(issueComments.id, heartbeatRuns.id) : [];
   const owners = new Map(delivered.map(row => [row.id, row.runId]));
+  const steered = await steeredInputDeliveryRecords(tx, { companyId: run.companyId, issueId: issue.id,
+    agentId: run.agentId, commentIds: ids, commentCondition: currentConversationCommentCondition(),
+    ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
+  });
+  const revisions = new Map((await tx.select({ id: issueComments.id, body: issueComments.body, updatedAt: issueComments.updatedAt })
+    .from(issueComments).where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id),
+      inArray(issueComments.id, ids)))).map(comment => [comment.id, comment]));
+  const reservations = new Map(wakes.flatMap(wake => Object.entries(parseObject(wake.payload?.queuedSteeringReservations))
+    .map(([id, value]) => [id, parseObject(value)] as const)));
+  for (const row of steered) {
+    const comment = revisions.get(row.id), sent = reservations.get(row.id);
+    if (!comment || !sent || sent.commentUpdatedAt !== comment.updatedAt.toISOString() ||
+        sent.messageDigest !== createHash("sha256").update(comment.body).digest("hex") ||
+        typeof sent.expectedTurnId !== "string" || !sent.expectedTurnId ||
+        typeof row.turnId !== "string" || !row.turnId || sent.expectedTurnId !== row.turnId) continue;
+    owners.set(row.id, row.runId);
+  }
   const now = new Date();
   for (const wake of wakes) {
     const original = queuedCommentIdsFromWakePayload(wake.payload);

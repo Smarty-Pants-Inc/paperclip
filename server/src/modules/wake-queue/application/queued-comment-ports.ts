@@ -190,6 +190,7 @@ export type SteerQueuedCommentInput = {
   commentId: string;
   targetRunId: string;
   revision: string;
+  automatic?: true;
 };
 
 export interface QueuedCommentSteeringTransaction<Identity> {

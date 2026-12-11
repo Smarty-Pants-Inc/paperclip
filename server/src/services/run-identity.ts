@@ -10,7 +10,7 @@ import {
   runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
-import { conflict, forbidden } from "../errors.js";
+import { conflict, forbidden, HttpError } from "../errors.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run-task-binding.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -450,9 +450,19 @@ export async function prepareSteeredIdentity(
   });
 }
 
+export class PendingSteeredIdentityError extends HttpError {
+  constructor(readonly pendingMessageId: string | null) {
+    super(409, "A prior steering acknowledgement must be reconciled first");
+  }
+}
+
 export async function reserveSteeredIdentity(
   db: Db,
   input: Parameters<typeof prepareSteeredIdentity>[1],
+  options?: {
+    beforeReserve?: (executor: Parameters<Parameters<Db["transaction"]>[0]>[0], run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
+    expectedTurnId?: string;
+  },
 ) {
   return db.transaction(async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
@@ -466,6 +476,7 @@ export async function reserveSteeredIdentity(
         ),
       )
       .for("no key update");
+    if (run) await options?.beforeReserve?.(tx, run);
     // Processes started before the broker rollout keep their original environment.
     if (!run?.activeIdentityContextId) return null;
     const [pending] = await tx
@@ -479,12 +490,10 @@ export async function reserveSteeredIdentity(
       )
       .limit(1);
     if (pending && pending.messageId !== input.messageId) {
-      if (await storedSteeringAcknowledgement(tx, pending))
+      if (await storedSteeringAcknowledgement(tx, pending, options?.expectedTurnId))
         await acceptSteeredIdentity(tx, pending);
       else
-        throw conflict(
-          "A prior steering acknowledgement must be reconciled first",
-        );
+        throw new PendingSteeredIdentityError(pending.messageId);
     }
     const [existing] = await tx
       .select()
@@ -762,6 +771,7 @@ export async function reconcileSteeredIdentity(
 export async function storedSteeringAcknowledgement(
   executor: Pick<Db, "select">,
   context: Pick<RunIdentityContext, "companyId" | "runId" | "messageId">,
+  expectedTurnId?: string,
 ) {
   if (!context.messageId) return null;
   const [receipt] = await executor
@@ -775,6 +785,7 @@ export async function storedSteeringAcknowledgement(
         sql`${heartbeatRunEvents.sourceEventId} is not null`,
         sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'`,
         sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' like ${`%:steer:${context.messageId}`}`,
+        expectedTurnId ? sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${expectedTurnId}` : undefined,
       ),
     )
     .limit(1);

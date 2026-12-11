@@ -24,7 +24,6 @@ export function serverRunLimit(): number | null {
 }
 
 export function serverRunHasRoomSql(limit: number) {
-  // Use company/status probes and stop counting at the server limit.
   return sql<boolean>`(select count(*) < ${limit}::bigint from (
     select 1 from ${companies} cross join lateral (
       select 1 from ${heartbeatRuns}
