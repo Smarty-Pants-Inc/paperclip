@@ -296,7 +296,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       });
       const res = await hire(agentActor(companyId, parent.id), companyId, {
         name: "Private native Codex child", role: "engineer", adapterType: "paperclip_runner",
-        adapterConfig: { provider: "codex", model: "gpt-5.4" },
+        adapterConfig: { provider: "codex", model: "gpt-5.4", modelReasoningEffort: "medium" },
       });
       expect(res.status, JSON.stringify(res.body)).toBe(201);
       const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
@@ -706,6 +706,16 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       name: "Reasoning Child", role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: { ...kind, [key]: level },
     });
+    if (endpoint === "agent-hires" && kind.provider === "codex" && (!kind.model || level !== "high")) {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.details).toMatchObject({
+        code: "agent_runner_config_incompatible",
+        fields: [...(!kind.model ? ["model"] : []), ...(level !== "high" ? [key] : [])],
+      });
+      expect(res.body.error).toContain("hiring-models");
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+      return;
+    }
     if (level === "unknown" || typeof level === "number") {
       expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
@@ -714,16 +724,20 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
     const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
-    const expected = level === "high" ? "high" : "medium";
+    const expected = level === "high" ? "high" : endpoint === "agents" && kind.provider === "codex" ? undefined : "medium";
     expect(child!.adapterConfig[key]).toBe(expected);
     expect(responseAgent.adapterConfig[key]).toBe(expected);
     if (kind.provider === "codex") {
-      expect(child!.adapterConfig.model).toBe(kind.model ?? "claude-opus-5-5");
-      expect(responseAgent.adapterConfig.model).toBe(kind.model ?? "claude-opus-5-5");
+      expect(child!.adapterConfig.model).toBe(kind.model ?? "gpt-6.1-sol");
+      expect(responseAgent.adapterConfig.model).toBe(kind.model ?? "gpt-6.1-sol");
     }
     const native = resolvePaperclipRunnerNativeProviderInput({ backend: kind.provider === "codex" ? "codex_app_server" : "acpx_runtime", adapterConfig: child!.adapterConfig });
     const nativeKey = kind.acpxAgent === "claude" ? "claudeEffort" : kind.acpxAgent === "grok" ? "grokEffort" : "codexReasoningEffort";
-    expect(native).toMatchObject({ [nativeKey]: expected });
+    if (expected === undefined) {
+      expect(native).not.toHaveProperty(nativeKey);
+    } else {
+      expect(native).toHaveProperty(nativeKey, expected);
+    }
   });
 
   it.each((["agents", "agent-hires"] as const).flatMap(endpoint => [
@@ -764,7 +778,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       const res = await hire(agentActor(companyId, parent.id), companyId, {
         name: "Environment Child", role: "engineer", adapterType: "paperclip_runner",
         adapterConfig: { provider, ...(provider === "pi_rpc" ? { model: "paperclip/claude-opus-5-5", piRpcThinkingLevel: requestedEnvironment === environmentId ? "high" : "medium" }
-          : requestedEnvironment === environmentId ? { model: "gpt-6.1-sol", modelReasoningEffort: "high" } : {}) },
+          : { model: "gpt-6.1-sol", modelReasoningEffort: requestedEnvironment === environmentId ? "high" : "medium" }) },
         defaultEnvironmentId: requestedEnvironment,
       });
       expect(res.status, JSON.stringify(res.body)).toBe(201);
@@ -772,8 +786,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       const expectedEnvironment = requestedEnvironment === undefined ? environmentId : requestedEnvironment;
       expect(child!.defaultEnvironmentId).toBe(expectedEnvironment);
       expect(res.body.agent.defaultEnvironmentId).toBe(expectedEnvironment);
-      if (provider === "codex") expect(child!.adapterConfig.model)
-        .toBe(requestedEnvironment === environmentId ? "gpt-6.1-sol" : "claude-opus-5-5");
+      if (provider === "codex") expect(child!.adapterConfig.model).toBe("gpt-6.1-sol");
       expect(child!.adapterConfig[provider === "codex" ? "modelReasoningEffort" : "piRpcThinkingLevel"])
         .toBe(requestedEnvironment === environmentId ? "high" : "medium");
     }
@@ -816,10 +829,18 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Inherited Codex Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
     });
+    if (model === undefined) {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.details).toMatchObject({ code: "agent_runner_config_incompatible", fields: ["model"] });
+      expect(res.body.error).toContain("hiring-models");
+      const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+      expect(companyAgents).toEqual([{ id: parent.id }]);
+      return;
+    }
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
     expect(child!.adapterConfig.modelReasoningEffort).toBe("high");
-    expect(child!.adapterConfig.model).toBe(model ?? "gpt-6.1-sol");
+    expect(child!.adapterConfig.model).toBe(model);
     expect(child!.defaultEnvironmentId).toBe(environmentId);
   });
 

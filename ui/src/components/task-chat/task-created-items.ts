@@ -24,6 +24,7 @@ export function taskCreatedItems(
         blockerAttention: task.blockerAttention,
       },
       isSubtask: task.parentId === issueId,
+      originRunId: task.originRunId,
       timestamp: new Date(task.createdAt).toISOString(),
     }];
   });

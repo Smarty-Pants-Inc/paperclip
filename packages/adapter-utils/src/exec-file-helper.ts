@@ -14,16 +14,6 @@ import { promisify } from "node:util";
 // the same fields. If the helper cannot start in this process, every command
 // runs in-process as before. A command the helper already accepted is never run
 // a second time: if the helper dies with commands in flight, they fail.
-//
-// The helper leads its own process group, and what it starts stays in that
-// group. A helper that dies cannot stop what it started, so this process does:
-// it kills the helper's group and fails the commands only when the group is
-// gone. A failed command therefore has nothing left running. When this process
-// goes away instead, the helper kills its group itself.
-//
-// A command is sent only after the helper reported ready; until then it is
-// held here. So a helper that is not ready has run nothing, and its held
-// commands can run in-process without any of them running twice.
 
 const execFile = promisify(execFileCallback);
 
@@ -62,7 +52,6 @@ export const HELPER_READY_BOUND_MS = 5_000;
 export const HELPER_GROUP_GONE_BOUND_MS = 5_000;
 
 interface PendingCommand {
-  /** Hands the command to the helper. Called once, when the helper is ready. */
   send: () => void;
   settle: (reply: HelperReply) => void;
   fail: (error: Error) => void;
@@ -98,7 +87,6 @@ process.on("message", (message) => {
 process.send({ ready: true });
 `;
 
-// One helper per process, also when this module is loaded more than once.
 const shared = ((globalThis as Record<symbol, unknown>)[Symbol.for("paperclip.execFileHelper")] ??= {
   helper: null, unavailable: false, nextCommandId: 0,
 }) as { helper: Helper | null; unavailable: boolean; nextCommandId: number };
@@ -111,10 +99,6 @@ function reviveError(reply: HelperReply): Error {
   return reply.stdout === undefined ? error : Object.assign(error, { stdout: reply.stdout, stderr: reply.stderr ?? "" });
 }
 
-/**
- * Kills every process in the helper's group: the helper, when it is still
- * there, and whatever it started. False when no process of the group is left.
- */
 function killHelperGroup(child: ChildProcess): boolean {
   // Windows has no process groups; a pid of 0 would name this process's own.
   if (process.platform === "win32" || !child.pid) return false;

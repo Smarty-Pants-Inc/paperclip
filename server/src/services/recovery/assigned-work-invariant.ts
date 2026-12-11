@@ -183,7 +183,13 @@ export type AssignedWorkFacts = {
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
   workspaceWriterRefused?: boolean;
-  agent: { status: string; invokable: boolean; updatedAt?: Date; configDigest?: string } | null;
+  agent: { status: string; invokable: boolean; updatedAt?: Date; configDigest?: string;
+    /** Set only for an agent held by a pause (its `paused` status, or a
+     * pause's lifecycle hold): whether it could take work with the pause
+     * lifted (not awaiting setup, no other lifecycle hold, a valid reporting
+     * chain). Read only by `violationBehindPause`; absent on a `paused`
+     * agent means yes. */
+    invokableUnpaused?: boolean } | null;
   companyPaused: boolean;
   pauseHold: boolean;
   budgetStop: boolean;
@@ -285,6 +291,79 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
     return { kind: "violation", reason: "retry_offered", stale: false };
   }
   return { kind: "violation", reason: "no_pending_path", stale: false };
+}
+
+/** The waits that name a pause. */
+export type PauseWait = Extract<WaitingReason, "company_paused" | "agent_paused">;
+
+/**
+ * What a task that waits on a pause would be with the pause lifted. A pause
+ * is a wait in the invariant, so the sweep never wakes a paused agent; but a
+ * task that is stuck for another reason (a recovery block, no pending path)
+ * stays stuck behind the pause. The report counts it apart from
+ * `violationCount`. Only pause facts are lifted: the company's pause, a pause
+ * hold on the task's tree, and an agent's pause (its `paused` status and the
+ * lifecycle hold the pause wrote), when that is its only reason not to take
+ * work. A missing, terminated, awaiting-setup or otherwise held agent still waits.
+ * A pause also shows on the task as a Resume for a person; `unpausedInterruption`
+ * is the task's interruption projected without the pause, when the caller
+ * has it (omitted: the facts' own). Read-only: nothing acts on this verdict.
+ */
+export function violationBehindPause(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, now: Date = new Date(),
+  unpausedInterruption?: AssignedWorkFacts["interruption"]):
+  { pause: PauseWait; verdict: Extract<AssignedWorkVerdict, { kind: "violation" }> } | null {
+  const lifted = verdictWithPauseLifted(facts, verdict, now, unpausedInterruption);
+  if (!lifted || lifted.verdict.kind !== "violation" || lifted.verdict.stale) return null;
+  return { pause: lifted.pause, verdict: lifted.verdict };
+}
+
+/** For a pause wait, the verdict with only the pause lifted (as in
+ * `violationBehindPause`), whatever its kind; null when no pause explains the
+ * wait. Read-only. */
+export function verdictWithPauseLifted(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, now: Date = new Date(),
+  unpausedInterruption?: AssignedWorkFacts["interruption"]): { pause: PauseWait; verdict: AssignedWorkVerdict } | null {
+  const pause = liftablePause(facts, verdict);
+  if (!pause) return null;
+  const agent = facts.agent && agentHeldByPause(facts.agent)
+    ? { ...facts.agent, invokable: facts.agent.invokableUnpaused ?? true } : facts.agent;
+  const interruption = unpausedInterruption === undefined ? facts.interruption : unpausedInterruption;
+  return { pause, verdict: evaluateAssignedWork({ ...facts, companyPaused: false, pauseHold: false, agent, interruption }, now) };
+}
+
+/** Waits whose next move is the board's. */
+const BOARD_WAITS: ReadonlySet<WaitingReason> = new Set<WaitingReason>(["board_confirmation", "board_response"]);
+
+/**
+ * Whether the board holds the task: an active recovery action the board owns,
+ * whatever its kind or cause and whatever the task's status, that the sweep
+ * does not continue by itself; or, for a wait, a move that is the board's (a
+ * confirmation, a response, or a declared block whose unblock owner is the
+ * board; not a person's own stop or a dependency).
+ * Read only by the report.
+ */
+export function heldForBoard(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
+  const hold = facts.activeRecoveryAction;
+  if (hold && hold.ownerType === "board" && !hold.continuedBySweep) return true;
+  if (verdict.kind !== "ok" || verdict.clause !== "waiting") return false;
+  // A block names the board as its unblock owner only when the invariant reads
+  // it so; a person's own stop or a dependency is not the board's move, even
+  // when an earlier run's handoff still shows the task's Unblock.
+  return BOARD_WAITS.has(verdict.reason) || (verdict.reason === "assignee_declared_block"
+    && facts.issue.status === "blocked" && facts.issue.unblockOwner === "board" && facts.blockedBy !== "user");
+}
+
+/** For a pause wait, the pause that holds the task: the company's pause, or
+ * else a pause hold or the agent's `paused` status. A company pause can show
+ * as `agent_paused` too, through the Resume the task offers a person. */
+export function liftablePause(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): PauseWait | null {
+  if (verdict.kind !== "ok" || verdict.clause !== "waiting") return null;
+  if (verdict.reason !== "company_paused" && verdict.reason !== "agent_paused") return null;
+  if (facts.companyPaused) return "company_paused";
+  return facts.pauseHold || (facts.agent !== null && agentHeldByPause(facts.agent)) ? "agent_paused" : null;
+}
+
+function agentHeldByPause(agent: NonNullable<AssignedWorkFacts["agent"]>): boolean {
+  return agent.status === "paused" || agent.invokableUnpaused !== undefined;
 }
 
 function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = false): PendingIntent | null {

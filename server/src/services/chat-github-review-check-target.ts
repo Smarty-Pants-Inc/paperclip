@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 
+// Omitting non-private Details can default to the App homepage on POST or retain an old URL on PATCH.
+const GITHUB_REVIEW_SETUP_GUIDE_URL = "https://docs.paperclip.ing/connectors/github-review-bot-setup/";
+
 export type GitHubReviewPullHead = {
   head: { sha: string };
   base?: { repo?: { id?: number; private?: boolean; visibility?: string } | null } | null;
@@ -21,11 +24,11 @@ export type GitHubReviewCheckRun = {
 
 /** Callers list runs for the exact head in the bound repository. */
 export function githubReviewCheckTarget(
-  binding: { repository: string; repositoryId: string; endpointId: string; number: number; headSha: string; appId: string | null },
+  binding: { repositoryId: string; endpointId: string; number: number; headSha: string; appId: string | null },
   allowBoardMetadata: boolean,
   checks: readonly GitHubReviewCheckRun[],
 ) {
-  const { repository, repositoryId, endpointId, number, headSha, appId } = binding;
+  const { repositoryId, endpointId, number, headSha, appId } = binding;
   const legacyId = `${endpointId}:${number}:${headSha}`;
   const externalId = allowBoardMetadata ? legacyId : createHash("sha256")
     .update(JSON.stringify(["paperclip.github.review-check.v1", repositoryId, endpointId, number, headSha]))
@@ -35,6 +38,5 @@ export function githubReviewCheckTarget(
   const check = checks.find(item => matches(item, externalId)) ??
     (allowBoardMetadata ? undefined : checks.find(item =>
       (item.status === "queued" || item.status === "in_progress") && matches(item, legacyId)));
-  const pullUrl = `https://github.com/${repository.split("/").map(encodeURIComponent).join("/")}/pull/${number}`;
-  return { check, externalId, pullUrl };
+  return { check, externalId, nonPrivateDetailsUrl: GITHUB_REVIEW_SETUP_GUIDE_URL };
 }
