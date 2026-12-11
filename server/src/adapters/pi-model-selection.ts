@@ -47,10 +47,10 @@ export function isNativePiAgent(agent: { adapterType: string; adapterConfig: unk
 }
 
 /** A new native Pi agent (hire, create, approval) against the deployment's model policy, when it sets one. */
-export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>): void {
+export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>, agentId?: string | null): void {
   const policy = loadModelPolicy();
   if (!policy) return;
-  assertModelPolicy(policy, { point: "hire", role: typeof role === "string" ? role : null, model: config.model,
+  assertModelPolicy(policy, { point: "hire", role: typeof role === "string" ? role : null, agentId, model: config.model,
     thinking: config.piRpcThinkingLevel });
 }
 
@@ -58,14 +58,14 @@ export function assertPiHireModelPolicy(role: unknown, config: Record<string, un
  * and closed), so under a model policy they cannot give a native Pi agent new work: refused before any write,
  * wake or stop, pointing to the REST routes that can name both. */
 export function assertNativeToolModelPolicy(
-  assignee: { adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  assignee: { id?: string; adapterType: string; adapterConfig: unknown; role?: string | null } | null,
   point: Exclude<ModelPolicyPoint, "hire">,
 ): void {
   if (!isNativePiAgent(assignee)) return;
   const policy = loadModelPolicy();
   if (!policy) return;
   try {
-    assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: undefined, thinking: undefined });
+    assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, model: undefined, thinking: undefined });
   } catch (error) {
     if (!(error instanceof HttpError)) throw error;
     throw unprocessable(`${error.message} This tool cannot name them: use POST /api/companies/{companyId}/issues or `
@@ -77,7 +77,7 @@ export function assertNativeToolModelPolicy(
  * names both the provider/model and the level (nothing is inherited from the assignee), checked against the
  * assignee's role. Other assignees and servers without a policy keep stock behavior. */
 export function assertAgentTaskModelPolicy(
-  assignee: { adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  assignee: { id?: string; adapterType: string; adapterConfig: unknown; role?: string | null } | null,
   overrides: unknown,
   point: Exclude<ModelPolicyPoint, "hire">,
 ): void {
@@ -86,7 +86,7 @@ export function assertAgentTaskModelPolicy(
   if (!policy) return;
   const config = parseObject(parseObject(overrides).adapterConfig);
   const thinking = PI_TASK_LEVEL_KEYS.map(key => config[key]).find(value => !isUnchosenPiTaskLevel(value));
-  assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: config.model, thinking });
+  assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, model: config.model, thinking });
 }
 
 /** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761): an incomplete request
