@@ -10,11 +10,12 @@ import { HttpError, unprocessable } from "../errors.js";
  * either set, a missing, unreadable or malformed copy, or one whose own `sha256` or recomputed digest is not
  * the expected one, refuses every new agent and assignment (fail closed).
  *
- * The digest is SHA-256 over the canonical JSON object {"rows", "exceptions"}: sorted keys, compact separators,
- * UTF-8. A row is chosen by the agent's server-bound role: the row whose `v2_roles` include it and whose
+ * The digest is SHA-256 over the canonical JSON object {"version", "rows", "exceptions", "floors"}: sorted keys,
+ * compact separators, UTF-8. The floors are required: a table without them is not admitted. A row is chosen by the agent's server-bound role: the row whose `v2_roles` include it and whose
  * `v2_points` include the point. A role on no row is refused, never defaulted. A pick is admitted when the row
  * allows it and it meets the floors, or when an unexpired recorded exception for that role or the row's class
- * names exactly that model and level and it meets the floors. Both values must be named; nothing is inherited.
+ * names exactly that model and level, links its approval (an http or https URL) and meets the floors. Both values
+ * must be named; nothing is inherited.
  */
 export type ModelPolicyPoint = "hire" | "task_create" | "task_reassign";
 type Pick = { model: string; thinking: string };
@@ -37,14 +38,17 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function modelPolicyDigest(table: { rows: unknown; exceptions: unknown }): string {
-  return createHash("sha256").update(canonicalJson({ rows: table.rows, exceptions: table.exceptions }), "utf8").digest("hex");
+type DigestFields = { version: unknown; rows: unknown; exceptions: unknown; floors: unknown };
+
+export function modelPolicyDigest(table: DigestFields): string {
+  const { version, rows, exceptions, floors } = table;
+  return createHash("sha256").update(canonicalJson({ version, rows, exceptions, floors }), "utf8").digest("hex");
 }
 
 function validate(raw: Record<string, unknown>): ModelPolicy {
   const floors = raw.floors as Record<string, unknown> | undefined;
   if (raw.version !== 1 || !Array.isArray(raw.rows) || !raw.rows.length || !Array.isArray(raw.exceptions)
-    || !floors || typeof floors !== "object" || Array.isArray(floors)
+    || !floors || typeof floors !== "object" || Array.isArray(floors) || !Object.keys(floors).length
     || Object.entries(floors).some(([pattern, level]) => !named(pattern) || !MODEL_POLICY_LEVELS.includes(level as string))) {
     throw new Error("invalid model policy schema");
   }
@@ -100,9 +104,9 @@ export function loadModelPolicy(env: NodeJS.ProcessEnv = process.env): ModelPoli
     if (!raw || typeof raw !== "object" || typeof raw.sha256 !== "string" || raw.sha256.toLowerCase() !== expected) {
       throw new Error(`its sha256 is ${String(raw?.sha256)}, not the configured ${expected}`);
     }
-    const digest = modelPolicyDigest(raw as { rows: unknown; exceptions: unknown });
-    if (digest !== expected) throw new Error(`its rows and exceptions hash to ${digest}, not the configured ${expected}`);
-    // The digest leaves out version and floors, so the whole file is validated on every read (no cache).
+    if (!["version", "rows", "exceptions", "floors"].every(key => key in raw)) throw new Error("version, rows, exceptions and floors are required");
+    const digest = modelPolicyDigest(raw as DigestFields);
+    if (digest !== expected) throw new Error(`its version, rows, exceptions and floors hash to ${digest}, not the configured ${expected}`);
     return validate(raw);
   } catch (error) {
     throw refuse(`the policy file is not the pinned table (${error instanceof Error ? error.message : String(error)})`);
@@ -131,7 +135,22 @@ function aboveFloor(policy: ModelPolicy, model: string, thinking: string): boole
     !matchesPattern(model, pattern) || MODEL_POLICY_LEVELS.indexOf(thinking) >= MODEL_POLICY_LEVELS.indexOf(floor));
 }
 
-/** The exact unexpired recorded exception for this role or the row's class, model and level (until inclusive). */
+/** An absolute http(s) URL with a host and no user info, not fetched (as the table's own reader checks). */
+function approvalUrl(value: string): boolean {
+  if ([...value].some(char => /\s/.test(char) || char.charCodeAt(0) < 32 || char === "\\" || char === "\x7f")) return false;
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && url.hostname !== "" && url.username === "" && url.password === ""
+      && url.port !== "0";
+  } catch { return false; }
+}
+
+/** A calendar date written as YYYY-MM-DD (2026-02-30 is not one). */
+const calendarDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value)
+  && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+
+/** The exact unexpired recorded exception for this role or the row's class, model and level (until inclusive),
+ * with an approval link. */
 function matchingException(policy: ModelPolicy, row: Row, role: string, model: string, thinking: string, now: Date) {
   const today = now.toISOString().slice(0, 10);
   return (policy.exceptions as Record<string, unknown>[]).find(value => {
@@ -139,7 +158,7 @@ function matchingException(policy: ModelPolicy, row: Row, role: string, model: s
     return Boolean(entry) && (["seat_or_role", "model", "thinking", "reason", "recorded_by", "until", "link"] as const)
       .every(key => named(entry[key])) && [role, row.class].includes(entry.seat_or_role!)
       && entry.model === model && entry.thinking === thinking
-      && /^\d{4}-\d{2}-\d{2}$/.test(entry.until!) && entry.until! >= today;
+      && approvalUrl(entry.link!) && calendarDate(entry.until!) && entry.until! >= today;
   }) ?? null;
 }
 
