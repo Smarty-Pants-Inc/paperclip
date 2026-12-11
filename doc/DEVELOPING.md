@@ -598,6 +598,16 @@ revision may supply broad typecheck/build/test coverage for a PR handoff; do not
 repeat a full local suite solely because a chat resumed or a PR is ready. Keep
 release checks and any real browser, provider, local-platform or acceptance proof.
 
+For a focused server test on a fresh checkout after installing dependencies, run:
+
+```sh
+pnpm --filter @paperclipai/server test:focused src/__tests__/git-credentials.test.ts
+```
+
+Pass one or more paths relative to `server/`. This command builds the plugin SDK
+and its shared dependency before Vitest collects tests. A direct `vitest run`
+uses the existing build outputs and does not prepare them.
+
 The full local Vitest commands remain available:
 
 ```sh

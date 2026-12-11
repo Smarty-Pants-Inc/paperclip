@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import * as connectionCredentials from "../services/connection-credentials.js";
 import { resolveGitHubAppCredential, resolveGitHubAppInstallation } from "../services/github-app-credentials.js";
 import fs from "node:fs/promises";
@@ -289,6 +290,8 @@ describe("buildGitAuthInvocation", () => {
 });
 
 describe("credential helper execution (real git, no network)", () => {
+  // Exercise Git's credential helper directly, not the agent's Git launcher.
+  const git = existsSync("/usr/bin/git") ? "/usr/bin/git" : "git";
   async function runCredentialFill(description: string, repository?: string) {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-cred-fill-"));
     try {
@@ -299,7 +302,7 @@ describe("credential helper execution (real git, no network)", () => {
       }, repository);
       return await new Promise<{ code: number | null; stdout: string; stderr: string }>(
         (resolve, reject) => {
-          const child = spawn("git", [...invocation.configArgs, "credential", "fill"], {
+          const child = spawn(git, [...invocation.configArgs, "credential", "fill"], {
             cwd,
             env: { ...process.env, ...invocation.env },
             stdio: ["pipe", "pipe", "pipe"],

@@ -43,6 +43,7 @@
     "build:runtime": "node scripts/bundle-runtime.mjs",
     "start": "node dist/index.js",
     "prepare:runner-vendor": "node scripts/prepare-runner-vendor.mjs",
+    "test:focused": "pnpm --filter @paperclipai/plugin-sdk ensure-build-deps && vitest run",
     "typecheck": "pnpm --filter @paperclipai/paperclip-runner run build:typescript && pnpm --filter @paperclipai/plugin-sdk ensure-build-deps && node scripts/typecheck-layers.mjs",
     "postinstall": "node scripts/install-copilot-assets.mjs"
   },
