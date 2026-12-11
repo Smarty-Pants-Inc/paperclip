@@ -1806,6 +1806,35 @@ return result};`);
     expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained source bytes\n");
   });
 
+  it.each(["split", "one-shot"] as const)("relays the exact timestamp guard and hashed relative path through %s output", async outputMode => {
+    const relative = "private-source.txt";
+    const source = path.join(workspace, relative);
+    const preload = path.join(scratch, "change-mtime.cjs");
+    await fs.writeFile(source, "unchanged bytes\n");
+    // Write between the helper's pre-read and post-read stats without relying
+    // on a timer, or overriding any archive guard or error relay.
+    await fs.writeFile(preload, `const fs = require("node:fs/promises");
+const realpath = fs.realpath;
+let changed = false;
+fs.realpath = async function (file, ...args) {
+  if (!changed && file === ${JSON.stringify(source)}) {
+    changed = true;
+    await fs.utimes(file, 1, 1);
+  }
+  return realpath(file, ...args);
+};`);
+    const { remote, execute } = target({}, outputMode);
+    const run = execute.getMockImplementation()!;
+    execute.mockImplementation(input => run({ ...input, env: { ...input.env, NODE_OPTIONS: `--require ${preload}` } }));
+    const pathHash = createHash("sha256").update(relative).digest("hex").slice(0, 12);
+    const error = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
+      .then(() => { throw new Error("archive should not accept the changed source"); }, (reason: unknown) => reason);
+    const diagnostic = `remote_workspace_archive_changed: check=file_read key=mtimeNs,ctimeNs pathHash=${pathHash}`;
+    expect(error).toEqual(new Error(diagnostic));
+    expect(remoteWorkspaceFailureCause(error)).toBe(diagnostic);
+    expect(await fs.readFile(source, "utf8")).toBe("unchanged bytes\n");
+  });
+
   it.each([
     { label: "private stdout", stdout: "SYNTHETIC_PRIVATE_STDOUT", stderr: "" },
     { label: "private stderr", stdout: "", stderr: "SYNTHETIC_PRIVATE_STDERR" },
@@ -1814,6 +1843,8 @@ return result};`);
     { label: "unrelated helper diagnostic", stdout: "remote_workspace_capture_failed", stderr: "" },
     { label: "diagnostic split between streams", stdout: "remote_workspace_sandbox_", stderr: "disk_full: the sandbox disk is full; free space in the sandbox before saving the workspace" },
     { label: "suffixed capture validation", stdout: "", stderr: "remote_workspace_archive_unsafe_symlink\nSYNTHETIC_PRIVATE_FILENAME" },
+    { label: "changed guard with raw path", stdout: "", stderr: "remote_workspace_archive_changed: check=file_read key=mtimeNs pathHash=/private/path" },
+    { label: "changed guard with trailing text", stdout: "", stderr: "remote_workspace_archive_changed: check=file_read key=mtimeNs pathHash=0123456789ab\nSYNTHETIC_PRIVATE_FILENAME" },
     { label: "prefixed capture filesystem failure", stdout: "SYNTHETIC_PRIVATE_PATH\nremote_workspace_archive_fs_enoent", stderr: "" },
     { label: "unknown capture filesystem code", stdout: "remote_workspace_archive_fs_eintr", stderr: "" },
     { label: "unknown capture validation", stdout: "", stderr: "remote_workspace_archive_Synthetic_PRIVATE" },
