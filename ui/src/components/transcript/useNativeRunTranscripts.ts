@@ -37,6 +37,18 @@ function isLive(status: string): boolean {
   return status === "queued" || status === "running";
 }
 
+// In full mode, confirm only the contiguous prefix held for this page.
+// A null receipt covers a sequence that has no transcript body to paint.
+function advanceLiveCoverage(cursor: TranscriptSequence, pending: Map<number, HeartbeatRunEvent | null>, ready: HeartbeatRunEvent[]) {
+  let through = cursor.persisted;
+  while (pending.has(through + 1)) {
+    const row = pending.get(++through);
+    pending.delete(through);
+    if (row) ready.push(row);
+  }
+  cursor.confirm(through);
+}
+
 export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource[], options: { companyId?: string | null; enabled?: boolean } = {}) {
   const queryClient = useContext(QueryClientContext);
   const nativeRunsKey = runs
@@ -62,10 +74,11 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     return saved;
   }, [queryClient, options.companyId, options.enabled, nativeRuns]);
   const [eventsByRun, setEventsByRun] = useState<Map<string, HeartbeatRunEvent[]>>(new Map());
-  const persistedEventsByRunRef = useRef(new Map<string, HeartbeatRunEvent[]>());
-  // Deltas beyond a transport gap are not a contiguous answer yet. Keep them
-  // off the painted transcript until history has supplied the missing prefix.
-  const pendingEventsByRunRef = useRef(new Map<string, HeartbeatRunEvent[]>());
+  // Null means a full-mode read skipped socket-covered rows; this view can
+  // settle locally but can no longer supply canonical history to a remount.
+  const persistedEventsByRunRef = useRef(new Map<string, HeartbeatRunEvent[] | null>());
+  // Keep deltas beyond a gap off the painted transcript until the prefix is filled.
+  const pendingEventsByRunRef = useRef(new Map<string, Map<number, HeartbeatRunEvent | null>>());
   const [errorsByRun, setErrorsByRun] = useState<Map<string, NativeRunTranscriptError>>(new Map());
   const [hydratedRunIds, setHydratedRunIds] = useState<ReadonlySet<string>>(new Set());
   const [hydratedStatusByRun, setHydratedStatusByRun] = useState(new Map<string, { status: string; full: boolean }>());
@@ -104,8 +117,10 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear();
   }, [options.companyId]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
-    const runId = typeof event.payload.runId === "string" ? event.payload.runId : null;
-    if (!runId || !nativeRuns.some(run => run.id === runId)) return;
+    const runId = event.payload.runId;
+    if (typeof runId !== "string" || !runId) return;
+    const run = nativeRuns.find(run => run.id === runId);
+    if (!run) return;
     if (event.type === "heartbeat.run.status" && typeof event.payload.status === "string" && !isLive(event.payload.status)) {
       refreshByRunRef.current.get(runId)?.(true); return;
     }
@@ -117,8 +132,22 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     // Only the publisher can distinguish a stored lifecycle row from a
     // canonical row whose body was stripped. Unknown/older publishers retain
     // the history requirement; every row still participates in gap detection.
-    if (!hasTranscriptBody && event.payload.transcriptBody !== false) cursor.requireHistory(row.seq);
-    if (cursor.observe(row.seq)) {
+    const hasNoTranscriptBody = event.payload.transcriptBody === false;
+    if (!hasTranscriptBody && !hasNoTranscriptBody) cursor.requireHistory(row.seq);
+    cursor.observe(row.seq);
+    const ready: HeartbeatRunEvent[] = [];
+    const eligible = run.conversationOnly ? hasTranscriptBody : row.seq > cursor.persisted && (hasTranscriptBody || hasNoTranscriptBody);
+    if (eligible) {
+      if (run.conversationOnly && !cursor.needsCatchup) {
+        ready.push(row);
+      } else {
+        let pending = pendingEventsByRunRef.current.get(runId);
+        if (!pending) pendingEventsByRunRef.current.set(runId, pending = new Map());
+        pending.set(row.seq, hasTranscriptBody ? row : pending.get(row.seq) ?? null);
+        if (!run.conversationOnly) advanceLiveCoverage(cursor, pending, ready);
+      }
+    }
+    if (cursor.needsCatchup) {
       if (!gapPendingRef.current.has(runId)) {
         gapPendingRef.current.add(runId);
         // A stream watermark ahead of persistence requests catch-up, not an
@@ -128,13 +157,10 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       // A new row is fresh evidence: if a short read has finished, retry now
       // rather than waiting for its fallback timer. In-flight reads coalesce.
       refreshByRunRef.current.get(runId)?.();
+    } else if (!run.conversationOnly && gapPendingRef.current.delete(runId)) {
+      setCatchingUpRunIds(new Set(gapPendingRef.current));
     }
-    if (!hasTranscriptBody) return;
-    if (cursor.needsCatchup) {
-      pendingEventsByRunRef.current.set(runId, mergeRunEvents(pendingEventsByRunRef.current.get(runId) ?? [], [row]));
-      return;
-    }
-    setEventsByRun(previous => new Map(previous).set(runId, mergeRunEvents(previous.get(runId) ?? [], [row])));
+    if (ready.length) setEventsByRun(previous => new Map(previous).set(runId, mergeRunEvents(previous.get(runId) ?? [], ready)));
   });
 
 
@@ -165,7 +191,11 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       const mode = Boolean(run.conversationOnly);
       if (conversationOnlyByRunRef.current.get(run.id) !== mode) {
         changedModes.add(run.id); cursorByRunRef.current.delete(run.id); sequencesRef.current.delete(run.id);
-        for (const row of pendingEventsByRunRef.current.get(run.id) ?? []) sequence(run.id).requireHistory(row.seq);
+        const pending = pendingEventsByRunRef.current.get(run.id);
+        for (const [seq, row] of pending ?? []) {
+          if (row) sequence(run.id).requireHistory(seq);
+          else pending?.delete(seq);
+        }
       }
       if (changedModes.has(run.id) || !persistedEventsByRunRef.current.has(run.id)) {
         persistedEventsByRunRef.current.set(run.id, savedHistory.get(run.id)?.events ?? []);
@@ -194,12 +224,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       const next = new Set([...previous].filter((id) => retainedIds.has(id)));
       return next.size === previous.size ? previous : next;
     });
-    for (const id of cursorByRunRef.current.keys()) {
-      if (!retainedIds.has(id)) {
-        cursorByRunRef.current.delete(id); sequencesRef.current.delete(id); gapPendingRef.current.delete(id);
-      }
-    }
-    for (const map of [persistedEventsByRunRef.current, pendingEventsByRunRef.current]) {
+    for (const map of [cursorByRunRef.current, sequencesRef.current, conversationOnlyByRunRef.current,
+      persistedEventsByRunRef.current, pendingEventsByRunRef.current]) {
       for (const id of map.keys()) if (!retainedIds.has(id)) map.delete(id);
     }
     for (const id of gapPendingRef.current) if (!retainedIds.has(id)) gapPendingRef.current.delete(id);
@@ -224,17 +250,20 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         try {
           const saved = savedHistory.get(run.id);
           let cursor = cursorByRunRef.current.get(run.id) ?? saved?.cursor ?? 0;
-          const observedBeforeRead = sequence(run.id).observed;
+          const tracked = sequence(run.id);
+          const observedBeforeRead = tracked.observed;
           const incoming: HeartbeatRunEvent[] = [];
           for (;;) {
+            const afterSeq = run.conversationOnly ? cursor : Math.max(cursor, tracked.persisted);
+            if (afterSeq > cursor) persistedEventsByRunRef.current.set(run.id, null);
             const page = await readTranscriptRequest(
-              (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, cursor, EVENT_PAGE_SIZE, { signal }),
+              (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, afterSeq, EVENT_PAGE_SIZE, { signal }),
               controller.signal,
             );
             if (cancelled) return;
             const last = page.at(-1);
-            const nextCursor = last ? Math.max(cursor, last.seq) : cursor;
-            incoming.push(...page.filter((event) => event.seq > cursor));
+            const nextCursor = last && last.seq > afterSeq ? last.seq : cursor;
+            incoming.push(...page.filter((event) => event.seq > afterSeq));
             if (page.length < EVENT_PAGE_SIZE || nextCursor === cursor) {
               cursor = nextCursor;
               break;
@@ -243,28 +272,37 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           }
           // Commit this run's cursor with its rows. A slow sibling must neither
           // hold its readiness hostage nor stall live polling for this run.
-          const coveredCursor = run.conversationOnly ? Math.max(cursor, observedBeforeRead) : cursor;
-          cursorByRunRef.current.set(run.id, coveredCursor);
-          sequence(run.id).confirm(coveredCursor);
-          failed = sequence(run.id).needsCatchup;
+          const historyCursor = run.conversationOnly ? Math.max(cursor, observedBeforeRead) : cursor;
+          cursorByRunRef.current.set(run.id, historyCursor);
+          tracked.confirm(historyCursor);
+          const pending = pendingEventsByRunRef.current.get(run.id);
+          const ready: HeartbeatRunEvent[] = [];
+          if (pending) {
+            const releaseThrough = run.conversationOnly && !tracked.needsCatchup ? Infinity : historyCursor;
+            for (const [seq, row] of pending) {
+              if (seq > releaseThrough) continue;
+              pending.delete(seq);
+              if (row) ready.push(row);
+            }
+            if (!run.conversationOnly) advanceLiveCoverage(tracked, pending, ready);
+          }
+          failed = tracked.needsCatchup;
           if (!failed && gapPendingRef.current.delete(run.id)) setCatchingUpRunIds(new Set(gapPendingRef.current));
-          const pending = pendingEventsByRunRef.current.get(run.id) ?? [];
-          const ready = pending.filter(row => !failed || row.seq <= coveredCursor);
-          pendingEventsByRunRef.current.set(run.id, pending.filter(row => failed && row.seq > coveredCursor));
           if (incoming.length > 0 || ready.length > 0) setEventsByRun((previous) => {
             const next = new Map(previous);
             next.set(run.id, mergeRunEvents(previous.get(run.id) ?? saved?.events ?? [], [...ready, ...incoming]));
             return next;
           });
-          const previousEvents = persistedEventsByRunRef.current.get(run.id) ?? [];
-          const persistedEvents = incoming.length ? mergeRunEvents(previousEvents, incoming) : previousEvents;
-          persistedEventsByRunRef.current.set(run.id, persistedEvents);
-          if (!failed && !isLive(run.status) && queryClient && options.companyId) {
-            const key = historyKey(options.companyId, run);
-            queryClient.setQueryData<SavedNativeHistory>(key, {
-              events: persistedEvents,
-              cursor: coveredCursor,
-            });
+          const previousEvents = persistedEventsByRunRef.current.get(run.id);
+          if (previousEvents) {
+            const persistedEvents = incoming.length ? mergeRunEvents(previousEvents, incoming) : previousEvents;
+            persistedEventsByRunRef.current.set(run.id, persistedEvents);
+            if (!failed && (run.conversationOnly || tracked.persisted === historyCursor) && !isLive(run.status) && queryClient && options.companyId) {
+              queryClient.setQueryData<SavedNativeHistory>(historyKey(options.companyId, run), {
+                events: persistedEvents,
+                cursor: historyCursor,
+              });
+            }
           }
           setErrorsByRun((previous) => {
             if (failed && !isLive(run.status)) return previous.has(run.id) ? previous : new Map(previous).set(run.id, {
