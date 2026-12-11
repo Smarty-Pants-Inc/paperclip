@@ -4,6 +4,7 @@ import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { HttpError } from "../../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { enqueueWake } from "../native-runtime/status-decision-committer.js";
+import { nativeReviewRepairKey } from "../deferred-execution-notifications.js";
 import { getNativeReviewAssignment } from "../native-runtime/native-review-participant.js";
 
 export const NATIVE_REVIEW_REPAIR_GRACE_MS = 10 * 60 * 1000;
@@ -13,9 +14,6 @@ const REPAIRED_ACTION = "issue.native_review_rewoken";
 type ReviewRun = { status: string; errorCode: string | null; resultJson: unknown; createdAt: Date; finishedAt: Date | null };
 type ReviewWake = { status: string; idempotencyKey: string | null; createdAt: Date };
 export type LostNativeReviewDecision = { kind: "leave" } | { kind: "wait"; until: number } | { kind: "repair" };
-
-/** The one repair of a pending completion review is `native-review:<card>:repair`, whatever became of that wake. */
-export const nativeReviewRepairKey = (interactionId: string) => `native-review:${interactionId}:repair`;
 
 /**
  * A pending agent completion review is owed one review turn. This decides whether
