@@ -13,7 +13,7 @@ import { readTranscriptRequest } from "./read-transcript-request";
 const EVENT_PAGE_SIZE = 1_000;
 const EVENT_POLL_INTERVAL_MS = 2_000;
 const p22135 = (what: string, data: Record<string, unknown>) => {
-  try { console.info("[p22135] " + JSON.stringify({ what, t: Math.round(performance.now()), ...data })); } catch { /* probe only */ }
+  try { (globalThis as unknown as { __p22135?: (line: string) => void }).__p22135?.("[p22135] " + JSON.stringify({ what, t: Math.round(performance.now()), ...data })); } catch { /* probe only */ }
 };
 
 interface SavedNativeHistory {
