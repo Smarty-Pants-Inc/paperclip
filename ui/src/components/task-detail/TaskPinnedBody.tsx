@@ -219,7 +219,7 @@ export function TaskPinnedBody({ title, description, phone, expandedClassName, c
             {subject}
           </div>
           <div className="shrink-0 space-y-1">
-            <div className="-mx-2 flex flex-wrap items-center gap-x-1">
+            <div className="-ms-2 flex flex-wrap items-center gap-x-1 md:-me-2">
               <Button {...editControl} onClick={() => edit("subject")}>
                 <Pencil className="size-3.5" aria-hidden="true" />
                 Edit subject
