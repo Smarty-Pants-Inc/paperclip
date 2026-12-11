@@ -2233,6 +2233,7 @@ export function heartbeatService(
     let nativeOwnershipHeld = false;
     let nativeStartupCleanupScheduled = false;
     let nativeStartupCleanupError: NativeStartupCleanupPendingError | undefined;
+    const retirementRetry: { finish?: (cleanupSettled: boolean) => Promise<void> } = {};
     const requestStartupCleanup = async (error: NativeStartupCleanupPendingError) => {
       nativeStartupCleanupError = error;
       try {
@@ -4354,6 +4355,7 @@ export function heartbeatService(
           runId, err, identityRedactor, requiredWorkspaceRestoreEvidence, legacyAdapterEntered, configFreshnessResultMetadata,
           nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
+          deferRetirementRetry: finish => { retirementRetry.finish = finish; },
         });
         // The failed run's workspace could not be proven unchanged: keep it as today.
         if (failed?.preserveFailedWorkspace) await preserveNativeWorkspaceOnFailure();
@@ -4458,13 +4460,25 @@ export function heartbeatService(
       }
     } finally {
       let caseHandoffCleanupSettled = false;
+      let cleanupCompleted = false;
+      let retirementCleanupFailed = false;
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
-      await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
-      if (managedAiRuntime) await managedAiRuntime.cleanup().catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
-      if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
-      let latestRun = await getRun(run.id).catch(() => null);
-      if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
+      let latestRun: Awaited<ReturnType<typeof getRun>> = null;
       try {
+        await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => {
+          retirementCleanupFailed = true;
+          logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed");
+        });
+        if (managedAiRuntime) await managedAiRuntime.cleanup().catch(() => {
+          retirementCleanupFailed = true;
+          logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed");
+        });
+        if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => {
+          retirementCleanupFailed = true;
+          logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed");
+        });
+        latestRun = await getRun(run.id).catch(() => null);
+        if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
             .update(heartbeatRuns)
@@ -4551,6 +4565,7 @@ export function heartbeatService(
           // If no stopped-copy capture occurred, preserve an explicit loss report.
           // Never let instruction-copy cleanup errors skip environment lease release.
           await instructionWorkingCopy?.releaseWarmInstructionPreparation?.().catch((err) => {
+            retirementCleanupFailed = true;
             logger.warn({ err, runId: run.id }, "failed to release warm instruction preparation during teardown");
           });
           const uncapturedInstructions = await instructionCopies.reportUnavailable(run.companyId, run.id).catch((err) => {
@@ -4565,6 +4580,7 @@ export function heartbeatService(
             });
           }
           await withAdapterExecutionPhase(executionPhaseContext, "instruction_cleanup", releaseInstructionCopy).catch((err) => {
+            retirementCleanupFailed = true;
             logger.warn({ err, runId: run.id }, "failed to clean up instruction copy during teardown");
           });
           // Only this preparation owner knows the dispatch gate was never
@@ -4595,7 +4611,7 @@ export function heartbeatService(
               .catch(err => logger.warn({ err, runId: run.id }, "could not keep a stopped run's task session"));
           }
           crashPoint("environment.lease.after_release_before_runtime_services");
-          await releaseRuntimeServicesForRun(run.id).catch(() => undefined);
+          await releaseRuntimeServicesForRun(run.id).catch(() => { retirementCleanupFailed = true; });
           caseHandoffCleanupSettled = true;
         }
         if (
@@ -4707,9 +4723,11 @@ export function heartbeatService(
         if (latestRun?.runtimeMode === "native" && isHeartbeatRunTerminalStatus(latestRun.status) &&
             !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
           await settleNativeRunProcess(db, run.id).catch(error => {
+            retirementCleanupFailed = true;
             logger.warn({ err: error, runId: run.id }, "failed to release settled native process identity");
           });
           await acknowledgeRemoteStop(run.id, run.companyId).catch(error => {
+            retirementCleanupFailed = true;
             logger.warn({ err: error, runId: run.id }, "failed to acknowledge Stop after native process settlement");
           });
         }
@@ -4730,6 +4748,7 @@ export function heartbeatService(
             payload: { phase: "task.run.measured", durationMs: Date.now() - (latestRun.startedAt ?? latestRun.createdAt).getTime(),
               outcome: latestRun.status, durableSettlement: true } }).catch(error => logger.warn({ runId: run.id, error }, "Could not record terminal run duration"));
         }
+        cleanupCompleted = true;
       } finally {
         controllerLease.stop();
         unregisterPreparationAbort();
@@ -4746,6 +4765,12 @@ export function heartbeatService(
         executionControl.finish();
         if (adapterExecutionControls.get(run.id) === executionControl) {
           adapterExecutionControls.delete(run.id);
+        }
+        if (retirementRetry.finish) {
+          const settled = cleanupCompleted && caseHandoffCleanupSettled && !retirementCleanupFailed &&
+            latestRun?.status === "failed";
+          await retirementRetry.finish(settled)
+            .catch(err => logger.error({ err, runId: run.id }, "failed to finish native retirement Retry settlement"));
         }
       }
       if (pluginWorkerWait) await heartbeatQueue.releaseRunForPluginWorker(run, pluginWorkerWait.pending);

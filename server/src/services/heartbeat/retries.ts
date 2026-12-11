@@ -1211,6 +1211,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,
+            ...(interruptedPreparationLane ? { allowNativeRetirementRenewal: true } : {}),
           }) : null;
           if (!continuation) return {
             outcome: "not_scheduled", issueId,
