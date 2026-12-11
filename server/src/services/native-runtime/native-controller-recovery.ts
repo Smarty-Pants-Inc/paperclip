@@ -5,6 +5,8 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
@@ -106,6 +108,13 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     const cancellation = record(run?.resultJson?.nativeCancellation);
     const stop = readRunCancellation(run?.resultJson);
     const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
+    // Across processes a same-run resume claim takes a new generation before any provider attempt.
+    // The exact current resume claimant (its history entry names this boot and generation, and it
+    // holds the lease, checked below) may still wait for the retained owner.
+    const lastClaim = record(Array.isArray(owner?.recoveryHistory) ? owner.recoveryHistory.at(-1) : null);
+    const currentResumeClaimant = crossProcessWorkEnabled() && Boolean(owner) && input.leaseOwner !== undefined
+      && lastClaim.disposition === SAME_RUN_RESUME_DISPOSITION && lastClaim.controllerBootId === owner!.controllerBootId
+      && lastClaim.controllerGeneration === owner!.controllerGeneration;
     const hasProcessIdentity = Boolean(run?.processPid || run?.processGroupId || run?.processStartedAt);
     const inheritedProcessIdentity = hasProcessIdentity
       && typeof record(run?.runnerProfileJson).inheritedProcessIdentityRunId === "string"
@@ -115,7 +124,7 @@ export async function deferNativeControllerRecovery(db: Db, input: {
         inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES]))).limit(1)).length;
     if (!run || run.runtimeMode !== "native" || run.status !== "running" || task?.executionRunId !== input.runId
       || !owner || owner.phase !== "observed" || owner.resultId || owner.attempt !== 0
-      || owner.controllerGeneration !== 0 || owner.leaseOwner !== (input.leaseOwner ?? null)
+      || (owner.controllerGeneration !== 0 && !currentResumeClaimant) || owner.leaseOwner !== (input.leaseOwner ?? null)
       || (input.leaseOwner && (!owner.leaseExpiresAt || owner.leaseExpiresAt <= new Date(clock.now)))
       || (hasProcessIdentity && !inheritedProcessIdentity) || authority || progress.size
       || !record(run.runnerProfileJson).nativeExecutionInput || run.resultJson?.startupCancellation
