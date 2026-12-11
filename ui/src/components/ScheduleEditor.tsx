@@ -165,7 +165,7 @@ function getScheduleCronError(cron: string): string | null {
   return null;
 }
 
-export function getScheduleCronValidation(cron: string): {
+export function getScheduleCronValidation(cron: string, timeZone = "UTC"): {
   valid: boolean;
   message: string;
   nextFires: Date[];
@@ -173,7 +173,15 @@ export function getScheduleCronValidation(cron: string): {
   const error = getScheduleCronError(cron);
   if (error !== null) return { valid: false, message: error, nextFires: [] };
 
-  const nextFires = nextCronFires(cron, 3, { timeZone: "UTC" });
+  if (timeZone !== "UTC") {
+    const parsedCron = parseCronExpression(cron);
+    // The zoned helper walks minute by minute; skip sparse previews without rejecting the cron.
+    if (parsedCron && (!parsedCron.daysOfMonthWildcard || parsedCron.months.length !== 12)) {
+      return { valid: true, message: "Valid cron. Preview unavailable for this schedule.", nextFires: [] };
+    }
+  }
+
+  const nextFires = nextCronFires(cron, 3, { timeZone });
   return {
     valid: true,
     message: nextFires.length > 0 ? "Valid cron." : "Valid cron, but no upcoming fires were found.",
@@ -185,12 +193,14 @@ export function ScheduleEditor({
   value,
   onChange,
   onValidityChange,
+  timeZone = "UTC",
   inline = false,
   trailing,
 }: {
   value: string;
   onChange: (cron: string) => void;
   onValidityChange?: (valid: boolean) => void;
+  timeZone?: string;
   /** Lay the frequency and its time controls out on one wrapping line. */
   inline?: boolean;
   /** Extra control placed after the time controls, such as a time zone picker. */
@@ -203,7 +213,7 @@ export function ScheduleEditor({
   const [dayOfWeek, setDayOfWeek] = useState(parsed.dayOfWeek);
   const [dayOfMonth, setDayOfMonth] = useState(parsed.dayOfMonth);
   const [customCron, setCustomCron] = useState(preset === "custom" ? value : "");
-  const customValidation = useMemo(() => getScheduleCronValidation(customCron), [customCron]);
+  const customValidation = useMemo(() => getScheduleCronValidation(customCron, timeZone), [customCron, timeZone]);
 
   useEffect(() => {
     onValidityChange?.(preset !== "custom" || customValidation.valid);
@@ -286,7 +296,7 @@ export function ScheduleEditor({
           >
             {customValidation.message}
             {customValidation.valid && customValidation.nextFires.length > 0
-              ? ` Next: ${customValidation.nextFires.map((fire) => fire.toLocaleString()).join(", ")}.`
+              ? ` Next: ${customValidation.nextFires.map((fire) => fire.toLocaleString(undefined, { timeZone })).join(", ")}.`
               : null}
           </p>
         </div>
