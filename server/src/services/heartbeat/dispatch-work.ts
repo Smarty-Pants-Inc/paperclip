@@ -43,7 +43,13 @@ export function registerRunDispatchWork(
     retryMs: 30_000,
     notificationCoalesceMs: 1_000,
     canRun,
-    onSettled: hints => { for (const hint of hints ?? ["*"]) scopes.add(hint); },
+    onSettled: hints => {
+      for (const hint of hints ?? ["*"]) {
+        scopes.add(hint);
+        const scope = scoped && canRun() ? dispatchScope(hint) : undefined;
+        if (scope?.agentId || scope?.runId) void owner.resumeQueuedRunsAfterDrain(scope).catch(() => undefined);
+      }
+    },
     onStop: () => { unsubscribeRefresh?.(); unsubscribeRefresh = undefined; },
     run: async signal => {
       if (owner.localDispatch) {

@@ -5,7 +5,7 @@ import { notifyDeferredExecutionWork } from "../../../services/deferred-executio
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
-import { notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
+import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { notifyExternalConversationSettlement } from "../../../services/external-conversation-settlement-notifications.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
@@ -1833,6 +1833,7 @@ export function createFreshIssueRunStore(
       const [run] = await tx.insert(heartbeatRuns).values({
         ...seed, companyId, status: "queued",
       }).returning();
+      await notifyQueuedRunCommitted(tx, { companyId, agentId: run.agentId });
       return run;
     },
     async bindReceipts({ wakeId, runId, failedChatRetryReceiptId, adopted }) {
