@@ -286,8 +286,11 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             // Shared prover: the receipt's PID space, or this host for older receipts.
             const copybackProof = await proveCopybackOwnerGone(prior);
             const bootProof = copybackProof.reason === "controller_stopped" || copybackProof.reason === "controller_fenced";
-            const canRecoverRemote = input.recoverAcceptedRemoteSnapshot && crossProcessWorkEnabled()
-              && run.profile?.nativeWorkspaceSync == null;
+            // A remote save writes no files on this host. Its snapshot commits only while its owner
+            // holds this lock and token, and the commit rechecks the workspace's epoch and writer. So a
+            // gone owner boot proves no writer remains with one process too: a stop that left the save
+            // running, or a container replaced under a new hostname. Host copyback keeps its child proof.
+            const canRecoverRemote = input.recoverAcceptedRemoteSnapshot && run.profile?.nativeWorkspaceSync == null;
             const pidProof = canRecoverRemote && prior.hostHash && copybackProof.verdict === "gone"
               && (copybackProof.reason === "pid_dead" || copybackProof.reason === "pid_reused") ? copybackProof.reason : null;
             const remoteSnapshot = canRecoverRemote && (pidProof || bootProof || copybackOwnerOnAnotherHost(copybackProof))

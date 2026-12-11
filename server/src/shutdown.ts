@@ -391,7 +391,8 @@ export async function coordinateHeartbeatSchedulerShutdown<
 >(input: {
   signal: "SIGINT" | "SIGTERM";
   prepareHotRestartShutdown: ((signal: "SIGINT" | "SIGTERM") => Promise<TPreparation>) | null;
-  waitForHeartbeatSchedulerIdle: () => Promise<void>;
+  /** False when the scheduler did not become idle within its bound. */
+  waitForHeartbeatSchedulerIdle: () => Promise<void | boolean>;
 }): Promise<{
   hotRestart: TPreparation | null;
   preparationError: unknown;
@@ -404,9 +405,14 @@ export async function coordinateHeartbeatSchedulerShutdown<
   // Quiesce any callback that was already in flight before querying running
   // rows for the shutdown snapshot, otherwise a late queue claim can create a
   // run that is absent from both the snapshot and the selective drain set.
-  await input.waitForHeartbeatSchedulerIdle();
+  const idle = await input.waitForHeartbeatSchedulerIdle() !== false;
 
-  if (input.prepareHotRestartShutdown) {
+  // Without quiescence the snapshot could miss a late claim, so skip the
+  // session close: the full graceful run drain that follows a failed
+  // preparation selects every running row, including that claim's run.
+  if (!idle && input.prepareHotRestartShutdown) {
+    preparationError = new Error("heartbeat scheduler did not become idle; hot-restart preparation skipped");
+  } else if (input.prepareHotRestartShutdown) {
     try {
       hotRestart = await input.prepareHotRestartShutdown(input.signal);
     } catch (err) {
@@ -417,7 +423,7 @@ export async function coordinateHeartbeatSchedulerShutdown<
   return {
     hotRestart,
     preparationError,
-    waitedForSchedulerIdle: true,
+    waitedForSchedulerIdle: idle,
   };
 }
 

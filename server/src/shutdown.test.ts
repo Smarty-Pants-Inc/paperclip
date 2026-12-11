@@ -579,39 +579,51 @@ describe("createPreDrainShutdownBudget", () => {
   it("reaches the run drain within the budget when every pre-drain step hangs, keeping the session close its own slice", async () => {
     vi.useFakeTimers();
     try {
-      const log = stubLogger();
-      const budget = createPreDrainShutdownBudget({ signal: "SIGTERM", budgetMs: 1_000, log });
       const hang = () => new Promise<void>(() => undefined);
-      const drain = vi.fn(async () => ({ interrupted: 1 }));
-      const shutdown = (async () => {
-        await budget.stops.run("skill_source_sync_stop", hang);
-        await budget.stops.run("delivery_work_stop", hang);
-        await coordinateHeartbeatSchedulerShutdown({
-          signal: "SIGTERM",
-          prepareHotRestartShutdown: async () => {
-            const preparation = await budget.run("hot_restart_prepare", () =>
-              new Promise<{ skipDrain: boolean }>(() => undefined));
-            if (preparation.outcome === "completed") return preparation.value;
-            throw new Error("hot-restart shutdown preparation timed out");
-          },
-          waitForHeartbeatSchedulerIdle: async () => {
-            await budget.stops.run("scheduler_idle", hang);
-          },
-        });
-        return drain();
-      })();
+      const stop = async (schedulerIdle: () => Promise<void>) => {
+        const log = stubLogger();
+        const budget = createPreDrainShutdownBudget({ signal: "SIGTERM", budgetMs: 1_000, log });
+        const drain = vi.fn(async () => ({ interrupted: 1 }));
+        const shutdown = (async () => {
+          await budget.stops.run("skill_source_sync_stop", hang);
+          await budget.stops.run("delivery_work_stop", hang);
+          const coordinated = await coordinateHeartbeatSchedulerShutdown({
+            signal: "SIGTERM",
+            prepareHotRestartShutdown: async () => {
+              const preparation = await budget.run("hot_restart_prepare", () =>
+                new Promise<{ skipDrain: boolean }>(() => undefined));
+              if (preparation.outcome === "completed") return preparation.value;
+              throw new Error("hot-restart shutdown preparation timed out");
+            },
+            // As the server wires it: the close needs the scheduler idle within the stops slice.
+            waitForHeartbeatSchedulerIdle: async () =>
+              (await budget.stops.run("scheduler_idle", schedulerIdle)).outcome === "completed",
+          });
+          return { coordinated, drained: await drain() };
+        })();
 
-      const startedAt = Date.now();
-      await vi.advanceTimersByTimeAsync(1_000);
-      await vi.runAllTimersAsync();
-      await expect(shutdown).resolves.toEqual({ interrupted: 1 });
-      expect(drain).toHaveBeenCalledOnce();
-      expect(Date.now() - startedAt).toBeLessThan(1_010);
-      // The stalled stops shared half; the session close still had the other half.
-      const step = (name: string) => log.info.mock.calls.find(([fields]) => (fields as { step?: string }).step === name)?.[0] as
-        { timeoutMs: number } | undefined;
-      expect(step("delivery_work_stop")?.timeoutMs).toBe(0);
-      expect(step("hot_restart_prepare")?.timeoutMs).toBeGreaterThanOrEqual(495);
+        const startedAt = Date.now();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.runAllTimersAsync();
+        const result = await shutdown;
+        expect(result.drained).toEqual({ interrupted: 1 });
+        expect(drain).toHaveBeenCalledOnce();
+        expect(Date.now() - startedAt).toBeLessThan(1_010);
+        const step = (name: string) => log.info.mock.calls.find(([fields]) => (fields as { step?: string }).step === name)?.[0] as
+          { timeoutMs: number } | undefined;
+        expect(step("delivery_work_stop")?.timeoutMs).toBe(0);
+        return { coordinated: result.coordinated, step };
+      };
+      // An idle scheduler: the stalled stops shared half; the session close still had the other half.
+      const idle = await stop(async () => undefined);
+      expect(idle.step("hot_restart_prepare")?.timeoutMs).toBeGreaterThanOrEqual(495);
+      expect(idle.coordinated.waitedForSchedulerIdle).toBe(true);
+      // A scheduler still busy when the slice ends: no close while it can claim; the full run drain follows.
+      const busy = await stop(hang);
+      expect(busy.step("scheduler_idle")?.timeoutMs).toBe(0);
+      expect(busy.step("hot_restart_prepare")).toBeUndefined();
+      expect(busy.coordinated).toMatchObject({ hotRestart: null, waitedForSchedulerIdle: false });
+      expect(String(busy.coordinated.preparationError)).toContain("did not become idle");
     } finally {
       vi.useRealTimers();
     }
@@ -728,6 +740,20 @@ describe("coordinateHeartbeatSchedulerShutdown", () => {
       preparationError: null,
       waitedForSchedulerIdle: true,
     });
+
+    // Scheduler work that did not settle within its bound leaves no safe snapshot: no capture.
+    snapshotCaptured = false;
+    const busy = await coordinateHeartbeatSchedulerShutdown({
+      signal: "SIGTERM",
+      prepareHotRestartShutdown: vi.fn(async () => {
+        snapshotCaptured = true;
+        return { mode: "prepared" as const, skipDrain: true };
+      }),
+      waitForHeartbeatSchedulerIdle: async () => false,
+    });
+    expect(snapshotCaptured).toBe(false);
+    expect(busy).toMatchObject({ hotRestart: null, waitedForSchedulerIdle: false });
+    expect(busy.preparationError).toBeInstanceOf(Error);
   });
 
   it("quiesces scheduler work before selecting server-stdio runs to drain", async () => {

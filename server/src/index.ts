@@ -2411,7 +2411,10 @@ async function startServerWithDatabaseTeardown(
       ...(steeringDelivery ? [DELIVERY_QUEUES.nativeSteering] : []),
       ...(deploymentHints ? [DELIVERY_QUEUES.question, DELIVERY_QUEUES.deploymentNotifications, DELIVERY_QUEUES.liveInvalidations] : []),
     ]) : undefined));
-    await afterStalledShutdownStep(deliveryWorkStop, () => abortStuckMultipartUploads(signal));
+    // The aborts after a stalled stop share the slice too, so the close keeps its reserved time.
+    await afterStalledShutdownStep(deliveryWorkStop, async () => {
+      await preDrain.stops.run("multipart_abort_after_delivery_stop", () => abortStuckMultipartUploads(signal));
+    });
     await preDrain.stops.run("run_evidence_migration_stop", async () => {
       await runEvidenceMigrationWork?.stop();
     });
@@ -2424,7 +2427,7 @@ async function startServerWithDatabaseTeardown(
     });
     const workspaceRecoveryStop = workspaceRecoveryWork.stop();
     await afterStalledShutdownStep(await preDrain.stops.run("workspace_recovery_stop", () => workspaceRecoveryStop),
-      () => abortStuckMultipartUploads(signal));
+      async () => { await preDrain.stops.run("multipart_abort_after_workspace_recovery_stop", () => abortStuckMultipartUploads(signal)); });
     unregisterTerminalWorkspaceProbe?.();
     unsubscribeNativeWorkspaceSyncRetention?.();
 
@@ -2441,9 +2444,9 @@ async function startServerWithDatabaseTeardown(
           throw new Error("hot-restart shutdown preparation timed out");
         }
         : null,
-      waitForHeartbeatSchedulerIdle: async () => {
-        await preDrain.stops.run("scheduler_idle", waitForHeartbeatSchedulerIdle);
-      },
+      // A scheduler that is still busy at the end of the slice skips the close (see the coordinator).
+      waitForHeartbeatSchedulerIdle: async () =>
+        (await preDrain.stops.run("scheduler_idle", waitForHeartbeatSchedulerIdle)).outcome === "completed",
     });
     const skipHeartbeatDrain = heartbeatShutdown.hotRestart?.skipDrain === true;
     const selectiveDrainRunIds = heartbeatShutdown.hotRestart?.drainRunIds ?? null;

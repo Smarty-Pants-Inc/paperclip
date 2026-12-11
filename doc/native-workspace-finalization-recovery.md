@@ -262,9 +262,13 @@ execution lease, and for a previous controller that is still alive (its lease,
 lease grace or live PID). A previous controller it cannot verify, such as one in
 another PID namespace with no lease record, is handled as with one process: its
 copyback receipt shows the board confirmation above, and the confirmation for
-that exact owner lets the work continue. For remote workspace snapshots, a stopped or fenced controller boot
-is sufficient across PID namespaces. In the same PID namespace, a dead or
-reused controller PID is sufficient. Either proof applies only while the run's
+that exact owner lets the work continue. For remote workspace snapshots, with one process or several, a stopped or
+fenced controller boot is sufficient across PID namespaces and hosts. In the same PID namespace, a dead or
+reused controller PID is sufficient. A remote save writes no files on the controller host: its snapshot commits
+only while its owner holds the advisory lock and token, and the commit rechecks the workspace's epoch and writer.
+A capture still running in the sandbox after its controller is gone stages its own operation, which nobody
+publishes. A server stop does not wait for a save in flight. A graceful stop records its boot stopped; a killed
+server's boot is fenced once its lease lapses. Either way the next owner resumes the save from the accepted result. Either proof applies only while the run's
 workspace holds the matching remote authority (same epoch, with the run writing
 on its lease, or its saved snapshot); the claim rechecks it under the workspace
 row lock. Without it the receipt waits for the board's confirmation, and a local

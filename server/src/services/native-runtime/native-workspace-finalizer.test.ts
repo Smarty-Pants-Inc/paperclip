@@ -24,6 +24,7 @@ import {
   companies,
   closeDedicatedDbConnections,
   completionContracts,
+  controllerInstances,
   createDb,
   environmentLeases,
   environments,
@@ -41,7 +42,7 @@ import {
   statusDecisions,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
+import { attemptNativeWorkspaceFinalization, resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
 import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
 import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
@@ -752,6 +753,35 @@ describe("native workspace finalization recovery", () => {
       .rejects.toThrow("native_workspace_finalization_binding_missing");
     const [held] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
     expect(held.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toEqual(owner);
+
+    // A remote save left running by a server that stopped on another host (one process here):
+    // the board waits only until that boot is proven gone; its own clean-stop record settles it.
+    const remote = await seedAbandonedCopyback();
+    const workspaceId = randomUUID(), leaseId = randomUUID(), environmentId = randomUUID();
+    const location = { environmentId, leaseId, providerLeaseId: "sandbox-of-stopped-server", remoteCwd: "/workspace" };
+    const remoteWorkspace = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId,
+      providerLeaseId: location.providerLeaseId, remoteCwd: location.remoteCwd, epoch: 1, state: "prepared", snapshotId: null };
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, projectId, name: "Remote save in flight",
+      mode: "isolated_workspace", strategyType: "project_primary", metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1",
+        epoch: 1, snapshotId: null, source: { kind: "empty" }, location, writerRunId: remote.runId, dirty: true } } });
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceFinalizationOwner: remote.owner, remoteWorkspace } })
+      .where(eq(heartbeatRuns.id, remote.runId));
+    const remoteInput = { db, companyId, runId: remote.runId, recoverAcceptedRemoteSnapshot: true };
+    // No record of that boot yet: still the board's.
+    expect(await withNativeWorkspaceFinalizationOwnership(remoteInput, work)).toEqual({ acquired: false, reason: "owner_unverified" });
+    await db.insert(controllerInstances).values({ bootId: remote.owner.controllerBootId, processSpace: "stopped-server-space",
+      pid: remote.owner.pid, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    expect(await withNativeWorkspaceFinalizationOwnership(remoteInput, work)).toEqual({ acquired: false, reason: "busy" });
+    await db.update(controllerInstances).set({ stoppedAt: new Date() }).where(eq(controllerInstances.bootId, remote.owner.controllerBootId));
+    expect(await withNativeWorkspaceFinalizationOwnership(remoteInput, async () => "saved again")).toEqual({ acquired: true, value: "saved again" });
+    expect(work).not.toHaveBeenCalled();
+    const [verified] = await db.select().from(activityLog).where(and(eq(activityLog.runId, remote.runId),
+      eq(activityLog.action, "issue.workspace_owner_stop_verified")));
+    expect(verified.details).toEqual({ controllerProof: { reason: "controller_stopped", previousBootId: remote.owner.controllerBootId } });
+    const [resuming] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, remote.actionId));
+    expect(resuming.evidence?.workspaceOwnerRecovery).toEqual({ state: "resuming" });
+    const [released] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, remote.runId));
+    expect(released.runnerProfileJson).toEqual({ remoteWorkspace });
   });
 
   it("does not start another recovery while workspace finalization is still running", async () => {
@@ -909,11 +939,30 @@ describe("native workspace finalization recovery", () => {
     });
 
     const onWorkspaceSettled = vi.fn(async () => {});
-    const work = nativeWorkspaceFinalizationWork(db, { onWorkspaceSettled });
+    let inFlight: { started: () => void; held: Promise<void> } | null = null;
+    const work = nativeWorkspaceFinalizationWork(db, { onWorkspaceSettled, attempt: async input => {
+      if (inFlight) { inFlight.started(); await inFlight.held; }
+      return attemptNativeWorkspaceFinalization(input);
+    } });
     for (const attempt of [2, 3]) {
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, blocked.runId));
       const [entry] = await work.load({ companyId, runId: blocked.runId });
-      expect(await work.check(entry)).toEqual(attempt === 2 ? expect.objectContaining({ id: blocked.runId }) : null);
+      if (attempt === 2) expect(await work.check(entry)).toEqual(expect.objectContaining({ id: blocked.runId }));
+      else {
+        // A stop while the last attempt is in flight: the worker stops waiting at once,
+        // and the attempt still records its outcome and settles the run when it ends.
+        let release!: () => void, started!: () => void;
+        const begun = new Promise<void>(resolve => { started = resolve; });
+        inFlight = { started, held: new Promise<void>(resolve => { release = resolve; }) };
+        const stopping = new AbortController();
+        const check = work.check(entry, stopping.signal);
+        await begun;
+        stopping.abort();
+        await expect(check).rejects.toThrow("Native workspace finalization stopped");
+        expect(onWorkspaceSettled).not.toHaveBeenCalled();
+        release();
+        await vi.waitFor(() => expect(onWorkspaceSettled).toHaveBeenCalledOnce());
+      }
       expect(await coordinator()).toMatchObject({
         phase: attempt === 2 ? "retryable_failure" : "terminal_failure", failureDetail: { workspaceFinalizeAttempt: attempt },
       });
