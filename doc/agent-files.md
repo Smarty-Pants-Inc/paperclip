@@ -143,8 +143,7 @@ provider; restart recovery preserves files until retirement is proven.
 1. Under the agent lock, restore current files into a private run copy and save
    a baseline of paths, kinds, modes, and hashes. This is sync metadata, not a
    revision history.
-2. Stage the copy through the existing workspace transport. Point `AGENT_HOME`
-   and instruction guidance at that registered root.
+2. Stage the copy through the existing workspace transport. On a newly created Pi sandbox, operators can set `preparedAgentDirectorySnapshot` to the exact `from` of a save containing the public onboarding base. An exact single-file match can be copied from the verified, protected save into the same private, writable run root without a tar transfer. A missing or invalid base, a different mode or contents, or additional private files keeps the existing transport. Point `AGENT_HOME` and instruction guidance at that registered root; the baseline and collection do not change.
 3. For warm native Codex, capture a manifest and changed-file payload at each
    terminal turn boundary before admitting another turn. Check file metadata
    before and after streaming and hash the captured payload independently on

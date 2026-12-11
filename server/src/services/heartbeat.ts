@@ -3263,11 +3263,17 @@ export function heartbeatService(
         executionTarget,
         workspaceRestoreSource,
       } = preparedWorkspace;
+      const preparedAgentFilesConfig = selectedEnvironment?.driver === "sandbox" ? parseObject(selectedEnvironment.config) : {};
+      const instructionsTarget = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
+        && typeof preparedAgentFilesConfig.from === "string" && preparedAgentFilesConfig.from.trim()
+        && preparedAgentFilesConfig.from.trim() === preparedAgentFilesConfig.preparedAgentDirectorySnapshot
+        ? { ...executionTarget, preparedAgentDirectoryQualified: true }
+        : executionTarget;
       const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
         observabilityCompatibilityKey: observability?.compatibilityKey,
         db, instructionCopies, readRun: () => run!, agent, context,
         session: { taskSession, taskSessionForRun, sessionConfigMetadata },
-        workspace: { executionTarget, executionWorkspace, persistedExecutionWorkspace },
+        workspace: { executionTarget: instructionsTarget, executionWorkspace, persistedExecutionWorkspace },
         appendRunEvent,
       });
       if (managedAiRuntime && aiBinding) {
