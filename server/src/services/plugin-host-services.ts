@@ -44,6 +44,7 @@ import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { issueService } from "./issues.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
+import { HttpError } from "../errors.js";
 import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { goalService } from "./goals.js";
@@ -949,7 +950,18 @@ export function buildHostServices(
       adapterConfig: agentsTable.adapterConfig,
       adapterType: agentsTable.adapterType,
     }).from(agentsTable).where(and(eq(agentsTable.companyId, companyId), eq(agentsTable.id, assigneeAgentId)));
-    assertAgentTaskModelPolicy(assignee ?? null, overrides, point);
+    try {
+      assertAgentTaskModelPolicy(assignee ?? null, overrides, point);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        const code = (error.details as { code?: unknown } | undefined)?.code;
+        if (code === "model_policy_required" || code === "model_policy_unavailable") {
+          // The worker bridge logs host errors; don't forward the original message or details.
+          throw new HttpError(error.status, code, { code });
+        }
+      }
+      throw error;
+    }
   };
   // Redact a relation summary so blocker/blocked edges pointing at an issue the
   // plugin cannot read are dropped, recursing into nested terminal blockers. An
