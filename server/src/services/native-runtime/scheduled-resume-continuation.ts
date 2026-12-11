@@ -7,12 +7,15 @@ import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
 
 export function sameRunResumeClaimEntry(input: {
   at: Date; controllerBootId: string; providerAttempt: number; failureDetail: Record<string, unknown> | null | undefined;
+  /** The generation the claim took, when it took one (cross-process work). */
+  controllerGeneration?: number;
 }) {
   const detail = input.failureDetail ?? {};
   return {
     at: input.at.toISOString(),
     disposition: SAME_RUN_RESUME_DISPOSITION,
     controllerBootId: input.controllerBootId,
+    ...(input.controllerGeneration === undefined ? {} : { controllerGeneration: input.controllerGeneration }),
     providerAttempt: input.providerAttempt,
     evidence: {
       recoveryMode: detail.recoveryMode ?? null,
