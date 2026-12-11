@@ -36,7 +36,7 @@ import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../component
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
-import type { ChatSendDelivery } from "@/lib/composer-draft";
+import { discardStoppedCommentDrafts, loadParkedCommentDrafts, parkRestoredCommentDraft, type ChatSendDelivery } from "@/lib/composer-draft";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -226,7 +226,6 @@ import {
   mergeIssueComments,
   removeIssueCommentFromPages,
   shouldAutoloadOlderIssueComments,
-  takeOptimisticIssueComment,
   upsertIssueCommentInPages,
   type IssueCommentReassignment,
   type OptimisticIssueComment,
@@ -3507,6 +3506,9 @@ function IssueDetailActivityTab({
 export function IssueDetail({ tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"] }) { return <TaskDetailSurface tasksTab={tasksTab} />; }
 
 /** One controller and surface for both task URLs and agent conversations. */
+const cancelledReturnDraftKey = (issueId: string, userId: string) =>
+  `paperclip:cancelled-comment-draft:${encodeURIComponent(userId)}:${encodeURIComponent(issueId)}`;
+
 export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"]; conversation?: {
   agent: Agent; issue: Issue | null; ensureIssue: () => Promise<Issue>;
   onReady?: () => void;
@@ -4918,15 +4920,24 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return restored;
   }, [acknowledgeRestoredComments, forgetRestoredComments]);
   const retryCancelledReturns = useCallback(() => {
+    const taskId = issue?.id ?? issueId;
     for (const comment of pendingCancelledReturns.current.values()) {
-      if (comment.issueId !== (issue?.id ?? issueId) || comment.authorUserId !== currentUserId) continue;
+      if (comment.issueId !== taskId || comment.authorUserId !== currentUserId) continue;
       if (restoreCancelledComment(comment)) void removeCommentFromCache(comment.id);
     }
-  }, [issue?.id, issueId, currentUserId, restoreCancelledComment, removeCommentFromCache]);
+    if (!taskId || !currentUserId || !bindAccount(queryClient).isCurrentAccount()) return;
+    const key = cancelledReturnDraftKey(taskId, currentUserId);
+    const parked = loadParkedCommentDrafts(key);
+    if (!parked.length) return;
+    const restored = commentComposerRef.current?.restoreStoppedMessages?.(parked) ?? [];
+    if (restored.length) discardStoppedCommentDrafts(key, restored);
+  }, [issue?.id, issueId, currentUserId, restoreCancelledComment, removeCommentFromCache, queryClient]);
 
-  const restoreQueuedCommentDraft = useCallback((body: string) => {
-    return Boolean(commentComposerRef.current) && commentComposerRef.current!.restoreDraft(body) !== false;
-  }, []);
+  const composerIssueIdRef = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    composerIssueIdRef.current = issue?.id;
+    return () => { composerIssueIdRef.current = undefined; };
+  }, [issue?.id]);
 
   const invalidateIssueCollections = useCallback(() => {
     if (selectedCompanyId) {
@@ -5625,6 +5636,52 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
+  async function cancelSavedOptimisticComment(comment: IssueComment) {
+    const account = bindAccount(queryClient);
+    let withdrawn: IssueComment;
+    try {
+      withdrawn = await issuesApi.cancelComment(comment.issueId, comment.id);
+    } catch (err) {
+      if (!account.isCurrentAccount()) return true;
+      if (err instanceof ApiError && err.status === 409 && errorCodes(err).includes("queued_comment_already_dispatching")) {
+        pushToast({
+          title: "Message already sent",
+          body: "Delivery started before the message could be canceled.",
+          tone: "warn",
+        });
+      } else {
+        pushToast({
+          title: "Cancel failed",
+          body: err instanceof Error ? err.message : "Unable to cancel the queued comment",
+          tone: "error",
+        });
+      }
+      return false; // Keep reconciling the saved message in the thread.
+    }
+
+    if (!account.isCurrentAccount()) return true;
+    const composer = composerIssueIdRef.current === withdrawn.issueId ? commentComposerRef.current : null;
+    const restored = composer !== null && composer.restoreDraft(withdrawn.body) !== false;
+    // The original send may still own the draft. Keep the confirmed return
+    // separate until the originating task's composer can accept it.
+    const parked = !composer && !!currentUserId && withdrawn.authorUserId === currentUserId &&
+      parkRestoredCommentDraft(cancelledReturnDraftKey(withdrawn.issueId, currentUserId), withdrawn);
+    await removeCommentFromCache(withdrawn.id);
+    invalidateIssueDetail();
+    invalidateIssueThreadLazily();
+    invalidateIssueCollections();
+    if (account.isCurrentAccount()) {
+      pushToast({
+        title: "Queued comment canceled",
+        body: restored ? "The queued message was restored to the composer."
+          : parked ? "Open the original task to edit the restored draft."
+            : `Your message (copy it): ${withdrawn.body}`,
+        tone: restored || parked ? "success" : "error",
+      });
+    }
+    return true;
+  }
+
   const addComment = useAccountBoundMutation({
     mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery }: {
       body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; chatDelivery?: ChatSendDelivery;
@@ -5716,36 +5773,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }
       if (
         context?.optimisticCommentId &&
-        cancelledQueuedOptimisticCommentIdsRef.current.has(
-          context.optimisticCommentId,
-        )
-      ) {
-        cancelledQueuedOptimisticCommentIdsRef.current.delete(
-          context.optimisticCommentId,
-        );
-        setOptimisticComments((current) =>
-          current.filter(
-            (entry) => entry.clientId !== context.optimisticCommentId,
-          ),
-        );
-        try {
-          await issuesApi.cancelComment(comment.issueId, comment.id);
-          await removeCommentFromCache(comment.id);
-          invalidateIssueDetail();
-          invalidateIssueThreadLazily();
-          invalidateIssueCollections();
-          return;
-        } catch (err) {
-          pushToast({
-            title: "Cancel failed",
-            body:
-              err instanceof Error
-                ? err.message
-                : "Unable to cancel the queued comment",
-            tone: "error",
-          });
-        }
-      }
+        cancelledQueuedOptimisticCommentIdsRef.current.delete(context.optimisticCommentId) &&
+        await cancelSavedOptimisticComment(comment)
+      ) return;
       if (context?.queuedCommentTargetRunId) {
         setLocallyQueuedCommentRunIds((current) => {
           const next = new Map(current);
@@ -6191,38 +6221,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         return;
       }
       if (
-        comment &&
-        context?.optimisticCommentId &&
-        cancelledQueuedOptimisticCommentIdsRef.current.has(
-          context.optimisticCommentId,
-        )
-      ) {
-        cancelledQueuedOptimisticCommentIdsRef.current.delete(
-          context.optimisticCommentId,
-        );
-        setOptimisticComments((current) =>
-          current.filter(
-            (entry) => entry.clientId !== context.optimisticCommentId,
-          ),
-        );
-        try {
-          await issuesApi.cancelComment(issueId!, comment.id);
-          await removeCommentFromCache(comment.id);
-          invalidateIssueDetail();
-          invalidateIssueThreadLazily();
-          invalidateIssueCollections();
-          return;
-        } catch (err) {
-          pushToast({
-            title: "Cancel failed",
-            body:
-              err instanceof Error
-                ? err.message
-                : "Unable to cancel the queued comment",
-            tone: "error",
-          });
-        }
-      }
+        comment && context?.optimisticCommentId &&
+        cancelledQueuedOptimisticCommentIdsRef.current.delete(context.optimisticCommentId) &&
+        await cancelSavedOptimisticComment(comment)
+      ) return;
       if (comment && context?.queuedCommentTargetRunId) {
         setLocallyQueuedCommentRunIds((current) => {
           const next = new Map(current);
@@ -6416,26 +6418,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }
       if (commentId.startsWith("optimistic-")) {
         cancelledQueuedOptimisticCommentIdsRef.current.add(commentId);
-        let cancelledCommentBody: string | null = null;
-        setOptimisticComments((current) => {
-          const next = takeOptimisticIssueComment(current, commentId);
-          cancelledCommentBody = next.comment?.body ?? null;
-          return next.comments;
-        });
-        if (cancelledCommentBody) {
-          restoreQueuedCommentDraft(cancelledCommentBody);
-          pushToast({
-            title: "Queued comment canceled",
-            body: "The queued message was restored to the composer.",
-            tone: "success",
-          });
-        }
+        // The saved ID is not known yet. Hide the echo, but don't claim withdrawal.
+        setOptimisticComments((current) => current.filter((entry) => entry.clientId !== commentId));
         return;
       }
 
       void cancelQueuedComment.mutateAsync({ commentId });
     },
-    [cancelQueuedComment, restoreQueuedCommentDraft, pushToast],
+    [cancelQueuedComment, pushToast],
   );
 
   const feedbackVoteMutation = useMutation({
