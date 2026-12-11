@@ -1288,7 +1288,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
               origin && company
                 ? `${origin}/${encodeURIComponent(company.prefix)}`
                 : null;
-            const renderSummary = (allowBoardMetadata: boolean) => {
+            const renderSummary = (allowBoardMetadata: boolean, useGenericHeading = false) => {
               const summaryText = `${githubReviewSummary({
                 botDisplayName: source.endpoint.botDisplayName,
                 botUsername: source.endpoint.botUsername,
@@ -1296,7 +1296,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                 score: assessment.complete ? assessment.score : null,
                 summary: assessment.summary,
                 rationale: assessment.rationale,
-                useGenericHeading: !allowBoardMetadata,
+                useGenericHeading,
               })}\n\nReviewed commit: \`${review.headSha}\`\n\nCoverage: ${assessment.coverage.reviewedPaths.length} files.\n${assessment.coverage.limitations.join("\n")}`;
               if (!allowBoardMetadata) return projectSafeChatPublicationText(summaryText);
               const taskLink = board
@@ -1458,7 +1458,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
                   title: assessment.complete
                     ? `${assessment.score}/5`
                     : "Incomplete review",
-                  summary: renderSummary(allowBoardMetadata),
+                  summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
                 },
               },
             });
