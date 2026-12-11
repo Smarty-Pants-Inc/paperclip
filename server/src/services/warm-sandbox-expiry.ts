@@ -152,9 +152,7 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
           const holdEnds = Number(endsAt) + WARM_CLOSE_HOLD_MS + (closing.busy > 0 ? WARM_CLOSE_HOLD_MS : 0);
           if (now.getTime() < holdEnds) {
             const recheckAt = Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS, holdEnds);
-            await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
-              || ${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: recheckAt })}::jsonb` })
-              .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "retained")));
+            await writeWarmExpiryRecheck(db, lease, recheckAt);
             logger.info({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId,
               busy: closing.busy, failed: closing.failed, holdLeftMs: holdEnds - now.getTime() },
             "warm window ended with its warm session still held; the expiry waits for the session to close");
@@ -166,9 +164,7 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
         }
       } else if (await peerOwesWarmClose(db, lease, now, Number(endsAt) + WARM_CLOSE_HOLD_MS)) {
         const holdEnds = Number(endsAt) + WARM_CLOSE_HOLD_MS;
-        await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
-          || ${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS, holdEnds) })}::jsonb` })
-          .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "retained")));
+        await writeWarmExpiryRecheck(db, lease, Math.min(now.getTime() + WARM_EXPIRY_RECHECK_MS, holdEnds));
         logger.info({ leaseId: lease.id, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId,
           holdLeftMs: holdEnds - now.getTime() },
         "warm window ended while a peer controller still owes the warm session's backup; the expiry waits for it");
@@ -183,6 +179,18 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
     if (prepared) stopping++;
   }
   return { stopping };
+}
+
+/**
+ * When the expiry next looks at this exact lease generation: the same retained row, run
+ * and metadata it read, so a run that reacquired the sandbox since keeps its lease as is.
+ */
+async function writeWarmExpiryRecheck(db: Db, lease: typeof environmentLeases.$inferSelect, recheckAt: number) {
+  await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+    || ${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: recheckAt })}::jsonb` })
+    .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "retained"),
+      lease.heartbeatRunId ? eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId) : sql`${environmentLeases.heartbeatRunId} is null`,
+      sql`${environmentLeases.metadata} is not distinct from ${lease.metadata === null ? null : JSON.stringify(lease.metadata)}::jsonb`));
 }
 
 /**
