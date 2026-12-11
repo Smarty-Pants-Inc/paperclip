@@ -38,6 +38,9 @@ const SENSITIVE_KEYS = new Set<string>([
   // the durable half: the path list in http-log-redaction.ts only ever covers
   // shapes someone has already seen leak.
   "credentialvalues",
+  // A company's instructions prefix is Board-owned policy text. A rejected save (an oversized paste, a validation
+  // error) must not copy the draft into a failure log line.
+  "instructionsprefix",
   "password",
   "currentpassword",
   "newpassword",
