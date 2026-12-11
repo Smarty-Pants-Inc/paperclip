@@ -16,7 +16,8 @@ type EditField = "subject" | "body";
 const briefControlClass = "text-muted-foreground hover:text-foreground focus-visible:ring-foreground focus-visible:[--ring:var(--foreground)]";
 const briefIconControlClass = cn(briefControlClass, "focus-visible:ring-inset max-md:size-(--sz-44px)");
 const briefScrollerClass = "overflow-y-auto rounded-sm focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-foreground";
-const editMenuItemClass = "max-md:min-h-(--sz-44px) focus-visible:outline-solid focus-visible:outline-(length:--focus-ring-stroke-width) focus-visible:outline-foreground focus-visible:-outline-offset-(--focus-ring-stroke-width)";
+const briefInsetFocusClass = "focus-visible:outline-solid focus-visible:outline-(length:--focus-ring-stroke-width) focus-visible:outline-foreground focus-visible:-outline-offset-(--focus-ring-stroke-width)";
+const editMenuItemClass = cn("max-md:min-h-(--sz-44px)", briefInsetFocusClass);
 const editControl = {
   type: "button",
   variant: "ghost",
@@ -151,7 +152,16 @@ export function TaskPinnedBody({ title, description, phone, expandedClassName, c
       {!showExpanded ? (
         <div className="flex min-w-0 items-center gap-1">
           <div className={cn("min-w-0 flex-1", ANALYTICS_MASK_CLASS)}>
-            <h2 className="truncate text-base font-semibold leading-5 text-foreground">{title}</h2>
+            <h2 className="truncate text-base font-semibold leading-5 text-foreground">
+              {/* Opt this single-line title out of the global touch button height floor. */}
+              <button
+                type="button"
+                className={cn("block w-full cursor-pointer truncate bg-transparent text-left pointer-coarse:min-h-0!", briefInsetFocusClass)}
+                onClick={() => edit("subject")}
+              >
+                {title}
+              </button>
+            </h2>
             {preview ? <p className="truncate text-sm leading-4 text-muted-foreground">{preview}</p> : null}
           </div>
           {!hasBody ? (

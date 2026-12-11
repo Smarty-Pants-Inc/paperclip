@@ -5668,7 +5668,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           >
             {!historyRevealed ? (
               <div className={cn("absolute inset-0 z-10 overflow-hidden bg-background", ANALYTICS_MASK_CLASS)} data-testid="task-chat-history-loading">
-                <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} coordinator={coordinatorEnabled} />
+                <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
               </div>
             ) : null}
             <div

@@ -1021,7 +1021,7 @@ export function IssueDetailLoadingState({
 }) {
   const identifier =
     headerSeed?.identifier ?? headerSeed?.id.slice(0, 8) ?? null;
-  const { taskChatShellEnabled, streamlinedUiEnabled, coordinatorWorkspaceEnabled, loaded } = useTaskDetailInterfaceMode();
+  const { taskChatShellEnabled, streamlinedUiEnabled, loaded } = useTaskDetailInterfaceMode();
   const { isMobile } = useSidebar();
   if (titleEditor) {
     return <div className="max-w-3xl space-y-6">
@@ -1038,7 +1038,7 @@ export function IssueDetailLoadingState({
   }
   if (taskChatShellEnabled) {
     return <div data-task-chat-shell="" className="flex h-full min-h-0 w-full flex-1 flex-col">
-      <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} coordinator={coordinatorWorkspaceEnabled} />
+      <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
     </div>;
   }
 
