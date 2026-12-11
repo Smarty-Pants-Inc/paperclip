@@ -6,6 +6,7 @@ import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "..
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hooks/useConversationHistoryPages";
+import { usePageSettled } from "@/hooks/usePageSettled";
 import { taskChatHashAnchor } from "@/components/task-chat/scroll-navigation";
 import { AgentChatReadProvider } from "@/hooks/useAgentChatRead";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -3565,6 +3566,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     setMobileToolbar,
   } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const mentionPoolReady = usePageSettled();
   const navigate = useNavigate();
   const navigationType = useNavigationType();
   const location = useLocation();

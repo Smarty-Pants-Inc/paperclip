@@ -138,10 +138,16 @@ function renderCard(
       interaction={pendingAskUserQuestionsInteraction}
       {...props}
     />,
+    queryClient,
   );
 }
 
-function renderInteraction(card: ReactNode) {
+function renderInteraction(
+  card: ReactNode,
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  }),
+) {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
