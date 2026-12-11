@@ -1,1 +1,0 @@
-ALTER TABLE "heartbeat_runs" ADD COLUMN IF NOT EXISTS "log_span_index" jsonb;

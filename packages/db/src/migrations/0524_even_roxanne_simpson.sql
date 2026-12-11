@@ -1,1 +1,0 @@
-ALTER TABLE "heartbeat_runs" ADD COLUMN "log_excerpt_ref" jsonb;
