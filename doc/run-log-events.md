@@ -940,57 +940,29 @@ revalidated before projection into an enabled Sentry failure report.
 
 Pi compaction and summarization retry events retain an `unaccounted-summary`
 usage item with `source: "pi_summarization_unaccounted"` and
-`summaryUsage: "unknown"`. Its `runDelta` is empty, `runDeltaComplete` is false,
-and `costComplete` is false: neither the summary's token spend nor its cost is
-qualified by that item. Its `total` preserves the measured message subtotal.
+`summaryUsage: "unknown"`. Its `runDelta` is empty, and `runDeltaComplete` and
+`costComplete` are false. Its `total` preserves the measured message subtotal.
 
-The missing-summary fact is sticky for the run: subsequent measured receipts
-retain `summaryUsage: "unknown"` and the native accounting convention
-`accountingUsageLost: true`. A complete measured `runDelta` is still usable, but
-`costComplete` stays false. The Pi facade and Rust usage normalizer preserve the
-same fact without adding summary tokens or manufacturing a zero-cost call.
-Producer receipt replay retains it across later turns. The run receipt's existing
-`pricingProvenance.evidence` explicitly states that Pi summary usage is unknown
-and observed usage/cost are a lower bound. `GET /api/heartbeat-runs/:runId`
-returns that provenance and the typed `usageJson.accountingUsageLost` boolean.
-The boolean is true when some provider usage is missing. Counts and charges are
-measured lower bounds in that case, even if `accountingReceiptReady` is true.
-Receipt persistence preserves the boolean across replay, later messages, and
-attempts. The server does not infer the boolean from explanatory prose.
+The fact is sticky for the run. Later measured receipts carry
+`summaryUsage: "unknown"` and `accountingUsageLost: true`. The Pi facade and the
+Rust usage normalizer keep the same fact without adding summary tokens or a
+zero-cost call. Server turn accounting keeps the measured message subtotal when
+the turn's last report is unmeasured.
 
-Company, agent, and related cost rollups carry `accountingUsageLost` when any
-included charge belongs to a flagged run. The company summary also sets
-`pricingComplete: false`. The flag does not change measured tokens or money.
-Run metrics and cost views, including Task Activity's direct-run and sub-task
-Cost Summary, show “Additional usage unknown”. A zero measured subtotal with
-missing usage also shows the warning. `GET /api/issues/:issueId/runs` includes
-only the boolean qualifier, not receipt evidence, in its usage summary.
+The run's `usageJson.accountingUsageLost` and `pricingProvenance.evidence` say
+that the observed usage and cost are a lower bound. Receipt persistence keeps
+the boolean across replay, later messages and attempts. Cost rollups carry
+`accountingUsageLost` when any included charge belongs to a flagged run, and the
+company summary sets `pricingComplete: false`. Run, task and cost views show
+"Additional usage unknown". `GET /api/issues/:issueId/runs` includes only the
+boolean.
 
-Under `unpricedUsagePolicy: "block"`, an unpriced charge whose run has this typed
-flag blocks admission and new reservations. This includes typed lost-on-restore
-usage, known partial costs, and zero observed tokens: none bounds the missing
-increment. Known charges still count toward monetary limits. Ordinary unpriced
-measured usage still blocks; prose alone does not set the typed flag or confer
-an exemption. The existing exemptions for receipt unavailability, closure
-timeout, and capture failure still apply to final charges without the typed flag.
-
-The field is optional for old clients and receipts. There is no prose-based
-backfill. Historical runs need typed receipt replay or reconciliation before
-their missing usage can appear through this new field.
-
-This unknown summary spend does not invalidate later assistant-message usage
-receipts. Their deltas, completeness, and cost provenance describe the measured
-message receipts, not an all-inclusive bill for the native session. Summary spend
-remains unknown; the projector does not add it to the message subtotal.
-
-Server turn accounting retains the measured message subtotal separately from
-this unknown summary increment, including when completion, cancellation,
-failure, or interruption is the next event. A later measured message or turn
-does not clear the missing-usage fact. Once the measured turn is terminal, its
-receipt can close using the existing `accountingUsageLost` lower-bound marker
-and `accountingCostIncomplete` flag. Receipt completion means accounting has
-settled, not that summary usage became known. A summary-only turn with no
-measured message receipt still cannot certify measured usage.
+The flag is for display only. It does not change measured tokens, money or the
+charge's price status, and budget admission does not read it. A measured,
+priced charge counts toward monetary limits as before. The existing
+unpriced-usage rules, including the exemption for a known partial cost, are
+unchanged. The field is optional for old clients and receipts; there is no
+backfill.
 
 ## Codex resume usage snapshot
 
