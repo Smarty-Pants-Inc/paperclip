@@ -326,7 +326,7 @@ describe("AppDefinition catalog", () => {
   it("separates GitHub tools from the review bot without changing the provider identity", () => {
     const github = getConnectableAppDefinition("github")!;
     const bot = getConnectableAppDefinition("github-code-review-bot")!;
-    expect(github.methods.map((method) => method.key)).toEqual(["managed", "mcp-key"]);
+    expect(github.methods.map((method) => method.key)).toEqual(["managed", "mcp-key", "app-installation"]);
     expect(github.methods.every((method) => method.purpose === "tool")).toBe(true);
     expect(bot.name).toBe("GitHub Code Review Bot");
     expect(bot.methods).toHaveLength(1);
@@ -1588,6 +1588,10 @@ describe("AppDefinition catalog", () => {
       "aws:aws-role:accessLevel",
       "aws:aws-role:endpointRegion",
       "clickhouse:mcp-oauth:serviceId",
+      "github:app-installation:appId",
+      "github:app-installation:installationId",
+      "github:app-installation:permissionProfile",
+      "github:app-installation:repositories",
       "honcho:mcp-api-key:workspaceId",
       "make:mcp-api-token:zone",
       "shopify:storefront-mcp:storeDomain",

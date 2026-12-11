@@ -559,6 +559,7 @@ describe("Paperclip runner adapter_type coverage", () => {
     expect(reported).toEqual({
       codex: "codex_local",
       opencode: "opencode_local",
+      pi_rpc: "pi_local",
       claude_managed: "claude_managed",
       aws_agentcore: "aws_agentcore",
       grok_bot: "grok_bot",

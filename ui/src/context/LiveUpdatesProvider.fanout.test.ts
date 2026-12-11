@@ -133,6 +133,9 @@ describe("open-task request fan-out", () => {
     try {
       event({ entityType: "issue", entityId: TASK_UUID, action: "issue.updated", actorType: "system",
         actorId: "conversation", chatTaskPanelsUnchanged: true });
+      await vi.advanceTimersByTimeAsync(500);
+      // The mounted task's active chat history does not refetch for a generic system update.
+      expect(history).not.toHaveBeenCalled();
       for (let i = 0; i < 13; i++) {
         // Give each audit entry its own normal flush window. Signed-in events omit the old run IDs.
         await vi.advanceTimersByTimeAsync(500);
@@ -142,7 +145,7 @@ describe("open-task request fan-out", () => {
       event({ entityType: "environment_lease", entityId: "lease", action: "environment.lease_acquired" });
       await vi.advanceTimersByTimeAsync(500);
       for (const kind of kinds) expect(panels.mock.calls.filter(([value]) => value === kind)).toHaveLength(withHint ? 0 : 13);
-      expect(history).toHaveBeenCalledTimes(14);
+      expect(history).toHaveBeenCalledTimes(13);
       expect(inputs).not.toHaveBeenCalled();
     } finally {
       stops.forEach(stop => stop());

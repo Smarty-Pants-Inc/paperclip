@@ -80,6 +80,7 @@ export interface MaintenanceServerOptions {
   configuration?: MaintenanceConfiguration;
   controlJwks?: string;
   captureIdleWork?: boolean;
+  nativeHarnessBackupExpiration?: boolean;
   tenantActor?: { userId: string; email: string; name: string };
 }
 export async function startMaintenanceServer(databaseUrl: string, options: MaintenanceServerOptions = {}) {
@@ -173,6 +174,9 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
         PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, NODE_ENV: "production",
         PAPERCLIP_HOME: directory, PAPERCLIP_CONFIG: configPath, PAPERCLIP_INSTANCE_ID: "maintenance-test",
         PAPERCLIP_RUNNER_STATE_DIR: path.join(directory, "durable-sessions"),
+        ...(options.nativeHarnessBackupExpiration === undefined ? {} : {
+          PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED: String(options.nativeHarnessBackupExpiration),
+        }),
         DATABASE_URL: proxy.url, DATABASE_POOL_MAX: options.databasePoolMax === undefined ? (configuration ? "4" : "6") : String(options.databasePoolMax), DATABASE_APPLICATION_NAME: "maintenance-integration-test",
         PAPERCLIP_AGENT_JWT_SECRET: runtimeSecrets?.PAPERCLIP_AGENT_JWT_SECRET ?? randomUUID(), PAPERCLIP_DECISION_SIGNING_SECRET: runtimeSecrets?.PAPERCLIP_DECISION_SIGNING_SECRET ?? randomUUID(),
         PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: runtimeSecrets?.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET ?? randomUUID(), BETTER_AUTH_SECRET: runtimeSecrets?.BETTER_AUTH_SECRET ?? randomUUID(),
