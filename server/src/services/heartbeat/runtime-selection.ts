@@ -1197,7 +1197,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               : null),
           ...(crossProcessWorkEnabled() && lockedRun.processPid == null && lockedRun.processGroupId == null
             && lockedRun.processStartedAt == null && previousNativeRun?.nativeSessionId === nativeSessionId
-            ? { processHostHash: previousNativeRun.processHostHash } : {}),
+            ? { processHostHash: sql<string | null>`(select predecessor.process_host_hash from ${heartbeatRuns} predecessor
+              where predecessor.id = ${previousNativeRun.id})` } : {}),
           nativeIssueId: lockedRun.nativeIssueId ?? issueRef.id,
           driverKind:
             lockedRun.driverKind ??

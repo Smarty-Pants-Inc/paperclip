@@ -484,7 +484,6 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
-      processHostHash: heartbeatRuns.processHostHash,
       runnerProfileJson: sql<{
         nativeToolContractFingerprint: unknown;
         nativeExecutionInput: unknown;
