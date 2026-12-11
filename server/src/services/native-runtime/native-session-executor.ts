@@ -309,7 +309,7 @@ import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
-import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
 import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
@@ -921,12 +921,17 @@ export type WarmNativeSessionCloseResult = {
 // closes initiated outside the restart sweep. The DB/directory locks still fence
 // other controllers, and a rejected save must not poison the next owner's turn.
 const warmNativeInstructionCollections = new Map<string, Promise<void>>();
+// Each copy's save receipt is written as the attempt that made the copy. With cross-process work, an attempt
+// that lost its run has the receipt refused: it writes nothing more, and the close goes on.
+const collectWarmCopy = (copy: { collectStopped: () => Promise<void> } | undefined) => copy?.collectStopped().catch(error => {
+  if (!(error instanceof RunEventOwnerLostError)) throw error;
+});
 async function collectWarmNativeInstructions(entry: WarmNativeSession, preserveInstructionsForRunId?: string): Promise<void> {
   const key = canonicalJson([entry.companyId, entry.agentId]);
   const previous = warmNativeInstructionCollections.get(key);
   const collecting = Promise.resolve(previous).catch(() => undefined).then(async () => {
-    await entry.instructionWorkingCopy?.collectStopped();
-    if (entry.instructionCopy?.runId !== preserveInstructionsForRunId) await entry.instructionCopy?.collectStopped();
+    await collectWarmCopy(entry.instructionWorkingCopy);
+    if (entry.instructionCopy?.runId !== preserveInstructionsForRunId) await collectWarmCopy(entry.instructionCopy);
   });
   warmNativeInstructionCollections.set(key, collecting);
   try { await collecting; }
