@@ -127,6 +127,33 @@ function checkUpstreamMergeOrder(baseSha, headSha, baseMigrationFiles, prMigrati
   const upstreamSql = new Set(proof.upstreamSqlPaths);
   const result = checkMigrationOrder(baseMigrationFiles, prMigrationFiles.filter((file) => !upstreamSql.has(file)));
   if (!result.passed) return result;
+
+  const headMigrationFiles = gitPaths([
+    'ls-tree', '-r', '--name-only', '-z', headSha, '--', MIGRATIONS_DIRECTORY,
+  ]).filter((file) => file.endsWith('.sql'));
+  const filesByNumber = new Map();
+  for (const file of headMigrationFiles) {
+    const migration = parseMigration(file);
+    if (!migration) continue;
+    const files = filesByNumber.get(migration.number) ?? [];
+    files.push(file);
+    filesByNumber.set(migration.number, files);
+  }
+  const duplicateNumbers = [...filesByNumber]
+    .filter(([, files]) => files.length > 1);
+  if (duplicateNumbers.length > 0) {
+    return {
+      passed: false,
+      message: [
+        'The resulting migration tree contains duplicate migration numbers:',
+        ...duplicateNumbers.flatMap(([number, files]) => [
+          `- ${formatMigrationNumber(number)}:`,
+          ...files.map((file) => `  - ${file}`),
+        ]),
+      ].join('\n'),
+    };
+  }
+
   return {
     passed: true,
     message: `Upstream merge: verified all ${proof.count} fork migrations shifted by ${proof.shift}; only the verified upstream SQL was exempt from the order check.`,
