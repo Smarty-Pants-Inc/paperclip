@@ -58,8 +58,9 @@ const personSavedCommentSql = and(
   isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`, companyId: sql`${agentWakeupRequests.companyId}`,
     requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, payload: sql`${agentWakeupRequests.payload}`,
     idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }),
-  // A chat's inbound receipt resumes through its own live authorization.
+  // A chat's inbound receipt resumes through its own live authorization; an Interrupt's queue through its own resume.
   sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
+  sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
   sql`jsonb_typeof(${agentWakeupRequests.payload}->'_paperclipWakeContext') = 'object'`,
   sql`coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeCommentId', ${agentWakeupRequests.payload}->>'commentId') is not null`,
 )!;
