@@ -84,7 +84,7 @@ import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
-import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
+import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry } from "../services/person-stop-before-turn.js";
 import { cancelCaseHandoffsForIssue } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
@@ -159,6 +159,7 @@ import {
   workspaceOperationService,
 } from "../services/index.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { NATIVE_WORKSPACE_OWNER_UNVERIFIED } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -7831,6 +7832,7 @@ export function agentRoutes(
         // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
+        if (admitted.kind === "finalization") await rejectStopOnHeldSave(current);
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, withoutRunLogBookkeeping(current), getActorInfo(req).actorId));
         return;
       }
@@ -7878,6 +7880,7 @@ export function agentRoutes(
       if (landed || outcome === "no_turn") {
         if (!landed) await settle(finishing?.resultId ? "accepted_result" : "missed", !finishing?.resultId);
         const stopped = (await heartbeat.getRun(runId)) ?? existing;
+        if (!landed && finishing?.resultId) await rejectStopOnHeldSave(stopped);
         res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, withoutRunLogBookkeeping(stopped), getActorInfo(req).actorId));
         return;
       }
@@ -7887,6 +7890,23 @@ export function agentRoutes(
     // Seam 0254: a Stop on a run still waiting in line returns the messages that woke it (never received), like 0247.
     if (existing.status === "queued") await returnWakeComments(db, existing);
     await cancelStoppedRun();
+    async function rejectStopOnHeldSave(run: typeof heartbeatRuns.$inferSelect) {
+      if (run.status !== "running" || !run.nativeIssueId) return;
+      const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+        .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "running"),
+          eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+          eq(heartbeatRuns.nativeIssueId, issueRecoveryActions.sourceIssueId)))
+        .where(and(eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, run.nativeIssueId),
+          eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.ownerType, "board"),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.cause, NATIVE_WORKSPACE_OWNER_UNVERIFIED),
+          sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}
+            and ${issueRecoveryActions.evidence}#>>'{owner,token}' is not null
+            and ${issueRecoveryActions.evidence}->'owner' = ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceFinalizationOwner'
+            and ${issueRecoveryActions.evidence}->>'workspaceOwnerStop' is null
+            and ${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' is distinct from 'resuming'`))
+        .limit(1);
+      if (hold) throw conflict("Stop did not interrupt a reply. The workspace save is on hold. An owner or administrator can choose “Confirm the previous server stopped” on this task after verifying that the previous server and its file copy stopped.");
+    }
     async function settleStartupStop() {
       return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null });
     }
