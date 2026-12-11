@@ -178,6 +178,10 @@ function createPassLog() {
   };
 }
 
+/** The lifecycle holds a pause writes: the company's pause, and an agent's
+ * own pause by a person. Setup, budget and every other hold still hold. */
+const PAUSE_LIFECYCLE_HOLDS: ReadonlySet<string> = new Set(["company_paused", "manual"]);
+
 /** The invariant's view of a task's interruption presentation. */
 function interruptionFact(presentation: TaskInterruptionPresentation | null | undefined): AssignedWorkFacts["interruption"] {
   return presentation ? { responsibility: presentation.responsibility, state: presentation.state,
@@ -400,11 +404,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     for (const agent of agentRows as Array<typeof agents.$inferSelect>) {
       // An agent still being set up, or held by a lifecycle hold, takes no work
       // yet; its setup or release is the next move, not a continuation.
-      const ready = !isAgentAwaitingSetup(agent) && (agent.lifecycleHolds ?? []).length === 0;
+      const holds = agent.lifecycleHolds ?? [];
+      const ready = !isAgentAwaitingSetup(agent) && holds.length === 0;
+      // Only the report reads this: what an agent held by a pause could do with
+      // the pause lifted. A pause writes its own hold, so lift those holds too.
+      const otherHolds = holds.filter(hold => !PAUSE_LIFECYCLE_HOLDS.has(hold));
+      const pausedBy = agent.status === "paused" || otherHolds.length < holds.length;
       agentsById.set(agent.id, { ...agent, invokable: ready && evaluateAgentInvokability(agent, companyAgents).invokable,
-        // Only the report reads this: what a paused agent could do with its pause lifted.
-        ...(agent.status === "paused"
-          ? { invokableUnpaused: ready && evaluateAgentInvokability({ ...agent, status: "idle" }, companyAgents).invokable } : {}) });
+        ...(pausedBy ? { invokableUnpaused: !isAgentAwaitingSetup({ ...agent, lifecycleHolds: otherHolds }) && otherHolds.length === 0
+          && evaluateAgentInvokability({ ...agent, status: agent.status === "paused" ? "idle" : agent.status }, companyAgents).invokable } : {}) });
     }
     const company = companyRows[0];
     const companyBudget = company?.pauseReason === "budget" || company?.pauseReason === "budget_exceeded";
