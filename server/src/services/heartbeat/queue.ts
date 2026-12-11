@@ -5705,8 +5705,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // Never steer under admission's issue lock: this use case owns it.
             if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot) &&
                 !opts.idempotencyKey?.startsWith(CONVERSATION_COMMENT_KEY_PREFIX)) {
-              const { reconsiderQueuedCommentSteering } = await import("../../modules/wake-queue/index.js");
-              await reconsiderQueuedCommentSteering(db, { companyId: agent.companyId, issueId: issueId!, agentId });
+              try {
+                const { reconsiderQueuedCommentSteering } = await import("../../modules/wake-queue/index.js");
+                await reconsiderQueuedCommentSteering(db, { companyId: agent.companyId, issueId: issueId!, agentId });
+              } catch (err) {
+                logger.warn({ err, issueId, commentId: wakeCommentId }, "automatic comment steering left message queued");
+              }
             }
             if (!oldestPersonWake) return;
             // The newer receipt is committed before retrying the oldest. Normal
