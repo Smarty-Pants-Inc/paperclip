@@ -3,8 +3,8 @@
  *
  * Mirrors the server's timezone-aware cron tick (server/src/services/routines.ts
  * `nextCronTickInTimeZone`) closely enough for an illustrative preview: it parses
- * the same 5-field cron grammar and walks minute-by-minute, matching the cron
- * fields against wall-clock parts in the trigger's timezone via `Intl.DateTimeFormat`.
+ * the same 5-field cron grammar. UTC steps by cron field; other time zones walk
+ * minute-by-minute and match wall-clock parts via `Intl.DateTimeFormat`.
  *
  * This is preview-only — the authoritative `nextRunAt` is still computed server-side.
  */
@@ -137,7 +137,12 @@ interface ZonedParts {
   weekday: number;
 }
 
-function getZonedMinuteParts(date: Date, timeZone: string): ZonedParts {
+const zonedFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getZonedFormatter(timeZone: string): Intl.DateTimeFormat {
+  const cached = zonedFormatters.get(timeZone);
+  if (cached) return cached;
+
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone,
     year: "numeric",
@@ -148,12 +153,17 @@ function getZonedMinuteParts(date: Date, timeZone: string): ZonedParts {
     weekday: "short",
     hourCycle: "h23",
   });
+  zonedFormatters.set(timeZone, formatter);
+  return formatter;
+}
+
+function getZonedMinuteParts(date: Date, formatter: Intl.DateTimeFormat): ZonedParts {
   const map: Record<string, string> = {};
   for (const part of formatter.formatToParts(date)) {
     if (part.type !== "literal") map[part.type] = part.value;
   }
   const weekday = WEEKDAY_INDEX[map.weekday ?? ""];
-  if (weekday === undefined) throw new Error(`Unable to resolve weekday for ${timeZone}`);
+  if (weekday === undefined) throw new Error("Unable to resolve weekday");
   return {
     month: Number(map.month),
     day: Number(map.day),
@@ -163,20 +173,54 @@ function getZonedMinuteParts(date: Date, timeZone: string): ZonedParts {
   };
 }
 
-function matches(cron: ParsedCron, parts: ZonedParts): boolean {
-  const dayOfMonthMatches = cron.daysOfMonth.includes(parts.day);
-  const dayOfWeekMatches = cron.daysOfWeek.includes(parts.weekday);
-  const dayMatches =
-    !cron.daysOfMonthWildcard && !cron.daysOfWeekWildcard
-      ? dayOfMonthMatches || dayOfWeekMatches
-      : dayOfMonthMatches && dayOfWeekMatches;
+function matchesDay(cron: ParsedCron, day: number, weekday: number): boolean {
+  const dayOfMonthMatches = cron.daysOfMonth.includes(day);
+  const dayOfWeekMatches = cron.daysOfWeek.includes(weekday);
+  return !cron.daysOfMonthWildcard && !cron.daysOfWeekWildcard
+    ? dayOfMonthMatches || dayOfWeekMatches
+    : dayOfMonthMatches && dayOfWeekMatches;
+}
 
+function matches(cron: ParsedCron, parts: ZonedParts): boolean {
   return (
     cron.minutes.includes(parts.minute) &&
     cron.hours.includes(parts.hour) &&
     cron.months.includes(parts.month) &&
-    dayMatches
+    matchesDay(cron, parts.day, parts.weekday)
   );
+}
+
+function nextUtcFires(cron: ParsedCron, count: number, cursor: Date): Date[] {
+  // Three 366-day years fit three annual fires even when starting just after one.
+  // Keep the preview bounded for sparse or impossible schedules.
+  const end = cursor.getTime() + 3 * 366 * 24 * 60 * 60 * 1000;
+  const fires: Date[] = [];
+  while (cursor.getTime() < end && fires.length < count) {
+    const month = cursor.getUTCMonth() + 1;
+    if (!cron.months.includes(month)) {
+      const nextMonth = cron.months.find((m) => m > month) ?? cron.months[0]! + 12;
+      cursor.setUTCHours(0, 0);
+      cursor.setUTCMonth(nextMonth - 1, 1);
+      continue;
+    }
+    if (!matchesDay(cron, cursor.getUTCDate(), cursor.getUTCDay())) {
+      cursor.setUTCHours(24, 0);
+      continue;
+    }
+    const hour = cursor.getUTCHours();
+    if (!cron.hours.includes(hour)) {
+      cursor.setUTCHours(cron.hours.find((h) => h > hour) ?? 24, 0);
+      continue;
+    }
+    const minute = cursor.getUTCMinutes();
+    if (!cron.minutes.includes(minute)) {
+      cursor.setUTCMinutes(cron.minutes.find((m) => m > minute) ?? 60);
+      continue;
+    }
+    fires.push(new Date(cursor.getTime()));
+    cursor.setUTCMinutes(minute + 1);
+  }
+  return fires;
 }
 
 /**
@@ -197,18 +241,21 @@ export function nextCronFires(
   cursor.setUTCSeconds(0, 0);
   cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
 
+  if (timeZone === "UTC") return nextUtcFires(cron, count, cursor);
+
   const fires: Date[] = [];
-  // Preview-only bound: cap sparse or impossible schedules before they can stall the UI.
-  const maxIterations = 2 * 366 * 24 * 60;
-  for (let i = 0; i < maxIterations && fires.length < count; i++) {
-    let parts: ZonedParts;
-    try {
-      parts = getZonedMinuteParts(cursor, timeZone);
-    } catch {
-      return fires;
+  try {
+    const formatter = getZonedFormatter(timeZone);
+    // Keep the two-year minute walk: DST gaps and repeated wall times need exact instants.
+    const maxIterations = 2 * 366 * 24 * 60;
+    for (let i = 0; i < maxIterations && fires.length < count; i++) {
+      if (matches(cron, getZonedMinuteParts(cursor, formatter))) {
+        fires.push(new Date(cursor.getTime()));
+      }
+      cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
     }
-    if (matches(cron, parts)) fires.push(new Date(cursor.getTime()));
-    cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
+  } catch {
+    // Invalid zones or dates cannot produce any more preview fires.
   }
   return fires;
 }
