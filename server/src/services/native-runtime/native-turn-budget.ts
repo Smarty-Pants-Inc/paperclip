@@ -124,18 +124,3 @@ export type NativeContinuationReadState = {
   providerSessionId?: string | null;
 };
 const record = (v: unknown): Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
-export function nativeContinuationReadState(value: unknown, target?: {
-  nativeSessionId: string | null; providerSessionId: string | null;
-} | null): NativeContinuationReadState {
-  const state = record(value);
-  const nativeSessionId = typeof state.nativeSessionId === "string" ? state.nativeSessionId : null;
-  const providerSessionId = typeof state.providerSessionId === "string" ? state.providerSessionId : null;
-  // null is an explicitly fresh generation. Missing/legacy provenance never
-  // authorizes cuts in a selected session; parsing alone preserves old state.
-  const sameGeneration = target === undefined || !!(target && nativeSessionId && providerSessionId
-    && nativeSessionId === target.nativeSessionId && providerSessionId === target.providerSessionId);
-  return { lastRunAt: typeof state.lastRunAt === "string" ? state.lastRunAt : null,
-    nativeSessionId, providerSessionId,
-    readCommentIds: sameGeneration && Array.isArray(state.readCommentIds)
-      ? state.readCommentIds.filter((id): id is string => typeof id === "string") : [] };
-}
