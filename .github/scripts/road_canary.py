@@ -13,7 +13,10 @@ from road_canary_verdict import verify
 
 REPO = "Smarty-Pants-Inc/paperclip"
 ROLES = ("refuse", "pass")
-FIXTURES = {"refuse": (1040, "ci-canary/refuse")}
+FIXTURES = {
+    "refuse": (1040, "ci-canary/refuse"),
+    "pass": (1077, "ci-canary/pass"),
+}
 
 
 class NoRedirect(HTTPRedirectHandler):
