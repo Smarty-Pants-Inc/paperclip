@@ -3974,6 +3974,7 @@ export function heartbeatService(
             nativeWorkspaceSync,
             workspaceRestoreSource,
             remoteExecution,
+            githubLauncherTarget: launcherTarget,
           },
           config: {
             runtimeConfig,

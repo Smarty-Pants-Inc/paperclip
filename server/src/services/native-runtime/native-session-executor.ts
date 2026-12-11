@@ -11945,6 +11945,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   preparationSpans?: NativeRunHistoricalSpan[];
   /** Use a session-owned GitHub broker, rebound only after run ownership is acquired. */
   managedGitHub?: boolean;
+  /** Execution target with this environment's validated launcher-template qualification. */
+  githubLauncherTarget?: AdapterExecutionTarget | null;
   /** Resolved adapter env; the runner transport applies a provider allowlist before spawn. */
   dotWorkspaceRoot?: string;
   observability?: ProviderObservabilityLaunch;
@@ -14110,7 +14112,7 @@ async function executePaperclipNativeSessionAttempt(
         if (!input.execution.workspace.cwd) throw new Error("native_workspace_required");
         githubAccess ??= await timeController("github_access", () => createNativeGitHubAccess({
           scope: input.execution.binding,
-          target: input.runnerExecutionTarget,
+          target: input.githubLauncherTarget ?? input.runnerExecutionTarget,
           cwd: input.execution.workspace.cwd!,
           env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment),
           resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
