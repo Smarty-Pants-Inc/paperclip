@@ -1,5 +1,5 @@
 {
-  "id": "2f4c706e-aee0-40f9-ae7d-841118c70c3a",
+  "id": "3fc0e194-e922-4e60-9237-00dd227a2bc8",
   "prevId": "4acccdbd-723c-4fa8-ba1f-3fcf08ca70ff",
   "version": "7",
   "dialect": "postgresql",
@@ -37821,12 +37821,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "log_span_index": {
-          "name": "log_span_index",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -72297,6 +72291,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "dot_device_cutover": {
+          "name": "dot_device_cutover",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         },
         "device_cutover_stack_id": {
           "name": "device_cutover_stack_id",
