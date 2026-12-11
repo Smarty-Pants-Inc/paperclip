@@ -7,6 +7,8 @@ import { queuedCommentIdsFromWakePayload } from "../../../services/issue-queued-
 import { firstTurnClaimedCommentIds } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { nativeSteeringReserved, pendingRoutedSteering } from "../../../services/native-runtime/native-steering-delivery.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
+import { isAutomaticSteeringWake } from "../domain/policy.js";
+import { parseObject } from "../domain/values.js";
 import { wakeDispatchOrder, wakeDispatchSlot } from "../dispatch-order.js";
 
 export type ChatDispatchIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "assigneeAgentId">
@@ -57,7 +59,10 @@ export async function readChatDispatchGroup(tx: Executor, issue: ChatDispatchIss
   const claimed = firstTurnClaimedCommentIds(run);
   for (const { wake, comment, slot } of rows) {
     const payload = wake.payload;
-    if (wake.status !== "deferred_issue_execution" || wake.runId || wake.reason !== "issue_commented" ||
+    // Normal admission records its own deferral reason; the original comment
+    // reason lives in the wake context used by automatic steering.
+    if (wake.status !== "deferred_issue_execution" || wake.runId ||
+        !isAutomaticSteeringWake(wake.reason, parseObject(payload?._paperclipWakeContext), wake.source) ||
         wake.requestedByActorType !== "user" || !comment || comment.authorType !== "user" ||
         comment.authorUserId !== issue.conversationUserId || comment.authorUserId !== wake.requestedByActorId ||
         comment.createdByRunId || comment.conversationSessionGeneration != null || isConversationReset(comment.body) ||
