@@ -187,10 +187,10 @@ against the managed gateway connection's OpenAI-compatible `/v1/models` list.
 The connection's own URL and authentication are used, not model hints saved in
 its configuration. A model absent from a successfully loaded list returns 422
 before any settings, comments, or audit records are saved. Lists are cached in
-memory for five minutes per gateway URL; concurrent checks share a request.
-The request has a three-second deadline. If the gateway is unavailable or its
-list is invalid, saving remains available (fail open), with one warning per
-cached outage. Unmanaged providers and router-owned model selection retain
+memory for five minutes per connection and URL. Chat open and active use warm the
+list in the background; concurrent refreshes share one request, with a
+three-second deadline. Saves and sends never wait for it. A missing, expired,
+or unavailable list allows the operation, and a failed refresh logs a warning. Unmanaged providers and router-owned model selection retain
 their existing validation.
 
 Agent configuration uses the same section layout across adapters: model and
@@ -424,11 +424,11 @@ Daytona detects gzip/zstd headers and skips redundant transport compression.
 
 A managed Pi pack can seal its chat models and reasoning levels for each gateway
 protocol. The controller uses this list for a new chat only when it can bind the
-chat to one explicitly selected pack. Editing the selection checks it on PATCH;
-an unchanged selection is checked with a body-free read before submitting the
-message. If the run has prior session history or the pack or route is unknown,
-Pi decides at startup and the chat shows its refusal after Send. The gateway’s
-own model-list check still applies independently.
+chat to one explicitly selected pack and the gateway list is available.
+Editing the selection checks it on PATCH; the first message checks it in the
+comment POST before saving or enqueuing it. A retry of an accepted message keeps
+its original receipt. If the chat has prior run history or the pack, route,
+or gateway list is unknown, Pi owns any refusal after Send.
 
 ### Daytona duplex close receipts
 

@@ -18,7 +18,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -4073,20 +4073,22 @@ export function issueRoutes(
   };
   const environmentsSvc = environmentService(db);
 
-  async function managedPiSelectionChat(
-    issue: Pick<IssueRouteSnapshot, "id" | "conversationAgentId" | "executionWorkspaceSettings">,
+  async function managedPiSelectionEnvironment(
+    issue: Pick<IssueRouteSnapshot, "conversationAgentId" | "executionWorkspaceSettings">,
     agent: { id: string; adapterType: string; adapterConfig: unknown; defaultEnvironmentId: string | null },
     submittedEnvironmentId?: string | null,
+    readDb = db,
   ) {
     if (issue.conversationAgentId !== agent.id || !isNativePiAgent(agent) || !agent.defaultEnvironmentId
       || submittedEnvironmentId
       || parseIssueExecutionWorkspaceSettings(issue.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId) return undefined;
     const [environment, settings] = await Promise.all([
-      environmentsSvc.getById(agent.defaultEnvironmentId), instanceSettings.getReadOnly(),
+      (readDb === db ? environmentsSvc : environmentService(readDb)).getById(agent.defaultEnvironmentId),
+      (readDb === db ? instanceSettings : instanceSettingsService(readDb)).getReadOnly(),
     ]);
     return settings && settings.general.executionMode !== "kubernetes"
       && environment?.driver === "sandbox" && environment.status === "active"
-      ? { chatId: issue.id, environmentId: environment.id } : undefined;
+      ? environment.id : undefined;
   }
 
   async function queueTaskWatchdogEvaluation(
@@ -7500,11 +7502,15 @@ export function issueRoutes(
     if (req.actor.type !== "board") return true;
     const hold = await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
     if (!hold) return true;
+    sendPausedCommentRefusal(res, issue.id, hold);
+    return false;
+  }
+
+  function sendPausedCommentRefusal(res: Response, issueId: string, hold: { holdId: string; rootIssueId: string }) {
     res.status(409).json({
       error: "Task is paused. Resume it before sending a message.",
-      details: { issueId: issue.id, holdId: hold.holdId, rootIssueId: hold.rootIssueId },
+      details: { issueId, holdId: hold.holdId, rootIssueId: hold.rootIssueId },
     });
-    return false;
   }
 
   async function assertAgentMayLeaveBlocked(
@@ -10420,34 +10426,6 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await timing.time("authorization", () => assertIssueReadAllowed(req, res, issue, { allowBreakGlass: true, finalForAgents: true })))) return;
-    if (req.query.view === "pi-selection") {
-      if (req.actor.type !== "board" || !req.actor.userId || req.actor.userId !== issue.conversationUserId
-        || !issue.conversationAgentId) throw forbidden("Only the chat owner can check its selection");
-      if (!(await assertAgentIssueCommentAllowed(req, res, issue))) return;
-      res.setHeader("Cache-Control", "no-store");
-      const submission = z.string().uuid().safeParse(req.query.clientRequestId);
-      if (submission.success) {
-        const [accepted] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-          eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-          eq(issueComments.authorUserId, req.actor.userId), eq(issueComments.clientRequestId, submission.data),
-        )).limit(1);
-        if (accepted) {
-          const receipt = await svc.getComment(accepted.id);
-          if (receipt) {
-            res.status(200).json(await runRedactions.redactForIssue(issue.companyId, issue.id, receipt));
-            return;
-          }
-        }
-      }
-      if (!(await assertBoardCommentNotPaused(req, res, issue))) return;
-      const agent = await agentsSvc.getById(issue.conversationAgentId);
-      if (agent?.companyId === issue.companyId && isNativePiAgent(agent)) {
-        await validatePiGatewayModelSelection(db, agent, req.actor.userId,
-          normalizePiIssueModelSelection(agent, issue.assigneeAdapterOverrides), await managedPiSelectionChat(issue, agent));
-      }
-      res.status(204).end();
-      return;
-    }
     // Saved cards are structural conversation data. Include their local
     // projection before first paint, independently of slow recovery, workspace
     // and related-task enrichment. This never refreshes external providers.
@@ -15904,7 +15882,8 @@ export function issueRoutes(
           await validatePiGatewayModelSelection(db, modelAgent,
             existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides,
             req.actor.type === "board" && req.actor.userId === existing.conversationUserId
-              ? await managedPiSelectionChat(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId) : undefined);
+              ? { id: existing.id, environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId) }
+              : undefined);
           if (modelAgent.adapterType === "paperclip_runner" && parseObject(modelAgent.adapterConfig).provider === "pi_rpc") {
             let previous = existing.assigneeAdapterOverrides;
             // Invalid old rows must remain repairable with a qualified pick.
@@ -21024,6 +21003,11 @@ export function issueRoutes(
       const agent = resolved.agent;
       const existing = await svc.getConversation(companyId, agent.id, req.actor.userId);
       if (existing && !(await assertIssueReadAllowed(req, res, existing))) return;
+      if (isNativePiAgent(agent)) {
+        void warmPiGatewayModelCatalog(db, agent, req.actor.userId, existing?.assigneeAdapterOverrides).catch(() => {
+          logger.warn({ code: "pi_gateway_warmup_failed" }, "Could not warm the Pi gateway model list");
+        });
+      }
       if (existing || method === "get") {
         res.json(existing ? (await withConversationReadState(db, companyId, req.actor.userId, [existing]))[0] : null);
         return;
@@ -21098,18 +21082,36 @@ export function issueRoutes(
         if (req.actor.userId !== issue.conversationUserId) throw forbidden("Only the conversation owner can send messages or start a new session");
         if (!req.body.clientRequestId) throw unprocessable("Chat messages require a clientRequestId for safe retries");
         if (!(await assertAgentIssueCommentAllowed(req, res, issue))) return;
-        if (req.body.body.trim() !== "/new" && !(await assertBoardCommentNotPaused(req, res, issue))) return;
+        const isReset = req.body.body.trim() === "/new";
+        const sendHold = isReset ? null : await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
+        const chatAgentId = issue.conversationAgentId;
         const publications: ActivityPublication[] = [];
         const comment = await db.transaction(async (tx) => {
-          await tx.select({ id: issueRows.id }).from(issueRows).where(and(
+          const txDb = tx as unknown as Db;
+          const [lockedSelection] = await tx.select({
+            assigneeAdapterOverrides: issueRows.assigneeAdapterOverrides,
+            executionWorkspaceSettings: issueRows.executionWorkspaceSettings,
+          }).from(issueRows).where(and(
             eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId),
           )).for("update");
           const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
             eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
             eq(issueComments.authorUserId, userId), eq(issueComments.clientRequestId, req.body.clientRequestId),
           ));
+          // An accepted request keeps its receipt even if the chat is now paused or its settings changed.
+          if (!existing && sendHold) return null;
+          if (!existing && !isReset && lockedSelection) {
+            const agent = await agentService(txDb).getById(chatAgentId);
+            if (agent?.companyId === issue.companyId && isNativePiAgent(agent)) {
+              await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
+                id: issue.id,
+                environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
+                initialSend: { credentialDb: db },
+              });
+            }
+          }
           const chatDeliveryIntent = !existing && req.body.chatDelivery ? {
             ...req.body.chatDelivery, revision: randomUUID(), state: "pending" as const,
             ...(req.body.chatDelivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
@@ -21131,6 +21133,11 @@ export function issueRoutes(
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
         });
+        if (!comment && sendHold) {
+          sendPausedCommentRefusal(res, issue.id, sendHold);
+          return;
+        }
+        if (!comment) throw new Error("Chat comment did not produce a receipt");
         for (const publication of publications) publishActivity(publication);
         const reportRefusal = (error: unknown, step: "delivery" | "interrupt_plan" | "interrupt_dispatch") => {
           if (!isChatCommentPostCommitRefusal(error)) throw error;

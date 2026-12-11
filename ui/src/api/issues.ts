@@ -1,5 +1,5 @@
 import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
-import { addIssueCommentSchema, ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
+import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
 import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
 import type { IssueSummary } from "@paperclipai/shared";
@@ -49,7 +49,7 @@ import type {
   UpsertIssueWatchdog,
   UpsertIssueDocument,
 } from "@paperclipai/shared";
-import { api, ApiError, detachInflightGet, requestResponse, type RequestOptions } from "./client";
+import { api, ApiError, detachInflightGet, type RequestOptions } from "./client";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
@@ -412,18 +412,6 @@ export const issuesApi = {
     api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
   deleteLabel: (id: string) => api.delete<IssueLabel>(`/labels/${id}`),
   getCore: (id: string, options?: RequestOptions) => api.get<Issue>(`/issues/${id}?view=core`, options),
-  checkPiSelection: async (id: string, clientRequestId?: string): Promise<IssueComment | undefined> => {
-    const query = new URLSearchParams({ view: "pi-selection" });
-    if (clientRequestId) query.set("clientRequestId", clientRequestId);
-    const response = await requestResponse(`/issues/${id}?${query}`, { method: "GET", cache: "no-store" });
-    if (response.status === 204) return;
-    if (response.status !== 200 || !clientRequestId || !addIssueCommentSchema.shape.clientRequestId.safeParse(clientRequestId).success) {
-      throw new CommentSubmissionUnknownError();
-    }
-    return confirmedCommentResponse<IssueComment>(response.json(), (receipt) =>
-      hasCommentReceipt(receipt) && receipt.issueId === id && receipt.clientRequestId === clientRequestId,
-    );
-  },
   recentComments: async (id: string, options?: RequestOptions) => {
     const recent = await api.get<IssueRecentComments>(`/issues/${id}/recent-comments`, options);
     recent.comments.forEach(markIssueReadComment);
