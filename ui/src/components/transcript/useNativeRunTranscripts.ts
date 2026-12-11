@@ -256,15 +256,22 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           for (;;) {
             const afterSeq = run.conversationOnly ? cursor : Math.max(cursor, tracked.persisted);
             if (afterSeq > cursor) persistedEventsByRunRef.current.set(run.id, null);
+            // Rows the socket delivered after a gap are already held: read only the gap.
+            let limit = EVENT_PAGE_SIZE;
+            if (!run.conversationOnly) {
+              for (const seq of pendingEventsByRunRef.current.get(run.id)?.keys() ?? []) {
+                if (seq > afterSeq) limit = Math.min(limit, Math.max(1, seq - afterSeq - 1));
+              }
+            }
             const page = await readTranscriptRequest(
-              (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, afterSeq, EVENT_PAGE_SIZE, { signal }),
+              (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, afterSeq, limit, { signal }),
               controller.signal,
             );
             if (cancelled) return;
             const last = page.at(-1);
             const nextCursor = last && last.seq > afterSeq ? last.seq : cursor;
             incoming.push(...page.filter((event) => event.seq > afterSeq));
-            if (page.length < EVENT_PAGE_SIZE || nextCursor === cursor) {
+            if (page.length < limit || nextCursor === cursor || limit < EVENT_PAGE_SIZE) {
               cursor = nextCursor;
               break;
             }
