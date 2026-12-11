@@ -1133,7 +1133,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [issueId, queryClient],
   );
 
-  const autoSteerChoices = localAutoSteerChoices(queryClient);
+  const attemptedAutoSteer = useRef(new Set<string>());
+  const autoSteerChoices = queuedMessageAutoSteerDelayMs ? localAutoSteerChoices(queryClient) : null;
   const queuedMessageQueue = queuedCommentQueue;
   const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, queuedMessageQueue);
   const returnedCommentIds = useMemo(() => new Set((linkedRuns ?? []).flatMap(run => {
@@ -5959,8 +5960,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
                           autoSteerDelayMs={stopPending || stoppingReply ? null : queuedMessageAutoSteerDelayMs}
-                          attemptedAutoSteerKeys={autoSteerChoices.attempted}
-                          cancelledAutoSteerIds={autoSteerChoices.cancelled}
+                          attemptedAutoSteerKeys={autoSteerChoices?.attempted ?? attemptedAutoSteer.current}
+                          cancelledAutoSteerIds={autoSteerChoices?.cancelled}
                           autoSteerCommentIds={locallySubmittedCommentIds}
                           onReorder={async (orderedCommentIds, revision) => {
                             if (!onReorderQueuedComments)
