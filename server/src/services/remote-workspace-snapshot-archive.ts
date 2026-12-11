@@ -47,6 +47,12 @@ export async function workspaceArchive(input: {
   const singlePass = input.singlePass === true;
   type Entry = { path: string; type: "directory" | "file" | "symlink"; mode?: number; size?: number; sha256?: string; target?: string };
   const fail = (reason: string): never => { throw new Error(`remote_workspace_archive_${reason}`); };
+  // Never attach raw source paths, stat values, or Git contents to a refusal.
+  let captureRoot = ".";
+  const failChanged = (check: string, key: string, relative: string): never => {
+    const hash = crypto.createHash("sha256").update(relative || ".").digest("hex").slice(0, 12);
+    return fail(`changed: check=${check} key=${key} pathHash=${hash}`);
+  };
   const check = () => input.signal?.throwIfAborted();
   check();
   const hashFile = async (file: string) => {
@@ -274,13 +280,15 @@ export async function workspaceArchive(input: {
       || await git(repo, ["ls-files", "--unmerged", "-z"])) fail("git_operation_in_progress: finish or abort the Git operation before saving the workspace");
     return { objects: [{ object, type: "commit" }], metadata: [{ name: "REBASE_HEAD", sha256: entry.sha256 }] };
   };
-  const readStableFile = async (source: string, consume?: (bytes: Buffer) => Promise<void>, verifySource = true) => {
+  const readStableFile = async (source: string, consume?: (bytes: Buffer) => Promise<void>, verifySource = true, logicalPath?: string) => {
+    const changed = (check: string, key: string) => failChanged(check, key, logicalPath ?? path.relative(captureRoot, source));
     check();
     if (!verifySource) {
       const handle = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       try {
         const stat = await handle.stat();
-        if (!stat.isFile() || await fs.realpath(source) !== source) fail("changed");
+        if (!stat.isFile()) changed("file_open", "type");
+        if (await fs.realpath(source) !== source) changed("file_open", "realpath");
         const digest = crypto.createHash("sha256"); let size = 0;
         check();
         for await (const bytes of handle.createReadStream({ autoClose: false, signal: input.signal, highWaterMark: 1024 * 1024 })) {
@@ -293,7 +301,11 @@ export async function workspaceArchive(input: {
     const handle = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       const before = await handle.stat({ bigint: true });
-      if (!before.isFile() || original.dev !== before.dev || original.ino !== before.ino || await fs.realpath(source) !== source) fail("changed");
+      if (!before.isFile()) changed("file_open", "type");
+      if (original.dev !== before.dev || original.ino !== before.ino) {
+        changed("file_open", (["dev", "ino"] as const).filter(key => original[key] !== before[key]).join(","));
+      }
+      if (await fs.realpath(source) !== source) changed("file_open", "realpath");
       const digest = crypto.createHash("sha256"); let size = 0;
       check();
       for await (const bytes of handle.createReadStream({ autoClose: false, signal: input.signal })) {
@@ -301,9 +313,11 @@ export async function workspaceArchive(input: {
         await consume?.(bytes);
       }
       const after = await handle.stat({ bigint: true }), current = await fs.lstat(source, { bigint: true });
-      if (size !== Number(before.size) || await fs.realpath(source) !== source
-        || ["dev", "ino", "size", "mode", "mtimeNs", "ctimeNs"].some(key => before[key as keyof typeof before] !== after[key as keyof typeof after]
-          || after[key as keyof typeof after] !== current[key as keyof typeof current])) fail("changed");
+      if (size !== Number(before.size)) changed("file_read", "size");
+      if (await fs.realpath(source) !== source) changed("file_read", "realpath");
+      const keys = ["dev", "ino", "size", "mode", "mtimeNs", "ctimeNs"] as const;
+      const differs = (key: typeof keys[number]) => before[key] !== after[key] || after[key] !== current[key];
+      if (keys.some(differs)) changed("file_read", keys.filter(differs).join(","));
       return { sha256: digest.digest("hex"), size, mode: Number(before.mode & 0o777n) };
     } finally { await handle.close(); }
   };
@@ -438,7 +452,8 @@ export async function workspaceArchive(input: {
     const visit = async (relative: string, parentIsRepository = false) => {
       const directory = relative ? path.join(root, relative) : root;
       const directoryStat = await fs.lstat(directory);
-      if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || await fs.realpath(directory) !== directory) fail("changed");
+      if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) failChanged("directory", "type", relative);
+      if (await fs.realpath(directory) !== directory) failChanged("directory", "realpath", relative);
       const names = (await fs.readdir(directory)).sort();
       if (skipGit && (input.requireNoGit || input.gitSourceRoots) && (names.includes("commondir") || names.includes("gitdir")
         || names.includes("objects") && names.some(name => ["HEAD", "refs", "packed-refs"].includes(name))
@@ -499,7 +514,7 @@ export async function workspaceArchive(input: {
             Object.assign(entry, { sha256: "0".repeat(64), size: stat.size, mode: stat.mode & 0o777 });
             continue;
           }
-          const read = readStableFile(source).then(value => { Object.assign(entry, value); }, error => {
+          const read = readStableFile(source, undefined, true, next).then(value => { Object.assign(entry, value); }, error => {
             if (!failed) { failed = true; failure = error; }
           });
           pending.add(read);
@@ -524,7 +539,7 @@ export async function workspaceArchive(input: {
     if (!input.cwd) fail("source_missing");
     const sourceEntry = await fs.lstat(input.cwd!);
     if (!sourceEntry.isDirectory() || sourceEntry.isSymbolicLink()) fail("source_invalid");
-    const root = await fs.realpath(input.cwd!);
+    const root = captureRoot = await fs.realpath(input.cwd!);
     if (!(await fs.lstat(root)).isDirectory()) fail("source_invalid");
     const scratch = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "pc-workspace-capture-")));
     let archiveCreated = false, completed = false;
@@ -596,7 +611,7 @@ export async function workspaceArchive(input: {
         if (updates) await git(restoredRepo, ["update-ref", "--stdin"], updates);
         const operation = await assertGitOperationComplete(repo);
         for (const entry of operation?.metadata ?? []) {
-          if (await gitStateHash(restoredRepo, entry.name) !== entry.sha256) fail("changed");
+          if (await gitStateHash(restoredRepo, entry.name) !== entry.sha256) failChanged("git_state", "sha256", relative);
         }
         for (const { object, type } of operation?.objects ?? []) {
           const present = await git(restoredRepo, ["cat-file", "-e", `${object}^{${type}}`]).then(() => true).catch(() => false);
@@ -607,7 +622,7 @@ export async function workspaceArchive(input: {
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
         if (!singlePass) {
           await verifyGitObjects(restoredRepo);
-          if (await signature(repo) !== gitSignatures.get(relative)) fail("changed");
+          if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
         }
       }
       const originals = new Map(before.map(entry => [entry.path, entry]));
@@ -624,19 +639,28 @@ export async function workspaceArchive(input: {
         for (const entry of entries) if (entry.type === "file") {
           const observed = await readStableFile(path.join(originals.has(entry.path) ? root : tree, entry.path), async bytes => {
             await output.writeFile(bytes);
-          }, !singlePass);
-          if (observed.size !== entry.size || !singlePass && observed.sha256 !== entry.sha256 || observed.mode !== entry.mode) fail("changed");
+          }, !singlePass, entry.path);
+          if (observed.size !== entry.size) failChanged("archive_entry", "size", entry.path);
+          if (!singlePass && observed.sha256 !== entry.sha256) failChanged("archive_entry", "sha256", entry.path);
+          if (observed.mode !== entry.mode) failChanged("archive_entry", "mode", entry.path);
           if (singlePass) entry.sha256 = observed.sha256;
         }
         if (singlePass) {
           body = Buffer.from(JSON.stringify(manifest));
-          if ((await output.write(body, 0, body.length, magic.length + 4)).bytesWritten !== body.length) fail("changed");
+          if ((await output.write(body, 0, body.length, magic.length + 4)).bytesWritten !== body.length) failChanged("manifest_write", "size", ".");
         }
       } finally { await output.close(); }
       directories.length = 0;
-      if (!singlePass && JSON.stringify(before) !== JSON.stringify(await walk(root, true))) fail("changed");
+      if (!singlePass) {
+        const after = await walk(root, true);
+        if (JSON.stringify(before) !== JSON.stringify(after)) {
+          const mismatch = before.findIndex((entry, index) => JSON.stringify(entry) !== JSON.stringify(after[index]));
+          const relative = mismatch < 0 ? after[before.length]?.path : before[mismatch]?.path;
+          failChanged("tree_compare", "entry", relative ?? ".");
+        }
+      }
       for (const relative of singlePass ? [] : repositories) {
-        if (await signature(path.join(root, relative)) !== gitSignatures.get(relative)) fail("changed");
+        if (await signature(path.join(root, relative)) !== gitSignatures.get(relative)) failChanged("git_recheck", "signature", relative);
       }
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       const content = await hashFile(input.archivePath);
@@ -855,7 +879,12 @@ export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | n
     "remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace",
     diskFull,
   ];
-  if (typeof failure.message === "string" && validation.includes(failure.message)) return failure.message;
+  if (typeof failure.message === "string" && (validation.includes(failure.message)
+    // This allowlist also runs in the relay and controller; a bare prefix
+    // match there would copy untrusted sandbox text into save receipts.
+    || /^remote_workspace_archive_changed: check=(?:file_open|file_read|directory|git_state|git_copy|archive_entry|manifest_write|tree_compare|git_recheck) key=(?:type|dev|ino|realpath|size|mode|mtimeNs|ctimeNs|sha256|signature|entry)(?:,(?:dev|ino|size|mode|mtimeNs|ctimeNs)){0,5} pathHash=[a-f0-9]{12}$/.test(failure.message))) {
+    return failure.message;
+  }
   const childText = (typeof failure.stderr === "string" ? failure.stderr : "")
     + (typeof failure.message === "string" ? failure.message : "");
   if (failure.code === "ENOSPC" || failure.code === "EDQUOT"
