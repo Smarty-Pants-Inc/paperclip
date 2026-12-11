@@ -220,7 +220,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
   const retainSlowStatus = props.takingLonger && hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait)
     && (!stopped || repair && !(props.blocker?.savedMessageCount))
     && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
-  const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && !refused
+  const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && props.presentation?.canRetry !== false && props.blocker?.canRetry !== false && !refused
     && (props.presentation.canRetry || props.blocker?.canRetry);
   const retryError = props.error && !optimistic && !takingLonger ? describeError(props.error).body : null;
   return <><ExecutionBlockerNoticeContent {...props} optimistic={optimistic} takingLonger={takingLonger} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
@@ -301,7 +301,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Stop is not a failure, but it does not resolve any hold on saved messages.
   if (!workspaceRepairRequired && heldMessageCount <= 0 && personStopped) return null;
   const retryRefused = isExecutionRetryRefused(presentation, observedErrorCode ?? blocker?.cause, observedResultJson);
-  const baseCanRetry = canRetry && !retryRefused && (!repairRecoveryOwned ||
+  const baseCanRetry = canRetry && !retryRefused && presentation?.canRetry !== false && (!repairRecoveryOwned ||
     (presentation?.canRetry ?? blocker?.workspaceRecovery?.canRetry ?? false) && blocker?.workspaceRecovery?.canRetry !== false);
   // Keep page-authorized legacy recovery actions. Added recovery actions
   // below still require their explicit server capability.
@@ -419,11 +419,15 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       </div>
     </div>);
   }
-  if (takingLonger) return statusCopy(`Taking longer than usual…${canRetry ? ` ${retryAlternative}` : ""}`, <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}><span>Taking longer than usual…{canRetry ? ` ${retryAlternative}` : ""}</span>{canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>);
-  const visibleRepairText = retryInstructionText(sandboxStopUnconfirmed ? sandboxStopUnconfirmedText : repairText, canRetry);
+  if (takingLonger) {
+    const takingLongerCanRetry = canRetry && blocker?.canRetry !== false;
+    return statusCopy(`Taking longer than usual…${takingLongerCanRetry ? ` ${retryAlternative}` : ""}`, <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}><span>Taking longer than usual…{takingLongerCanRetry ? ` ${retryAlternative}` : ""}</span>{takingLongerCanRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>);
+  }
+  const repairCanRetry = canRetry && blocker?.canRetry !== false;
+  const visibleRepairText = retryInstructionText(sandboxStopUnconfirmed ? sandboxStopUnconfirmedText : repairText, repairCanRetry);
   const repairInstruction = repairRecovering
-    ? canRetry ? ` ${retryAlternative}` : ""
-    : canRetry && !hasRetryInstruction(repairText)
+    ? repairCanRetry ? ` ${retryAlternative}` : ""
+    : repairCanRetry && !hasRetryInstruction(repairText)
       ? hasOtherContinuation(repairText) ? ` ${retryAlternative}` : " Press Retry to continue from your saved work." : "";
   if (workspaceRepairRequired) return statusCopy(`${visibleRepairText}${repairInstruction}`,
     <div className={cn(!repairRecovering && "pt-4", className)}>
@@ -433,7 +437,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
         {repairRecovering ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" />
           : <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
         <span className="min-w-0 flex-1">{visibleRepairText}{repairInstruction}</span>
-        {canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+        {repairCanRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
   );
