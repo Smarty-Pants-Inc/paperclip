@@ -1595,6 +1595,12 @@ function nativePlanRun(id: string): NonNullable<ComponentProps<typeof TaskChatTh
   };
 }
 
+function answerFooterWithState(label: string) {
+  return [...container.querySelectorAll('[data-testid="task-chat-answer-footer"]')].find(footer =>
+    footer.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent?.startsWith(label),
+  ) ?? null;
+}
+
 function renderThread(props: ComponentProps<typeof TaskChatThread>) {
   render(<TaskChatThread {...props} />);
 }
@@ -2856,10 +2862,10 @@ describe("TaskChatThread runtime transcript selection", () => {
         createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z", finishedAt: "2026-08-25T18:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Disk full");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-    const details = container.querySelector('[data-testid="task-chat-collapsible-marker-details"]');
+    const footer = answerFooterWithState("Disk full");
+    expect(footer?.textContent).toContain("Disk full");
+    flushSync(() => footer!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
+    const details = footer?.querySelector('[data-testid="task-chat-answer-details"]');
     expect(details?.textContent).toContain("Ask the agent to use less disk space");
     expect(details?.textContent).not.toContain("sandbox_disk_full");
   });
@@ -2906,19 +2912,15 @@ describe("TaskChatThread runtime transcript selection", () => {
       ],
     });
 
-    const marker = container.querySelector(
-      '[data-testid="task-chat-collapsible-marker"]',
-    );
-    expect(marker?.textContent).toContain("Usage limit reached");
-    expect(marker?.textContent).not.toContain("Run failed");
-    const disclosure = marker?.querySelector<HTMLButtonElement>(
+    const footer = answerFooterWithState("Usage limit reached");
+    expect(footer?.textContent).toContain("Usage limit reached");
+    expect(footer?.textContent).not.toContain("Run failed");
+    const disclosure = footer?.querySelector<HTMLButtonElement>(
       'button[aria-expanded="false"]',
     );
     expect(disclosure).not.toBeNull();
     flushSync(() => disclosure!.click());
-    const details = container.querySelector(
-      '[data-testid="task-chat-collapsible-marker-details"]',
-    );
+    const details = footer?.querySelector('[data-testid="task-chat-answer-details"]');
     expect(details?.textContent).toContain(
       "The model provider has reached its current usage limit. Try again after the limit resets.",
     );
@@ -3050,19 +3052,17 @@ describe("TaskChatThread runtime transcript selection", () => {
         `Final response before ${status}.`,
       );
 
-      const marker = container.querySelector(
-        '[data-testid="task-chat-collapsible-marker"]',
-      );
-      expect(marker?.textContent).toContain(expectedLabel);
-      const markerToggle = marker?.querySelector<HTMLButtonElement>(
-        'button[aria-expanded="false"]',
-      );
-      expect(markerToggle).not.toBeNull();
-      flushSync(() => markerToggle!.click());
+      const notice = status === "cancelled"
+        ? container.querySelector('[data-testid="task-chat-collapsible-marker"]')
+        : answerFooterWithState(expectedLabel);
+      expect(notice?.textContent).toContain(expectedLabel);
+      const toggle = notice?.querySelector<HTMLButtonElement>('button[aria-expanded="false"]');
+      expect(toggle).not.toBeNull();
+      flushSync(() => toggle!.click());
 
-      const detail = container.querySelector(
-        '[data-testid="task-chat-collapsible-marker-details"]',
-      );
+      const detail = status === "cancelled"
+        ? container.querySelector('[data-testid="task-chat-collapsible-marker-details"]')
+        : notice?.querySelector('[data-testid="task-chat-answer-details"]');
       expect(detail?.textContent).toContain("after returning a final response");
       expect(detail?.textContent).not.toContain("before returning an answer");
       expect(container.textContent).not.toContain(
@@ -3083,9 +3083,9 @@ describe("TaskChatThread runtime transcript selection", () => {
         finishedAt: "2026-09-14T15:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Approval required");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
+    const footer = answerFooterWithState("Approval required");
+    expect(footer?.textContent).toContain("Approval required");
+    flushSync(() => footer!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
     expect(container.textContent).toContain("Review the operation and update the agent's permission setting before retrying");
     expect(container.textContent).not.toContain("The runner stopped");
   });
@@ -3114,9 +3114,9 @@ describe("TaskChatThread runtime transcript selection", () => {
         finishedAt: "2026-08-25T18:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Model unavailable");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
+    const footer = answerFooterWithState("Model unavailable");
+    expect(footer?.textContent).toContain("Model unavailable");
+    flushSync(() => footer!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
     expect(container.textContent).toContain(error);
     expect(container.textContent).toContain("clear the task's model override, then retry");
     expect(container.textContent).not.toContain("after returning a final response");
@@ -3140,9 +3140,9 @@ describe("TaskChatThread runtime transcript selection", () => {
         finishedAt: "2026-08-25T18:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Model unavailable");
-    const retry = marker?.querySelector<HTMLButtonElement>('[data-testid="task-chat-run-failed-try-again"]');
+    const footer = answerFooterWithState("Model unavailable");
+    expect(footer?.textContent).toContain("Model unavailable");
+    const retry = footer?.querySelector<HTMLButtonElement>('[data-testid="task-chat-run-failed-try-again"]');
     expect(retry).not.toBeNull();
     flushSync(() => retry!.click());
     await Promise.resolve();
@@ -3164,9 +3164,9 @@ describe("TaskChatThread runtime transcript selection", () => {
         finishedAt: "2026-08-25T18:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Model unavailable");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
+    const footer = answerFooterWithState("Model unavailable");
+    expect(footer?.textContent).toContain("Model unavailable");
+    flushSync(() => footer!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
     expect(container.textContent).toContain('The provider rejected the model "chaos-missing-model-1234".');
     expect(container.textContent).toContain("Choose a supported model");
   });
@@ -3382,19 +3382,12 @@ describe("TaskChatThread runtime transcript selection", () => {
       ],
     });
 
-    const marker = container.querySelector(
-      '[data-testid="task-chat-collapsible-marker"]',
-    );
-    const markerToggle = marker?.querySelector<HTMLButtonElement>(
-      'button[aria-expanded="false"]',
-    );
-    expect(markerToggle).not.toBeNull();
-    flushSync(() => markerToggle!.click());
-    expect(
-      container.querySelector(
-        '[data-testid="task-chat-collapsible-marker-details"]',
-      )?.textContent,
-    ).toContain("The runner stopped (provider_transport_failed).");
+    const footer = answerFooterWithState("Run failed");
+    const toggle = footer?.querySelector<HTMLButtonElement>('button[aria-expanded="false"]');
+    expect(toggle).not.toBeNull();
+    flushSync(() => toggle!.click());
+    expect(footer?.querySelector('[data-testid="task-chat-answer-details"]')?.textContent)
+      .toContain("The runner stopped (provider_transport_failed).");
     expect(
       container.querySelector('[data-testid="task-chat-final-response"]'),
     ).toBeNull();
