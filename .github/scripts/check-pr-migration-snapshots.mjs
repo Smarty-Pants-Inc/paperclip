@@ -15,8 +15,9 @@
 // PR's new file (or an independently verified fork renumber destination). A matching path alone is not enough.
 // A fork renumber is covered only when the whole fork journal tail moves past the newly imported upstream
 // migrations, preserving SQL bytes and snapshot contents except for chain IDs and exact upstream schema additions.
-// A shifted fork snapshot may also be pruned if five newer snapshots remain. The workflow runs the existing
-// migration-snapshot-drift.test.ts on verified renumbers to require the newest snapshot to match the schema.
+// A shifted fork snapshot may also be pruned if five newer snapshots remain, or the fork tail may be
+// consolidated into one exact newest snapshot chained to upstream's newest snapshot. The workflow runs the
+// existing migration-snapshot-drift.test.ts on verified renumbers to require the newest snapshot to match the schema.
 // Every other deletion or rename in the PR still fails, whichever commit made it.
 //
 // Usage: check-pr-migration-snapshots.mjs <base SHA> <head SHA> <upstream master SHA>
@@ -113,11 +114,11 @@ function schemaAdditions(before, after, prefix = []) {
 }
 
 /** A renamed snapshot can be unchanged, or have exactly the additions made by upstream. */
-function shiftedSnapshotEqual(oldSnapshot, newSnapshot, additions) {
+function shiftedSnapshotEqual(oldSnapshot, newSnapshot, additions, allowUnchanged = true) {
   if (!isObject(oldSnapshot) || !isObject(newSnapshot)) return false;
   const oldSchema = snapshotContent(oldSnapshot);
   const newSchema = snapshotContent(newSnapshot);
-  if (isDeepStrictEqual(oldSchema, newSchema)) return true;
+  if (allowUnchanged && isDeepStrictEqual(oldSchema, newSchema)) return true;
   const expected = structuredClone(oldSchema);
   for (const { path, value } of additions) {
     let parent = expected;
@@ -220,12 +221,13 @@ function verifyForkRenumber({ upstream, upstreamSha, labelled, baseSha, headSha 
   const pruneBefore = presentSnapshots.length >= 5 ? presentSnapshots.at(-5) : null;
   const commonSnapshot = snapshotPath(lastCommonIdx);
   const upstreamSnapshot = snapshotPath(lastUpstreamIdx);
-  const additions = commonPaths.has(commonSnapshot) && upstreamPaths.has(upstreamSnapshot)
+  let additions = commonPaths.has(commonSnapshot) && upstreamPaths.has(upstreamSnapshot)
     ? schemaAdditions(snapshotContent(readJson(common, commonSnapshot)), snapshotContent(readJson(upstream, upstreamSnapshot)))
     : [];
 
   let lastWhen = upstreamEntries.at(-1).when;
   const mappings = new Map();
+  const missingSnapshots = new Map();
   for (const [i, entry] of forkTail.entries()) {
     const idx = entry.idx + shift;
     const tag = `${numberPrefix(idx)}${entry.tag.slice(4)}`;
@@ -245,16 +247,45 @@ function verifyForkRenumber({ upstream, upstreamSha, labelled, baseSha, headSha 
     const newSnapshot = snapshotPath(idx);
     if (!headPaths.has(newSnapshot)) {
       if (!basePaths.has(oldSnapshot)) continue; // An already absent snapshot has no source to preserve.
-      if (!pruneBefore || newSnapshot >= pruneBefore) return fail(`Missing shifted snapshot ${newSnapshot}; fewer than five newer snapshots remain.`);
-      mappings.set(oldSnapshot, newSnapshot); // Verified shift followed by pruning.
+      missingSnapshots.set(oldSnapshot, newSnapshot);
       continue;
     }
-    if (!basePaths.has(oldSnapshot) || upstreamPaths.has(newSnapshot)
-      || !shiftedSnapshotEqual(readJson(baseSha, oldSnapshot), readJson(headSha, newSnapshot), additions)) {
+    if (!basePaths.has(oldSnapshot) || upstreamPaths.has(newSnapshot)) {
       return fail(`Expected ${oldSnapshot} to shift to ${newSnapshot}, changing only id/prevId and exact upstream schema additions.`);
     }
     mappings.set(oldSnapshot, newSnapshot);
   }
+
+  // Only after checking every shifted journal entry and SQL hash, consider consolidation
+  // as a separate exception to normal pruning. Retained pre-upstream snapshots must be
+  // unchanged base files, and the only snapshot beyond upstream must be the newest fork one.
+  const unprunable = [...missingSnapshots.values()].find((path) => !pruneBefore || path >= pruneBefore);
+  const consolidated = Boolean(unprunable);
+  if (consolidated) {
+    const latestUpstream = [...upstreamPaths].filter((path) => SNAPSHOT_FILE_PATTERN.test(path)).sort().at(-1);
+    const newest = snapshotPath(forkTail.at(-1).idx + shift);
+    const extraSnapshots = [...headPaths].filter((path) => SNAPSHOT_FILE_PATTERN.test(path) && !upstreamPaths.has(path));
+    if (!latestUpstream || newest <= latestUpstream || basePaths.has(newest)
+      || mappings.size !== 1 || mappings.get(snapshotPath(forkTail.at(-1).idx)) !== newest
+      || extraSnapshots.filter((path) => path > latestUpstream).length !== 1) {
+      return fail(`Missing shifted snapshot ${unprunable}; fewer than five newer snapshots remain.`);
+    }
+    const alteredRetained = extraSnapshots.find((path) => path <= latestUpstream && (!basePaths.has(path) || blob(baseSha, path) !== blob(headSha, path)));
+    if (alteredRetained) return fail(`Consolidation must preserve retained base snapshot bytes: ${alteredRetained}.`);
+    const previous = readJson(upstream, latestUpstream);
+    if (typeof previous.id !== 'string' || readJson(headSha, newest).prevId !== previous.id) {
+      return fail(`Consolidated snapshot ${newest} must chain to upstream snapshot ${latestUpstream}.`);
+    }
+    if (!commonPaths.has(commonSnapshot)) return fail('Cannot verify exact upstream schema additions for consolidation.');
+    additions = schemaAdditions(snapshotContent(readJson(common, commonSnapshot)), snapshotContent(previous));
+  }
+  for (const [oldSnapshot, newSnapshot] of mappings) {
+    if (!shiftedSnapshotEqual(readJson(baseSha, oldSnapshot), readJson(headSha, newSnapshot), additions, !consolidated)) {
+      return fail(`Expected ${oldSnapshot} to shift to ${newSnapshot}, changing only id/prevId and exact upstream schema additions.`);
+    }
+  }
+  // A consolidated-away source is covered, but has no rename destination.
+  for (const [source, destination] of missingSnapshots) mappings.set(source, consolidated ? null : destination);
   const mappedDestinations = new Set([...mappings.values()].filter((path) => headPaths.has(path)));
   for (const path of mappings.keys()) {
     if (headPaths.has(path) && !upstreamPaths.has(path) && !mappedDestinations.has(path)) {
