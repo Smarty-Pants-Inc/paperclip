@@ -2,6 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { eventLabels, UPSTREAM_MERGE_LABEL, upstreamPoint, verifyForkRenumber } from './check-pr-migration-snapshots.mjs';
 
 const MIGRATIONS_DIRECTORY = 'packages/db/src/migrations/';
 const MIGRATION_FILE_PATTERN = /^packages\/db\/src\/migrations\/(\d{4})_[^/]+\.sql$/;
@@ -108,6 +109,30 @@ function escapeWorkflowCommand(message) {
     .replaceAll('\n', '%0A');
 }
 
+function checkUpstreamMergeOrder(baseSha, headSha, baseMigrationFiles, prMigrationFiles) {
+  let proof;
+  try {
+    if (!eventLabels().includes(UPSTREAM_MERGE_LABEL)) return null;
+    execFileSync('git', ['fetch', '--no-tags', '--quiet', 'https://github.com/paperclipai/paperclip.git', 'master'], { stdio: 'ignore' });
+    const upstreamSha = execFileSync('git', ['rev-parse', 'FETCH_HEAD'], { encoding: 'utf8' }).trim();
+    const upstream = upstreamPoint(baseSha, headSha, upstreamSha);
+    if (!upstream) return null;
+    proof = verifyForkRenumber({ upstream, labelled: true, baseSha, headSha });
+    if (!proof.upstreamSqlPaths) return null;
+  } catch {
+    // If the proof cannot be established, keep the original order error.
+    return null;
+  }
+
+  const upstreamSql = new Set(proof.upstreamSqlPaths);
+  const result = checkMigrationOrder(baseMigrationFiles, prMigrationFiles.filter((file) => !upstreamSql.has(file)));
+  if (!result.passed) return result;
+  return {
+    passed: true,
+    message: `Upstream merge: verified all ${proof.count} fork migrations shifted by ${proof.shift}; only the verified upstream SQL was exempt from the order check.`,
+  };
+}
+
 async function main() {
   const [baseSha, headSha] = process.argv.slice(2);
   const shaPattern = /^[0-9a-f]{40}$/i;
@@ -123,7 +148,10 @@ async function main() {
     'diff', '--name-only', '--diff-filter=A', '-z', `${baseSha}...${headSha}`, '--',
     MIGRATIONS_DIRECTORY,
   ]).filter((file) => file.endsWith('.sql'));
-  const result = checkMigrationOrder(baseMigrationFiles, prMigrationFiles);
+  let result = checkMigrationOrder(baseMigrationFiles, prMigrationFiles);
+  if (!result.passed) {
+    result = checkUpstreamMergeOrder(baseSha, headSha, baseMigrationFiles, prMigrationFiles) ?? result;
+  }
 
   if (!result.passed) {
     console.error(
