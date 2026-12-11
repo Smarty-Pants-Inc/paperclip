@@ -653,6 +653,7 @@ export type TaskChatTurnChildItem =
   | TaskChatActivityPhaseItem
   | TaskChatPlanDocumentItem
   | Extract<TaskChatItem, { kind: "task_handoff" }>
+  | TaskChatTaskCreatedItem
   | TaskChatProtocolItem;
 
 /**
@@ -722,6 +723,8 @@ export interface TaskChatTaskCreatedItem {
   kind: "task_created";
   task: Pick<Issue, "id" | "identifier" | "title" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "unblockDescriptor" | "blockedInboxAttention" | "interruption">;
   isSubtask: boolean;
+  originRunId?: string | null;
+  atMs?: number;
   timestamp: string;
 }
 
