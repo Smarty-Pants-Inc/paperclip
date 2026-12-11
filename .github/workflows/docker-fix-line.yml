@@ -4,7 +4,7 @@ on:
   push:
     branches: [fix-line]
 
-# Serialize writes to :fix-line without replacing pending builds.
+# Serialize image builds without replacing pending runs.
 concurrency:
   group: fix-line-image
   queue: max
@@ -84,46 +84,21 @@ jobs:
           cache-from: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache
           cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
 
-      - name: Verify published image and summarize alias update
+      - name: Verify and report published image
         shell: bash
         env:
           IMAGE: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2
           DIGEST: ${{ steps.build.outputs.digest }}
-          GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
 
-          printf 'Commit: `%s`\n\nBuild image: `%s@%s`\n\n' "$GITHUB_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
-
-          fail_alias() {
-            printf 'Alias `:fix-line`: %s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+          fail() {
             printf '::error::%s\n' "$1"
             exit 1
           }
 
-          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            fail_alias 'Not updated: build digest is missing or invalid.'
-          fi
-          if ! published_digest="$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$IMAGE:$GITHUB_SHA")"; then
-            fail_alias 'Not updated: could not inspect the full-SHA tag.'
-          fi
-          if [[ "$published_digest" != "$DIGEST" ]]; then
-            fail_alias 'Not updated: full-SHA tag does not match the build digest.'
-          fi
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Build digest is missing or invalid.'
+          published_digest="$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$IMAGE:$GITHUB_SHA")" || fail 'Could not inspect the full-SHA tag.'
+          [[ "$published_digest" == "$DIGEST" ]] || fail 'Full-SHA tag does not match the build digest.'
 
-          # Read the exact branch tip immediately before updating the alias.
-          if ! tip="$(git ls-remote --exit-code origin refs/heads/fix-line | awk -F '\t' 'NF == 2 && $2 == "refs/heads/fix-line" { print $1 }')"; then
-            fail_alias 'Not updated: could not read the fix-line tip from origin.'
-          fi
-          if [[ ! "$tip" =~ ^[0-9a-f]{40}$ ]]; then
-            fail_alias 'Not updated: origin did not return one valid fix-line tip.'
-          fi
-          if [[ "$tip" == "$GITHUB_SHA" ]]; then
-            if ! docker buildx imagetools create --prefer-index=false --tag "$IMAGE:fix-line" "$IMAGE@$DIGEST"; then
-              fail_alias 'Update failed: could not tag the verified digest.'
-            fi
-            outcome='Updated to the verified build digest.'
-          else
-            outcome='Skipped: this commit is no longer the origin fix-line tip.'
-          fi
-          printf 'Alias `:fix-line`: %s\n' "$outcome" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Commit: `%s`\n\nVerified image: `%s@%s`\n' "$GITHUB_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
