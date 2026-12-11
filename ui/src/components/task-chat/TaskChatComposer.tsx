@@ -6,6 +6,7 @@ import { AgentAvatar } from "../AgentAvatar";
 import type { IssueChatComposerHandle } from "@/components/IssueChatThread";
 import {
   Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useId,
@@ -436,9 +437,8 @@ export function TaskChatComposer({
   const [pendingAssignee, setPendingAssignee] = useState<string | null>(null);
   const coordinator = useCoordinatorPresentation();
   const [localRunSettings, setLocalRunSettings] = useState<ComposerRunSettings | null>(null);
+  const localRunSettingsRef = useRef(localRunSettings);
   const runSettings = creation ? creation.runSettings : localRunSettings;
-  const setRunSettings = creation ? creation.onRunSettingsChange : setLocalRunSettings;
-  useEffect(() => setLocalRunSettings(null), [draftKey, currentAssigneeValue]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [interruptNoticeDraftKey, setInterruptNoticeDraftKey] = useState<string | undefined | null>(null);
   const showInterruptNotice = interruptNoticeDraftKey === draftKey;
@@ -462,9 +462,20 @@ export function TaskChatComposer({
     body: string;
     attachments: ComposerAttachment[];
     sendingIds: ReadonlySet<string> | null;
+    runSettings: ComposerRunSettings | null;
   };
   const heldSendRef = useRef<HeldSend | null>(null);
   const [heldSend, setHeldSend] = useState<HeldSend | null>(null);
+  const changeLocalRunSettings = useCallback((next: ComposerRunSettings | null) => {
+    const current = localRunSettingsRef.current;
+    if (current === next || (current && next && current.model === next.model &&
+        current.effort === next.effort && current.fast === next.fast)) return;
+    heldSendRef.current = null;
+    localRunSettingsRef.current = next;
+    setLocalRunSettings(next);
+  }, []);
+  const setRunSettings = creation ? creation.onRunSettingsChange : changeLocalRunSettings;
+  useEffect(() => changeLocalRunSettings(null), [draftKey, currentAssigneeValue, changeLocalRunSettings]);
   function stopResponse() {
     // Stop cancels a pending Enter, not the draft it was meant to send.
     heldSendRef.current = null;
@@ -512,7 +523,8 @@ export function TaskChatComposer({
     if (heldSendRef.current !== heldSend) return;
     heldSendRef.current = null;
     if (heldSend.draftKey === draftKey && heldSend.owner === draftOwner && !queuedEdit &&
-        !submittingRef.current && bodyRef.current === heldSend.body) void submit();
+        !submittingRef.current && bodyRef.current === heldSend.body &&
+        localRunSettingsRef.current === heldSend.runSettings) void submit();
   }, [heldSend]);
   const pendingDraftRef = useRef<{
     draftKey: string;
@@ -1023,6 +1035,7 @@ export function TaskChatComposer({
     const submittedBody = bodyRef.current;
     const submittedAttachments = attachmentsRef.current;
     const submittedAssignee = pendingAssigneeRef.current;
+    const submittedRunSettings = localRunSettingsRef.current;
     const submittedModeGeneration = modeChoiceGeneration.current;
     // Plan mode belongs to tasks; a queued edit keeps its exact text.
     const planCommand = queuedEdit || conversationMode || !onWorkModeChange
@@ -1047,7 +1060,7 @@ export function TaskChatComposer({
       setActionError(`This swarm request is too long. Keep what follows /swarm under ${SWARM_REQUEST_MAX_CHARS.toLocaleString("en-US")} characters.`);
       return;
     }
-    const swarmSettingsRefusal = swarmCommand ? swarmRunSettingsRefusal(runSettings) : null;
+    const swarmSettingsRefusal = swarmCommand ? swarmRunSettingsRefusal(submittedRunSettings) : null;
     if (swarmSettingsRefusal) {
       setActionError(swarmSettingsRefusal);
       return;
@@ -1133,7 +1146,7 @@ export function TaskChatComposer({
         // displayed optimistically on the previous message.
         const files = submittedAttachments.filter(item => !sendingAttachmentIds?.has(item.id));
         if (trimmed || files.some(item => item.status === "attached" && item.contentPath && !item.inline)) {
-          heldSendRef.current = { draftKey, owner: draftOwner, body: submittedBody, attachments: files, sendingIds: sendingAttachmentIds };
+          heldSendRef.current = { draftKey, owner: draftOwner, body: submittedBody, attachments: files, sendingIds: sendingAttachmentIds, runSettings: submittedRunSettings };
         }
       }
       return;
@@ -1233,7 +1246,7 @@ export function TaskChatComposer({
         ...(reopen === undefined ? {} : { reopen }),
         ...(reassignment ? { reassignment } : {}),
         ...(attachmentIds.length ? { attachmentIds } : {}),
-        ...(runSettings ? { runSettings: runSettings as unknown as Record<string, unknown> } : {}),
+        ...(submittedRunSettings ? { runSettings: submittedRunSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
         ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id } } : {}),
       };
@@ -1249,9 +1262,9 @@ export function TaskChatComposer({
         if (swarmCommand) {
           savedComment = await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, undefined, "swarm");
         } else if (request.chatDelivery) {
-          savedComment = await onAdd(fullBody, reopen, reassignment, request.attachmentIds, attemptId, runSettings ?? undefined, undefined, request.chatDelivery);
-        } else if (runSettings) {
-          savedComment = await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings);
+          savedComment = await onAdd(fullBody, reopen, reassignment, request.attachmentIds, attemptId, submittedRunSettings ?? undefined, undefined, request.chatDelivery);
+        } else if (submittedRunSettings) {
+          savedComment = await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, submittedRunSettings);
         } else {
           savedComment = await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId);
         }
@@ -1280,7 +1293,11 @@ export function TaskChatComposer({
       if (pendingAssigneeRef.current === submittedAssignee) {
         updatePendingAssignee(null);
       }
-      setRunSettings(null);
+      // A receipt only clears the choice that send used, not a newer choice
+      // or one the next draft explicitly confirmed with a held Enter.
+      if (localRunSettingsRef.current === submittedRunSettings && !heldSendRef.current) {
+        changeLocalRunSettings(null);
+      }
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
       if (!queuedEdit && classifySendFailure(error) === "rejected")
