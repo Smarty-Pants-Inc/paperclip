@@ -3690,6 +3690,13 @@
       "when": 1796955094692,
       "tag": "0528_mysterious_taskmaster",
       "breakpoints": true
+    },
+    {
+      "idx": 529,
+      "version": "7",
+      "when": 1796964743213,
+      "tag": "0529_nebulous_darkstar",
+      "breakpoints": true
     }
   ]
 }
