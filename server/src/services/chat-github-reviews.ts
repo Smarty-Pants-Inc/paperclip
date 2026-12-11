@@ -14,8 +14,9 @@ import { projectSafeChatPublicationText } from "./chat-publication-projection.js
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import {
   githubReviewAllowsBoardMetadata,
+  githubReviewCheckCandidates,
+  githubReviewCheckReceipt,
   githubReviewCheckTarget,
-  type GitHubReviewCheckRun,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
@@ -1497,17 +1498,16 @@ export function githubChatReviewService(
               }, source, firstInlineReceipt, api, lease, async () => { await currentHead(review.headSha); });
             }
             await currentHead(review.headSha);
-            const checks = await api.request<{ check_runs: GitHubReviewCheckRun[] }>(
-              `/commits/${review.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
-            );
+            const head = { repositoryId: source.repositoryId, endpointId: source.endpoint.id,
+              number: source.number, headSha: review.headSha };
+            const checkId = review.checkId ?? await githubReviewCheckReceipt(db, {
+              ...head, companyId: action.companyId, runtimeGeneration: Number(action.payload.runtimeGeneration),
+            });
+            const candidates = await githubReviewCheckCandidates(api.request, review.headSha, checkId);
             const { allowBoardMetadata } = await currentHead(review.headSha);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
-              repositoryId: source.repositoryId,
-              endpointId: source.endpoint.id,
-              number: source.number,
-              headSha: review.headSha,
-              appId: source.endpoint.botExternalId,
-            }, allowBoardMetadata, checks.check_runs);
+              ...head, appId: source.endpoint.botExternalId,
+            }, allowBoardMetadata, candidates, checkId);
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
             const postedCheck = await api.request<{
               id: number;
