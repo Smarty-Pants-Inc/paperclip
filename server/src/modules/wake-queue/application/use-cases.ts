@@ -13,6 +13,7 @@ import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
   isWorkspaceValidationFailedRun,
+  parseObject,
   readNonEmptyString,
 } from "../domain/values.js";
 import type {
@@ -964,8 +965,17 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         )
       : input.activeExecutionRun;
 
-    const sameDurableActor =
-      !input.durableReceipt ||
+    const activeRunContext = parseObject(input.activeExecutionRun.contextSnapshot);
+    const userCommentBehindInterruptCommentWake =
+      input.requestedByActorType === "user" &&
+      readNonEmptyString(input.requestedByActorId) !== null &&
+      input.contextSnapshot.source === "issue.comment" &&
+      input.contextSnapshot.wakeReason === "issue_commented" &&
+      readNonEmptyString(input.contextSnapshot.wakeCommentId) !== null &&
+      activeRunContext.source === "issue.comment" &&
+      readNonEmptyString(activeRunContext.interruptedRunId) !== null;
+    const sameWakeActor =
+      (!input.durableReceipt && !userCommentBehindInterruptCommentWake) ||
       (await deps.reader.matchesActiveWakeActor({
         companyId: input.companyId,
         wakeupRequestId: availableActiveExecutionRun?.wakeupRequestId ?? null,
@@ -977,7 +987,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     const decision = decideWakeAdmission({
       allowRunCoalescing: wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
         ? false : input.allowRunCoalescing,
-      sameDurableActor,
+      sameDurableActor: sameWakeActor,
       isSameExecutionAgent,
       shouldDeferFollowupWake,
       shouldQueueFollowupForRunningWake,
@@ -1024,7 +1034,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
-            ...(input.durableReceipt
+            ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
                   durableActor: {
                     type: input.requestedByActorType,
