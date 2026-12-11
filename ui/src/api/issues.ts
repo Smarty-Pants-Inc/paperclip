@@ -613,7 +613,7 @@ export const issuesApi = {
   steerQueuedComment: (
     id: string,
     commentId: string,
-    data: { queueId: string; targetRunId: string; revision: string },
+    data: { queueId: string; targetRunId: string; revision: string; automatic?: boolean },
   ) =>
     api.post<IssueQueuedCommentQueue>(
       `/issues/${id}/queued-comments/${commentId}/steer`,

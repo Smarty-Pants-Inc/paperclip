@@ -216,7 +216,7 @@ export interface TaskChatQueuedMessagesProps {
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
-  onSteer: (commentId: string, revision: string) => Promise<void>;
+  onSteer: (commentId: string, revision: string, automatic?: boolean) => Promise<void>;
   onInterrupt?: () => Promise<IssueQueuedCommentQueue | void>;
   onDiscard: (commentId: string, revision: string) => Promise<void>;
   /** The queued message open in the editor; its automatic send waits for the save. */
@@ -688,8 +688,10 @@ function TaskChatQueuedMessageQueue({
           : "Discarding queued message.",
     );
     try {
-      if (action === "steer") await onSteer(commentId, actionQueue.revision);
-      else if (action === "interrupt") {
+      if (action === "steer") {
+        if (automatic) await onSteer(commentId, actionQueue.revision, true);
+        else await onSteer(commentId, actionQueue.revision);
+      } else if (action === "interrupt") {
         const updatedQueue = await onInterrupt?.();
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           for (const entry of updatedQueue.entries) optimisticDeliveryIds.current.delete(entry.comment.id);

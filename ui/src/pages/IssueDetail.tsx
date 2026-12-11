@@ -2614,7 +2614,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   );
 
   const steerQueuedComment = useCallback(
-    async (commentId: string, revision: string) => {
+    async (commentId: string, revision: string, automatic?: boolean) => {
       const queueId = effectiveQueuedCommentQueue?.queueId;
       const targetRunId = effectiveQueuedCommentQueue?.targetRunId;
       if (!queueId || !targetRunId)
@@ -2636,6 +2636,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queueId,
             targetRunId,
             revision,
+            ...(automatic === true ? { automatic: true } : {}),
           },
         );
         // Retain the submitted input while the durable receipt refreshes. Only

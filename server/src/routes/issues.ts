@@ -524,6 +524,7 @@ const queuedCommentMutationTargetSchema = z.object({
 const queuedCommentSteeringTargetSchema =
   queuedCommentMutationTargetSchema.extend({
     targetRunId: z.string().min(1),
+    automatic: z.boolean().optional(),
   });
 const queuedCommentInterruptTargetSchema = queuedCommentMutationTargetSchema.extend({
   target: z.object({
@@ -19152,6 +19153,7 @@ export function issueRoutes(
       const { queue, turnId, duplicate } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({
           issue, actor, commentId, queueId: req.body.queueId, revision: req.body.revision, targetRunId: req.body.targetRunId,
+          ...(!crossProcess && req.body.automatic === true ? { automatic: true as const } : {}),
         }, crossProcess ? { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId } : undefined),
       );
       if (!crossProcess) await logActivity(db, {

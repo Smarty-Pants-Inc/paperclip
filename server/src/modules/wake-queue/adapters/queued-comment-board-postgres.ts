@@ -689,7 +689,10 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
                   eq(issueComments.issueId, issue.id), isNull(issueComments.deletedAt),
                 )).limit(1) : [];
               if (automaticAnswer || (comment && isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? ""))) {
-                const first = await findAutomaticSteeringHead(tx, issue, run, Boolean(automaticAnswer || options.includeAnswersInQueueHead));
+                // Send's browser automation respects a saved answer; a person's explicit Steer keeps its existing priority.
+                const includeAnswers = Boolean(automaticAnswer || options.includeAnswersInQueueHead ||
+                  (input.automatic && !issue.conversationAgentId));
+                const first = await findAutomaticSteeringHead(tx, issue, run, includeAnswers);
                 if (!first || first.queueId !== input.queueId || first.commentId !== commentId ||
                     first.answeredByUserId !== (automaticAnswer ? actor.actorId : undefined) ||
                     (automaticAnswer && actor.actorType !== "user")) {
