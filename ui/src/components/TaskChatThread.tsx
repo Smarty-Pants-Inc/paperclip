@@ -204,6 +204,7 @@ import { retryTransientOnly } from "@/lib/query-client";
 import { skipToken, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
+import { localAutoSteerChoices } from "@/lib/local-comment-send";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
@@ -1135,6 +1136,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   );
 
   const attemptedAutoSteer = useRef(new Set<string>());
+  const autoSteerChoices = localAutoSteerChoices(queryClient);
   const queuedMessageQueue = queuedCommentQueue;
   // Ordinary chat delivery belongs to the server; only the sending tab runs the opt-in timer.
   const browserSteerDelayMs = conversationMode && !queuedMessageAutoSteerDelayMs ? null : queuedMessageAutoSteerDelayMs;
@@ -6004,7 +6006,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
                           autoSteerDelayMs={stopPending || stoppingReply ? null : browserSteerDelayMs}
-                          attemptedAutoSteerKeys={attemptedAutoSteer.current}
+                          attemptedAutoSteerKeys={queuedMessageAutoSteerDelayMs ? autoSteerChoices.attempted : attemptedAutoSteer.current}
+                          cancelledAutoSteerIds={autoSteerChoices.cancelled}
                           autoSteerCommentIds={locallySubmittedCommentIds}
                           onReorder={async (orderedCommentIds, revision) => {
                             if (!onReorderQueuedComments)
