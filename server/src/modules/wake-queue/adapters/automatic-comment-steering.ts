@@ -5,7 +5,7 @@ import { isConversationReset } from "../../../services/agent-conversations.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
-import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
+import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../services/native-runtime/native-steering-delivery.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
@@ -93,11 +93,11 @@ export async function steerCommittedQueuedComment(
       board.targetRunId !== row.run.id || !board.entries.some(entry => entry.comment.id === head.commentId) ||
       board.entries.some(({ comment: item }) => isConversationReset(item.body))) return;
   if (comment.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
-  const accepted = await createBoardQueuedCommentSteering(db, {
-    requireQueueHead: true, allowLegacyAgentTurn,
-  })({
-    issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId,
-  });
+  const input = { issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId };
+  // The switch on: the owner's sender (THE RULE's three steps). Switch off: the board path, unchanged.
+  const accepted = crossProcessWorkEnabled()
+    ? await createAutomaticQueuedCommentSteering(db)(input)
+    : await createBoardQueuedCommentSteering(db, { requireQueueHead: true, allowLegacyAgentTurn })(input);
   await logActivity(db, { companyId: scope.companyId, ...actor, action: "issue.queued_comment_steered",
     entityType: "issue", entityId: scope.issueId, details: { commentId: head.commentId, targetRunId: row.run.id,
       turnId: accepted.turnId, duplicate: accepted.duplicate, automatic: true } });
