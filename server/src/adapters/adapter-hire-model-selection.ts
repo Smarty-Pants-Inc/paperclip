@@ -1,9 +1,17 @@
 import { normalizeLegacyRunnerProvider } from "@paperclipai/adapter-utils";
+import { ACPX_THINKING_EFFORT_KEYS, resolveAcpxThinkingEffort } from "@paperclipai/adapter-utils/acpx-engine/thinking-effort";
+import { resolveClaudeExecutionEngine } from "@paperclipai/adapter-claude-local/server";
 import { assertModelPolicy, loadModelPolicy } from "../services/model-policy.js";
+import { assertPiHireModelPolicy } from "./pi-model-selection.js";
 
 const nativeEffortKeys = ["modelReasoningEffort", "reasoningEffort", "effort"];
 
-function effortKeys(adapterType: string, config: Record<string, unknown>): readonly string[] {
+export function hasHireModelChoice(config: Record<string, unknown> | undefined): boolean {
+  return config !== undefined && ["model", "thinking", "piThinkingLevel", "piRpcThinkingLevel", "variant", ...ACPX_THINKING_EFFORT_KEYS]
+    .some(key => config[key] != null);
+}
+
+function effortKeys(adapterType: string, config: Record<string, unknown>, claudeAcp: boolean): readonly string[] {
   switch (adapterType) {
     case "paperclip_runner": {
       // Match the provider profile's nullish defaults, including an explicit null in an approval payload.
@@ -16,7 +24,7 @@ function effortKeys(adapterType: string, config: Record<string, unknown>): reado
       return [];
     }
     case "codex_local": return ["modelReasoningEffort", "reasoningEffort"];
-    case "claude_local":
+    case "claude_local": return claudeAcp ? ACPX_THINKING_EFFORT_KEYS : ["effort"];
     case "kimi_local": return ["effort"];
     case "grok_local": return ["reasoningEffort"];
     case "pi_local": return ["thinking"];
@@ -33,16 +41,17 @@ export function assertAdapterHireModelPolicy(
   agentId?: string | null,
 ): void {
   const config = adapterType === "paperclip_runner" ? normalizeLegacyRunnerProvider(adapterConfig) : adapterConfig;
-  // Native Pi already has its own explicit, provider-qualified choice check.
-  if (adapterType === "paperclip_runner" && config.provider === "pi_rpc") return;
-  const keys = effortKeys(adapterType, config);
+  if (adapterType === "paperclip_runner" && config.provider === "pi_rpc") {
+    return assertPiHireModelPolicy(role, config, agentId);
+  }
+  const claudeAcp = adapterType === "claude_local" && resolveClaudeExecutionEngine(config).engine === "acp";
+  const keys = effortKeys(adapterType, config, claudeAcp);
   // Opaque integrations without a model or reasoning choice are outside this policy. A named model with no
   // comparable effort (for example, an arbitrary OpenCode variant) cannot be admitted by saying it is high.
-  if (!keys.length && !["model", "thinking", "piThinkingLevel", "piRpcThinkingLevel", "variant", ...nativeEffortKeys]
-    .some(key => config[key] != null)) return;
+  if (!keys.length && !hasHireModelChoice(config)) return;
   const policy = loadModelPolicy();
   if (!policy) return;
   const thinkingField = keys.find(key => config[key] != null) ?? keys[0];
-  assertModelPolicy(policy, { point: "hire", role, agentId, model: config.model,
-    adapterModelId: true, thinkingField, thinking: thinkingField === undefined ? undefined : config[thinkingField] });
+  const thinking = claudeAcp ? resolveAcpxThinkingEffort(config) : thinkingField === undefined ? undefined : config[thinkingField];
+  assertModelPolicy(policy, { point: "hire", role, agentId, model: config.model, adapterModelId: true, thinkingField, thinking });
 }

@@ -62,7 +62,9 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     ? await secretService(db).normalizeAdapterConfigForPersistence(companyId, data.adapterConfig, { adapterType })
     : {};
   const adapterConfig = normalizePaperclipRunnerAdapterConfig(adapterType, rawAdapterConfig);
-  if (!options?.setupOnly) assertAdapterHireModelPolicy(role, adapterType, adapterConfig, options?.setupAgentId);
+  if (!options?.setupOnly && !options?.systemModelDefaults) {
+    assertAdapterHireModelPolicy(role, adapterType, adapterConfig, options?.setupAgentId);
+  }
   const profile = { adapterType, adapterConfig };
   const providerApiDraft = options?.setupOnly === true && isProviderApiSetupDraft(profile);
   const providerApi = providerApiDraft ? null : resolveProviderApiPlacement({ agent: profile });

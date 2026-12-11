@@ -2,9 +2,9 @@ import { agents, type Db } from "@paperclipai/db";
 import { createAgentHireSchema } from "@paperclipai/shared";
 import { and, eq } from "drizzle-orm";
 import { assertAdapterHireModelPolicy } from "../adapters/adapter-hire-model-selection.js";
-import { assertPiHireModelPolicy, normalizePiHireConfig, piHireChoiceError } from "../adapters/pi-model-selection.js";
+import { assertPiHireModelPolicy, isNativePiAgent, normalizePiHireConfig, piHireChoiceError } from "../adapters/pi-model-selection.js";
 import { unprocessable } from "../errors.js";
-import { isPlainRecord, type AgentHireRecord } from "../lib/agent-records.js";
+import { isPlainRecord, jsonEqual, type AgentHireRecord } from "../lib/agent-records.js";
 import { isModelPolicyConfigured } from "./model-policy.js";
 import { secretService } from "./secrets.js";
 
@@ -45,27 +45,32 @@ export async function resolveApprovedHireRunner(db: Db, companyId: string, paylo
   // approval that does not activate its pending agent.
   if (target === null) throw unavailableTarget();
   const { adapterType, config } = toActivate(payload, target, fresh);
+  // Only internal provisioners issue this marker. Replaying their exact pending config is not a new pick.
+  if (!fresh && payload.systemModelDefaults === true && target?.status === "pending_approval"
+    && target.adapterType === adapterType && jsonEqual(payload.adapterConfig, target.adapterConfig)) return;
   const nativePi = classify(payload, target) === "native";
   const policyConfigured = isModelPolicyConfigured();
   if (!nativePi && !policyConfigured) return;
   const normalized = nativePi ? normalizePiHireConfig(config) : config;
   // Approval checks the role activation uses: the proposal's, else the pending agent's saved role.
-  let role = typeof payload.role === "string" ? payload.role : null;
+  let role = typeof payload.role === "string" && (!nativePi || payload.role.trim()) ? payload.role : null;
   const targetId: unknown = target ? (target as Record<string, unknown>).id : undefined;
   const pendingId = typeof targetId === "string" ? targetId : typeof payload.agentId === "string" ? payload.agentId : null;
-  if ((nativePi ? !role?.trim() : role === null) && pendingId) {
+  if (role === null && pendingId) {
     role = (await db.select({ role: agents.role }).from(agents)
       .where(and(eq(agents.companyId, companyId), eq(agents.id, pendingId))))[0]?.role ?? null;
   }
   // A new agent saved with no role gets the schema's default role. The pending agent's id is passed, so a row
   // that names it in v2_agents applies.
-  if (nativePi) assertPiHireModelPolicy(role?.trim() ? role : "general", normalized, pendingId);
+  if (nativePi) assertPiHireModelPolicy(role ?? "general", normalized, pendingId);
   if (policyConfigured && !(fresh && nativePi)) {
     // Activation uses the replacement config whole, or retains the pending agent's config if absent, even
     // when changing the adapter type. Check that actual pick, not a provider inferred from a replaced config.
     const effective = !fresh && !isPlainRecord(payload.adapterConfig) && isPlainRecord(target?.adapterConfig)
       ? target.adapterConfig : config;
-    assertAdapterHireModelPolicy(role ?? "general", adapterType, effective, pendingId);
+    if (!nativePi || !isNativePiAgent({ adapterType, adapterConfig: effective })) {
+      assertAdapterHireModelPolicy(role ?? "general", adapterType, effective, pendingId);
+    }
   }
 }
 
@@ -92,6 +97,10 @@ export async function prepareHireProposal(db: Db, companyId: string, replacement
     target = row;
   }
   let payload = stored && replacement && link !== undefined ? { ...replacement, agentId: link } : proposal;
+  if (replacement && Object.hasOwn(payload, "systemModelDefaults")) {
+    payload = { ...payload };
+    delete payload.systemModelDefaults;
+  }
   // A revision of a native Pi proposal chooses its harness by its own fields only: an adapter type and, for Paperclip
   // Runner (shared by several harnesses), a provider; a native Pi choice also states both choices.
   // Nothing is inferred from the stored proposal or the pending agent; their kind only says that this rule applies.
