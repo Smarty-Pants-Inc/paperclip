@@ -16,6 +16,22 @@ export function runInRunAttemptScope<T>(fn: () => Promise<T>): Promise<T> {
   return attemptScope.run({}, fn);
 }
 
+/**
+ * Work the current attempt leaves behind (its instruction copy's save receipt, its trace's span rows) can run
+ * later, from a warm session's close or a deferred drain in another context. Run it through the returned
+ * function: it re-enters this attempt's scope, so once the attempt's claim bound an owner, the work's run writes
+ * require that owner, as they would inside the attempt. Outside an attempt scope the work runs as called.
+ */
+export function captureRunAttemptScope(): <T>(fn: () => Promise<T>) => Promise<T> {
+  const scope = attemptScope.getStore();
+  return scope ? fn => attemptScope.run(scope, fn) : fn => fn();
+}
+
+/** Runs `fn` as the controller the run's coordinator named: its run writes require that owner. */
+export function runAsRunAttemptOwner<T>(owner: RunAttemptOwner, fn: () => Promise<T>): Promise<T> {
+  return attemptScope.run({ owner }, fn);
+}
+
 /** Binds the current attempt scope to the owner its claim committed. */
 export function bindRunAttemptOwner(owner: RunAttemptOwner): void {
   const scope = attemptScope.getStore();
