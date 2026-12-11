@@ -142,7 +142,7 @@ function shiftedSnapshotEqual(oldSnapshot, newSnapshot, additions, allowUnchange
  * Derive renumber candidates from actual upstream ancestry, not snapshot path collisions or Git's
  * similarity-based rename detection. No mappings are granted until the entire fork tail is proven.
  */
-function verifyForkRenumber({ upstream, upstreamSha, labelled, baseSha, headSha }) {
+export function verifyForkRenumber({ upstream, upstreamSha, labelled, baseSha, headSha }) {
   const sources = new Map();
   const destinations = new Set();
   const forkSources = new Set();
@@ -296,7 +296,7 @@ function verifyForkRenumber({ upstream, upstreamSha, labelled, baseSha, headSha 
     sources.set(source, destination);
     if (mappedDestinations.has(destination)) destinations.add(destination);
   }
-  return { ...result, shift, count: forkTail.length };
+  return { ...result, shift, count: forkTail.length, upstreamSqlPaths: upstreamTail.map(sqlPath) };
 }
 
 export function checkSnapshotPreservation(changes, { upstream = null, upstreamSha = upstream, labelled = false, baseSha = null, headSha = null } = {}) {
@@ -343,7 +343,7 @@ export function checkSnapshotPreservation(changes, { upstream = null, upstreamSh
   };
 }
 
-function eventLabels() {
+export function eventLabels() {
   const path = process.env.GITHUB_EVENT_PATH;
   if (!path || !existsSync(path)) return [];
   return (JSON.parse(readFileSync(path, 'utf8')).pull_request?.labels ?? []).map((label) => label.name);
