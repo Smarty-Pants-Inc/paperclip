@@ -35,12 +35,18 @@ export function useIssueContextUsage({
   // stream already delivers. Read the projection when one arrives, not on a timer.
   // A read already in flight may have started before the report was saved, so
   // queue one more read after it settles; reports during that wait share it.
+  // A report saved before this page subscribed to the run's events was not
+  // delivered, so the run's first delivered event also reads once.
   const readAfterFetch = useRef(false);
+  const subscribedRuns = useRef({ issueId, runIds: new Set<string>() });
   useCompanyLiveEvent((event) => {
     if (issueId === null || !hasActiveRun || event.type !== "heartbeat.run.event") return;
-    if (event.payload.issueId !== issueId || event.payload.eventType !== "item.completed") return;
+    if (event.payload.issueId !== issueId || typeof event.payload.runId !== "string") return;
+    if (subscribedRuns.current.issueId !== issueId) subscribedRuns.current = { issueId, runIds: new Set() };
+    const firstEvent = !subscribedRuns.current.runIds.has(event.payload.runId);
+    subscribedRuns.current.runIds.add(event.payload.runId);
     const item = record(record(record(event.payload.payload)?.prpEvent)?.payload);
-    if (item?.kind !== "usage") return;
+    if (!firstEvent && (event.payload.eventType !== "item.completed" || item?.kind !== "usage")) return;
     if (queryClient.getQueryState(queryKey)?.fetchStatus !== "fetching" && !readAfterFetch.current) void refetch({ cancelRefetch: false });
     else readAfterFetch.current = true;
   });
