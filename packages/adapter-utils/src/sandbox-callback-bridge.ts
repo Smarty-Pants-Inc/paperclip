@@ -106,8 +106,6 @@ const SANDBOX_CALLBACK_BRIDGE_FILE_MODE = "queue_v1";
 /** The active non-file transport mode. */
 export const SANDBOX_CALLBACK_BRIDGE_HTTP2_MODE = "http2_v1";
 
-/** Span name that wraps one Paperclip-API callback request — read the request,
- * write the response, and remove the request file. */
 const CALLBACK_BRIDGE_RELAY_REQUEST_SPAN = "sandbox.callbackBridge.relayRequest";
 
 /** Span name for a failed or hung bridge worker. The worker runs a throwing
