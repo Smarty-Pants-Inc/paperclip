@@ -33,6 +33,7 @@ export const UPSTREAM_MERGE_LABEL = 'upstream-merge';
 const SNAPSHOT_FILE_PATTERN = /^packages\/db\/src\/migrations\/meta\/\d{4}_snapshot\.json$/;
 const SQL_FILE_PATTERN = /^packages\/db\/src\/migrations\/\d{4}_[^/]+\.sql$/;
 const JOURNAL_PATH = `${SNAPSHOT_DIRECTORY}_journal.json`;
+const CLIENT_SOURCE_PATH = 'packages/db/src/client.ts';
 
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 const gitOk = (...args) => {
@@ -96,6 +97,27 @@ const readJournal = (commit, paths) => {
     return Array.isArray(journal?.entries) ? journal : null;
   } catch { return null; }
 };
+// Keep this standalone: the snapshot workflow runs before setup-node and must parse the head blob without loading TypeScript.
+function verifyTopLevelStatementMigrations(headSha, headPaths, headJournal) {
+  let source;
+  try { source = git('cat-file', 'blob', `${headSha}:${CLIENT_SOURCE_PATH}`); }
+  catch { return `Cannot verify MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS: ${CLIENT_SOURCE_PATH} is missing from the PR head.`; }
+  const match = source.match(/const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS\s*=\s*new Set(?:<[^>]*>)?\(\[([\s\S]*?)\]\)/);
+  let names;
+  try { names = JSON.parse(`[${match[1].trim().replace(/,$/, '')}]`); } catch {}
+  if (!Array.isArray(names) || !names.length || names.some((name) => typeof name !== 'string' || !name)) {
+    return `Cannot verify MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS: its set in ${CLIENT_SOURCE_PATH} is missing or unparseable in the PR head.`;
+  }
+
+  const journalSqlFiles = new Set(headJournal.entries.flatMap((entry) => typeof entry?.tag === 'string' ? [`${entry.tag}.sql`] : []));
+  const stale = names.filter((name) => {
+    const path = `${MIGRATION_DIRECTORY}${name}`;
+    return !SQL_FILE_PATTERN.test(path) || !headPaths.has(path) || !journalSqlFiles.has(name);
+  });
+  return stale.length
+    ? `MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS in ${CLIENT_SOURCE_PATH} references stale migration filenames: ${stale.join(', ')}. Each must match a SQL file in ${MIGRATION_DIRECTORY} and a journal tag in ${JOURNAL_PATH}.`
+    : null;
+}
 const sqlHash = (commit, path) => createHash('sha256').update(execFileSync('git', ['cat-file', 'blob', `${commit}:${path}`], {
   maxBuffer: 64 * 1024 * 1024,
 })).digest('hex');
@@ -292,6 +314,8 @@ export function verifyForkRenumber({ upstream, upstreamSha, labelled, baseSha, h
       return fail(`Unshifted fork snapshot still exists: ${path}`);
     }
   }
+  const topLevelMigrationFailure = verifyTopLevelStatementMigrations(headSha, headPaths, headJournal);
+  if (topLevelMigrationFailure) return fail(topLevelMigrationFailure);
   for (const [source, destination] of mappings) {
     sources.set(source, destination);
     if (mappedDestinations.has(destination)) destinations.add(destination);
