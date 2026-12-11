@@ -43,6 +43,20 @@ import type { StatusCardView } from "./types";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
+type StatusCardTextEdit = { value: string };
+type StatusCardTextEdits = {
+  cardId: string | null;
+  title: StatusCardTextEdit | null;
+  interest: StatusCardTextEdit | null;
+};
+type SaveSettingsSubmission = {
+  cardId: string;
+  companyId: string;
+  payload: Parameters<typeof statusCardsApi.patch>[1];
+  titleEdit: StatusCardTextEdit | null;
+  interestEdit: StatusCardTextEdit | null;
+};
+
 export function StatusCardDetailDrawer({
   card,
   companyId,
@@ -59,9 +73,21 @@ export function StatusCardDetailDrawer({
   const queryClient = useQueryClient();
   const [tab, setTab] = useState("summary");
   const [settings, setSettings] = useState<StatusCardSettingsValue>(defaultSettingsValue());
-  // Rename + interest ("query") are edited in Settings alongside the policy.
-  const [title, setTitle] = useState("");
-  const [interest, setInterest] = useState("");
+  // Text drafts belong to one card lifetime. Untouched values derive directly
+  // from the latest card props, while edits survive unrelated card refreshes.
+  const currentCardId = card?.id ?? null;
+  const [textEdits, setTextEdits] = useState<StatusCardTextEdits>(() => ({
+    cardId: currentCardId,
+    title: null,
+    interest: null,
+  }));
+  if (textEdits.cardId !== currentCardId) {
+    setTextEdits({ cardId: currentCardId, title: null, interest: null });
+  }
+  const titleEdit = textEdits.cardId === currentCardId ? textEdits.title : null;
+  const interestEdit = textEdits.cardId === currentCardId ? textEdits.interest : null;
+  const title = titleEdit?.value ?? (card?.title ?? "");
+  const interest = interestEdit?.value ?? (card?.interestPrompt ?? "");
   // "" → the built-in Summarizer; otherwise the id of the override agent.
   const [summarizerAgentId, setSummarizerAgentId] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
@@ -74,8 +100,6 @@ export function StatusCardDetailDrawer({
   useEffect(() => {
     if (card) {
       setSettings({ refreshPolicy: card.refreshPolicy });
-      setTitle(card.title ?? "");
-      setInterest(card.interestPrompt);
       setSummarizerAgentId(card.agentId ?? "");
       setActionError(null);
       setActionNote(null);
@@ -151,28 +175,22 @@ export function StatusCardDetailDrawer({
   });
 
   const saveSettingsMutation = useMutation({
-    mutationFn: () => {
-      const trimmedTitle = title.trim();
-      const trimmedInterest = interest.trim();
-      const interestChanged = trimmedInterest.length > 0 && trimmedInterest !== card!.interestPrompt.trim();
-      return statusCardsApi.patch(card!.id, {
-        // An explicit name pins the title so a recompile won't overwrite it;
-        // clearing it hands naming back to the compiler.
-        title: trimmedTitle || null,
-        titlePinned: trimmedTitle.length > 0,
-        // Editing the card prompt triggers a server-side recompile.
-        ...(interestChanged ? { interestPrompt: trimmedInterest } : {}),
-        agentId: summarizerAgentId || null,
-        refreshPolicy: settings.refreshPolicy,
-      });
-    },
+    mutationFn: (submission: SaveSettingsSubmission) =>
+      statusCardsApi.patch(submission.cardId, submission.payload),
     onMutate: () => setActionError(null),
-    onSuccess: async () => {
-      if (!card) return;
+    onSuccess: async (_savedCard, submission) => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(card.companyId, false) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.detail(card.id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.list(submission.companyId, false) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.statusCards.detail(submission.cardId) }),
       ]);
+      setTextEdits((current) => {
+        if (current.cardId !== submission.cardId) return current;
+        const title = current.title === submission.titleEdit ? null : current.title;
+        const interest = current.interest === submission.interestEdit ? null : current.interest;
+        return title === current.title && interest === current.interest
+          ? current
+          : { ...current, title, interest };
+      });
     },
     onError: (err) => setActionError(describeError(err, { action: "save the settings" }).body),
   });
@@ -451,7 +469,14 @@ export function StatusCardDetailDrawer({
                 <h3 className="text-sm font-semibold">Card name</h3>
                 <Input
                   value={title}
-                  onChange={(event) => setTitle(event.target.value)}
+                  onChange={(event) => {
+                    const edit = { value: event.target.value };
+                    setTextEdits((current) =>
+                      current.cardId === card.id
+                        ? { ...current, title: edit }
+                        : { cardId: card.id, title: edit, interest: null },
+                    );
+                  }}
                   placeholder="Auto-named from the query"
                   className="text-sm"
                   aria-label="Card name"
@@ -462,7 +487,14 @@ export function StatusCardDetailDrawer({
                 <h3 className="text-sm font-semibold">What this card watches & reports</h3>
                 <Textarea
                   value={interest}
-                  onChange={(event) => setInterest(event.target.value)}
+                  onChange={(event) => {
+                    const edit = { value: event.target.value };
+                    setTextEdits((current) =>
+                      current.cardId === card.id
+                        ? { ...current, interest: edit }
+                        : { cardId: card.id, title: null, interest: edit },
+                    );
+                  }}
                   rows={3}
                   className="text-sm"
                   aria-label="What this card watches & reports"
@@ -488,7 +520,31 @@ export function StatusCardDetailDrawer({
               <QueryDebugSection card={card} />
 
               <div className="flex justify-end border-t border-border pt-4">
-                <Button onClick={() => saveSettingsMutation.mutate()} disabled={saveSettingsMutation.isPending}>
+                <Button
+                  onClick={() => {
+                    const trimmedTitle = title.trim();
+                    const trimmedInterest = interest.trim();
+                    const interestChanged =
+                      trimmedInterest.length > 0 && trimmedInterest !== card.interestPrompt.trim();
+                    saveSettingsMutation.mutate({
+                      cardId: card.id,
+                      companyId: card.companyId,
+                      payload: {
+                        // An explicit name pins the title so a recompile won't overwrite it;
+                        // clearing it hands naming back to the compiler.
+                        title: trimmedTitle || null,
+                        titlePinned: trimmedTitle.length > 0,
+                        // Editing the card prompt triggers a server-side recompile.
+                        ...(interestChanged ? { interestPrompt: trimmedInterest } : {}),
+                        agentId: summarizerAgentId || null,
+                        refreshPolicy: settings.refreshPolicy,
+                      },
+                      titleEdit,
+                      interestEdit,
+                    });
+                  }}
+                  disabled={saveSettingsMutation.isPending}
+                >
                   {saveSettingsMutation.isPending ? <Loader2 className="animate-spin" /> : null}
                   Save
                 </Button>
