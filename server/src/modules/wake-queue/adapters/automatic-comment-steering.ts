@@ -59,8 +59,7 @@ export async function steerCommittedQueuedComment(
   if (!head) return;
   // With cross-process work only the run's owner holds its live session. Any other process
   // (the API that saved the input) wakes that owner, whose steering worker reconsiders here.
-  if (crossProcessWorkEnabled() && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id,
-    queueId: head.queueId, commentId: head.commentId } as Parameters<typeof readNativeSteeringOwner>[1])) {
+  if (crossProcessWorkEnabled() && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id })) {
     await notifyNativeSteeringOwner(db, row.run.id);
     return;
   }

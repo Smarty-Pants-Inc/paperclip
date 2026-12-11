@@ -63,7 +63,8 @@ async function automaticSendInFlight(tx: Pick<Db, "select">, result: Record<stri
 /** This process as the run's owner: its boot on the run's coordinator row, at that row's generation.
  * A hint only: each owner transaction locks that row for this boot and generation first, and checks its
  * lease by the database clock after its last wait (lockNativeSteeringOwner, assertNativeSteeringOwnerLive). */
-export async function readNativeSteeringOwner(db: Pick<Db, "select">, input: SteerQueuedCommentInput): Promise<NativeCommandOwner | null> {
+export async function readNativeSteeringOwner(db: Pick<Db, "select">,
+  input: Pick<SteerQueuedCommentInput, "issue" | "targetRunId">): Promise<NativeCommandOwner | null> {
   const { bootId } = await currentNativeControllerIdentity();
   const [row] = await db.select({ generation: nativeRunFinalizations.controllerGeneration }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.runId, input.targetRunId), eq(nativeRunFinalizations.companyId, input.issue.companyId),
