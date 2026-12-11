@@ -20295,11 +20295,11 @@ async function createRunnerdBackendWithinSessionClaim(
         .returning({ id: environmentLeases.id }).then(rows => rows[0] ?? null),
       { companyId: leaseRow.companyId, runId: tip.heartbeatRunId ?? undefined, leaseId: tip.id });
       await input.onLog?.("stderr", stamped
-        ? `[paperclip-runner] backup stamp copied to the sandbox's current lease row ${stamped.id}\n`
-        : `[paperclip-runner] the sandbox's lease row ${tip.id} gained a successor before the stamp; not stamped\n`);
+        ? `[paperclip-runner] remote checkpoint: backup stamp copied to the sandbox's current lease row ${stamped.id}\n`
+        : `[paperclip-runner] remote checkpoint: the sandbox's lease row ${tip.id} gained a successor before the stamp; not stamped\n`);
     } catch (error) {
       const detail = redactSensitiveText(error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, " ").slice(0, 512);
-      await input.onLog?.("stderr", `[paperclip-runner] the backup stamp was not copied to the sandbox's current lease row: ${detail}\n`);
+      await input.onLog?.("stderr", `[paperclip-runner] remote checkpoint: the backup stamp was not copied to the sandbox's current lease row: ${detail}\n`);
     }
   };
 
