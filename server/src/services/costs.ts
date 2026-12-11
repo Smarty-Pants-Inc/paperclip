@@ -336,7 +336,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return {
         issueId,
         issueCount: Number(costRow?.issueCount ?? 0),
-        accountingUsageLost: costRow?.accountingUsageLost ?? false,
+        ...(costRow?.accountingUsageLost ? { accountingUsageLost: true } : {}),
         includeDescendants: true,
         costCents: Number(costRow?.costCents ?? 0),
         costCentsExact: normalizeCents(costRow?.costCentsExact ?? 0),

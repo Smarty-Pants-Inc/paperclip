@@ -80,8 +80,8 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
   const snapshot = () => {
     if (turns.size === 0) return { usage: null, turnId: undefined, complete: false };
     let inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheWriteTokens = 0;
-    let cost = 0n, costKnown = false, costIncomplete = summaryUsageUnknown, complete = true;
-    let usageLost = summaryUsageUnknown, terminalUsageIncomplete = false;
+    let cost = 0n, costKnown = false, costIncomplete = false, complete = true, usageLost = false;
+    let terminalUsageIncomplete = false;
     for (const [turnId, turn] of turns) {
       const normalized = normalizeNativeUsage(turn.usage);
       // A turn the restored Runner reports as lost on restore can never report
@@ -89,7 +89,6 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
       const lost = turn.lost === true && normalized === undefined;
       terminalUsageIncomplete ||= turn.terminal && turn.incomplete === true;
       usageLost ||= lost;
-      costIncomplete ||= turn.incomplete === true;
       complete &&= turnId !== "unattributed" && turn.terminal && (normalized !== undefined || lost);
       inputTokens += (normalized?.inputTokens ?? 0) - (normalized?.cacheWriteTokens ?? 0);
       outputTokens += normalized?.outputTokens ?? 0;
@@ -106,7 +105,7 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
     const runDelta = { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
       ...(retainCost ? { providerCostUsd: Number(cost) / 1_000_000_000 } : {}) };
     const current = currentTurn ? turns.get(currentTurn) : undefined;
-    return { usage: { runDelta, accountingCostIncomplete: costIncomplete, ...(usageLost || terminalUsageIncomplete ? { accountingUsageLost: true } : {}),
+    return { usage: { runDelta, accountingCostIncomplete: costIncomplete, ...(usageLost || summaryUsageUnknown || terminalUsageIncomplete ? { accountingUsageLost: true } : {}),
       ...(summaryUsageUnknown ? { summaryUsage: "unknown" } : {}),
       ...(terminalUsageIncomplete ? { accountingUsageIncomplete: true } : {}),
       ...(retainCost ? { accountingCostUsdExact: `${cost / 1_000_000_000n}.${String(cost % 1_000_000_000n).padStart(9, "0")}` } : {}) },

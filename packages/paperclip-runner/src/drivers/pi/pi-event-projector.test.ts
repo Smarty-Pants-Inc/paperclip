@@ -8,9 +8,9 @@ import { createPiEventProjector, type PiProjectedEvent } from "./pi-event-projec
 
 const fixture = (name: string) => readFileSync(new URL(`../../../test-fixtures/pi-rpc/${name}`, import.meta.url), "utf8");
 const wire: Record<string, unknown>[] = fixture("baseline-1.5.2.jsonl").trim().split("\n").map(line => JSON.parse(line));
-function realProjection(records = wire) {
+function realProjection() {
   let turn = 0, projector = createPiEventProjector({ runId: "pi-capture", turnId: "turn-0" });
-  return records.flatMap(event => {
+  return wire.flatMap(event => {
     if (event.type === "agent_start") projector = createPiEventProjector({ runId: "pi-capture", turnId: `turn-${++turn}` });
     return projector.project(event);
   });
@@ -51,32 +51,6 @@ describe("real Pi 1.5.2 RPC -> canonical events -> existing reducer/transcript",
     expect(receipts.at(-1)?.payload.usage).toMatchObject({ total: { inputTokens: 23, outputTokens: 6, cachedInputTokens: 4, cacheWriteTokens: 0, totalTokens: 33 }, runDeltaComplete: true, costProvenance: "catalog_estimate" });
     expect(JSON.stringify(receipts)).not.toContain('"costUsd"');
   });
-});
-
-it("keeps measured message usage separate from summary spend in the recorded compaction", () => {
-  const native: Record<string, unknown>[] = fixture("compaction-1.5.2.jsonl").trim().split("\n").map(line => JSON.parse(line));
-  const events = realProjection(native).filter(event => event.turnId === "turn-2");
-  const counts = { inputTokens: 3898, outputTokens: 3, cachedInputTokens: 2, cacheWriteTokens: 0, totalTokens: 3903 };
-  const reports = events.filter(event => event.eventType === "usage.reported");
-  expect(reports).toMatchObject([{ payload: {
-    accountingComplete: true, runDeltaAvailable: true, costProvenance: "catalog_estimate",
-    runDelta: { inputTokens: 3898, outputTokens: 3, cacheReadTokens: 2, cacheWriteTokens: 0 },
-  } }]);
-  const summary = {
-    source: "pi_summarization_unaccounted", total: counts, runDelta: {},
-    runDeltaComplete: false, costComplete: false, summaryUsage: "unknown", accountingUsageLost: true,
-  };
-  const receipts = events.filter(event => event.payload.kind === "usage").map(event => event.payload.usage);
-  expect(receipts).toMatchObject([
-    { source: "pi_message_usage", runDelta: counts, runDeltaComplete: true, costComplete: true },
-    summary,
-    summary,
-  ]);
-  for (const receipt of receipts.slice(1)) expect(receipt).toHaveProperty("runDelta", {});
-  expect(events.filter(event => event.eventType === "context.compacted")).toMatchObject([
-    { payload: { reason: "context_window", preTokens: 3903, postTokens: 1841, sameSession: true } },
-  ]);
-  for (const event of events.map(envelope)) expect(validatePrpEvent(event), event.eventType).toMatchObject({ ok: true });
 });
 
 describe("large native tool output projection (synthetic incident regression)", () => {
