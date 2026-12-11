@@ -76,6 +76,7 @@ import { confirmNativeControllerStopped, NATIVE_CONTROLLER_HOST_UNVERIFIED } fro
 import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/owner-gone-attestation.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import { retryNativeWorkspaceExport } from "../services/native-runtime/native-workspace-export-retry.js";
+import { pendingFailedNativeRetryCancellationCondition } from "../services/native-runtime/native-cancellation-request.js";
 import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
@@ -7859,6 +7860,27 @@ export function issueRoutes(
           budgetBlock,
         },
       );
+    }
+  }
+
+  // A native run that failed and is waiting for its same-run retry still owns
+  // the task: it is stoppable like a live run (execution-projection.ts canStop).
+  // Cancelling the task cancels that retry, as an agent-lifecycle Stop or a
+  // person's Stop of the run does. Left alone, recovery refuses the retry for the
+  // cancelled task and ends the run failed with a failure report.
+  async function resolvePendingNativeRetryRun(issue: { id: string; companyId: string; executionRunId?: string | null }) {
+    if (!issue.executionRunId) return null;
+    try {
+      const [pending] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, issue.executionRunId),
+        eq(heartbeatRuns.companyId, issue.companyId),
+        eq(heartbeatRuns.nativeIssueId, issue.id),
+        pendingFailedNativeRetryCancellationCondition(),
+      )).limit(1);
+      return pending ? await heartbeat.getRun(pending.id) : null;
+    } catch (err) {
+      logger.warn({ err, issueId: issue.id, runId: issue.executionRunId }, "failed to read the cancelled issue's pending native retry");
+      return null;
     }
   }
 
@@ -16169,7 +16191,7 @@ export function issueRoutes(
 
       const runToCancelForCancelledStatus =
         shouldCancelActiveRunForCancelledStatus
-          ? await resolveActiveIssueRun(existing)
+          ? await resolveActiveIssueRun(existing) ?? await resolvePendingNativeRetryRun(existing)
           : null;
 
       if (hiddenAtRaw !== undefined) {
@@ -17166,7 +17188,7 @@ export function issueRoutes(
             }).where(and(
               eq(heartbeatRuns.id, runToCancelForCancelledStatus.id),
               eq(heartbeatRuns.companyId, existing.companyId),
-              inArray(heartbeatRuns.status, ["queued", "running"]),
+              or(inArray(heartbeatRuns.status, ["queued", "running"]), pendingFailedNativeRetryCancellationCondition()),
               sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' is null`,
             ));
           } catch (err) {
