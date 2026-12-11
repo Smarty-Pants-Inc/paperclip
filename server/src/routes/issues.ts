@@ -21315,7 +21315,7 @@ export function issueRoutes(
             req.actor.type === "board" ? "Interrupted by board comment" : "Interrupted by manager comment",
             operatorInterruptCancelOptions({ issueId: currentIssue.id, actor }),
           );
-          if (cancelled) {
+          if (cancelled?.status === "cancelled") {
             interruptedRunId = cancelled.id;
             await logActivity(db, {
               companyId: cancelled.companyId,
