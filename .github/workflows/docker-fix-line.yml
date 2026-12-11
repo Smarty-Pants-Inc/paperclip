@@ -4,10 +4,10 @@ on:
   push:
     branches: [fix-line]
 
-# Serialize image builds without replacing pending runs.
+# Keep the active build; replace an obsolete pending build with the latest push.
 concurrency:
   group: fix-line-image
-  queue: max
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
