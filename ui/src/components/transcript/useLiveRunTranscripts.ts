@@ -563,7 +563,10 @@ export function useLiveRunTranscripts({
             return next;
           });
           // Live native output/metadata can precede creation of its saved log.
+          // A running run's first log chunk comes on the live stream, so wait for
+          // it rather than polling; a gap the stream reported is still retried.
           // A terminal run with recorded output must still report a real 404.
+          if (run.status === "running" && !sequence(run.id).needsCatchup) failed = false;
           if (isTerminalStatus(run.status)) { missingTerminalLogRunIdsRef.current.add(run.id); failed = false; }
         } else {
           setErrorsByRun((previous) => {
