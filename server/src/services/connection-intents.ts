@@ -390,6 +390,8 @@ export function connectionIntentService(db: Db) {
       matching: readonly ToolConnection[];
       grantsByConnection: ReadonlyMap<string, DiscoveryGrant[]>;
     };
+    /** GitHub only: the connection this repository is routed to. */
+    repository?: string;
   }) {
     const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId }) : null;
     if (managed) {
@@ -423,7 +425,7 @@ export function connectionIntentService(db: Db) {
       && !isToolConnectionAttentionHealth(connection.healthStatus) ? connection : null;
     if (input.serviceSlug === "github") {
       const selection = await resolveManagedGitHubIdentitySelection(db, input.companyId, {
-        agentId: input.agentId, responsibleUserId: input.responsibleUserId,
+        agentId: input.agentId, responsibleUserId: input.responsibleUserId, repository: input.repository,
       });
       return usable(matching.find((connection) => connection.id === selection.grant?.connectionId));
     }
@@ -458,6 +460,20 @@ export function connectionIntentService(db: Db) {
       .map((grant) => ({ connection, grant })));
     const activeOrganization = organization.filter(({ grant }) => grant.status === "active");
     return activeOrganization.length === 1 ? usable(activeOrganization[0]!.connection) : null;
+  }
+
+  // An agent's own GitHub grant answers when no repository is named, but its runs
+  // still reach a shared App for that App's repositories: list each connection.
+  async function usableGitHubConnections(input: Parameters<typeof usableConnectionForAgent>[0], ready: ToolConnection | null,
+    candidates: readonly ToolConnection[]) {
+    if (ready?.credentialPolicy !== "per_agent") return ready ? [ready] : [];
+    const routed = await Promise.all(candidates.filter(connection => connection.id !== ready.id && connection.credentialPolicy === "shared"
+      && connection.config?.connectionMethodKey === "app-installation").map(async connection => {
+      const repository = String((connection.config?.methodConfig as Record<string, unknown> | undefined)?.repositories ?? "").split(/[,\n]/)[0]?.trim();
+      const reached = repository ? await usableConnectionForAgent({ ...input, repository }) : null;
+      return reached?.id === connection.id ? reached : null;
+    }));
+    return [ready, ...routed.filter((connection): connection is ToolConnection => Boolean(connection))];
   }
 
   async function administrativeDenial(companyId: string, agentId: string, serviceSlug: string, inventory: Awaited<ReturnType<typeof connectionInventory>>,
@@ -684,6 +700,8 @@ export function connectionIntentService(db: Db) {
       const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id,
         responsibleUserId: userId, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined,
         discovery: { matching, grantsByConnection } });
+      const usableConnections = service === "github" ? await usableGitHubConnections({ companyId: run.companyId, agentId: agent.id,
+        responsibleUserId: userId, serviceSlug: service, discovery: { matching, grantsByConnection } }, ready, matching) : [];
       const denied = !aiOnly && !ready && matching.length > 0 && await deniedForService(service);
       const methods = await Promise.all(app.methods.map(async method => {
         const declaredPurpose = availableMethods.find(candidate => candidate.key === method.key)?.purpose;
@@ -712,6 +730,7 @@ export function connectionIntentService(db: Db) {
           : matching.some((connection) => isToolConnectionAttentionHealth(connection.healthStatus)) ? "Connection needs attention"
           : matching.length ? "Review identity and access for this agent" : "Connect this service to continue",
         connectionId: ready?.id ?? null,
+        ...(usableConnections.length > 1 ? { usableConnections: usableConnections.map(connection => ({ connectionId: connection.id, name: connection.name })) } : {}),
       }});
     }
     if (!settings.enableChatConnectors) for (const app of APP_STORE_DEFINITIONS) {
@@ -1078,7 +1097,7 @@ export function connectionIntentService(db: Db) {
         }
       }
     }
-    const ready = await usableConnectionForAgent({
+    const readyInput = {
       companyId: context.run.companyId,
       agentId: context.agent.id,
       responsibleUserId: context.run.responsibleUserId!,
@@ -1086,7 +1105,12 @@ export function connectionIntentService(db: Db) {
       purpose: options.purpose,
       sourceRunId: context.run.id,
       ...(options.agentSetup ? { agentSetup: true as const, agentSetupOperationId: options.agentSetupOperationId } : {}),
-    });
+    };
+    let ready = await usableConnectionForAgent(readyInput);
+    if (ready && options.connectionId && ready.id !== options.connectionId && app.slug === "github") {
+      const requested = (await connectionInventory(context.run.companyId)).connections.filter(connection => connection.id === options.connectionId);
+      ready = (await usableGitHubConnections(readyInput, ready, requested)).find(connection => connection.id === options.connectionId) ?? ready;
+    }
     if (ready && !accessRequest && (!options.connectionId || ready.id === options.connectionId)) {
       return {
         version: 1,
