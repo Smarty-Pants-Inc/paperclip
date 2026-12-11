@@ -1293,8 +1293,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        * (`lockNativeExecutionLeaseForReacquire`), so exactly one side wins.
        */
       onlyWhileNativeLeaseLapsed?: true;
+      rowFenceAttempts?: number;
     },
   ) {
+    const inputPatch = patch;
     // fromStatuses can name a terminal status as its own source (for example,
     // an idempotent "still failed" patch), so the write below is not always a
     // genuine transition. Read the pre-write status to tell the two apart.
@@ -1342,6 +1344,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       };
     }
     const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);
+    const rowFence = previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
+      ? sql`${heartbeatRuns}.xmin::text = ${previous.rowVersion}` : undefined;
     const write = () => writeRunStatus(status, previousStatus, async writer => {
       if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
@@ -1366,6 +1370,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             writeConditions: [nativeRunnerOwnershipNotHeldCondition(),
               ...(cancellationCondition ? [cancellationCondition] : []),
               ...(options?.writeCondition ? [options.writeCondition] : []),
+              ...(rowFence ? [rowFence] : []),
             ],
           })
         : writer
@@ -1397,6 +1402,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                   : []),
                 cancellationCondition,
                 options?.writeCondition,
+                rowFence,
                 ...(isHeartbeatRunTerminalStatus(status)
                   ? [nativeRunnerOwnershipNotHeldCondition()]
                   : []),
@@ -1440,12 +1446,18 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     }
 
     const current = await db
-      .select()
+      .select({ run: heartbeatRuns, rowVersion: sql<string>`${heartbeatRuns}.xmin::text` })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
+    const rowFenceAttempts = options?.rowFenceAttempts ?? 0;
+    if (rowFence && current && current.rowVersion !== previous?.rowVersion && fromStatuses.includes(current.run.status)
+      && rowFenceAttempts < 5) {
+      return setRunStatusFromLive(runId, status, fromStatuses, inputPatch, failureReport, cancellationCondition,
+        { ...options, rowFenceAttempts: rowFenceAttempts + 1 });
+    }
 
-    return { run: current, updated: false as const };
+    return { run: current?.run ?? null, updated: false as const };
   }
 
   // Invariant: when a run releases its environment lease, the run row must be
