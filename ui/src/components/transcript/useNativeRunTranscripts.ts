@@ -143,7 +143,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       } else {
         let pending = pendingEventsByRunRef.current.get(runId);
         if (!pending) pendingEventsByRunRef.current.set(runId, pending = new Map());
-        pending.set(row.seq, hasTranscriptBody ? row : pending.get(row.seq) ?? null);
+        // A stored lifecycle row still carries its payload (a run's preparing label, for example).
+        pending.set(row.seq, hasTranscriptBody ? row : pending.get(row.seq) ?? row);
         if (!run.conversationOnly) advanceLiveCoverage(cursor, pending, ready);
       }
     }
@@ -253,15 +254,15 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           const tracked = sequence(run.id);
           const observedBeforeRead = tracked.observed;
           const incoming: HeartbeatRunEvent[] = [];
+          const released: HeartbeatRunEvent[] = [];
           for (;;) {
             const afterSeq = run.conversationOnly ? cursor : Math.max(cursor, tracked.persisted);
             if (afterSeq > cursor) persistedEventsByRunRef.current.set(run.id, null);
             // Rows the socket delivered after a gap are already held: read only the gap.
+            const held = run.conversationOnly ? undefined : pendingEventsByRunRef.current.get(run.id);
             let limit = EVENT_PAGE_SIZE;
-            if (!run.conversationOnly) {
-              for (const seq of pendingEventsByRunRef.current.get(run.id)?.keys() ?? []) {
-                if (seq > afterSeq) limit = Math.min(limit, Math.max(1, seq - afterSeq - 1));
-              }
+            for (const seq of held?.keys() ?? []) {
+              if (seq > afterSeq) limit = Math.min(limit, Math.max(1, seq - afterSeq - 1));
             }
             const page = await readTranscriptRequest(
               (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, afterSeq, limit, { signal }),
@@ -271,6 +272,14 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             const last = page.at(-1);
             const nextCursor = last && last.seq > afterSeq ? last.seq : cursor;
             incoming.push(...page.filter((event) => event.seq > afterSeq));
+            if (held && limit < EVENT_PAGE_SIZE && page.length === limit && nextCursor > cursor && !isLive(run.status)) {
+              // The gap is filled and the run has ended, so no socket row will follow:
+              // take the held rows after the gap, then read on past them to the end.
+              cursor = nextCursor;
+              tracked.confirm(cursor);
+              advanceLiveCoverage(tracked, held, released);
+              continue;
+            }
             if (page.length < limit || nextCursor === cursor || limit < EVENT_PAGE_SIZE) {
               cursor = nextCursor;
               break;
@@ -283,7 +292,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           cursorByRunRef.current.set(run.id, historyCursor);
           tracked.confirm(historyCursor);
           const pending = pendingEventsByRunRef.current.get(run.id);
-          const ready: HeartbeatRunEvent[] = [];
+          const ready: HeartbeatRunEvent[] = [...released];
           if (pending) {
             const releaseThrough = run.conversationOnly && !tracked.needsCatchup ? Infinity : historyCursor;
             for (const [seq, row] of pending) {
