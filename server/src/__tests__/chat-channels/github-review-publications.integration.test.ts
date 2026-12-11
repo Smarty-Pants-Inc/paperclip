@@ -205,7 +205,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
     });
 
     it("publishes one score heading when a newly configured bot submits a formatted summary", async () => {
-      const f = await publicationRetryFixture(undefined, { confirmedPrivateBase: true });
+      const f = await publicationRetryFixture();
       await db.update(chatEndpoints).set({ botDisplayName: "Fresh Review Bot" }).where(eq(chatEndpoints.id, f.endpoint.id));
       const submit = (await githubBotToolsForSession(db, f.session)).find(tool => tool.upstreamToolName === "submit_review")!;
       expect(submit.parametersSchema).toMatchObject({ properties: {
