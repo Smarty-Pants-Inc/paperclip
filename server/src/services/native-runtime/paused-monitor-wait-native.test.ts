@@ -76,8 +76,7 @@ describe.skipIf(!support.supported)("paused agent over a committed native monito
 
   it("control: with no pause the due check fires", async () => {
     const f = await monitorWaitingTask(1_000);
-    await new Promise(resolve => setTimeout(resolve, 1_500));
-    const m = await heartbeatService(db).tickIssueMonitors(new Date());
+    const m = await heartbeatService(db).tickIssueMonitors(new Date(Date.now() + 5_000));
     expect(m.triggered).toBe(1);
   });
 
@@ -94,8 +93,8 @@ describe.skipIf(!support.supported)("paused agent over a committed native monito
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toEqual([]);
 
     // The check falls due while the agent is still paused: it is held, not cleared.
-    await new Promise(resolve => setTimeout(resolve, 2_500));
-    const whilePaused = await heartbeat.tickIssueMonitors(new Date());
+    // Ticks run at a time after the due time instead of waiting on the real clock.
+    const whilePaused = await heartbeat.tickIssueMonitors(new Date(Date.now() + 5_000));
     expect(whilePaused.triggered).toBe(0);
     expect((await f.readIssue()).monitorNextCheckAt).not.toBeNull();
     expect((await monitorActivity(f.issueId)).map(r => r.action)).not.toContain("issue.monitor_skipped");
@@ -103,9 +102,28 @@ describe.skipIf(!support.supported)("paused agent over a committed native monito
     await resume(f.agentId);
     const r2 = await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
     expect(r2.escalated).toBe(0);
-    const afterResume = await heartbeat.tickIssueMonitors(new Date());
+    const afterResume = await heartbeat.tickIssueMonitors(new Date(Date.now() + 6_000));
     expect(afterResume.triggered).toBe(1);
     expect((await f.readIssue()).status).toBe("in_progress");
+    expect((await monitorActivity(f.issueId)).map(r => r.action)).toContain("issue.monitor_triggered");
+  });
+
+  it("a task in review: a check due during a short pause is held and fires after resume", async () => {
+    const f = await monitorWaitingTask(2_000);
+    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+    const heartbeat = heartbeatService(db);
+
+    await pause(f.agentId);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+    const whilePaused = await heartbeat.tickIssueMonitors(new Date(Date.now() + 5_000));
+    expect(whilePaused.triggered).toBe(0);
+    expect((await f.readIssue()).monitorNextCheckAt).not.toBeNull();
+    expect((await monitorActivity(f.issueId)).map(r => r.action)).not.toContain("issue.monitor_skipped");
+
+    await resume(f.agentId);
+    const afterResume = await heartbeat.tickIssueMonitors(new Date(Date.now() + 6_000));
+    expect(afterResume.triggered).toBe(1);
+    expect((await f.readIssue()).status).toBe("in_review");
     expect((await monitorActivity(f.issueId)).map(r => r.action)).toContain("issue.monitor_triggered");
   });
 });
