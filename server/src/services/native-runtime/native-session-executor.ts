@@ -1513,7 +1513,10 @@ function armWarmIdleCloseRetry(sessionId: string, entry: WarmNativeSession): voi
 }
 
 /** Detach released owners and checkpoint unreleased owners before a controller
- * exits. Active turns keep their separate authenticated restart handoff. */
+ * exits. Active turns keep their separate authenticated restart handoff.
+ * A close that cannot suspend its Runner leaves that Runner alive: the next
+ * controller re-attaches it on the session's next turn and saves it then.
+ * Stopping it here would drop the conversation's unsaved turns. */
 export async function closeIdleWarmNativeSessionsForRestart(input: {
   abort?: AbortSignal;
 } = {}): Promise<WarmNativeSessionCloseResult> {
@@ -1522,6 +1525,7 @@ export async function closeIdleWarmNativeSessionsForRestart(input: {
     closeBusyOnRelease: true,
     detachReleased: true,
     parallelSandboxes: true,
+    forceStopUnsettled: false,
     abort: input.abort,
   });
 }
