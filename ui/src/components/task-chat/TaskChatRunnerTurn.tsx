@@ -376,6 +376,7 @@ function RunnerTurnContent({
   const acceptedWake = paperclipRunnerAcceptedResponseWake(turnItems, runId ?? undefined);
   const pendingWait = pendingWaitLabel ?? pendingRunWaitLabel(status, execution);
   const failed = terminalStatusFailed(status) && !pendingWait;
+  const cancelled = failed && status === "cancelled";
   const waitingForContinuation = !failed && !personStopped && (awaitingContinuation || (yielded && !acceptedWake));
   const observedFinal = paperclipRunnerFinalResponse(turnItems, {
     runId: runId ?? undefined,
@@ -580,10 +581,10 @@ function RunnerTurnContent({
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
         runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse} /> : null;
-  const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
+  const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} cancelled={cancelled} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
-      ? "" : answerEndState({ duration, failed, personStopped,
+      ? "" : answerEndState({ duration, failed, cancelled, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
