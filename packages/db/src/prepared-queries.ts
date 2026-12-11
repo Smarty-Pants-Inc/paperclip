@@ -40,6 +40,7 @@ export function createPreparedQueryState(options: { limit?: number; maxLength?: 
   return {
     limit: options.limit ?? PREPARED_QUERY_TEXT_LIMIT,
     maxLength: options.maxLength ?? PREPARED_QUERY_TEXT_MAX_LENGTH,
+    // Keep an explicit caller limit a hard cap, even for marked SELECTs.
     longSelectAvailable: options.maxLength === undefined,
     texts: new Set(),
     demoted: new Set(),
