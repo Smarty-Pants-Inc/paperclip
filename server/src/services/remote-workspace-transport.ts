@@ -299,22 +299,27 @@ function remoteWorkspaceTreeSizeLimit() {
 }
 
 /**
- * Sums the sizes of the workspace's regular files without reading them or following a link. It skips
- * what the capture skips (`.paperclip-runtime`, `node_modules` beside a `package.json`, and Python
- * virtual environments), and checks its time and byte limits after every entry. It stops once the
- * total reaches the limit. An entry it cannot read, or a walk longer than its own short bound, makes
- * the size unknown (null), so the capture takes the ceiling instead of a budget sized from part of the
- * tree. The bound is far below the helper-install command's budget, and the install then exits at once.
+ * Estimates the bytes the capture reads: the sizes of the workspace's regular files, without reading
+ * them or following a link. Like the capture, it skips `.paperclip-runtime` and a dependency tree
+ * (`node_modules` beside a `package.json`, or a Python virtual environment) unless Git tracks it; when
+ * it cannot tell, it counts the tree. It checks its time and byte limits after every entry and stops
+ * once the total reaches the limit. An entry it cannot read, or a walk longer than its own short bound,
+ * makes the size unknown (null), so the capture takes the ceiling instead of a budget sized from part
+ * of the tree. The bound is far below the helper-install command's budget, and the install then exits.
  */
 const TREE_SIZE_BOUND_MS = 20_000;
-const TREE_SIZE_SCRIPT = String.raw`const treeBytes=(root,limit,ms)=>new Promise(resolve=>{let bytes=0,stop=false;const pending=[root];
+const TREE_SIZE_SCRIPT = String.raw`const treeBytes=(root,limit,ms)=>new Promise(resolve=>{let bytes=0,stop=false;const pending=[[root,false]],until=Date.now()+ms;
  const timer=setTimeout(()=>{stop=true;resolve(null);},ms);const done=v=>{clearTimeout(timer);resolve(v);};
- (async()=>{while(pending.length){if(stop)return;const dir=pending.pop(),entries=await fs.readdir(dir,{withFileTypes:true});
-   const dependencies=entries.some(e=>e.name==='package.json'&&e.isFile());
+ const tracked=(dir,name)=>new Promise(ok=>require('node:child_process').execFile('git',['-C',dir,'ls-files','-z','--',name],
+  {timeout:Math.max(1,until-Date.now()),maxBuffer:1048576,env:{...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0'}},
+  (error,stdout)=>ok(error?true:stdout.length>0)));
+ (async()=>{while(pending.length){if(stop)return;const [dir,parentRepository]=pending.pop(),entries=await fs.readdir(dir,{withFileTypes:true});
+   const repository=parentRepository||entries.some(e=>e.name==='.git'),dependencies=entries.some(e=>e.name==='package.json'&&e.isFile());
    for(const entry of entries){if(stop)return;if(bytes>=limit)return done(limit);const file=path.join(dir,entry.name);
     if(dir===root&&entry.name==='.paperclip-runtime')continue;
-    if(entry.isDirectory()){if(entry.name==='node_modules'&&dependencies)continue;
-     if(await fs.lstat(path.join(file,'pyvenv.cfg')).then(s=>s.isFile(),()=>false))continue;pending.push(file);}
+    if(entry.isDirectory()){
+     const dependency=entry.name==='node_modules'?dependencies:await fs.lstat(path.join(file,'pyvenv.cfg')).then(s=>s.isFile(),()=>false);
+     if(dependency&&!(repository&&await tracked(dir,entry.name)))continue;pending.push([file,repository]);}
     else if(entry.isFile())bytes+=(await fs.lstat(file)).size;}}
   done(Math.min(bytes,limit));})().catch(()=>done(null));});`;
 

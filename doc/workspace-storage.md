@@ -204,16 +204,21 @@ Most remote workspace commands have a fixed 300-second budget. The `capture`
 command, and the extraction step of `restore`, read, hash and verify the whole
 tree, including every Git repository's object store, so their budget follows the
 tree's size like the archive transfer's: 60 seconds plus 1 second per MiB, never
-below 300 seconds. When it installs the archive helper, capture also sums the
-sizes of the files the archive will read, without reading them; restore uses the
-archive's size. If an entry cannot be read, or the sizing walk takes over 20
-seconds, the size is unknown and the capture takes the ceiling. The size is a guide, not a
-guarantee: a tree of very many small files can need more than its sized budget.
-Each Git command inside the archive gets what remains of that budget. `PAPERCLIP_REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_MS` sets the
-ceiling (default `1800000`, range `300000`–`86400000`). A workspace that needs
-more than the ceiling still fails with `remote_workspace_operation_timed_out`.
-Re-creatable data, such as a full clone of a large Git repository, keeps saves
-fast when it lives outside the workspace.
+below 300 seconds, up to a ceiling. Restore uses the archive's size. Capture uses
+an estimate that it takes while it installs the archive helper: the sizes of the
+files the archive will read, without reading them. Like the archive, the estimate
+skips dependency trees that Git does not track. If an entry cannot be read, or
+the estimate takes over 20 seconds, the size is unknown and the capture takes the
+ceiling. The estimate is a guide, not a guarantee: a tree of very many small
+files can need more than its sized budget. Each Git command inside the archive
+gets what remains of that budget.
+
+`PAPERCLIP_REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_MS` sets the ceiling (default
+`1800000`, range `300000`–`86400000`). A workspace that needs more than its
+budget still fails with `remote_workspace_operation_timed_out`. If the sandbox
+provider cannot confirm the command's result, the failure is the provider's
+unconfirmed-result error instead. Re-creatable data, such as a full clone of a
+large Git repository, keeps saves fast when it lives outside the workspace.
 
 Loading an encrypted saved snapshot cancels its storage request after five
 minutes without incoming bytes, including a wait for response headers. Incoming
