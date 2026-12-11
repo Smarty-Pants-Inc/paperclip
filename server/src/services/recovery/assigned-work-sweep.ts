@@ -408,10 +408,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const ready = !isAgentAwaitingSetup(agent) && holds.length === 0;
       // Only the report reads this: what an agent held by a pause could do with
       // the pause lifted. A pause writes its own hold, so lift those holds too.
+      // Lifted, a pause resumes the agent to the state it saved: one paused
+      // while still being set up goes back to its setup, not to work.
       const otherHolds = holds.filter(hold => !PAUSE_LIFECYCLE_HOLDS.has(hold));
       const pausedBy = agent.status === "paused" || otherHolds.length < holds.length;
+      const unpausedState = agent.lifecycleState === "paused" || agent.lifecycleState === "pausing"
+        ? agent.lifecycleOperation?.resumeState ?? "ready" : agent.lifecycleState;
       agentsById.set(agent.id, { ...agent, invokable: ready && evaluateAgentInvokability(agent, companyAgents).invokable,
-        ...(pausedBy ? { invokableUnpaused: !isAgentAwaitingSetup({ ...agent, lifecycleHolds: otherHolds }) && otherHolds.length === 0
+        ...(pausedBy ? { invokableUnpaused: !isAgentAwaitingSetup({ lifecycleState: unpausedState, lifecycleHolds: otherHolds }) && otherHolds.length === 0
           && evaluateAgentInvokability({ ...agent, status: agent.status === "paused" ? "idle" : agent.status }, companyAgents).invokable } : {}) });
     }
     const company = companyRows[0];
