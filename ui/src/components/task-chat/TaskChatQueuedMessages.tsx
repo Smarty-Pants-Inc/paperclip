@@ -224,6 +224,7 @@ export interface TaskChatQueuedMessagesProps {
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
   attemptedAutoSteerKeys?: Set<string>;
+  cancelledAutoSteerIds?: Set<string>;
   /** The thread's browser-local send receipts; never restricts manual controls. */
   autoSteerCommentIds?: ReadonlySet<string>;
 }
@@ -486,6 +487,7 @@ function TaskChatQueuedMessageQueue({
   editingCommentId = null,
   autoSteerDelayMs = null,
   attemptedAutoSteerKeys,
+  cancelledAutoSteerIds,
   autoSteerCommentIds,
 }: TaskChatQueuedMessagesProps) {
   const { text, reportHeld } = useTaskChatStatus();
@@ -497,7 +499,8 @@ function TaskChatQueuedMessageQueue({
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
-  const [cancelledAutoSteer, setCancelledAutoSteer] = useState<ReadonlySet<string>>(() => new Set());
+  const cancelledAutoSteerStore = useRef(cancelledAutoSteerIds ?? new Set<string>());
+  const [cancelledAutoSteer, setCancelledAutoSteer] = useState<ReadonlySet<string>>(() => new Set(cancelledAutoSteerStore.current));
   const attemptedAutoSteer = useRef(attemptedAutoSteerKeys ?? new Set<string>());
   // Recomputes the deadlines after an attempt; the set itself is a ref.
   const [autoSteerAttempts, setAutoSteerAttempts] = useState(0);
@@ -816,7 +819,10 @@ function TaskChatQueuedMessageQueue({
                   const deadline = autoSteerDeadlines.get(entry.comment.id);
                   return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
                 })()}
-                onCancelAutoSteer={() => setCancelledAutoSteer(current => new Set(current).add(entry.comment.id))}
+                onCancelAutoSteer={() => {
+                  cancelledAutoSteerStore.current.add(entry.comment.id);
+                  setCancelledAutoSteer(current => new Set(current).add(entry.comment.id));
+                }}
                 onEdit={() => onEdit(entry.comment.id)}
                 onSteer={() => void runRowAction(entry.comment.id, "steer")}
                 onInterrupt={
