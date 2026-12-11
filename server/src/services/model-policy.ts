@@ -81,10 +81,8 @@ function validate(raw: Record<string, unknown>): ModelPolicy {
       v2_roles: (row.v2_roles ?? []) as string[], v2_points: row.v2_points as string[], allowed: row.allowed as Pick[] })) };
 }
 
-let cached: { digest: string; policy: ModelPolicy } | null = null;
-
-/** The pinned policy copy, or null when this server configures none. Read on each check, so a replaced file is
- * seen at once; a copy that does not carry and hash to the expected digest is never used. */
+/** The pinned policy copy, or null when this server configures none. Read and validated on each check, so a
+ * replaced file is seen at once; a copy that does not carry and hash to the expected digest is never used. */
 export function loadModelPolicy(env: NodeJS.ProcessEnv = process.env): ModelPolicy | null {
   const file = named(env.PAPERCLIP_MODEL_POLICY_FILE) ? env.PAPERCLIP_MODEL_POLICY_FILE.trim() : "";
   const expected = named(env.PAPERCLIP_MODEL_POLICY_SHA256) ? env.PAPERCLIP_MODEL_POLICY_SHA256.trim().toLowerCase() : "";
@@ -104,10 +102,8 @@ export function loadModelPolicy(env: NodeJS.ProcessEnv = process.env): ModelPoli
     }
     const digest = modelPolicyDigest(raw as { rows: unknown; exceptions: unknown });
     if (digest !== expected) throw new Error(`its rows and exceptions hash to ${digest}, not the configured ${expected}`);
-    if (cached?.digest === digest) return cached.policy;
-    const policy = validate(raw);
-    cached = { digest, policy };
-    return policy;
+    // The digest leaves out version and floors, so the whole file is validated on every read (no cache).
+    return validate(raw);
   } catch (error) {
     throw refuse(`the policy file is not the pinned table (${error instanceof Error ? error.message : String(error)})`);
   }
