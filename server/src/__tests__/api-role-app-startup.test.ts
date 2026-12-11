@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: caught RED for the api-role createApp startup crash (#1106's resolution; fixed by #1132): the app must start as role=api with its own database
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
