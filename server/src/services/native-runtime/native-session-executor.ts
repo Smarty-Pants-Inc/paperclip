@@ -30,7 +30,7 @@ import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { bindRunAttemptOwner, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
+import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
@@ -834,6 +834,8 @@ type WarmNativeSession = {
   retirementUnproven?: boolean;
   observabilityCompatibilityKey?: string;
   runId: string;
+  /** Re-enters the scope of the attempt that set runId: what this owner writes to that run is that attempt's write. */
+  inRunAttempt?: <T>(fn: () => Promise<T>) => Promise<T>;
   issueId: string;
   instructionWorkingCopy?: NativeInstructionWorkingCopy;
   instructionPreparationRunId?: string;
@@ -993,14 +995,18 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
  * the owner run: the run's log is sealed by then, and a failed close means its last turn is not
  * saved yet. The payload carries an allowlisted code and the recovery stage, never the text. */
 async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, reason: string, closeAttempt: number): Promise<void> {
-  if (!entry.sandboxLeaseDb) return;
-  await appendHeartbeatRunEvent(entry.sandboxLeaseDb, {
+  const db = entry.sandboxLeaseDb;
+  if (!db) return;
+  // A close can fail after the owner run's attempt ended, in any context. The event is still that attempt's write:
+  // with cross-process work it commits only while the attempt's owner holds the run.
+  const append = () => appendHeartbeatRunEvent(db, {
     companyId: entry.companyId, runId: entry.runId, agentId: entry.agentId,
     eventType: "native.warm_session_close_failed", stream: "system", level: "error",
     message: "The warm session's close failed, so its last turn is not saved yet.",
     payload: { reason, ...warmCloseFailureFields(error), closeAttempt,
       environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
-  }).catch(() => undefined);
+  });
+  await (entry.inRunAttempt ? entry.inRunAttempt(append) : append()).catch(() => undefined);
 }
 
 function warmSandboxRunner(target?: AdapterExecutionTarget | null): WarmNativeSession["sandboxRunner"] {
@@ -12379,6 +12385,8 @@ async function executePaperclipNativeSessionAttempt(
     Date.now(),
   );
   const traceRunId = input.execution.binding.runId;
+  // This attempt's scope, for its warm session's writes to this run after the attempt (a failed close).
+  const inRunAttempt = captureRunAttemptScope();
   const flushRecovery = () => {
     if (nativeRunRecoveryFlushers.get(traceRunId) === flushRecovery) nativeRunRecoveryFlushers.delete(traceRunId);
     trace.flushRestartRecovery();
@@ -14469,6 +14477,7 @@ async function executePaperclipNativeSessionAttempt(
                   existing.sandboxRunner = warmSandboxRunner(input.runnerExecutionTarget);
                   existing.closeFailureEvidenceLogged = false;
                   existing.runId = input.execution.binding.runId;
+                  existing.inRunAttempt = inRunAttempt;
                   existing.issueId = input.execution.binding.issueId;
                 } else
                   warmNativeSessions.set(warmSessionId, {
@@ -14489,6 +14498,7 @@ async function executePaperclipNativeSessionAttempt(
                     sandboxLeaseDb: input.db,
                     sandboxRunner: warmSandboxRunner(input.runnerExecutionTarget),
                     runId: input.execution.binding.runId,
+                    inRunAttempt,
                     issueId: input.execution.binding.issueId,
                     instructionWorkingCopy: input.instructionWorkingCopy?.checkpointWarm ? undefined : input.instructionWorkingCopy,
                     agentId: input.execution.binding.agentId,
