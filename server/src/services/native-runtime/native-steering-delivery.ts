@@ -197,8 +197,16 @@ export async function assertNativeSteeringOwnerLive(tx: Pick<Db, "select">, inpu
   if (!await nativeCommandOwnerLive(tx, ownerTarget(input, owner))) throw ownerChanged();
 }
 
+/** Wake the run's owner: another process saved input that its live turn may take. */
+export async function notifyNativeSteeringOwner(db: Db, runId: string) {
+  await db.transaction(tx => notifyNativeCommand(tx, topic, runId));
+}
+
+export type NativeSteeringLiveRun = { companyId: string; issueId: string; agentId: string };
+
 export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  deliver: (command: NativeSteeringCommand, owner: NativeCommandOwner) => Promise<Exclude<NativeSteeringCommand["state"], "pending">>) {
+  deliver: (command: NativeSteeringCommand, owner: NativeCommandOwner) => Promise<Exclude<NativeSteeringCommand["state"], "pending">>,
+  options: { reconsiderLiveRuns?: (runs: NativeSteeringLiveRun[]) => Promise<void> } = {}) {
   const worker = coordinator.register(topic, {
     retryMs: 1000, runDuringDrain: true,
     async run(signal) {
@@ -234,6 +242,16 @@ export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<t
       }));
       const failures = deliveries.filter(result => result.status === "rejected");
       if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Native steering delivery is pending");
+      if (options.reconsiderLiveRuns) {
+        // After the routed Steers: input another process saved for a run this process owns,
+        // offered to its live turn here, where the session is.
+        const live = await db.select({ companyId: heartbeatRuns.companyId, issueId: heartbeatRuns.nativeIssueId,
+          agentId: heartbeatRuns.agentId }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+          eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+          .where(and(inArray(heartbeatRuns.id, ids), liveOwner(bootId), eq(heartbeatRuns.status, "running")));
+        await options.reconsiderLiveRuns(live.flatMap(run => run.issueId ? [{ companyId: run.companyId, issueId: run.issueId,
+          agentId: run.agentId }] : []));
+      }
     },
     hasPending: async () => false,
   });

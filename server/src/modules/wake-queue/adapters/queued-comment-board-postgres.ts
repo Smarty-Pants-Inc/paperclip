@@ -1020,5 +1020,11 @@ export function registerBoardQueuedCommentSteering(db: Db, coordinator: ReturnTy
         && error.code !== "steering_temporarily_unavailable") return "rejected";
       throw error;
     }
+  }, {
+    // Automatic steering runs where the live session is: the API that saved the input wakes this owner.
+    async reconsiderLiveRuns(runs) {
+      const { reconsiderQueuedCommentSteering } = await import("./automatic-comment-steering.js");
+      for (const run of runs) await reconsiderQueuedCommentSteering(db, run).catch(() => undefined);
+    },
   });
 }
