@@ -216,7 +216,7 @@ export interface TaskChatQueuedMessagesProps {
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
-  onSteer: (commentId: string, revision: string) => Promise<void>;
+  onSteer: (commentId: string, revision: string, automatic?: boolean) => Promise<void | "pending">;
   onInterrupt?: (commentId: string) => Promise<IssueQueuedCommentQueue | void>;
   onDiscard: (commentId: string, revision: string) => Promise<void>;
   /** The queued message open in the editor; its automatic send waits for the save. */
@@ -224,6 +224,7 @@ export interface TaskChatQueuedMessagesProps {
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
   attemptedAutoSteerKeys?: Set<string>;
+  cancelledAutoSteerIds?: Set<string>;
   /** The thread's browser-local send receipts; never restricts manual controls. */
   autoSteerCommentIds?: ReadonlySet<string>;
 }
@@ -353,6 +354,8 @@ function SortableQueuedMessage({
 
       {stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Sends when the agent starts" : "Queued"}</span>
+      ) : entry.steeringPending ? (
+        <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
       ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
@@ -486,6 +489,7 @@ function TaskChatQueuedMessageQueue({
   editingCommentId = null,
   autoSteerDelayMs = null,
   attemptedAutoSteerKeys,
+  cancelledAutoSteerIds,
   autoSteerCommentIds,
 }: TaskChatQueuedMessagesProps) {
   const { text, reportHeld } = useTaskChatStatus();
@@ -497,10 +501,11 @@ function TaskChatQueuedMessageQueue({
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
-  const [cancelledAutoSteer, setCancelledAutoSteer] = useState<ReadonlySet<string>>(() => new Set());
-  const attemptedAutoSteer = useRef(attemptedAutoSteerKeys ?? new Set<string>());
-  // Recomputes the deadlines after an attempt; the set itself is a ref.
-  const [autoSteerAttempts, setAutoSteerAttempts] = useState(0);
+  const localCancelledAutoSteer = useRef(new Set<string>());
+  const localAttemptedAutoSteer = useRef(new Set<string>());
+  const cancelledAutoSteer = cancelledAutoSteerIds ?? localCancelledAutoSteer.current;
+  const attemptedAutoSteer = attemptedAutoSteerKeys ?? localAttemptedAutoSteer.current;
+  const [autoSteerChoiceVersion, setAutoSteerChoiceVersion] = useState(0);
   // First time this view offered each message revision for automatic steering.
   const firstEligibleAt = useRef(new Map<string, number>());
   const [now, setNow] = useState(() => Date.now());
@@ -569,14 +574,14 @@ function TaskChatQueuedMessageQueue({
     for (const entry of autoSteerEntries) {
       if (queuedMessageAutoSteerEligible({ queue, entry,
         holdsSend: autoSteerCommentIds?.has(entry.comment.id) ?? false,
-        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
+        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer, editingCommentId })) {
         const key = queuedMessageAutoSteerKey(entry);
         if (!firstEligibleAt.current.has(key)) firstEligibleAt.current.set(key, Date.now());
         deadlines.set(entry.comment.id, queuedMessageAutoSteerDeadline(entry, firstEligibleAt.current.get(key)!, autoSteerDelayMs));
       }
     }
     return deadlines;
-  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts, autoSteerCommentIds]);
+  }, [autoSteerEntries, queue, cancelledAutoSteer, attemptedAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerChoiceVersion, autoSteerCommentIds]);
 
   // Announce a new countdown once; the ticking text itself is not a live region.
   const announcedCountdowns = useRef(new Set<string>());
@@ -599,15 +604,15 @@ function TaskChatQueuedMessageQueue({
     if (pending || reordering) return;
     const due = autoSteerEntries.find(entry => {
       const deadline = autoSteerDeadlines.get(entry.comment.id);
-      // The deadlines memo does not see these refs change; check them here.
       return deadline !== undefined && (autoSteerDelayMs === 0 || deadline <= now)
         && (autoSteerCommentIds?.has(entry.comment.id) ?? false)
-        && !attemptedAutoSteer.current.has(queuedMessageAutoSteerKey(entry))
+        && !cancelledAutoSteer.has(entry.comment.id)
+        && !attemptedAutoSteer.has(queuedMessageAutoSteerKey(entry))
         && !optimisticDeliveryIds.current.has(entry.comment.id);
     });
     if (!due) return;
-    attemptedAutoSteer.current.add(queuedMessageAutoSteerKey(due));
-    setAutoSteerAttempts((count) => count + 1);
+    attemptedAutoSteer.add(queuedMessageAutoSteerKey(due));
+    setAutoSteerChoiceVersion((version) => version + 1);
     void runRowAction(due.comment.id, "steer", true);
   });
 
@@ -688,8 +693,15 @@ function TaskChatQueuedMessageQueue({
           : "Discarding queued message.",
     );
     try {
-      if (action === "steer") await onSteer(commentId, actionQueue.revision);
-      else if (action === "interrupt") {
+      if (action === "steer") {
+        const result = automatic
+          ? await onSteer(commentId, actionQueue.revision, true)
+          : await onSteer(commentId, actionQueue.revision);
+        if (result === "pending") {
+          setAnnouncement("Steer recorded. The message is still queued.");
+          return;
+        }
+      } else if (action === "interrupt") {
         const updatedQueue = await onInterrupt?.(commentId);
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           for (const entry of updatedQueue.entries) optimisticDeliveryIds.current.delete(entry.comment.id);
@@ -820,7 +832,10 @@ function TaskChatQueuedMessageQueue({
                   const deadline = autoSteerDeadlines.get(entry.comment.id);
                   return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
                 })()}
-                onCancelAutoSteer={() => setCancelledAutoSteer(current => new Set(current).add(entry.comment.id))}
+                onCancelAutoSteer={() => {
+                  cancelledAutoSteer.add(entry.comment.id);
+                  setAutoSteerChoiceVersion((version) => version + 1);
+                }}
                 onEdit={() => onEdit(entry.comment.id)}
                 onSteer={() => void runRowAction(entry.comment.id, "steer")}
                 onInterrupt={

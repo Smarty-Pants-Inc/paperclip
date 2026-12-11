@@ -1,5 +1,5 @@
 {
-  "id": "7bd3a8bc-7e05-45f8-b76b-d5692211364b",
+  "id": "834aeb24-eeae-4ffb-9724-d887543bcdde",
   "prevId": "7acb23e4-6676-4e7f-a2bd-3597f9cda7ba",
   "version": "7",
   "dialect": "postgresql",
@@ -17489,12 +17489,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "last_resumed_at": {
-          "name": "last_resumed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "issue_prefix": {
           "name": "issue_prefix",
           "type": "text",
@@ -17553,6 +17547,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "instructions_prefix": {
+          "name": "instructions_prefix",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "interaction_resolver_governance": {
           "name": "interaction_resolver_governance",

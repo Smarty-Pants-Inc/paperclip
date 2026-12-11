@@ -1814,6 +1814,8 @@ return result};`);
     { label: "unrelated helper diagnostic", stdout: "remote_workspace_capture_failed", stderr: "" },
     { label: "diagnostic split between streams", stdout: "remote_workspace_sandbox_", stderr: "disk_full: the sandbox disk is full; free space in the sandbox before saving the workspace" },
     { label: "suffixed capture validation", stdout: "", stderr: "remote_workspace_archive_unsafe_symlink\nSYNTHETIC_PRIVATE_FILENAME" },
+    { label: "changed guard with raw path", stdout: "", stderr: "remote_workspace_archive_changed: check=file_read key=mtimeNs pathHash=/private/path" },
+    { label: "changed guard with trailing text", stdout: "", stderr: "remote_workspace_archive_changed: check=file_read key=mtimeNs pathHash=0123456789ab\nSYNTHETIC_PRIVATE_FILENAME" },
     { label: "prefixed capture filesystem failure", stdout: "SYNTHETIC_PRIVATE_PATH\nremote_workspace_archive_fs_enoent", stderr: "" },
     { label: "unknown capture filesystem code", stdout: "remote_workspace_archive_fs_eintr", stderr: "" },
     { label: "unknown capture validation", stdout: "", stderr: "remote_workspace_archive_Synthetic_PRIVATE" },

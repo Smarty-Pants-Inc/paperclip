@@ -31,6 +31,8 @@ export const companies = pgTable(
     requireBoardApprovalForNewAgents: boolean("require_board_approval_for_new_agents")
       .notNull()
       .default(false),
+    // Board-owned text put first in every new agent's entry instructions file (null or empty = off).
+    instructionsPrefix: text("instructions_prefix"),
     interactionResolverGovernance: jsonb("interaction_resolver_governance")
       .$type<InteractionResolverGovernance>()
       .notNull()

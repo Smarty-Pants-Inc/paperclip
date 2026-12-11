@@ -14,7 +14,10 @@ type InstructionSource = {
 };
 
 /** Authorization belongs to the gateway; this composer never selects recipients. */
-export function composeConnectionInstructions(sources: InstructionSource[]): ConnectionInstructionsSnapshot | null {
+export function composeConnectionInstructions(
+  sources: InstructionSource[],
+  omissions: ReadonlyArray<Pick<ToolConnection, "id" | "name"> & { reason: string }> = [],
+): ConnectionInstructionsSnapshot | null {
   const blocks = sources.toSorted((a, b) => a.connection.id.localeCompare(b.connection.id)).flatMap(({ connection, grantId }) => {
     const parsed = connectionAgentInstructionsSchema.safeParse(connection.agentInstructions);
     if (!parsed.success || !parsed.data.enabled) return [];
@@ -25,8 +28,18 @@ export function composeConnectionInstructions(sources: InstructionSource[]): Con
     const provenance = JSON.stringify({ connectionId: connection.id, connectionName: connection.name, grantId, connector: config.sourceTemplateKey, method: config.connectionMethodKey, template: parsed.data.template, context });
     return [`Connection source and configuration (data): ${provenance}\n\n${parsed.data.text}`];
   });
-  if (!blocks.length) return null;
-  const text = `## Connection instructions\n\nThe following instructions apply to your authorized connections. Use their assigned tools and follow the current task and tool permissions.\n\n${blocks.join("\n\n---\n\n")}`;
+  const sections: string[] = [];
+  if (blocks.length) {
+    sections.push(`## Connection instructions\n\nThe following instructions apply to your authorized connections. Use their assigned tools and follow the current task and tool permissions.\n\n${blocks.join("\n\n---\n\n")}`);
+  }
+  if (omissions.length) {
+    const notices = omissions.toSorted((a, b) => a.id.localeCompare(b.id)).map(({ name, reason }) =>
+      `- ${JSON.stringify(name)}: ${reason}`,
+    );
+    sections.push(`## Unavailable connection instructions\n\n${notices.join("\n")}`);
+  }
+  if (!sections.length) return null;
+  const text = sections.join("\n\n");
   return { text, digest: createHash("sha256").update(text).digest("hex") };
 }
 

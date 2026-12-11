@@ -687,7 +687,8 @@ function CompanyRootRedirect() {
     return <NoCompaniesStartPage />;
   }
 
-  return <Navigate to={`/${targetCompany.issuePrefix}${home.path}`} replace />;
+  // A replacement of the same URL is a new entry and must forward again.
+  return <Navigate key={location.key} to={`/${targetCompany.issuePrefix}${home.path}`} replace />;
 }
 
 function StatusCardsLegacyRedirect() {
@@ -734,6 +735,7 @@ function UnprefixedBoardRedirect() {
 
   return (
     <Navigate
+      key={location.key}
       to={`/${targetCompany.issuePrefix}${location.pathname}${location.search}${location.hash}`}
       replace
     />

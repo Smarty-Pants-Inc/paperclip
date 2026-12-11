@@ -12,7 +12,7 @@ import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statuses.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
-import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease } from "./native-session-diagnostics.js";
+import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
@@ -949,7 +949,7 @@ async function collectWarmNativeInstructions(entry: WarmNativeSession, preserveI
   }
 }
 
-async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, options?: {
+async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, origin: WarmNativeCloseOrigin, options?: {
   preserveInstructionsForRunId?: string;
   discardUnsettledSession?: boolean;
   onForcedStopFailed?: (error: unknown) => void;
@@ -959,7 +959,9 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   const stopping = entry.githubAccess?.stop();
   try {
     if (entry.checkpointInFlight) await entry.checkpointInFlight;
-    try { await entry.session.close({ reason }); }
+    const diagnostics = nativeSessionDiagnostics(entry.session);
+    const close = () => entry.session.close({ reason });
+    try { await (diagnostics ? diagnostics.observeClose(origin, reason, close) : close()); }
     catch (error) {
       // A new conversation does not consume the old checkpoint, so the old
       // owner's unprovable close must not fail it once that owner is contained:
@@ -1066,7 +1068,7 @@ function isDifferentSandboxTarget(entry: WarmNativeSession, target?: AdapterExec
 async function retireWarmPredecessor(
   entry: WarmNativeSession,
   reason: string,
-  options?: Parameters<typeof closeWarmNativeSession>[2] & {
+  options?: Parameters<typeof closeWarmNativeSession>[3] & {
     otherSandboxTarget?: AdapterExecutionTarget | null;
   },
 ): Promise<WarmRetirementOutcome> {
@@ -1089,7 +1091,7 @@ async function retireWarmPredecessor(
   const directoryWaitDeadline = Date.now() + warmRetirementDirectoryWait.timeoutMs;
   for (;;) {
     try {
-      await closeWarmNativeSession(entry, reason, closeArg);
+      await closeWarmNativeSession(entry, reason, "predecessor_retirement", closeArg);
       return "retired";
     } catch (error) {
       if (error instanceof AgentDirectoryOperationBusyError) {
@@ -1234,7 +1236,7 @@ subscribeRunStartHandoverChanges(() => {
   for (const [sessionId, entry] of warmNativeSessions) {
     if (entry.busy || entry.idleTimer === null) continue;
     clearTimeout(entry.idleTimer);
-    armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS);
+    armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS, "handover");
   }
 });
 
@@ -1557,7 +1559,7 @@ async function stopRetainedRunnerOfFinishedOwner(entry: WarmNativeSession, error
 function armWarmIdleCloseRetry(sessionId: string, entry: WarmNativeSession): void {
   if (warmNativeSessions.get(sessionId) !== entry || entry.released || (entry.idleCloseRetries ?? 0) >= WARM_IDLE_CLOSE_MAX_RETRIES) return;
   entry.idleCloseRetries = (entry.idleCloseRetries ?? 0) + 1;
-  armWarmNativeSessionIdleTimer(sessionId, entry, WARM_IDLE_CLOSE_RETRY_MS);
+  armWarmNativeSessionIdleTimer(sessionId, entry, WARM_IDLE_CLOSE_RETRY_MS, "close_retry");
 }
 
 /** Detach released owners and checkpoint unreleased owners before a controller
@@ -1639,7 +1641,8 @@ async function closeIdleWarmNativeSessions(input: {
     let forcedStopFailure: unknown;
     const closing: Promise<void> = Promise.resolve().then(async () => {
       try {
-        await (detach ? detachReleasedWarmNativeSession(entry) : closeWarmNativeSession(entry, input.reason, input.forceStopUnsettled ? {
+        await (detach ? detachReleasedWarmNativeSession(entry) : closeWarmNativeSession(entry, input.reason,
+          input.reason === "warm window ended" ? "warm_expiry" : "warm_sweep", input.forceStopUnsettled ? {
           discardUnsettledSession: true,
           onForcedStopFailed: error => { forcedStopFailure = error; },
         } : undefined));
@@ -9957,14 +9960,14 @@ async function releaseWarmNativeSession(
     entry.closeOnReleaseReason ??= "warm native session failed";
     entry.busy = true;
     try {
-      await closeWarmNativeSession(entry, entry.closeOnReleaseReason);
+      await closeWarmNativeSession(entry, entry.closeOnReleaseReason, failed ? "failed_turn" : "turn_release");
       forgetWarmNativeSession(sessionId, entry);
     } catch (error) {
       if (requireCleanClose) throw error;
     } finally { entry.busy = false; }
     return;
   }
-  armWarmNativeSessionIdleTimer(sessionId, entry, warmIdleCloseDelay(idleTimeoutMs));
+  armWarmNativeSessionIdleTimer(sessionId, entry, warmIdleCloseDelay(idleTimeoutMs), "turn_release");
   startWarmNativeCheckpoint(sessionId, entry);
 }
 
@@ -9972,6 +9975,7 @@ function armWarmNativeSessionIdleTimer(
   sessionId: string,
   entry: WarmNativeSession,
   idleTimeoutMs: number,
+  armOrigin: "turn_release" | "plugin_finish_release" | "handover" | "close_retry" | "scope_reserved" | "agent_directory_busy",
 ): void {
   entry.idleTimer = setTimeout(() => {
     const current = warmNativeSessions.get(sessionId);
@@ -9980,18 +9984,18 @@ function armWarmNativeSessionIdleTimer(
       // A continuation has reserved this scope and is still preparing. It
       // verifies this idle owner as the prior run's authority; suspending it
       // underneath that check makes the ready state look indeterminate.
-      armWarmNativeSessionIdleTimer(sessionId, current, idleTimeoutMs);
+      armWarmNativeSessionIdleTimer(sessionId, current, idleTimeoutMs, "scope_reserved");
       return;
     }
     current.busy = true;
     const released = current.released === true;
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
-    const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!))
+    const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
       .then(() => { forgetWarmNativeSession(sessionId, current); if (!released) runAfterIdleClose(current); })
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
         if (!released && error instanceof AgentDirectoryOperationBusyError) {
-          armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs());
+          armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), "agent_directory_busy");
           return;
         }
         logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
@@ -10019,6 +10023,10 @@ function armWarmNativeSessionIdleTimer(
     closingWarmNativeSessions.set(sessionId, closing);
   }, idleTimeoutMs);
   entry.idleTimer.unref();
+  logger.info({ companyId: entry.companyId, runId: entry.runId, normalizedSessionId: entry.normalizedSessionId,
+    sessionScopeDigest: createHash("sha256").update(sessionId).digest("hex"), idleTimeoutMs, armOrigin,
+    preparingRunId: entry.preparingRunId, scopeExecuting: executingRunnerdSessionScopes.has(sessionId) },
+  "Warm native session idle timer armed");
 }
 
 export { nativeProviderUsageLimitFromEvent };
@@ -13958,7 +13966,7 @@ async function executePaperclipNativeSessionAttempt(
           ? executionContext.wait(() => entry.instructionWorkingCopy!.hasChanges()) : entry.instructionWorkingCopy!.hasChanges())) {
           entry.closeOnReleaseReason = "warm instruction copy changed during preparation";
           try {
-            await closeWarmNativeSession(entry, entry.closeOnReleaseReason);
+            await closeWarmNativeSession(entry, entry.closeOnReleaseReason, "instruction_preparation");
             forgetWarmNativeSession(warmSessionId, entry);
           } finally { entry.busy = false; }
           throw new Error("native_instruction_preparation_copy_changed");
@@ -16041,7 +16049,7 @@ async function executePaperclipNativeSessionAttempt(
           try {
             if (nativeSessionStartups.get(input.execution.binding.runId)?.stopRequested) entry.closeOnReleaseReason = "warm native session cancelled";
             if (entry.closeOnReleaseReason) {
-              await closeWarmNativeSession(entry, entry.closeOnReleaseReason);
+              await closeWarmNativeSession(entry, entry.closeOnReleaseReason, "plugin_finish_release");
               forgetWarmNativeSession(scope, entry);
               return;
             }
@@ -16076,7 +16084,7 @@ async function executePaperclipNativeSessionAttempt(
                 if (Date.now() >= deadline || entry.closeOnReleaseReason
                   || nativeSessionStartups.get(input.execution.binding.runId)?.stopRequested) {
                   entry.closeOnReleaseReason ??= "warm Runner release reconciliation expired";
-                  await closeWarmNativeSession(entry, entry.closeOnReleaseReason);
+                  await closeWarmNativeSession(entry, entry.closeOnReleaseReason, "plugin_finish_release");
                   forgetWarmNativeSession(scope, entry);
                   return;
                 }
@@ -16087,7 +16095,7 @@ async function executePaperclipNativeSessionAttempt(
             if (!current()) return;
             if (nativeSessionStartups.get(input.execution.binding.runId)?.stopRequested) entry.closeOnReleaseReason = "warm native session cancelled";
             if (entry.closeOnReleaseReason) {
-              await closeWarmNativeSession(entry, entry.closeOnReleaseReason);
+              await closeWarmNativeSession(entry, entry.closeOnReleaseReason, "plugin_finish_release");
               forgetWarmNativeSession(scope, entry);
               return;
             }
@@ -16105,7 +16113,7 @@ async function executePaperclipNativeSessionAttempt(
                 }
               } catch {
                 entry.closeOnReleaseReason = "released Runner source could not be verified";
-                await closeWarmNativeSession(entry, entry.closeOnReleaseReason);
+                await closeWarmNativeSession(entry, entry.closeOnReleaseReason, "plugin_finish_release");
                 forgetWarmNativeSession(scope, entry);
                 return;
               }
@@ -16118,7 +16126,7 @@ async function executePaperclipNativeSessionAttempt(
             if (current()) {
               delete entry.finishRelease;
               entry.busy = false;
-              armWarmNativeSessionIdleTimer(scope, entry, warmIdleCloseDelay(lifecyclePolicy.idleTimeoutMs));
+              armWarmNativeSessionIdleTimer(scope, entry, warmIdleCloseDelay(lifecyclePolicy.idleTimeoutMs), "plugin_finish_release");
             }
           }
         };
@@ -19925,6 +19933,7 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerRemoteCodexPath: input.runnerRemoteCodexPath, runnerRemoteCodexNpmSpec: input.runnerRemoteCodexNpmSpec,
         model: input.execution.provider.kind === "codex" ? input.execution.provider.model : null,
         reuseRetainedRunner: sandboxLeaseAcquisition?.outcome === "resumed", targetPlatformArtifactVerified: remoteOpenCodeArtifacts !== null || remotePiCompanion !== null || useBundledRemoteImageAssets || targetMatchedCodexArtifact || remoteClaude,
+        tryFixedRunnerArtifact: sandboxLeaseAcquisition?.outcome === "created",
         trace: input.trace, onLog: input.onLog,
         providerPackRoots: requiresRemoteProviderPack && stagedRemoteProviderPackRoot
           ? [stagedRemoteProviderPackRoot, "/opt/paperclip-runner/provider-pack"] : undefined,
@@ -21473,7 +21482,13 @@ async function createRunnerdBackendWithinSessionClaim(
   const diagnosticOwner = { companyId: input.execution.binding.companyId,
     runId: input.execution.binding.runId, sessionScope: nativeSessionScopeKey(input.execution) };
   const diagnostics = new NativeSessionDiagnostics(diagnosticOwner, diagnosticOwner,
-    (owner, diagnosticKind) => logger.info({ companyId: owner.companyId, runId: owner.runId, diagnosticKind }, "Native session diagnostic without an active run recorder"),
+    (owner, diagnosticKind, close) => {
+      const attributes = { companyId: owner.companyId, runId: owner.runId, diagnosticKind };
+      if (close) {
+        logger.info({ ...attributes, ...close, normalizedSessionId: nativeSessionKey(input.execution),
+          sessionScopeDigest: createHash("sha256").update(owner.sessionScope).digest("hex") }, "Native session transport close requested");
+      } else logger.info(attributes, "Native session diagnostic without an active run recorder");
+    },
     owner => logger.warn({ companyId: owner.companyId, runId: owner.runId }, "Native session diagnostic recording failed"));
   const diagnosticLease = diagnostics.activate(diagnosticOwner, input.onLog);
   input.onDiagnosticLease?.(diagnosticLease);
@@ -22177,6 +22192,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   runnerRemoteCodexNpmSpec?: string | null;
   model?: string | null;
   reuseRetainedRunner?: boolean;
+  tryFixedRunnerArtifact?: boolean;
   targetPlatformArtifactVerified?: boolean;
   providerPackRoots?: readonly string[];
   trace?: NativeRunTrace;
@@ -22190,6 +22206,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   const remoteCodexNpmSpec = input.runnerRemoteCodexNpmSpec?.trim() || null;
   if (explicitRemoteCodex && remoteCodexNpmSpec) throw new Error("runner_remote_codex_source_conflict");
   let providerPackInventory: ProviderPackInstallation[] = [];
+  const packMetadataArgs = () => (input.providerPackRoots ?? []).flatMap(root => ["--provider-pack-root", root]);
   const verifyRemoteRunner = async (
     requiredMode: "dial_wss" | "listen_ws",
     executable = remoteBinary,
@@ -22198,7 +22215,7 @@ export function createRemoteNativeArtifactPreparation(input: {
     if (!remoteTarget || !remoteCommandRunner || !executable) return;
     let metadataResult = await remoteCommandRunner.execute({
       command: executable,
-      args: ["--build-metadata", ...(inspectProviderPacks ? (input.providerPackRoots ?? []).flatMap(root => ["--provider-pack-root", root]) : [])],
+      args: ["--build-metadata", ...(inspectProviderPacks ? packMetadataArgs() : [])],
       cwd: remoteTarget.remoteCwd,
       bypassSession: true,
       timeoutMs: 30_000,
@@ -22211,9 +22228,16 @@ export function createRemoteNativeArtifactPreparation(input: {
     if (metadataResult.exitCode !== 0 || metadataResult.timedOut) {
       throw new Error("runner_remote_artifact_verification_failed");
     }
+    acceptRunnerMetadata(metadataResult.stdout, requiredMode, inspectProviderPacks);
+  };
+  const acceptRunnerMetadata = (
+    stdout: string,
+    requiredMode: "dial_wss" | "listen_ws",
+    inspectProviderPacks: boolean,
+  ) => {
     let metadata: Record<string, unknown>;
     try {
-      metadata = JSON.parse(metadataResult.stdout) as Record<string, unknown>;
+      metadata = JSON.parse(stdout) as Record<string, unknown>;
     } catch (error) {
       throw new Error("runner_remote_artifact_metadata_invalid", {
         cause: error,
@@ -22226,6 +22250,33 @@ export function createRemoteNativeArtifactPreparation(input: {
             typeof pack?.root === "string" && input.providerPackRoots?.includes(pack.root) === true
             && typeof pack.immutable === "boolean") : [];
     }
+  };
+
+  const verifyFixedRunner = async (requiredMode: "dial_wss" | "listen_ws") => {
+    const digest = (await cachedFileSha256(controllerRunnerBinary)).slice("sha256:".length);
+    // Check the fixed install before running it. The workspace link preserves the
+    // launch path used by existing controllers, including cold relaunch.
+    const result = await remoteCommandRunner.execute({
+      command: "/bin/sh",
+      args: ["-c", [
+        'set -eu; runner=/opt/paperclip-runner/bin/paperclip-runnerd; expected=$1; destination=$2; shift 2',
+        'test -f "$runner" && test -x "$runner" || exit 1',
+        'for path in / /opt /opt/paperclip-runner /opt/paperclip-runner/bin "$runner"; do',
+        '  test ! -L "$path" && test ! -w "$path" || exit 1',
+        '  case "$(/usr/bin/stat -c "%u:%a" -- "$path")" in 0:[0-7][0145][0145]) ;; *) exit 1 ;; esac',
+        'done',
+        'sum=$(/usr/bin/sha256sum -- "$runner"); test "${sum%% *}" = "$expected"',
+        'metadata=$("$runner" --build-metadata "$@")',
+        'umask 077; /usr/bin/mkdir -p -- "${destination%/*}"',
+        '/usr/bin/ln -sfnT -- "$runner" "$destination"',
+        'printf "%s\\n" "$metadata"',
+      ].join("\n"), "paperclip-fixed-runner-artifact", digest, remoteBinary, ...packMetadataArgs()],
+      cwd: remoteTarget.remoteCwd,
+      bypassSession: true,
+      timeoutMs: 10_000,
+    });
+    if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_remote_fixed_artifact_unverified");
+    acceptRunnerMetadata(result.stdout, requiredMode, true);
   };
 
   const reportedCodexVersions = new Set<string | null>();
@@ -22311,6 +22362,17 @@ export function createRemoteNativeArtifactPreparation(input: {
       }
     };
     const prepareRunner = async () => {
+      const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
+      if (input.tryFixedRunnerArtifact && controllerArtifactAvailable) {
+        try {
+          await measureNativeRunnerSpan(input.trace, "runner.artifact.verify_fixed", () => verifyFixedRunner(requiredMode));
+          await input.onLog?.("stderr", "[paperclip-runner] using preinstalled runnerd from the sandbox image\n");
+          return;
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError") throw error;
+          // Unqualified, stale or absent install: keep the usual staging path.
+        }
+      }
       let runnerArtifactPrepared = false;
       if (
         input.reuseRetainedRunner === true &&
@@ -22323,7 +22385,6 @@ export function createRemoteNativeArtifactPreparation(input: {
         );
       }
       const explicitRemoteBinary = input.runnerRemoteBinaryPath?.trim() || null;
-      const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
       if (!runnerArtifactPrepared &&
           mayUsePreinstalledRunnerArtifact(explicitRemoteBinary, controllerArtifactAvailable)) {
         const preinstalledRunner = await measureNativeRunnerSpan(
