@@ -1,4 +1,6 @@
 import { createReusableLeaseHandoff, preserveReusableLeaseHandoff, SUPERSEDED_REUSABLE_SANDBOX_KEY, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { foreignWarmOwnerHoldsSql } from "./native-runtime/foreign-warm-owner.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
@@ -1661,6 +1663,7 @@ export function environmentService(db: Db) {
                       // handoff compete on this row, so only one of them wins.
                       sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SUPERSEDED_REUSABLE_SANDBOX_KEY})`,
                       sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? 'portableTaskSuccessor')`,
+                      crossProcessWorkEnabled() ? sql`not ${foreignWarmOwnerHoldsSql(sql`${environmentLeases.heartbeatRunId}`)}` : undefined,
                     ),
                   )
                   .returning();

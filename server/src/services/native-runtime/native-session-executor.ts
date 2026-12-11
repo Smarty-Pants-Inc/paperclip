@@ -1,5 +1,9 @@
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { NATIVE_WARM_SESSION_CLOSE_SUPERSEDED_EVENT, NATIVE_WARM_SESSION_CLOSED_EVENT, readmitForeignWarmOwnerWaiters,
+  successorWaitsForWarmOwner, warmOwnerSupersededByForeignRun } from "./foreign-warm-owner.js";
+import { registerControllerLeaseHold, wakeControllerLeaseHold } from "../controller-instance-lease.js";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { isAntigravitySwarmExecution } from "../antigravity-swarm.js";
@@ -977,6 +981,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
     const close = () => entry.session.close({ reason });
     try { await (diagnostics ? diagnostics.observeClose(origin, reason, close) : close()); }
     catch (error) {
+      if (crossProcessWorkEnabled() && entry.providerLeaseId && entry.sandboxLeaseDb
+        && await refuseSupersededWarmClose(entry, entry.sandboxLeaseDb, entry.providerLeaseId, reason)) return;
       // A new conversation does not consume the old checkpoint, so the old
       // owner's unprovable close must not fail it once that owner is contained:
       // Launcher proves the exact task stopped and completed its credential
@@ -1010,9 +1016,74 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         throw error;
       }
     }
+    if (crossProcessWorkEnabled() && entry.providerLeaseId) await recordWarmClose(entry, reason);
     await collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId);
   }
   finally { await stopping; }
+}
+
+async function recordWarmClose(entry: WarmNativeSession, reason: string): Promise<void> {
+  const db = entry.sandboxLeaseDb;
+  if (!db) return;
+  const append = () => appendHeartbeatRunEvent(db, {
+    companyId: entry.companyId, runId: entry.runId, agentId: entry.agentId,
+    eventType: NATIVE_WARM_SESSION_CLOSED_EVENT, stream: "system", level: "info",
+    message: "The warm session closed and released its sandbox Runner.",
+    payload: { reason, environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
+  });
+  await (entry.inRunAttempt ? entry.inRunAttempt(append) : append()).catch(() => undefined);
+  await readmitForeignWarmOwnerWaiters(db, { companyId: entry.companyId, ownerRunId: entry.runId }).catch(error => {
+    logger.warn({ err: error, runId: entry.runId }, "could not re-admit runs waiting for this warm owner");
+  });
+}
+
+async function refuseSupersededWarmClose(entry: WarmNativeSession, db: Db, providerLeaseId: string, reason: string) {
+  const successorRunId = await warmOwnerSupersededByForeignRun(db, { companyId: entry.companyId, runId: entry.runId, providerLeaseId })
+    .catch(() => null);
+  if (!successorRunId) return false;
+  const append = () => appendHeartbeatRunEvent(db, {
+    companyId: entry.companyId, runId: entry.runId, agentId: entry.agentId,
+    eventType: NATIVE_WARM_SESSION_CLOSE_SUPERSEDED_EVENT, stream: "system", level: "info",
+    message: "Another controller's run took over this sandbox, so this warm session's late close was refused and its owner released.",
+    payload: { reason, successorRunId, environmentId: entry.environmentId ?? null, providerLeaseId },
+  });
+  await (entry.inRunAttempt ? entry.inRunAttempt(append) : append()).catch(() => undefined);
+  logger.warn({ runId: entry.runId, successorRunId, providerLeaseId }, "refused a superseded warm session close; released its owner");
+  return true;
+}
+
+const warmOwnerReleaseScopes = new WeakSet<object>();
+let warmOwnerLeaseHold: (() => void) | undefined;
+function listenForWarmOwnerRelease(db: Db): void {
+  if (!crossProcessWorkEnabled()) return;
+  warmOwnerLeaseHold ??= registerControllerLeaseHold(() => [...warmNativeSessions.values()].some(entry =>
+    Boolean(entry.providerLeaseId) && !entry.released));
+  wakeControllerLeaseHold();
+  if (warmOwnerReleaseScopes.has(db)) return;
+  try {
+    subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeWarmOwnerRelease, (event, hints) => {
+      if (event !== "settled") return;
+      for (const [scope, entry] of warmNativeSessions) {
+        if (entry.sandboxLeaseDb !== db || !entry.providerLeaseId || entry.released || (hints && !hints.has(entry.runId))) continue;
+        void releaseWarmOwnerForSuccessor(db, scope, entry, entry.providerLeaseId);
+      }
+    });
+    warmOwnerReleaseScopes.add(db);
+  } catch (error) {
+    logger.warn({ err: error }, "warm owner release notifications are unavailable");
+  }
+}
+
+async function releaseWarmOwnerForSuccessor(db: Db, scope: string, entry: WarmNativeSession, providerLeaseId: string) {
+  const runId = entry.runId;
+  const waiting = await successorWaitsForWarmOwner(db, { companyId: entry.companyId, agentId: entry.agentId, runId, providerLeaseId })
+    .catch(error => {
+      logger.warn({ err: error, runId }, "could not read the successor waiting on a warm owner");
+      return false;
+    });
+  if (!waiting || warmNativeSessions.get(scope) !== entry || entry.runId !== runId || entry.busy || entry.idleTimer === null) return;
+  clearTimeout(entry.idleTimer);
+  armWarmNativeSessionIdleTimer(scope, entry, 0, "handover");
 }
 
 /** Every failed close of a host-held warm session, from any caller, leaves one error event on
@@ -14779,6 +14850,7 @@ async function executePaperclipNativeSessionAttempt(
                     idleTimer: null,
                     lastActivityAt: new Date().toISOString(),
                   });
+                if (sandboxProviderLeaseId(input.runnerExecutionTarget)) listenForWarmOwnerRelease(input.db);
                 const owner = warmNativeSessions.get(warmSessionId);
                 if (owner && input.instructionWorkingCopy?.runId && input.instructionWorkingCopy.checkpointWarm) owner.instructionCopy = {
                   runId: input.instructionWorkingCopy.runId, root: input.instructionWorkingCopy.root, targetIdentity: instructionTargetIdentity(input.runnerExecutionTarget),

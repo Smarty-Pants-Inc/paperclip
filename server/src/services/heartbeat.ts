@@ -1,4 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
+import { FOREIGN_WARM_OWNER_RETRY_MS, FOREIGN_WARM_OWNER_WAIT_RETRY_REASON, ForeignWarmOwnerHoldError } from "./native-runtime/foreign-warm-owner.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
@@ -3197,6 +3198,31 @@ export function heartbeatService(
         executionControl.controller.signal.throwIfAborted();
         preparedWorkspace = await prepareWorkspace();
       } catch (error) {
+        if (error instanceof ForeignWarmOwnerHoldError) {
+          const now = new Date();
+          const delayMs = Math.max(1_000, Math.min(error.reason === "owner_alive_unreleased" ? FOREIGN_WARM_OWNER_RETRY_MS : Infinity,
+            error.owner.closesBy.getTime() - now.getTime()));
+          const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+            error: error.message, errorCode: error.code, finishedAt: now,
+            resultJson: {
+              executionRecovery: { kind: "foreign_warm_owner_wait", providerWorkStarted: false, reason: error.reason,
+                ownerRunId: error.owner.runId },
+              cancellation: { source: "control_plane", expected: true, initiator: { type: "system" }, reason: error.message,
+                recordedAt: now.toISOString() },
+              retryAt: new Date(now.getTime() + delayMs).toISOString(),
+            },
+            contextSnapshot: context,
+          });
+          if (cancelled.updated) {
+            await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: error.message });
+            const retry = await scheduleBoundedRetryForRun(cancelled.run ?? run, agent, { now,
+              retryReason: FOREIGN_WARM_OWNER_WAIT_RETRY_REASON, wakeReason: "foreign_warm_owner_retry",
+              maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1, delayMs });
+            if (retry.outcome !== "scheduled") await releaseIssueExecutionAndPromote(cancelled.run ?? run);
+            await finalizeAgentStatus(run.agentId, "cancelled");
+          }
+          return;
+        }
         if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) throw error;
         retryWorkspaceCandidate = undefined;
         freshWorkspace = freshRetryFallback;
