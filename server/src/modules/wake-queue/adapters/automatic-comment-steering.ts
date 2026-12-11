@@ -57,8 +57,6 @@ export async function steerCommittedQueuedComment(
   if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop) return;
   const head = await findAutomaticSteeringHead(db, row.issue, row.run);
   if (!head) return;
-  // With cross-process work only the run's owner holds its live session. Any other process
-  // (the API that saved the input) wakes that owner, whose steering worker reconsiders here.
   if (crossProcessWorkEnabled() && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id })) {
     await notifyNativeSteeringOwner(db, row.run.id);
     return;
@@ -93,7 +91,6 @@ export async function steerCommittedQueuedComment(
       board.entries.some(({ comment: item }) => isConversationReset(item.body))) return;
   if (comment.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
   const input = { issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId };
-  // The switch on: the owner's sender (THE RULE's three steps). Switch off: the board path, unchanged.
   const accepted = crossProcessWorkEnabled()
     ? await createAutomaticQueuedCommentSteering(db)(input)
     : await createBoardQueuedCommentSteering(db, { requireQueueHead: true, allowLegacyAgentTurn })(input);

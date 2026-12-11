@@ -693,7 +693,6 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
       .from(heartbeatRuns).where(runScope).for("no key update").then(rows => rows[0]);
     const identity = await adapter.reserveIdentity(input);
     let attempted = false;
-    // Another attempt holds this entry: its identity is that attempt's, never this revisit's to reject.
     let otherAttempt = false;
     let send: AutomaticSteeringSend | undefined;
     try {
@@ -707,8 +706,7 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
         if (run?.status !== "running" || result.personStop) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
         }
-        // One reservation for both senders: a routed Steer of this entry is the owner's worker's to send,
-        // and a board reservation saved on the wake is its own sender's to settle.
+        // One reservation for both senders: a routed Steer of this entry is the owner's worker's to send.
         if (pendingRoutedSteering(result, input.queueId, input.commentId)
           || parseObject(parseObject(parseObject(wake?.payload).queuedSteeringReservations)[input.commentId]).queueId) {
           otherAttempt = true;
@@ -1027,7 +1025,6 @@ export function registerBoardQueuedCommentSteering(db: Db, coordinator: ReturnTy
       throw error;
     }
   }, {
-    // Automatic steering runs where the live session is: the API that saved the input wakes this owner.
     async reconsiderLiveRuns(runs) {
       const { reconsiderQueuedCommentSteering } = await import("./automatic-comment-steering.js");
       for (const run of runs) await reconsiderQueuedCommentSteering(db, run).catch(() => undefined);

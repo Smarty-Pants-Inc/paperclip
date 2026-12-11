@@ -198,7 +198,6 @@ export async function assertNativeSteeringOwnerLive(tx: Pick<Db, "select">, inpu
   if (!await nativeCommandOwnerLive(tx, ownerTarget(input, owner))) throw ownerChanged();
 }
 
-/** Wake the run's owner: another process saved input that its live turn may take. */
 export async function notifyNativeSteeringOwner(db: Db, runId: string) {
   await db.transaction(tx => notifyNativeCommand(tx, topic, runId));
 }
@@ -244,8 +243,6 @@ export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<t
       const failures = deliveries.filter(result => result.status === "rejected");
       if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Native steering delivery is pending");
       if (options.reconsiderLiveRuns) {
-        // After the routed Steers: input another process saved for a run this process owns,
-        // offered to its live turn here, where the session is.
         const live = await db.select({ companyId: heartbeatRuns.companyId, issueId: heartbeatRuns.nativeIssueId,
           agentId: heartbeatRuns.agentId }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
           eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
