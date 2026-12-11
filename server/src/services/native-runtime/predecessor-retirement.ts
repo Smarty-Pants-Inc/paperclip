@@ -54,8 +54,11 @@ export const PREDECESSOR_RETIREMENT_FALLBACK_KEY = "predecessorRetirementFallbac
 export type PredecessorRetirementFallback = {
   version: 1;
   providerWorkStarted: false;
+  /** Only written from the typed retirement error; older receipts have no renewal authority. */
+  cause?: typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   predecessorRunId: string | null;
   replacedProviderLeaseIds: string[];
+  /** Dispatch compatibility hint, not evidence of when the issue entered blocked. */
   issueStatusAtFailure?: string;
 };
 

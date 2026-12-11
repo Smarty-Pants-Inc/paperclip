@@ -846,7 +846,10 @@ export function agentRoutes(
   const heartbeat = heartbeatService(db, {
     pluginWorkerManager: options.pluginWorkerManager,
   });
-  const issueRunPresence = issueRunPresenceService(db, { heartbeat, getAgentById: (id) => svc.getById(id) });
+  const issueRunPresence = issueRunPresenceService(db, {
+    heartbeat,
+    getAgentIdentityById: (id) => svc.getIdentityById(id),
+  });
   const providerTraces = providerTraceStore(db);
   const traceExpiryCleanup = providerTraces.cleanupExpired?.();
   void traceExpiryCleanup?.catch((error) => {
@@ -1520,7 +1523,7 @@ export function agentRoutes(
       // An agent denied hiring otherwise searches other routes for an override.
       // Say the denial is final and where a person can act instead.
       const explanation = options?.hiring && req.actor.type === "agent" && decision.reason === "deny_missing_grant"
-        ? `${decision.explanation} This agent cannot hire or create agents, and no other route overrides this denial. A board user can hire the agent directly, or turn on hiring for this agent on its permissions page.`
+        ? `${decision.explanation} This agent cannot hire or create agents, and no other route overrides this denial. A user can hire the agent directly, or turn on hiring for this agent on its permissions page.`
         : decision.explanation;
       throw forbidden(explanation, authorizationDeniedDetails(decision));
     }
@@ -1893,8 +1896,10 @@ export function agentRoutes(
     const [company] = await db.select({ issuePrefix: companies.issuePrefix }).from(companies)
       .where(eq(companies.id, target.companyId));
     const profile = company?.issuePrefix ? `[the agent's profile](/${company.issuePrefix}/agents/${target.id})` : "the agent's profile";
-    const who = managerMayTerminate && req.actor.type === "agent" ? `, or its current hiring manager. ${NOT_CURRENT_HIRING_MANAGER}` : ".";
-    throw forbidden(`Board access required: only a board user can terminate an agent${who} Ask a person with board access to open ${profile} and choose Terminate from its actions menu.`);
+    const managerNote = managerMayTerminate && req.actor.type === "agent"
+      ? ` The current hiring manager can also terminate this agent. ${NOT_CURRENT_HIRING_MANAGER}`
+      : "";
+    throw forbidden(`User access required: only a user can terminate an agent.${managerNote} Ask a person with user access to open ${profile} and choose Terminate from its actions menu.`);
   }
 
   async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
@@ -5258,7 +5263,7 @@ export function agentRoutes(
     }
     if (company.requireBoardApprovalForNewAgents && !req.body.setupId) {
       throw conflict(
-        "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+        "Direct agent creation requires approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
       );
     }
 
@@ -5535,7 +5540,7 @@ export function agentRoutes(
 
   router.patch("/agents/:id/instructions-path", validate(updateAgentInstructionsPathSchema), async (req, res) => {
     if (req.actor.type !== "board") {
-      throw forbidden("Only board-authenticated callers can manage instructions path or bundle configuration");
+      throw forbidden("Only authenticated users can manage instructions path or bundle configuration");
     }
 
     const id = req.params.id as string;
@@ -7811,8 +7816,8 @@ export function agentRoutes(
     // owns its undelivered input, not its already-recorded terminal status.
     // A Stop that carries a request id is the ordinary door's: its request-id rules decide it.
     if (!requestId && !["running", "queued"].includes(existing.status)) {
-      // A failed start's scheduled retry belongs to the stopped run: the same Stop withdraws it, on both doors.
-      // It goes first, so a Stop that is refused here has handed nothing back.
+      // A visible scheduled retry is still withdrawable. The locked startup reread below
+      // separately fences retirement renewal if the failed run still owns the task claim.
       if (existing.status === "failed") await withdrawRetry(existing);
       const settled = await settleStartupStop();
       if (settled) {
@@ -7849,7 +7854,7 @@ export function agentRoutes(
           if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
             .onConflictDoNothing({ target: personStopReceipts.runId });
           // The run outlives this Stop, so apply cancelRun's own pending-intent fence here: a hand-over bound to it is cancelled, not released.
-          if (settlement === "confirmed" && typeof stopIssueId === "string") await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: existing.companyId, issueId: stopIssueId, sourceRunId: runId, reason: "Cancelled by a board operator", publications });
+          if (settlement === "confirmed" && typeof stopIssueId === "string") await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: existing.companyId, issueId: stopIssueId, sourceRunId: runId, reason: "Cancelled by a user", publications });
         });
         publications.forEach(publishActivity);
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
@@ -7860,10 +7865,10 @@ export function agentRoutes(
         if (typeof issueId !== "string" || !userId) return;
         await db.transaction(tx => returnQueuedStopInput(tx, { id: runId, companyId: existing.companyId, agentId: existing.agentId, issueId }, { userId, pressedAt })); };
       if (crossProcessWorkEnabled()) {
-        // One transaction records this press with its own target: the live turn, a hold for the
-        // first turn, or a no-op. The owner works from that record; this process only answers.
+        // One transaction admits against the current run and claim, not the route's initial status.
         const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
+        if (admitted.kind === "retirement_retry_stopped") await logStopActivity(admitted.run);
         // The owner that could not confirm the interrupt cancels the run: the press answers null (200)
         // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
@@ -7888,14 +7893,17 @@ export function agentRoutes(
           if (stoppedBeforeTurn.status === "running") await cancelStoppedRun();
           else {
             const settled = (await heartbeat.getRun(runId)) ?? stoppedBeforeTurn;
+            if (recordedRetirementRetryStop(settled)) await logStopActivity(settled);
             res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId));
           }
           return;
         }
         const [held] = await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))).returning({ id: heartbeatRuns.id });
-        // A hold whose own write matched no row (the run ended first) stopped nothing: no fence, no exemption.
+        // A hold whose write matched no row did not stop the turn. Only a separately
+        // admitted Stop on the failed Retry can veto retirement renewal here.
         if (!held) { await settle("missed"); const ended = (await heartbeat.getRun(runId)) ?? existing;
+          if (recordedRetirementRetryStop(ended)) await logStopActivity(ended);
           res.json(await runRedactions.redactForRun(ended.companyId, runId, withoutRunLogBookkeeping(ended), getActorInfo(req).actorId)); return; }
         await settle("confirmed");
         res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId));
@@ -7944,7 +7952,10 @@ export function agentRoutes(
       if (hold) throw conflict("Stop did not interrupt a reply. The workspace save is on hold. An owner or administrator can choose “Confirm the previous server stopped” on this task after verifying that the previous server and its file copy stopped.");
     }
     async function settleStartupStop() {
-      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null });
+      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId);
+    }
+    function recordedRetirementRetryStop(run: typeof heartbeatRuns.$inferSelect) {
+      return asRecord(run.resultJson?.retirementRetryStop)?.requestedAt === pressedAt;
     }
     async function returnWakeComments(target: Db, run: typeof heartbeatRuns.$inferSelect) {
       return returnPersonWakeComments(target, run, { pressedAt, userId: req.actor.userId ?? null });
@@ -7961,7 +7972,7 @@ export function agentRoutes(
       });
     }
     async function withdrawRetry(stopped: { id: string; companyId: string }) {
-      const retry = await withdrawScheduledRetry(db, stopped, retryRunId => heartbeat.cancelRun(retryRunId, "Cancelled by a board operator", {
+      const retry = await withdrawScheduledRetry(db, stopped, retryRunId => heartbeat.cancelRun(retryRunId, "Cancelled by a user", {
         expectedStatus: "scheduled_retry", resultJson: { cancelledByActorType: "user", cancelledByUserId: req.actor.userId ?? null } }));
       if (retry) await logStopActivity(retry);
     }
@@ -7973,7 +7984,7 @@ export function agentRoutes(
     // Stamp the cancellation as operator-initiated (this route is board-only).
     // Recovery reads this to stand down instead of classifying the cancelled
     // run as agent stranding and re-waking the agent the operator just stopped.
-    let run = await heartbeat.cancelRun(runId, "Cancelled by a board operator", {
+    let run = await heartbeat.cancelRun(runId, "Cancelled by a user", {
       ...(requestId ? { cancellationRequestId: requestId, cancellationRequestedByUserId: req.actor.userId ?? null } : {}),
       resultJson: {
         cancelledByActorType: "user",
@@ -7987,7 +7998,7 @@ export function agentRoutes(
     }
 
     if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation ||
-        (!requestId && existing.status === "failed" && run.status === "failed"))) {
+        recordedRetirementRetryStop(run) || (!requestId && existing.status === "failed" && run.status === "failed"))) {
       await logStopActivity(run);
       // Stop on a task still waiting in line: the run never started, so the
       // task should not keep looking in progress.

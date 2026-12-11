@@ -1165,11 +1165,15 @@ export type IssueCommentChatDeliveryIntent = {
   runId: string | null;
   revision: string;
   state: "pending" | "withdrawn";
+  /** Original POST outcome; its stale revision is not changed by an explicit, later handoff. */
+  submission?: { status: "unresolved" | "handled" } | { status: "stale_run"; revision: string };
 };
 
 export interface IssueComment {
   clientRequestId?: string | null;
   chatDeliveryIntent?: IssueCommentChatDeliveryIntent | null;
+  /** The message was saved, but the named reply was no longer the current running reply. */
+  chatInterrupt?: { status: "not_applied"; reason: "stale_run" };
   conversationSessionGeneration?: number | null;
   id: string;
   companyId: string;

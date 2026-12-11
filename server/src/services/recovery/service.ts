@@ -4107,7 +4107,7 @@ export function recoveryService(
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
-        "- Recovery owner: board",
+        "- Recovery requires user input",
         "- Source ownership: unchanged; reassignment requires an explicit decision or a policy-defined serious failure.",
         "",
         "Next action: mark the task done if it is, or press Retry to let the agent continue from the saved work.",
@@ -5279,7 +5279,12 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         agent.lifecycleHolds.includes("manual") &&
         (issue.status === "todo" || issue.status === "in_progress") &&
-        !latestRun
+        (!latestRun ||
+          // A task waiting on its own durable path (a check its agent scheduled,
+          // a committed wait) is not stranded by a person's pause either: it
+          // keeps waiting, and the resumed agent's pass handles it as before.
+          (latestRun.agentId === agentId && latestRun.status === "succeeded" &&
+            await hasPersistedDurableWaitPath(issue, latestRun, pass)))
       ) {
         result.skipped += 1;
         continue;
@@ -5496,7 +5501,7 @@ export function recoveryService(
             // Name the actual gate: unpriced or unrecorded usage is not spend over the limit.
             comment:
               `Paperclip cannot safely continue automatic recovery because the budget does not allow new work: ${budgetBlock.reason} ` +
-              "The source assignment is unchanged and the board must choose the next action.",
+              "The source assignment is unchanged and a user must choose the next action.",
           });
           if (updated) {
             result.escalated += 1;
@@ -7150,6 +7155,7 @@ export function recoveryService(
                     inArray(nativeRunFinalizations.phase, [
                       "observed", "workspace_finalizing", "ready_for_assessment",
                       "arbitrating", "retryable_failure",
+                      ...(crossProcessWorkEnabled() ? ["committed"] : []),
                     ]),
                   ),
                   and(

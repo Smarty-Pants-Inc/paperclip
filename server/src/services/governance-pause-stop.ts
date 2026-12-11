@@ -31,6 +31,15 @@ export function isGovernancePauseStop(run: { status: string; resultJson?: Record
     || Object.keys(record(run.resultJson?.pauseStop)).length > 0;
 }
 
+export function isOrdinaryCompanyPauseStop(run: { status: string; errorCode?: string | null; resultJson?: Record<string, unknown> | null }): boolean {
+  const cancellation = record(run.resultJson?.cancellation);
+  const stop = record(run.resultJson?.pauseStop);
+  return run.errorCode === "cancelled" && isGovernancePauseStop(run) && cancellation.reason === AGENT_LIFECYCLE_STOP_REASON
+    && cancellation.source === "control_plane" && !("treeHoldResume" in (run.resultJson ?? {}))
+    && Array.isArray(stop.holds) && stop.holds.length === 1 && stop.holds[0] === "company_paused"
+    && stop.companyPauseReason === null;
+}
+
 const AGENT_TERMINATION_STOP_REASONS: ReadonlySet<string> = new Set([
   AGENT_LIFECYCLE_STOP_REASON, AGENT_TERMINATED_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON]);
 

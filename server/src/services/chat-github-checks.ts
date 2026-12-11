@@ -184,15 +184,14 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
             );
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
-            const { check, externalId, pullUrl } = githubReviewCheckTarget({
-              repository: event.repository,
+            const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
               repositoryId: event.repositoryId,
               endpointId: action.endpointId,
               number: event.pullNumber,
               headSha: event.headSha,
               appId: source.endpoint.botExternalId,
             }, allowBoardMetadata, checks.check_runs);
-            let detailsUrl: string | null = pullUrl;
+            let detailsUrl: string | null = nonPrivateDetailsUrl;
             if (allowBoardMetadata) {
               const origin = runtimePublicOrigin();
               const detailsPath = review
