@@ -165,34 +165,6 @@ function getScheduleCronError(cron: string): string | null {
   return null;
 }
 
-const PREVIEW_UNAVAILABLE = "Valid cron. Preview unavailable for this schedule.";
-
-function shouldSkipScheduleCronPreview(cron: string, timeZone: string): boolean {
-  if (timeZone === "UTC") return false;
-  const parsedCron = parseCronExpression(cron);
-  // The zoned helper walks minute by minute; skip sparse previews without rejecting the cron.
-  return !!parsedCron && (!parsedCron.daysOfMonthWildcard || parsedCron.months.length !== 12);
-}
-
-function getScheduleCronPreviewMessage(nextFires: Date[]): string {
-  return nextFires.length > 0 ? "Valid cron." : "Valid cron, but no upcoming fires were found.";
-}
-
-export function getScheduleCronValidation(cron: string, timeZone = "UTC"): {
-  valid: boolean;
-  message: string;
-  nextFires: Date[];
-} {
-  const error = getScheduleCronError(cron);
-  if (error !== null) return { valid: false, message: error, nextFires: [] };
-  if (shouldSkipScheduleCronPreview(cron, timeZone)) {
-    return { valid: true, message: PREVIEW_UNAVAILABLE, nextFires: [] };
-  }
-
-  const nextFires = nextCronFires(cron, 3, { timeZone });
-  return { valid: true, message: getScheduleCronPreviewMessage(nextFires), nextFires };
-}
-
 export function ScheduleEditor({
   value,
   onChange,
@@ -224,7 +196,6 @@ export function ScheduleEditor({
   const customValid = customError === null;
   const preview = useMemo(() => {
     if (preset !== "custom" || !customValid) return null;
-    if (shouldSkipScheduleCronPreview(customCron, timeZone)) return { kind: "unavailable" } as const;
     if (timeZone === "UTC") {
       return { kind: "utc", fires: nextCronFires(customCron, 3, { timeZone }) } as const;
     }
@@ -253,11 +224,8 @@ export function ScheduleEditor({
     : zonedResult && zonedResult.request === zonedRequest
       ? zonedResult.fires
       : null;
-  const customMessage = customError ?? (
-    preview?.kind === "unavailable" ? PREVIEW_UNAVAILABLE
-      : nextFires ? getScheduleCronPreviewMessage(nextFires)
-        : "Valid cron. Finding upcoming runs…"
-  );
+  const customMessage = customError ?? (nextFires === null ? "Valid cron. Finding upcoming runs…"
+    : nextFires.length ? "Valid cron." : "Valid cron, but no upcoming fires were found.");
 
   // Sync from external value changes
   useEffect(() => {

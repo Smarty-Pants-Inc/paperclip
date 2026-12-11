@@ -4,7 +4,7 @@
  * Mirrors the server's timezone-aware cron tick (server/src/services/routines.ts
  * `nextCronTickInTimeZone`) closely enough for an illustrative preview: it parses
  * the same 5-field cron grammar. UTC steps by cron field; other time zones walk
- * minute-by-minute and match wall-clock parts via `Intl.DateTimeFormat`.
+ * eligible UTC days and match wall-clock parts via `Intl.DateTimeFormat`.
  *
  * This is preview-only — the authoritative `nextRunAt` is still computed server-side.
  */
@@ -25,8 +25,6 @@ interface ParsedCron {
   daysOfMonth: number[];
   months: number[];
   daysOfWeek: number[];
-  daysOfMonthWildcard: boolean;
-  daysOfWeekWildcard: boolean;
 }
 
 interface FieldSpec {
@@ -103,26 +101,18 @@ function assertBounds(value: number, spec: FieldSpec): void {
   }
 }
 
-function coversEntireField(values: number[], spec: FieldSpec): boolean {
-  return values.length === spec.max - spec.min + 1 && values[0] === spec.min && values.at(-1) === spec.max;
-}
-
 /** Parse a 5-field cron expression. Returns null when it can't be parsed. */
 export function parseCronExpression(expression: string | null | undefined): ParsedCron | null {
   if (!expression) return null;
   const tokens = expression.trim().split(/\s+/);
   if (tokens.length !== 5) return null;
   try {
-    const daysOfMonth = parseField(tokens[2]!, FIELD_SPECS[2]!);
-    const daysOfWeek = parseField(tokens[4]!, FIELD_SPECS[4]!);
     return {
       minutes: parseField(tokens[0]!, FIELD_SPECS[0]!),
       hours: parseField(tokens[1]!, FIELD_SPECS[1]!),
-      daysOfMonth,
+      daysOfMonth: parseField(tokens[2]!, FIELD_SPECS[2]!),
       months: parseField(tokens[3]!, FIELD_SPECS[3]!),
-      daysOfWeek,
-      daysOfMonthWildcard: coversEntireField(daysOfMonth, FIELD_SPECS[2]!),
-      daysOfWeekWildcard: coversEntireField(daysOfWeek, FIELD_SPECS[4]!),
+      daysOfWeek: parseField(tokens[4]!, FIELD_SPECS[4]!),
     };
   } catch {
     return null;
@@ -174,11 +164,8 @@ function getZonedMinuteParts(date: Date, formatter: Intl.DateTimeFormat): ZonedP
 }
 
 function matchesDay(cron: ParsedCron, day: number, weekday: number): boolean {
-  const dayOfMonthMatches = cron.daysOfMonth.includes(day);
-  const dayOfWeekMatches = cron.daysOfWeek.includes(weekday);
-  return !cron.daysOfMonthWildcard && !cron.daysOfWeekWildcard
-    ? dayOfMonthMatches || dayOfWeekMatches
-    : dayOfMonthMatches && dayOfWeekMatches;
+  // The scheduler requires both fields to match, even when neither is a wildcard.
+  return cron.daysOfMonth.includes(day) && cron.daysOfWeek.includes(weekday);
 }
 
 function matches(cron: ParsedCron, parts: ZonedParts): boolean {
@@ -190,10 +177,24 @@ function matches(cron: ParsedCron, parts: ZonedParts): boolean {
   );
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+// nextCronTickInTimeZone searches five 366-day years for each occurrence.
+const SEARCH_WINDOW_MS = 5 * 366 * DAY_MS;
+
+function canMatchOnUtcDay(cron: ParsedCron, utcMidnight: number): boolean {
+  // Zone offsets are less than 24h in either direction. Any instant on this
+  // UTC day falls on this or an adjacent local date, even across a DST change.
+  for (let offset = -1; offset <= 1; offset++) {
+    const day = new Date(utcMidnight + offset * DAY_MS);
+    if (cron.months.includes(day.getUTCMonth() + 1) && matchesDay(cron, day.getUTCDate(), day.getUTCDay())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function nextUtcFires(cron: ParsedCron, count: number, cursor: Date): Date[] {
-  // Three 366-day years fit three annual fires even when starting just after one.
-  // Keep the preview bounded for sparse or impossible schedules.
-  const end = cursor.getTime() + 3 * 366 * 24 * 60 * 60 * 1000;
+  let end = cursor.getTime() + SEARCH_WINDOW_MS;
   const fires: Date[] = [];
   while (cursor.getTime() < end && fires.length < count) {
     const month = cursor.getUTCMonth() + 1;
@@ -219,6 +220,7 @@ function nextUtcFires(cron: ParsedCron, count: number, cursor: Date): Date[] {
     }
     fires.push(new Date(cursor.getTime()));
     cursor.setUTCMinutes(minute + 1);
+    end = cursor.getTime() + SEARCH_WINDOW_MS;
   }
   return fires;
 }
@@ -242,15 +244,26 @@ function* walkCronFires(
   const fires: Date[] = [];
   try {
     const formatter = getZonedFormatter(timeZone);
-    // Keep the two-year minute walk: DST gaps and repeated wall times need exact instants.
-    const maxIterations = 2 * 366 * 24 * 60;
-    for (let i = 0; i < maxIterations && fires.length < count; i++) {
-      if (matches(cron, getZonedMinuteParts(cursor, formatter))) {
-        fires.push(new Date(cursor.getTime()));
+    const sparseCalendar = cron.daysOfMonth.length !== 31 || cron.months.length !== 12;
+    let utcDayEnd = -Infinity;
+    let end = cursor.getTime() + SEARCH_WINDOW_MS;
+    for (let i = 0; cursor.getTime() < end && fires.length < count; i++) {
+      // Check the time budget in batches, including when skipping days.
+      if (i > 0 && i % 32 === 0) yield;
+      const instant = cursor.getTime();
+      if (sparseCalendar && instant >= utcDayEnd) {
+        const utcMidnight = Math.floor(instant / DAY_MS) * DAY_MS;
+        utcDayEnd = utcMidnight + DAY_MS;
+        if (!canMatchOnUtcDay(cron, utcMidnight)) {
+          cursor.setTime(utcDayEnd);
+          continue;
+        }
       }
+      // Keep the exact walk on possible days, including DST gaps and folds.
+      const matched = matches(cron, getZonedMinuteParts(cursor, formatter));
+      if (matched) fires.push(new Date(instant));
       cursor.setUTCMinutes(cursor.getUTCMinutes() + 1);
-      // Check the time budget in batches, not on every candidate.
-      if ((i + 1) % 32 === 0) yield;
+      if (matched) end = cursor.getTime() + SEARCH_WINDOW_MS;
     }
   } catch {
     // Invalid zones or dates cannot produce any more preview fires.
