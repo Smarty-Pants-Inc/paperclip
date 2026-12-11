@@ -456,70 +456,81 @@ export class PendingSteeredIdentityError extends HttpError {
   }
 }
 
+type IdentityTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+type ReserveSteeredIdentityOptions = {
+  beforeReserve?: (executor: IdentityTransaction, run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
+  expectedTurnId?: string;
+};
+
 export async function reserveSteeredIdentity(
   db: Db,
   input: Parameters<typeof prepareSteeredIdentity>[1],
-  options?: {
-    beforeReserve?: (executor: Parameters<Parameters<Db["transaction"]>[0]>[0], run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
-    expectedTurnId?: string;
-  },
+  options?: ReserveSteeredIdentityOptions,
 ) {
   return db.transaction(async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
-    const [run] = await tx
-      .select()
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.id, input.runId),
-          eq(heartbeatRuns.companyId, input.companyId),
-        ),
-      )
-      .for("no key update");
-    if (run) await options?.beforeReserve?.(tx, run);
-    // Processes started before the broker rollout keep their original environment.
-    if (!run?.activeIdentityContextId) return null;
-    const [pending] = await tx
-      .select()
-      .from(runIdentityContexts)
-      .where(
-        and(
-          eq(runIdentityContexts.runId, run.id),
-          eq(runIdentityContexts.status, "pending"),
-        ),
-      )
-      .limit(1);
-    if (pending && pending.messageId !== input.messageId) {
-      if (await storedSteeringAcknowledgement(tx, pending, options?.expectedTurnId))
-        await acceptSteeredIdentity(tx, pending);
-      else
-        throw new PendingSteeredIdentityError(pending.messageId);
-    }
-    const [existing] = await tx
-      .select()
-      .from(runIdentityContexts)
-      .where(
-        and(
-          eq(runIdentityContexts.runId, run.id),
-          eq(runIdentityContexts.messageId, input.messageId),
-          eq(runIdentityContexts.status, "accepted"),
-        ),
-      );
-    if (existing) return existing;
-    const context = await prepareSteeredIdentity(tx, input);
-    if (context.status === "rejected") {
-      await tx
-        .update(runIdentityContexts)
-        .set({ status: "pending" })
-        .where(eq(runIdentityContexts.id, context.id));
-      return { ...context, status: "pending" };
-    }
-    return context;
+    return reserveSteeredIdentityWithTaskLock(tx, input, options);
   });
 }
 
+export async function reserveSteeredIdentityWithTaskLock(
+  tx: IdentityTransaction,
+  input: Parameters<typeof prepareSteeredIdentity>[1],
+  options?: ReserveSteeredIdentityOptions,
+) {
+  const [run] = await tx
+    .select()
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.id, input.runId),
+        eq(heartbeatRuns.companyId, input.companyId),
+      ),
+    )
+    .for("no key update");
+  if (run) await options?.beforeReserve?.(tx, run);
+  // Processes started before the broker rollout keep their original environment.
+  if (!run?.activeIdentityContextId) return null;
+  const [pending] = await tx
+    .select()
+    .from(runIdentityContexts)
+    .where(
+      and(
+        eq(runIdentityContexts.runId, run.id),
+        eq(runIdentityContexts.status, "pending"),
+      ),
+    )
+    .limit(1);
+  if (pending && pending.messageId !== input.messageId) {
+    if (await storedSteeringAcknowledgement(tx, pending, options?.expectedTurnId))
+      await acceptSteeredIdentity(tx, pending);
+    else
+      throw new PendingSteeredIdentityError(pending.messageId);
+  }
+  const [existing] = await tx
+    .select()
+    .from(runIdentityContexts)
+    .where(
+      and(
+        eq(runIdentityContexts.runId, run.id),
+        eq(runIdentityContexts.messageId, input.messageId),
+        eq(runIdentityContexts.status, "accepted"),
+      ),
+    );
+  if (existing) return existing;
+  const context = await prepareSteeredIdentity(tx, input);
+  if (context.status === "rejected") {
+    await tx
+      .update(runIdentityContexts)
+      .set({ status: "pending" })
+      .where(eq(runIdentityContexts.id, context.id));
+    return { ...context, status: "pending" };
+  }
+  return context;
+}
+
 export async function rejectSteeredIdentity(
-  db: Db,
+  db: Executor,
   context: RunIdentityContext,
 ) {
   await db
