@@ -151,13 +151,14 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
       const scope = { environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId,
         ...(lease.heartbeatRunId ? { ownerRunId: lease.heartbeatRunId } : {}) };
       if (executor.warmNativeSessionHeldOnSandbox(scope)) {
-        // Once this server is shutting down, the restart sweep owns its held sessions'
-        // closes (with their own budget). Do not start a close here, which would lengthen
-        // the shutdown's delivery-work stop, and do not stop the sandbox under the session.
-        if (isProcessRunAdmissionClosed()) continue;
         // Right before the close: still an expiry candidate (no successor run on the task,
         // no other lease on the sandbox). A successor may be resuming this sandbox.
         if (!await stillExpiryCandidate(db, lease)) continue;
+        // Once this server is shutting down, the restart sweep owns its held sessions'
+        // closes (with their own budget). Checked after the last await before the close:
+        // do not start a close here, which would lengthen the shutdown's delivery-work
+        // stop, and do not stop the sandbox under the session.
+        if (isProcessRunAdmissionClosed()) continue;
         const closing = await executor.closeWarmNativeSessionsForEnvironment({ ...scope,
           reason: "warm window ended", forceStopUnsettled: false, retryIdleCloseOnFailure: true, db })
           .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
