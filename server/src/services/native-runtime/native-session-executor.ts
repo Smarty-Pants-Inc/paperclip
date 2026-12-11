@@ -19925,6 +19925,7 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerRemoteCodexPath: input.runnerRemoteCodexPath, runnerRemoteCodexNpmSpec: input.runnerRemoteCodexNpmSpec,
         model: input.execution.provider.kind === "codex" ? input.execution.provider.model : null,
         reuseRetainedRunner: sandboxLeaseAcquisition?.outcome === "resumed", targetPlatformArtifactVerified: remoteOpenCodeArtifacts !== null || remotePiCompanion !== null || useBundledRemoteImageAssets || targetMatchedCodexArtifact || remoteClaude,
+        tryFixedRunnerArtifact: sandboxLeaseAcquisition?.outcome === "created",
         trace: input.trace, onLog: input.onLog,
         providerPackRoots: requiresRemoteProviderPack && stagedRemoteProviderPackRoot
           ? [stagedRemoteProviderPackRoot, "/opt/paperclip-runner/provider-pack"] : undefined,
@@ -22177,6 +22178,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   runnerRemoteCodexNpmSpec?: string | null;
   model?: string | null;
   reuseRetainedRunner?: boolean;
+  tryFixedRunnerArtifact?: boolean;
   targetPlatformArtifactVerified?: boolean;
   providerPackRoots?: readonly string[];
   trace?: NativeRunTrace;
@@ -22190,6 +22192,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   const remoteCodexNpmSpec = input.runnerRemoteCodexNpmSpec?.trim() || null;
   if (explicitRemoteCodex && remoteCodexNpmSpec) throw new Error("runner_remote_codex_source_conflict");
   let providerPackInventory: ProviderPackInstallation[] = [];
+  const packMetadataArgs = () => (input.providerPackRoots ?? []).flatMap(root => ["--provider-pack-root", root]);
   const verifyRemoteRunner = async (
     requiredMode: "dial_wss" | "listen_ws",
     executable = remoteBinary,
@@ -22198,7 +22201,7 @@ export function createRemoteNativeArtifactPreparation(input: {
     if (!remoteTarget || !remoteCommandRunner || !executable) return;
     let metadataResult = await remoteCommandRunner.execute({
       command: executable,
-      args: ["--build-metadata", ...(inspectProviderPacks ? (input.providerPackRoots ?? []).flatMap(root => ["--provider-pack-root", root]) : [])],
+      args: ["--build-metadata", ...(inspectProviderPacks ? packMetadataArgs() : [])],
       cwd: remoteTarget.remoteCwd,
       bypassSession: true,
       timeoutMs: 30_000,
@@ -22211,9 +22214,16 @@ export function createRemoteNativeArtifactPreparation(input: {
     if (metadataResult.exitCode !== 0 || metadataResult.timedOut) {
       throw new Error("runner_remote_artifact_verification_failed");
     }
+    acceptRunnerMetadata(metadataResult.stdout, requiredMode, inspectProviderPacks);
+  };
+  const acceptRunnerMetadata = (
+    stdout: string,
+    requiredMode: "dial_wss" | "listen_ws",
+    inspectProviderPacks: boolean,
+  ) => {
     let metadata: Record<string, unknown>;
     try {
-      metadata = JSON.parse(metadataResult.stdout) as Record<string, unknown>;
+      metadata = JSON.parse(stdout) as Record<string, unknown>;
     } catch (error) {
       throw new Error("runner_remote_artifact_metadata_invalid", {
         cause: error,
@@ -22226,6 +22236,33 @@ export function createRemoteNativeArtifactPreparation(input: {
             typeof pack?.root === "string" && input.providerPackRoots?.includes(pack.root) === true
             && typeof pack.immutable === "boolean") : [];
     }
+  };
+
+  const verifyFixedRunner = async (requiredMode: "dial_wss" | "listen_ws") => {
+    const digest = (await cachedFileSha256(controllerRunnerBinary)).slice("sha256:".length);
+    // Check the fixed install before running it. The workspace link preserves the
+    // launch path used by existing controllers, including cold relaunch.
+    const result = await remoteCommandRunner.execute({
+      command: "/bin/sh",
+      args: ["-c", [
+        'set -eu; runner=/opt/paperclip-runner/bin/paperclip-runnerd; expected=$1; destination=$2; shift 2',
+        'test -f "$runner" && test -x "$runner" || exit 1',
+        'for path in / /opt /opt/paperclip-runner /opt/paperclip-runner/bin "$runner"; do',
+        '  test ! -L "$path" && test ! -w "$path" || exit 1',
+        '  case "$(/usr/bin/stat -c "%u:%a" -- "$path")" in 0:[0-7][0145][0145]) ;; *) exit 1 ;; esac',
+        'done',
+        'sum=$(/usr/bin/sha256sum -- "$runner"); test "${sum%% *}" = "$expected"',
+        'metadata=$("$runner" --build-metadata "$@")',
+        'umask 077; /usr/bin/mkdir -p -- "${destination%/*}"',
+        '/usr/bin/ln -sfnT -- "$runner" "$destination"',
+        'printf "%s\\n" "$metadata"',
+      ].join("\n"), "paperclip-fixed-runner-artifact", digest, remoteBinary, ...packMetadataArgs()],
+      cwd: remoteTarget.remoteCwd,
+      bypassSession: true,
+      timeoutMs: 10_000,
+    });
+    if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_remote_fixed_artifact_unverified");
+    acceptRunnerMetadata(result.stdout, requiredMode, true);
   };
 
   const reportedCodexVersions = new Set<string | null>();
@@ -22311,6 +22348,17 @@ export function createRemoteNativeArtifactPreparation(input: {
       }
     };
     const prepareRunner = async () => {
+      const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
+      if (input.tryFixedRunnerArtifact && controllerArtifactAvailable) {
+        try {
+          await measureNativeRunnerSpan(input.trace, "runner.artifact.verify_fixed", () => verifyFixedRunner(requiredMode));
+          await input.onLog?.("stderr", "[paperclip-runner] using preinstalled runnerd from the sandbox image\n");
+          return;
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError") throw error;
+          // Unqualified, stale or absent install: keep the usual staging path.
+        }
+      }
       let runnerArtifactPrepared = false;
       if (
         input.reuseRetainedRunner === true &&
@@ -22323,7 +22371,6 @@ export function createRemoteNativeArtifactPreparation(input: {
         );
       }
       const explicitRemoteBinary = input.runnerRemoteBinaryPath?.trim() || null;
-      const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
       if (!runnerArtifactPrepared &&
           mayUsePreinstalledRunnerArtifact(explicitRemoteBinary, controllerArtifactAvailable)) {
         const preinstalledRunner = await measureNativeRunnerSpan(

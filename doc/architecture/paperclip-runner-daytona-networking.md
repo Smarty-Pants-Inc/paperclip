@@ -57,9 +57,8 @@ The replacement artifact uses the controller's server-owned binary resolver,
 including the vendored binary in packaged deployments. It must not depend on a
 source checkout or a local Rust build directory being present on the server.
 
-For a controller deployed before this capability check, operators can set
-`PAPERCLIP_RUNNER_REMOTE_BINARY_PATH` in the **server process environment** to a
-current runner binary built for the sandbox's OS and architecture. This bypasses
-image discovery and stages that binary for each run. The agent's environment
-variables do not configure this controller setting. Remove the override after
-deploying the capability check so automatic artifact selection resumes.
+Operators can set `PAPERCLIP_RUNNER_REMOTE_BINARY_PATH` in the **server process
+environment** to select a controller-owned runner binary built for the sandbox's
+OS and architecture. Paperclip can still reuse a preinstalled copy with the same
+SHA-256; otherwise it stages the selected binary. The agent's environment
+variables do not configure this controller setting.
