@@ -475,6 +475,13 @@ export class NativeCancellationPendingRecoveryError extends Error {
   }
 }
 
+export class NativePauseFenceLostError extends Error {
+  constructor() {
+    super("native_pause_fence_lost");
+    this.name = "NativePauseFenceLostError";
+  }
+}
+
 class NativePostResultFailureError extends Error {
   readonly diagnostic: Readonly<{
     stage: "post_result_execution";
@@ -11062,6 +11069,21 @@ export async function interruptAttachedPersonTurn(runId: string, expectedTurnId:
 
 const nativeCancellationsInFlight = new Map<string, Promise<unknown>>();
 
+type NativeCancellationOptions = {
+  db: Db;
+  scope?: "turn" | "run" | "issue";
+  replacementAccepted?: boolean;
+  cancellationRequestId?: string;
+  reservePauseStop?: (tx: Db) => Promise<boolean>;
+  /** Internal: the startup owner fenced this Stop before any provider turn. */
+  beforeProviderTurn?: boolean;
+  /** Internal: this process's fresh executor for the run exited before
+   * dispatch, so no owner exists whose acknowledgement this Stop could await. */
+  localExecutorExitedBeforeDispatch?: boolean;
+  /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
+  retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
+};
+
 export function cancelNativeSession(
   runId: string,
   reason: string,
@@ -11069,19 +11091,7 @@ export function cancelNativeSession(
 export function cancelNativeSession(
   runId: string,
   reason: string,
-  options: {
-    db: Db;
-    scope?: "turn" | "run" | "issue";
-    replacementAccepted?: boolean;
-    cancellationRequestId?: string;
-    /** Internal: the startup owner fenced this Stop before any provider turn. */
-    beforeProviderTurn?: boolean;
-    /** Internal: this process's fresh executor for the run exited before
-     * dispatch, so no owner exists whose acknowledgement this Stop could await. */
-    localExecutorExitedBeforeDispatch?: boolean;
-    /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
-    retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
-  },
+  options: NativeCancellationOptions,
 ): Promise<{
   dispatched: boolean;
   decision: NativeStatusDecision | null;
@@ -11091,19 +11101,7 @@ export function cancelNativeSession(
 export async function cancelNativeSession(
   runId: string,
   reason: string,
-  options?: {
-    db: Db;
-    scope?: "turn" | "run" | "issue";
-    replacementAccepted?: boolean;
-    cancellationRequestId?: string;
-    /** Internal: the startup owner fenced this Stop before any provider turn. */
-    beforeProviderTurn?: boolean;
-    /** Internal: this process's fresh executor for the run exited before
-     * dispatch, so no owner exists whose acknowledgement this Stop could await. */
-    localExecutorExitedBeforeDispatch?: boolean;
-    /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
-    retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
-  },
+  options?: NativeCancellationOptions,
 ): Promise<
   | boolean
   | {
@@ -11128,8 +11126,7 @@ export async function cancelNativeSession(
 async function performNativeCancellation(
   runId: string,
   reason: string,
-  options?: { db: Db; scope?: "turn" | "run" | "issue"; replacementAccepted?: boolean; cancellationRequestId?: string;
-    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean; retiredRunnerExit?: NativeRetiredRunnerExitReceipt },
+  options?: NativeCancellationOptions,
 ) {
   const runStop = (options?.scope ?? "run") === "run";
   const retiredRunnerExit = runStop ? options?.retiredRunnerExit : undefined;
@@ -11221,6 +11218,7 @@ async function performNativeCancellation(
     const effects = cancellationDecision.effects.map((effect) => effect.kind);
     let intentPublication: Parameters<typeof publishActivity>[0] | null = null;
     const intent = await options.db.transaction(async (tx) => {
+      if (options.reservePauseStop && !await options.reservePauseStop(tx as unknown as Db)) return null;
       await notifyNativeCancellation(tx, runId);
       const lockedRun = await tx
         .select({
@@ -11421,6 +11419,7 @@ async function performNativeCancellation(
         existing: false,
       };
     }).catch(rethrowNativeCancellationLockConflict);
+    if (!intent) throw new NativePauseFenceLostError();
     if (intentPublication) publishActivity(intentPublication);
     cancellationIntentId = intent.intentId;
     auditId = intent.auditId;
@@ -11446,6 +11445,8 @@ async function performNativeCancellation(
         auditId,
       };
     }
+  } else if (options?.reservePauseStop) {
+    throw new NativePauseFenceLostError();
   }
   // Startup already owns a provider lifetime even before publishing its handle.
   // Do not acknowledge a no-op Stop and let that owner submit a turn afterwards.
