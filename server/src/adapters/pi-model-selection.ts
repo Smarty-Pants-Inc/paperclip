@@ -1,8 +1,10 @@
-import type { Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, or, sql } from "drizzle-orm";
 import { aiConnectionMetadataSchema, aiRoutingBaseUrl, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../errors.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { listGatewayModels } from "../services/gateway-models.js";
+import { readPinnedPiChatModels } from "../services/native-runtime/remote-provider-pack.js";
 import { parseObject } from "./utils.js";
 import { isUnchosenPiTaskLevel, PI_TASK_LEVEL_KEYS, PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { assertModelPolicy, loadModelPolicy, type ModelPolicyPoint } from "../services/model-policy.js";
@@ -149,14 +151,12 @@ export function validatePiReasoningSelection(
   }
 }
 
-/** PATCH-only preflight. Call before any persistence transaction, never from
- * synchronous run normalization: a catalog outage must not block a save/run.
- */
 export async function validatePiGatewayModelSelection(
   db: Db,
   agent: { id: string; companyId: string; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown },
   responsibleUserId: string | null,
   overrides?: unknown,
+  managedChat?: { chatId: string; environmentId: string },
 ): Promise<void> {
   const saved = parseObject(agent.adapterConfig);
   if (agent.adapterType !== "paperclip_runner" || saved.provider !== "pi_rpc") return;
@@ -186,6 +186,24 @@ export async function validatePiGatewayModelSelection(
   const id = config.model.startsWith("paperclip/") ? config.model.slice("paperclip/".length) : config.model;
   if (models && !models.has(id)) {
     throw unprocessable(`Pi cannot use model ${JSON.stringify(config.model)}: not offered by the gateway`);
+  }
+  const provider = route.protocol === "responses" ? "openai" : route.protocol === "messages" ? "anthropic" : null;
+  if (!models || !provider || !managedChat || !config.model.startsWith("paperclip/")) return;
+  const { chatId: managedChatId, environmentId } = managedChat;
+  const catalog = await readPinnedPiChatModels(provider, environmentId);
+  if (!catalog) return;
+  const [earlier] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, agent.companyId),
+    or(eq(heartbeatRuns.issueId, managedChatId), eq(heartbeatRuns.nativeIssueId, managedChatId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${managedChatId}`,
+      sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${managedChatId}`),
+  )).limit(1);
+  if (earlier) return;
+  const levels = catalog.get(id);
+  if (!levels) throw unprocessable(`Pi cannot use model ${JSON.stringify(config.model)}: it is not in the chat catalog for this connection.`);
+  const level = piRpcThinking(config);
+  if (!levels.includes(level)) {
+    throw unprocessable(`${id} does not offer ${level} reasoning. Choose ${levels.join(", ")}.`);
   }
 }
 

@@ -18,7 +18,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -4062,6 +4062,22 @@ export function issueRoutes(
     getActivePauseHoldGate: async () => null,
   };
   const environmentsSvc = environmentService(db);
+
+  async function managedPiSelectionChat(
+    issue: Pick<IssueRouteSnapshot, "id" | "conversationAgentId" | "executionWorkspaceSettings">,
+    agent: { id: string; adapterType: string; adapterConfig: unknown; defaultEnvironmentId: string | null },
+    submittedEnvironmentId?: string | null,
+  ) {
+    if (issue.conversationAgentId !== agent.id || !isNativePiAgent(agent) || !agent.defaultEnvironmentId
+      || submittedEnvironmentId
+      || parseIssueExecutionWorkspaceSettings(issue.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId) return undefined;
+    const [environment, settings] = await Promise.all([
+      environmentsSvc.getById(agent.defaultEnvironmentId), instanceSettings.getReadOnly(),
+    ]);
+    return settings && settings.general.executionMode !== "kubernetes"
+      && environment?.driver === "sandbox" && environment.status === "active"
+      ? { chatId: issue.id, environmentId: environment.id } : undefined;
+  }
 
   async function queueTaskWatchdogEvaluation(
     issue: { id: string; companyId: string },
@@ -10383,6 +10399,34 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await timing.time("authorization", () => assertIssueReadAllowed(req, res, issue, { allowBreakGlass: true, finalForAgents: true })))) return;
+    if (req.query.view === "pi-selection") {
+      if (req.actor.type !== "board" || !req.actor.userId || req.actor.userId !== issue.conversationUserId
+        || !issue.conversationAgentId) throw forbidden("Only the chat owner can check its selection");
+      if (!(await assertAgentIssueCommentAllowed(req, res, issue))) return;
+      res.setHeader("Cache-Control", "no-store");
+      const submission = z.string().uuid().safeParse(req.query.clientRequestId);
+      if (submission.success) {
+        const [accepted] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+          eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+          eq(issueComments.authorUserId, req.actor.userId), eq(issueComments.clientRequestId, submission.data),
+        )).limit(1);
+        if (accepted) {
+          const receipt = await svc.getComment(accepted.id);
+          if (receipt) {
+            res.status(200).json(await runRedactions.redactForIssue(issue.companyId, issue.id, receipt));
+            return;
+          }
+        }
+      }
+      if (!(await assertBoardCommentNotPaused(req, res, issue))) return;
+      const agent = await agentsSvc.getById(issue.conversationAgentId);
+      if (agent?.companyId === issue.companyId && isNativePiAgent(agent)) {
+        await validatePiGatewayModelSelection(db, agent, req.actor.userId,
+          normalizePiIssueModelSelection(agent, issue.assigneeAdapterOverrides), await managedPiSelectionChat(issue, agent));
+      }
+      res.status(204).end();
+      return;
+    }
     // Saved cards are structural conversation data. Include their local
     // projection before first paint, independently of slow recovery, workspace
     // and related-task enrichment. This never refreshes external providers.
@@ -15811,7 +15855,9 @@ export function issueRoutes(
         if (modelAgent?.companyId === existing.companyId) {
           updateFields.assigneeAdapterOverrides = normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
           await validatePiGatewayModelSelection(db, modelAgent,
-            existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides);
+            existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides,
+            req.actor.type === "board" && req.actor.userId === existing.conversationUserId
+              ? await managedPiSelectionChat(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId) : undefined);
           if (modelAgent.adapterType === "paperclip_runner" && parseObject(modelAgent.adapterConfig).provider === "pi_rpc") {
             let previous = existing.assigneeAdapterOverrides;
             // Invalid old rows must remain repairable with a qualified pick.

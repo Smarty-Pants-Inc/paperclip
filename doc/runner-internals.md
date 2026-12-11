@@ -413,6 +413,16 @@ Older packs without the declaration retain content verification until the image
 is updated. Selected ACPX agent profile checks remain in force.
 Daytona detects gzip/zstd headers and skips redundant transport compression.
 
+### Managed Pi chat selection
+
+A managed Pi pack can seal its chat models and reasoning levels for each gateway
+protocol. The controller uses this list for a new chat only when it can bind the
+chat to one explicitly selected pack. Editing the selection checks it on PATCH;
+an unchanged selection is checked with a body-free read before submitting the
+message. If the run has prior session history or the pack or route is unknown,
+Pi decides at startup and the chat shows its refusal after Send. The gateway’s
+own model-list check still applies independently.
+
 ### Daytona duplex close receipts
 
 Lease teardown removes duplex routes from command admission before it closes

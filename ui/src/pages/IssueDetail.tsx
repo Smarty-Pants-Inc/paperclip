@@ -14,7 +14,7 @@ import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, type IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { useRetryDrawn, useVerifiedTaskRetry } from "../hooks/useVerifiedTaskRetry";
@@ -1379,6 +1379,7 @@ type IssueDetailChatTabProps = {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    nativeCommand?: "swarm",
   ) => Promise<void>;
   onImageUpload: (file: File) => Promise<string>;
   onAttachImage: (file: File) => Promise<IssueAttachment | void>;
@@ -5620,6 +5621,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         });
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
+      }
+      if (issue?.conversationAgentId && chatViewer === "owner" && !runSettings && !nativeCommand && body.trim() !== "/new") {
+        const agent = conversation?.agent ?? agentMap.get(issue.conversationAgentId);
+        if (agent?.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "pi_rpc"
+          && aiConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).success) {
+          const selectionIssueId = conversation ? writableIssueId : loadedIssue?.id ?? writableIssueId;
+          const receipt = await issuesApi.checkPiSelection(selectionIssueId, clientRequestId);
+          assertCurrentAccount();
+          if (receipt) return receipt;
+        }
       }
       return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand);
     },

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
-import type { Agent, Issue } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, type Agent, type Issue } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { agentChatsApi } from "@/api/agentChats";
 import { authApi } from "@/api/auth";
@@ -9,6 +9,7 @@ import { issuesApi } from "@/api/issues";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { bindAccount } from "@/lib/account-scope";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -68,7 +69,7 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
   const navigate = useNavigate();
   const uploads = useRef(new Map<string, Awaited<ReturnType<typeof issuesApi.uploadAttachment>>[]>());
   const scope = useRef({ companyId, userId, mounted: true });
-  useEffect(() => {
+  useLayoutEffect(() => {
     const current = { companyId, userId, mounted: true };
     scope.current = current;
     return () => { current.mounted = false; };
@@ -76,7 +77,24 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
   return useCallback(async ({ agent, body, files = [], runSettings, clientRequestId }: StartAgentChatMessage) => {
     if (!companyId || agent.companyId !== companyId) throw new Error("Choose an agent from this company.");
     const current = scope.current;
+    const text = body.trim();
+    const selectionAccount = !runSettings && (text !== "/new" || files.length > 0)
+      && agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "pi_rpc"
+      && aiConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).success
+      ? bindAccount(client)
+      : null;
     const chat = await agentChatsApi.ensure(companyId, agent.id);
+    let alreadyAccepted = false;
+    if (selectionAccount) {
+      const assertCurrentScope = () => {
+        if (!current.mounted || scope.current !== current || !selectionAccount.isCurrentScope()) {
+          throw new Error("The account or workspace changed before the message was sent.");
+        }
+      };
+      assertCurrentScope();
+      alreadyAccepted = Boolean(await issuesApi.checkPiSelection(chat.id, clientRequestId));
+      assertCurrentScope();
+    }
     rememberChat(client, companyId, userId, agent.id, chat);
     if (runSettings) {
       // Read the complete overrides first so unrelated options survive.
@@ -87,22 +105,24 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
       client.setQueryData(queryKeys.issues.detail(chat.id), updated);
     }
     const uploadKey = `${chat.id}\n${clientRequestId}`;
-    const uploaded = uploads.current.get(uploadKey) ?? [];
-    uploads.current.set(uploadKey, uploaded);
-    for (let index = uploaded.length; index < files.length; index += 1) {
-      uploaded.push(await issuesApi.uploadAttachment(companyId, chat.id, files[index]!));
+    if (!alreadyAccepted) {
+      const uploaded = uploads.current.get(uploadKey) ?? [];
+      uploads.current.set(uploadKey, uploaded);
+      for (let index = uploaded.length; index < files.length; index += 1) {
+        uploaded.push(await issuesApi.uploadAttachment(companyId, chat.id, files[index]!));
+      }
+      const refLines = uploaded
+        .map((attachment, index) => {
+          const name = files[index]?.name ?? attachment.originalFilename ?? "attachment";
+          const image = attachment.contentType?.startsWith("image/") ? "!" : "";
+          return `${image}[${escapeMarkdownLabel(name)}](${attachment.contentPath})`;
+        })
+        .join("\n");
+      const fullBody = [text, refLines].filter(Boolean).join("\n\n");
+      // A finished or blocked conversation picks up again with a new message, as in the chat itself.
+      const reopen = chat.status === "done" || chat.status === "cancelled" || chat.status === "blocked" ? true : undefined;
+      await issuesApi.addComment(chat.id, fullBody, reopen, undefined, uploaded.map((attachment) => attachment.id), clientRequestId);
     }
-    const refLines = uploaded
-      .map((attachment, index) => {
-        const name = files[index]?.name ?? attachment.originalFilename ?? "attachment";
-        const image = attachment.contentType?.startsWith("image/") ? "!" : "";
-        return `${image}[${escapeMarkdownLabel(name)}](${attachment.contentPath})`;
-      })
-      .join("\n");
-    const fullBody = [body.trim(), refLines].filter(Boolean).join("\n\n");
-    // A finished or blocked conversation picks up again with a new message, as in the chat itself.
-    const reopen = chat.status === "done" || chat.status === "cancelled" || chat.status === "blocked" ? true : undefined;
-    await issuesApi.addComment(chat.id, fullBody, reopen, undefined, uploaded.map((attachment) => attachment.id), clientRequestId);
     uploads.current.delete(uploadKey);
     void client.invalidateQueries({ queryKey: queryKeys.issues.comments(chat.id) });
     void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
