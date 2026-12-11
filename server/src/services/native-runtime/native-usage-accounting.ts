@@ -118,7 +118,6 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
       const payload = record(event.payload);
       const terminal = terminalTypes.includes(event.eventType);
       const resumed = event.eventType === "session.resumed";
-      // Pi's display items have no receipt; an explicit unmeasured report does.
       if (provider.kind === "pi_rpc" && event.eventType === "item.completed"
         && payload.kind === "usage" && !Object.hasOwn(payload, "usage")) return false;
       if (payload.kind !== "usage" && event.eventType !== "turn.started" && !terminal && !resumed) return false;
@@ -151,8 +150,6 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
         summaryUsageUnknown ||= usage.summaryUsage === "unknown";
         const measured = Object.hasOwn(usage, "runDelta")
           ? { runDelta: record(usage.runDelta), runDeltaComplete: usage.runDeltaComplete } : null;
-        // Pi's measured message subtotal survives an unmeasured report. A
-        // provisional report is not itself proof of loss before settlement.
         turn.incomplete = provider.kind === "pi_rpc" && !normalizeNativeUsage(measured)
           && normalizeNativeUsage(turn.usage) !== undefined;
         if (!turn.incomplete) turn.usage = measured;
