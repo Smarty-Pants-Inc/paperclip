@@ -84,7 +84,7 @@ import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
-import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
+import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry } from "../services/person-stop-before-turn.js";
 import { cancelCaseHandoffsForIssue } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
@@ -159,6 +159,7 @@ import {
   workspaceOperationService,
 } from "../services/index.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { NATIVE_WORKSPACE_OWNER_UNVERIFIED } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -347,7 +348,7 @@ import { managedAgentProfileService } from "../services/managed-agent-profiles.j
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
 import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
-import { assertPiHireModelPolicy, normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
+import { assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -2552,9 +2553,9 @@ export function agentRoutes(
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown> = {},
     requestedConfig: Record<string, unknown> = adapterConfig,
+    codexDefaultModel = "claude-opus-5-5", // Preserve the default for genuine legacy Codex submissions.
   ): Record<string, unknown> {
-    const codex = adapterType === "codex_local"
-      || (adapterType === "paperclip_runner" && adapterConfig.provider === "codex");
+    const codex = adapterType === "codex_local";
     const claude = adapterType === "claude_local";
     if (!codex && !claude) return adapterConfig;
     const model = requestedConfig.model;
@@ -2562,7 +2563,7 @@ export function agentRoutes(
     if (model != null && (typeof model !== "string" || model.trim())) return adapterConfig;
     return {
       ...adapterConfig,
-      model: codex ? "claude-opus-5-5" : DEFAULT_CLAUDE_LOCAL_MODEL,
+      model: codex ? codexDefaultModel : DEFAULT_CLAUDE_LOCAL_MODEL,
     };
   }
 
@@ -2572,6 +2573,7 @@ export function agentRoutes(
     requestedConfig: Record<string, unknown> = adapterConfig,
     setupOnly = false,
     role?: unknown,
+    nativeCodexChoices?: "required" | "provider-default",
   ): Record<string, unknown> {
     const native = adapterType === "paperclip_runner";
     if (native && adapterConfig.provider === "pi_rpc") {
@@ -2580,7 +2582,10 @@ export function agentRoutes(
       if (!setupOnly) assertPiHireModelPolicy(role, normalized);
       return normalized;
     }
-    const codex = native ? adapterConfig.provider === "codex" : adapterType === "codex_local";
+    const codex = native
+      ? adapterConfig.provider === "codex" || (nativeCodexChoices !== undefined && agentHarnessType(adapterType, adapterConfig) === "codex_local")
+      : adapterType === "codex_local";
+    const strictNativeCodex = native && codex && nativeCodexChoices === "required";
     const claude = native
       ? adapterConfig.provider === "acpx" && adapterConfig.acpxAgent === "claude"
       : adapterType === "claude_local";
@@ -2591,12 +2596,19 @@ export function agentRoutes(
     const ownKey = grok ? "reasoningEffort" : claude && !native ? "effort" : "modelReasoningEffort";
     const keys = native ? ["modelReasoningEffort", "reasoningEffort", "effort"]
       : [ownKey, ...["modelReasoningEffort", "reasoningEffort", "effort"].filter(key => key !== ownKey)];
+    const fields: string[] | undefined = strictNativeCodex ? [] : undefined;
+    const model = requestedConfig.model;
+    if (fields && (typeof model === "string" ? !setupOnly && !model.trim() : !setupOnly || model != null)) {
+      fields.push("model");
+    }
     let selected: string | undefined;
+    let attemptedEffort = false;
     for (const key of keys) {
       const value = requestedConfig[key];
       if (value === undefined || value === null || (typeof value === "string" && !value.trim())) continue;
       const level = typeof value === "string" ? value.trim() : value;
       if (level === "auto") continue;
+      attemptedEffort = true;
       try {
         if (codex) {
           resolvePaperclipRunnerNativeProviderInput({ backend: "codex_app_server", adapterConfig: {
@@ -2614,16 +2626,25 @@ export function agentRoutes(
           }
         }
       } catch (error) {
+        if (fields) {
+          fields.push(key);
+          continue;
+        }
         throw unprocessable(`Invalid reasoning level ${JSON.stringify(value)} (${key}): ${error instanceof Error ? error.message : String(error)}`);
       }
       selected ??= level as string;
+    }
+    if (fields) {
+      if (!setupOnly && !attemptedEffort) fields.push("modelReasoningEffort");
+      if (fields.length) throw nativeCodexHireChoiceError(fields);
     }
     if (claude && !native && !claudeLocalReasoningEffortsForModel(asNonEmptyString(adapterConfig.model) ?? DEFAULT_CLAUDE_LOCAL_MODEL).includes(selected ?? "medium")) {
       throw unprocessable("Claude reasoning effort is not supported for this model");
     }
     const next = { ...adapterConfig };
     for (const key of keys) delete next[key];
-    next[ownKey] = selected ?? "medium";
+    const leaveEffortUnset = (strictNativeCodex && setupOnly) || (codex && nativeCodexChoices === "provider-default");
+    if (selected !== undefined || !leaveEffortUnset) next[ownKey] = selected ?? "medium";
     return next;
   }
 
@@ -4887,16 +4908,25 @@ export function agentRoutes(
     }
     if (inheritRuntimeFrom === "caller" && hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
     let configurationWarnings: AgentConfigurationWarning[] = [];
-    if (inheritRuntimeFrom !== "caller")
-    hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
-    if (hireInput.adapterType === "paperclip_runner" && hireInput.adapterConfig?.provider === "pi_rpc") {
-      if (inheritRuntimeFrom !== "caller")
-      hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role);
+    const submittedNativeHire = hireInput.adapterType === "paperclip_runner";
+    if (inheritRuntimeFrom !== "caller") {
+      hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
+      if (submittedNativeHire && hireInput.adapterConfig?.provider === "pi_rpc") {
+        hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role);
+      }
     }
+    const inheritedHireConfig = inheritRuntimeFrom === "caller" ? hireInput.adapterConfig : undefined;
     Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner, pluginWorkers: options.pluginWorkerManager,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
-    if (inheritRuntimeFrom !== "caller")
-    hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role);
+    if (inheritRuntimeFrom !== "caller") {
+      if (submittedNativeHire && hireInput.adapterType === "codex_local" && requestedHireConfig.provider === "codex") {
+        hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, DEFAULT_CODEX_LOCAL_MODEL);
+      }
+      hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role, submittedNativeHire ? "required" : undefined);
+    } else if (inheritedHireConfig && hireInput.adapterType === "paperclip_runner" && agentHarnessType(hireInput.adapterType, hireInput.adapterConfig) === "codex_local") {
+      // Validate only stored picks, without applying defaults or rewriting inherited settings.
+      applyReasoningCreateDefaults(hireInput.adapterType, inheritedHireConfig, inheritedHireConfig, false, hireInput.role, "required");
+    }
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
@@ -5260,14 +5290,21 @@ export function agentRoutes(
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
     assertExternalInstructionsAdmin(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
     let configurationWarnings: AgentConfigurationWarning[] = [];
+    const submittedNativeCreate = createInput.adapterType === "paperclip_runner";
     createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
-    if (createInput.adapterType === "paperclip_runner" && createInput.adapterConfig?.provider === "pi_rpc") {
+    if (submittedNativeCreate && createInput.adapterConfig?.provider === "pi_rpc") {
       createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId), createInput.role);
     }
     await inheritCallerEnvironment(req, companyId, createInput);
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
       pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
-    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId), createInput.role);
+    if (submittedNativeCreate && createInput.adapterType === "codex_local" && requestedCreateConfig.provider === "codex") {
+      createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, DEFAULT_CODEX_LOCAL_MODEL);
+    }
+    const nativeCodexChoices = submittedNativeCreate
+      ? req.actor.type === "agent" ? "required" : "provider-default"
+      : undefined;
+    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId), createInput.role, nativeCodexChoices);
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
@@ -7774,8 +7811,8 @@ export function agentRoutes(
     // owns its undelivered input, not its already-recorded terminal status.
     // A Stop that carries a request id is the ordinary door's: its request-id rules decide it.
     if (!requestId && !["running", "queued"].includes(existing.status)) {
-      // A failed start's scheduled retry belongs to the stopped run: the same Stop withdraws it, on both doors.
-      // It goes first, so a Stop that is refused here has handed nothing back.
+      // A visible scheduled retry is still withdrawable. The locked startup reread below
+      // separately fences retirement renewal if the failed run still owns the task claim.
       if (existing.status === "failed") await withdrawRetry(existing);
       const settled = await settleStartupStop();
       if (settled) {
@@ -7823,14 +7860,15 @@ export function agentRoutes(
         if (typeof issueId !== "string" || !userId) return;
         await db.transaction(tx => returnQueuedStopInput(tx, { id: runId, companyId: existing.companyId, agentId: existing.agentId, issueId }, { userId, pressedAt })); };
       if (crossProcessWorkEnabled()) {
-        // One transaction records this press with its own target: the live turn, a hold for the
-        // first turn, or a no-op. The owner works from that record; this process only answers.
+        // One transaction admits against the current run and claim, not the route's initial status.
         const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
+        if (admitted.kind === "retirement_retry_stopped") await logStopActivity(admitted.run);
         // The owner that could not confirm the interrupt cancels the run: the press answers null (200)
         // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
+        if (admitted.kind === "finalization") await rejectStopOnHeldSave(current);
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, withoutRunLogBookkeeping(current), getActorInfo(req).actorId));
         return;
       }
@@ -7850,14 +7888,17 @@ export function agentRoutes(
           if (stoppedBeforeTurn.status === "running") await cancelStoppedRun();
           else {
             const settled = (await heartbeat.getRun(runId)) ?? stoppedBeforeTurn;
+            if (recordedRetirementRetryStop(settled)) await logStopActivity(settled);
             res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId));
           }
           return;
         }
         const [held] = await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))).returning({ id: heartbeatRuns.id });
-        // A hold whose own write matched no row (the run ended first) stopped nothing: no fence, no exemption.
+        // A hold whose write matched no row did not stop the turn. Only a separately
+        // admitted Stop on the failed Retry can veto retirement renewal here.
         if (!held) { await settle("missed"); const ended = (await heartbeat.getRun(runId)) ?? existing;
+          if (recordedRetirementRetryStop(ended)) await logStopActivity(ended);
           res.json(await runRedactions.redactForRun(ended.companyId, runId, withoutRunLogBookkeeping(ended), getActorInfo(req).actorId)); return; }
         await settle("confirmed");
         res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId));
@@ -7878,6 +7919,7 @@ export function agentRoutes(
       if (landed || outcome === "no_turn") {
         if (!landed) await settle(finishing?.resultId ? "accepted_result" : "missed", !finishing?.resultId);
         const stopped = (await heartbeat.getRun(runId)) ?? existing;
+        if (!landed && finishing?.resultId) await rejectStopOnHeldSave(stopped);
         res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, withoutRunLogBookkeeping(stopped), getActorInfo(req).actorId));
         return;
       }
@@ -7887,8 +7929,28 @@ export function agentRoutes(
     // Seam 0254: a Stop on a run still waiting in line returns the messages that woke it (never received), like 0247.
     if (existing.status === "queued") await returnWakeComments(db, existing);
     await cancelStoppedRun();
+    async function rejectStopOnHeldSave(run: typeof heartbeatRuns.$inferSelect) {
+      if (run.status !== "running" || !run.nativeIssueId) return;
+      const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+        .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "running"),
+          eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+          eq(heartbeatRuns.nativeIssueId, issueRecoveryActions.sourceIssueId)))
+        .where(and(eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, run.nativeIssueId),
+          eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.ownerType, "board"),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.cause, NATIVE_WORKSPACE_OWNER_UNVERIFIED),
+          sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}
+            and ${issueRecoveryActions.evidence}#>>'{owner,token}' is not null
+            and ${issueRecoveryActions.evidence}->'owner' = ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceFinalizationOwner'
+            and ${issueRecoveryActions.evidence}->>'workspaceOwnerStop' is null
+            and ${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' is distinct from 'resuming'`))
+        .limit(1);
+      if (hold) throw conflict("Stop did not interrupt a reply. The workspace save is on hold. An owner or administrator can choose “Confirm the previous server stopped” on this task after verifying that the previous server and its file copy stopped.");
+    }
     async function settleStartupStop() {
-      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null });
+      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId);
+    }
+    function recordedRetirementRetryStop(run: typeof heartbeatRuns.$inferSelect) {
+      return asRecord(run.resultJson?.retirementRetryStop)?.requestedAt === pressedAt;
     }
     async function returnWakeComments(target: Db, run: typeof heartbeatRuns.$inferSelect) {
       return returnPersonWakeComments(target, run, { pressedAt, userId: req.actor.userId ?? null });
@@ -7931,7 +7993,7 @@ export function agentRoutes(
     }
 
     if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation ||
-        (!requestId && existing.status === "failed" && run.status === "failed"))) {
+        recordedRetirementRetryStop(run) || (!requestId && existing.status === "failed" && run.status === "failed"))) {
       await logStopActivity(run);
       // Stop on a task still waiting in line: the run never started, so the
       // task should not keep looking in progress.

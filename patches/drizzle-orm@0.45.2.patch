@@ -1,0 +1,72 @@
+diff --git a/entity.cjs b/entity.cjs
+index f29518acaca7b22011184d0efe7c0e8961c4f8d8..90eb784ef22757edd224ab0c27f89af278d8ea54 100644
+--- a/entity.cjs
++++ b/entity.cjs
+@@ -37,16 +37,23 @@ function is(value, type) {
+       `Class "${type.name ?? "<unknown>"}" doesn't look like a Drizzle entity. If this is incorrect and the class is provided by Drizzle, please report this as a bug.`
+     );
+   }
+-  let cls = Object.getPrototypeOf(value).constructor;
+-  if (cls) {
+-    while (cls) {
+-      if (entityKind in cls && cls[entityKind] === type[entityKind]) {
+-        return true;
+-      }
+-      cls = Object.getPrototypeOf(cls);
++  const cls = Object.getPrototypeOf(value).constructor;
++  return cls ? entityKinds(cls).has(type[entityKind]) : false;
++}
++// Backport of drizzle-team/drizzle-orm aca01ac8 (drizzle-orm 1.0.0-rc.5): cache each class's entity kinds once
++// instead of walking its class chain on every failed check. Same answers; remove this patch with
++// drizzle-orm >= 1.0.0-rc.5.
++const entityKindsByClass = /* @__PURE__ */ new WeakMap();
++function entityKinds(cls) {
++  let kinds = entityKindsByClass.get(cls);
++  if (kinds === void 0) {
++    kinds = /* @__PURE__ */ new Set();
++    for (let c = cls; c; c = Object.getPrototypeOf(c)) {
++      if (entityKind in c) kinds.add(c[entityKind]);
+     }
++    entityKindsByClass.set(cls, kinds);
+   }
+-  return false;
++  return kinds;
+ }
+ // Annotate the CommonJS export names for ESM import in node:
+ 0 && (module.exports = {
+diff --git a/entity.js b/entity.js
+index d940b54e243fc7cc9046c5411e47781d37a2b451..37ed98bedb55e6e9b4786291ce99aa6f167bfb18 100644
+--- a/entity.js
++++ b/entity.js
+@@ -12,16 +12,23 @@ function is(value, type) {
+       `Class "${type.name ?? "<unknown>"}" doesn't look like a Drizzle entity. If this is incorrect and the class is provided by Drizzle, please report this as a bug.`
+     );
+   }
+-  let cls = Object.getPrototypeOf(value).constructor;
+-  if (cls) {
+-    while (cls) {
+-      if (entityKind in cls && cls[entityKind] === type[entityKind]) {
+-        return true;
+-      }
+-      cls = Object.getPrototypeOf(cls);
++  const cls = Object.getPrototypeOf(value).constructor;
++  return cls ? entityKinds(cls).has(type[entityKind]) : false;
++}
++// Backport of drizzle-team/drizzle-orm aca01ac8 (drizzle-orm 1.0.0-rc.5): cache each class's entity kinds once
++// instead of walking its class chain on every failed check. Same answers; remove this patch with
++// drizzle-orm >= 1.0.0-rc.5.
++const entityKindsByClass = /* @__PURE__ */ new WeakMap();
++function entityKinds(cls) {
++  let kinds = entityKindsByClass.get(cls);
++  if (kinds === void 0) {
++    kinds = /* @__PURE__ */ new Set();
++    for (let c = cls; c; c = Object.getPrototypeOf(c)) {
++      if (entityKind in c) kinds.add(c[entityKind]);
+     }
++    entityKindsByClass.set(cls, kinds);
+   }
+-  return false;
++  return kinds;
+ }
+ export {
+   entityKind,
