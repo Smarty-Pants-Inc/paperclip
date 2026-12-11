@@ -134,6 +134,7 @@ import {
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -983,6 +984,13 @@ function isStrandedIssueRecoveryIssue(
   issue: Pick<RecoveryIssue, "originKind">,
 ) {
   return isStrandedIssueRecoveryOriginKind(issue.originKind);
+}
+
+function isManualPauseStop(latestRun: NonNullable<LatestIssueRun>): boolean {
+  const evidence = parseObject(parseObject(latestRun.resultJson).pauseStopEvidence);
+  const holds = parseObject(evidence.pauseStop).holds;
+  return isGovernancePauseStop({ status: latestRun.status, resultJson: evidence })
+    && Array.isArray(holds) && holds.includes("manual");
 }
 
 /**
@@ -5272,7 +5280,8 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         latestRun?.agentId === agentId &&
         latestRun.status === "cancelled" &&
-        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
+        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId)
+          || (agent.lifecycleHolds.includes("manual") && isManualPauseStop(latestRun)))
       ) {
         result.skipped += 1;
         continue;
