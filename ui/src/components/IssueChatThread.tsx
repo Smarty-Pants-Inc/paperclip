@@ -108,6 +108,7 @@ import {
   type IssueChatTranscriptEntry,
   type SegmentTiming,
 } from "../lib/issue-chat-messages";
+import { queuedInterruptUnavailableReason } from "../lib/issue-queued-comment-queue";
 import type {
   AskUserQuestionsAnswer,
   AskUserQuestionsInteraction,
@@ -2145,7 +2146,7 @@ function IssueChatUserMessage({
             >
               {queueBadgeLabel}
             </Badge>
-            {onInterruptQueued ? (
+            {onInterruptQueued && !queuedInterruptUnavailableReason(custom.chatDeliveryIntent) ? (
               <Button
                 size="sm"
                 variant="outline"
