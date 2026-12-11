@@ -4,7 +4,8 @@ import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { persistActivity } from "../activity-log.js";
-import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
+import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { NativePredecessorRetirementUnprovenError, PORT_HOLDER_RECOVERY_BLOCKED_REASON } from "./predecessor-retirement.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
 
 export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
@@ -32,7 +33,10 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   'runnerInstanceId:typeof state.runnerInstanceId==="string"?state.runnerInstanceId:undefined,',
   'outbox:Array.isArray(state.outbox)?(state.outbox.length?[true]:[]):undefined,',
   'pendingTerminalDelivery:state.pendingTerminalDelivery===null?null:true,',
-  'pendingProviderCleanup:state.pendingProviderCleanup==null?undefined:true,warmTransition:state.warmTransition==null?undefined:true};',
+  'pendingProviderCleanup:state.pendingProviderCleanup==null?undefined:true,warmTransition:state.warmTransition==null?undefined:true,',
+  // The last turn event the Runner holds unacknowledged is a terminal: its turn ended. Only a controller acknowledges events.
+  'turnEnded:Array.isArray(state.outbox)&&state.outbox.reduce((ended,event)=>event?.eventType==="turn.started"?false',
+  ':["turn.completed","turn.failed","turn.cancelled","turn.interrupted"].includes(event?.eventType)?true:ended,false)};',
   'const encodedState=compact?Buffer.from(JSON.stringify(compact)).toString("base64"):"";',
   'const row=identity+"\\t"+encodedIdentity+"\\t"+encodedState+"\\n";hash.update(row);process.stdout.write(row);count++;',
   '}',
@@ -41,6 +45,8 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
 ].join("\n");
 
 const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "cancelled"]);
+/** Restart recovery failed this run and left its Runner alive and unowned in the sandbox. */
+const RECOVERY_BLOCKED_ERROR_CODE = "native_restart_recovery_blocked";
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type SandboxRunnerHolder = {
@@ -51,6 +57,10 @@ export type SandboxRunnerHolder = {
   processStartFingerprint: string | null;
   runId: string | null;
   idle: boolean;
+  /** No suspend or shutdown, provider cleanup or warm transition is in flight. */
+  quiet: boolean;
+  /** The Runner's own outbox ends its last turn with a terminal event. */
+  turnEnded: boolean;
 };
 
 function decode(value: string | undefined): string | null {
@@ -78,9 +88,11 @@ export function parseSandboxRunnerHolders(stdout: string): SandboxRunnerHolder[]
       || !runnerInstanceId || (fingerprint !== undefined && !/^linux:[0-9a-f-]+:[0-9]+$/.test(fingerprint))) continue;
     const state = parseObject(decode(encodedState));
     const runId = typeof state?.runId === "string" && state.runnerInstanceId === runnerInstanceId ? state.runId : null;
-    const idle = state !== null && Array.isArray(state.outbox) && state.outbox.length === 0
-      && state.pendingTerminalDelivery === null && state.pendingProviderCleanup == null && state.warmTransition == null;
-    holders.push({ identityPath, nonce, pid, runnerInstanceId, processStartFingerprint: fingerprint ?? null, runId, idle });
+    const quiet = state !== null && state.pendingTerminalDelivery === null && state.pendingProviderCleanup == null
+      && state.warmTransition == null;
+    const idle = quiet && state !== null && Array.isArray(state.outbox) && state.outbox.length === 0;
+    holders.push({ identityPath, nonce, pid, runnerInstanceId, processStartFingerprint: fingerprint ?? null, runId, idle,
+      quiet, turnEnded: quiet && state !== null && state.turnEnded === true });
   }
   return holders;
 }
@@ -235,10 +247,18 @@ export async function retireSandboxRunnerPortHolders(input: {
       continue;
     }
     if (!holder.runId || !RUN_ID_PATTERN.test(holder.runId)) throw unproven("unknown_owner");
-    const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+    const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
+      errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
     if (!owner) throw unproven("unknown_owner");
-    if (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle) {
+    // Restart recovery left this run's Runner unowned. Stop it only once its turn ended, or when it never
+    // started provider work and holds nothing; otherwise the next attempt rechecks it later.
+    const recoveryBlocked = owner.status === "failed" && owner.errorCode === RECOVERY_BLOCKED_ERROR_CODE;
+    const blockedProof = !recoveryBlocked || owner.agentId !== input.agentId ? null : holder.turnEnded ? "turn_ended"
+      : holder.idle && !await hasNativeExecutionStartEvidence(input.db, { companyId: input.companyId, id: holder.runId })
+        ? "no_provider_work" : null;
+    if (recoveryBlocked && !blockedProof) throw unproven(PORT_HOLDER_RECOVERY_BLOCKED_REASON);
+    if (!recoveryBlocked && (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle)) {
       throw unproven("owner_not_settled");
     }
     let outcome: "stopped" | "killed" = "stopped";
@@ -254,6 +274,13 @@ export async function retireSandboxRunnerPortHolders(input: {
       companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
       action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: input.runId, runId: input.runId,
       details: { holderRunId: holder.runId, holderRunnerInstanceId: holder.runnerInstanceId, holderStatus: owner.status, outcome,
+        providerLeaseId: input.providerLeaseId, ...(blockedProof ? { holderErrorCode: owner.errorCode, proof: blockedProof } : {}) },
+    });
+    // The blocked run's own record names who stopped its Runner, and why that was safe.
+    if (blockedProof) await persistActivity(input.db, {
+      companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
+      action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: holder.runId, runId: holder.runId,
+      details: { retiredByRunId: input.runId, holderRunnerInstanceId: holder.runnerInstanceId, outcome, proof: blockedProof,
         providerLeaseId: input.providerLeaseId },
     });
     await input.onLog?.("stdout",

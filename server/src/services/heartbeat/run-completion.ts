@@ -1449,7 +1449,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const settled = await settlePredecessorRetirementFallback(run, fallback, defer ? run.issueId : null);
     if (settled && "run" in settled) {
       const schedule = async (cleanupSettled: boolean) => {
-        const result = cleanupSettled ? await schedulePredecessorRetirementContinuation(settled.run, agent) : null;
+        const result = cleanupSettled
+          ? await schedulePredecessorRetirementContinuation(settled.run, agent, fallback.recheckHolder === true) : null;
         if (result?.outcome !== "scheduled") await recordPredecessorRetirementRetryRefusal(run);
         return result;
       };
@@ -1497,14 +1498,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     return { run };
   }
 
-  async function schedulePredecessorRetirementContinuation(run: Run, agent: Agent) {
+  /** A recovery-blocked run's Runner may still be in its turn: recheck it later, bounded, never at once. */
+  const RECOVERY_BLOCKED_HOLDER_RECHECK = { delayMs: 5 * 60_000, maxAttempts: 12 };
+
+  async function schedulePredecessorRetirementContinuation(run: Run, agent: Agent, recheckHolder = false) {
     // An answered interaction keeps its own wake, so the retry still carries
     // the answer as a resolved-interaction continuation, in the uncharged lane.
     const wakeReason = isResolvedInteractionContinuationWakeContext(run.contextSnapshot)
       || allowsIssueInteractionWake(parseObject(run.contextSnapshot), ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
       ? readNonEmptyString(parseObject(run.contextSnapshot).wakeReason) : null;
     return scheduleBoundedRetryForRun(run, agent, { retryReason: INTERRUPTED_PREPARATION_RETRY_REASON,
-      ...(wakeReason ? { wakeReason } : {}) }).catch((retryError) => {
+      ...(wakeReason ? { wakeReason } : {}), ...(recheckHolder ? RECOVERY_BLOCKED_HOLDER_RECHECK : {}) }).catch((retryError) => {
       logger.warn({ err: retryError, runId: run.id }, "failed to re-queue a run whose predecessor could not be retired");
       return null;
     });
