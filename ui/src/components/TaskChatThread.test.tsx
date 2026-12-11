@@ -2968,7 +2968,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     });
     expect(container.textContent?.match(/Waiting to resume/g)).toHaveLength(2);
     expect(container.textContent).not.toContain("Couldn't start");
-    expect(container.textContent).toContain(runtimeMode === "native" ? "Run cancelled" : "Stopped");
+    expect(container.textContent).toContain(runtimeMode === "native" ? "Run cancelled" : "Couldn't finish");
   });
 
   it("shows cancellation after native progress without offering a retry", () => {
