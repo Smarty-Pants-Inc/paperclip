@@ -93,15 +93,15 @@ For production, use a hosted PostgreSQL provider. [Supabase](https://supabase.co
 
 ### Connection string
 
-Supabase offers two connection modes:
+Supabase offers a direct connection and pooled connections ([Connect to your database](https://supabase.com/docs/guides/database/connecting-to-postgres), read 2026-12-09):
 
-**Direct connection** (port 5432) — use for migrations and one-off scripts:
+**Direct connection** (`db.[PROJECT-REF].supabase.co`, port 5432) — reaches PostgreSQL itself. Use it for migrations and one-off scripts:
 
 ```
-postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
+postgres://postgres:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres
 ```
 
-**Connection pooling via Supavisor** (port 6543) — use for the application:
+**Pooled connections** — the shared pooler (Supavisor) on `aws-0-[REGION].pooler.supabase.com`, port 5432 in session mode and port 6543 in transaction mode, and the dedicated pooler on `db.[PROJECT-REF].supabase.co:6543`. Port 5432 alone does not mean a direct connection:
 
 ```
 postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres
@@ -112,14 +112,14 @@ postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:
 For the application runtime, use a direct PostgreSQL connection unless the database client has explicit prepared-statement configuration for your pooling mode:
 
 ```sh
-DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
+DATABASE_URL=postgres://postgres:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres
 ```
 
 If you later run the app with a pooled runtime URL, set `DATABASE_MIGRATION_URL` to the direct connection URL. Paperclip uses it for startup schema checks/migrations and plugin namespace migrations, while the app continues to use `DATABASE_URL` for runtime queries:
 
 ```sh
 DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres
-DATABASE_MIGRATION_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
+DATABASE_MIGRATION_URL=postgres://postgres:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres
 ```
 
 If your transaction-mode pooler does not support protocol-level named prepared statements, set `DATABASE_PREPARED_STATEMENTS=false`. If your pooler supports them, you can opt in with `DATABASE_PREPARED_STATEMENTS=true`. Check your provider's pooler configuration before you enable this setting. Keep `DATABASE_MIGRATION_URL` on a direct connection. Do not edit database client source files as part of deployment setup.
@@ -127,8 +127,8 @@ If your transaction-mode pooler does not support protocol-level named prepared s
 ### Push the schema
 
 ```sh
-# Use the direct connection (port 5432) for schema changes
-DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@...5432/postgres \
+# Use the direct connection for schema changes
+DATABASE_URL=postgres://postgres:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres \
   pnpm db:migrate
 ```
 
@@ -345,6 +345,18 @@ array lists every packed migration in journal order with `idx`, `tag`,
 `compatibility`, `classified` (the classifier's verdict before an override),
 `override`, `overrideJustification`, and `reasons`.
 
+### Refusing a newer schema
+
+By default a build starts against a database that has migrations it does not
+have, so the previous release keeps serving after an `online_compatible`
+migration. A deployment that rolls back across migrations can make that a
+refusal instead. With `PAPERCLIP_MIGRATION_REFUSE_NEWER_SCHEMA=true`, the server
+refuses to start when the database has an applied migration that this build
+has no file for, recorded after this build's newest migration. The message
+names both migrations. Roll forward to a build that has the newer migration, or
+set the flag to `false` deliberately after draining running work. Builds from
+before this check do not refuse.
+
 ## Migration authoring checklist
 
 Older embedded databases can use `SQL_ASCII`. Test encoding-sensitive SQL on
@@ -425,11 +437,80 @@ PostgreSQL 14+; embedded PostgreSQL uses 18). See the
 The process-local intent survives coordinator replacement, but not process exit.
 Startup scans recover committed queue rows. Independent DB clients, other
 processes, late transactions from an old process, and database failover need an
-explicit ownership/wake protocol; these signals are not cross-process messaging.
+explicit ownership/wake protocol; the process-local signals alone do not cover them.
 Use the same root client for in-process writers. New queue insertion paths must
 register before writing, or they can remain unseen until the next startup or
 another notification. Tests should verify both the producer and its outer
 transaction boundary.
+
+Outside volume-free mode, `PAPERCLIP_CROSS_PROCESS_WORK=true` opts in to one
+PostgreSQL `LISTEN` connection per server process, with no polling queries. It
+uses the runtime database connection string by default, or
+`PAPERCLIP_DATABASE_LISTEN_URL` when set. Leave the setting unset for
+process-local behavior. Volume-free mode continues to use its existing overlap
+listener.
+
+With `PAPERCLIP_CROSS_PROCESS_WORK=true`, a server whose boot another server
+fenced can no longer write. Every connection of the process sends
+`application_name` `paperclip:<boot id>`; URL and pool names do not replace
+it. Before its first query, each new physical connection checks its tag and
+backend process ID, and is refused once another server has decided to fence
+the boot. The server then stops. The fencing server first commits that
+decision ("closing"): one transaction locks its own row and the boot's row and
+re-checks, by the database clock, that the boot's lease is past its grace and
+that the fencing server may fence it. From then on the boot's renewals, lease
+writes, claims and new connections are refused. Then any server ends every
+session of this database with the boot's exact tag (`pg_terminate_backend`
+with a timeout), confirms each one has exited, and only then publishes the
+fence. This needs PostgreSQL 14 or later,
+and the same database role on every server, or a role that can signal the
+others (`pg_signal_backend`). `PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS`
+must list every endpoint the server connects to (`DATABASE_URL`,
+`DATABASE_MIGRATION_URL`, `PAPERCLIP_DATABASE_LISTEN_URL`), as `host:port` or
+`host:port/database`. Listing an endpoint states that it reaches PostgreSQL
+directly, with no transaction or session pooler. Startup fails when the list
+is missing or does not name an endpoint. On Supabase, list
+`db.[PROJECT-REF].supabase.co:5432`; never list a `*.pooler.supabase.com`
+host or port 6543. Without the switch the setting is not read.
+With the setting on, startup also creates the `process_work_claims` table if it
+is missing, through the migration connection when one is set, and adds the
+`claimed_at` and `claimant_role` columns to a table an earlier build created. The table is not
+part of the migration sequence, and its definition lives outside `schema/` so
+`db:generate` does not emit it. The `instance_scan_leases` table, one row per
+shared scan, is created the same way; each row names the controller boot that
+runs that scan and when its hold lapses. A database that an earlier build ran
+with the switch on also has that build's one-row `instance_scan_lease` table. This build neither
+reads nor writes it, and keeps it so that a rollback works: a build before
+`instance_scan_leases` reads the one-row table again. Old and new controllers
+admit by different tables, so while both builds run, a shared scan can run on
+one controller of each; its writes stay row-guarded. Stop the controllers of
+one build before starting the other's to avoid the duplicate passes.
+
+Durable delivery queues cross the connection. Any process can publish a queue
+write even if it has no worker for that queue. By default only controllers
+receive it, and it reaches every local worker or observer of that queue. An
+explicit topic registration overrides that default (including its receipt
+roles and payload options); other topics do not cross. Receipt roles limit consumption, not publication. A batch
+publisher can opt in to receiving its own commits through the listener, in
+PostgreSQL commit order. Batches use one notifying statement at outer commit,
+with up to 32 envelopes per topic, each under 8,000 UTF-8 bytes and containing
+items of at most 7,000 JSON-encoded UTF-8 bytes. A batch exceeding either bound
+sends one unscoped wake instead. A listener reconnect or an unscoped wake
+requires consumers to rediscover work from durable state.
+
+An API-only process does not run local delivery workers. Its queue writes
+publish settlement only after commit and do not keep a local XID to reconcile.
+The controller reads the durable queue on notification or reconnect.
+
+With cross-process work enabled, queued-run wakes can name an agent or run.
+Startup, reconnect, and company-wide policy changes still reconcile broadly.
+Agent timer discovery runs on the ready controller with the lowest lease
+creation epoch (boot ID breaks ties). A readiness change triggers fresh
+schedule discovery; the existing database claim still protects each due slot.
+Issue monitors and routine schedules are not part of this election. A process
+that owns runs must keep the heartbeat scheduler on: with the setting enabled,
+it refuses to start with `HEARTBEAT_SCHEDULER_ENABLED=false` unless
+`PAPERCLIP_SERVER_ROLE=api`.
 
 ## Plugin database namespaces
 

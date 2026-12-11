@@ -1,7 +1,8 @@
 import { groupImageResources } from "./image-resources";
 import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerLookup, useTaskChatAnswerBoundary, useTaskChatRunItemPlacement, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
-import { RunnerReasoningDisplay } from "./reasoning-display";
-import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
+import { RunnerReasoningDisplay, useFinishedInlineReasoning } from "./reasoning-display";
+import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
+import { useTaskChatExpansion } from "./expansion-state";
 import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
@@ -23,7 +24,7 @@ import type {
 } from "./task-chat-model";
 import { TaskChatAgentIdentity, TaskChatAnswerIdentity, TaskChatBubble } from "./TaskChatBubble";
 import { pendingRunWaitLabel } from "@/lib/run-wait-label";
-import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice } from "./TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice, type TaskChatRunClock } from "./TaskChatAnswerFooter";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
@@ -175,9 +176,11 @@ function runnerWaitingLabel({ runId, status, execution, preparationLabel }: Runn
   if (status === "stopping") return "Stopping…";
   if (isTerminalRunStatus(status)) return null;
   if (execution && (execution.cause || !["working", "reconnecting", "queued"].includes(execution.phase))) return execution.label;
-  if (preparationLabel) return preparationLabel === "Starting…" && waitingToStart ? WAITING_TO_START_LABEL : preparationLabel;
+  if (preparationLabel) return preparationLabel === "Starting…"
+    ? waitingToStart ? WAITING_TO_START_LABEL : "Getting ready"
+    : preparationLabel;
   if (execution && execution.phase !== "working") return execution.label;
-  return status === "queued" && runId ? "Queued" : waitingToStart ? WAITING_TO_START_LABEL : status === "queued" ? "Starting…" : null;
+  return status === "queued" && runId ? "Queued" : waitingToStart ? WAITING_TO_START_LABEL : null;
 }
 
 /** A run's queued turn with no named hold, past the startup grace period. */
@@ -207,11 +210,13 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   </TaskChatAnswerIdentity>;
 }
 
-function TaskChatRunnerReply({ item, streaming, before, footer }: {
+function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer, hideBubble }: {
   item: TaskChatMessageItem;
+  commentAnchorId?: string;
   streaming: boolean;
   before: ReactNode;
   footer: ReactNode;
+  hideBubble: boolean;
 }) {
   const reply = useRef<HTMLDivElement>(null);
   const nextWordAt = useRef(0);
@@ -234,10 +239,11 @@ function TaskChatRunnerReply({ item, streaming, before, footer }: {
     });
     nextWordAt.current = now + delay + words.length * step;
   }, [streaming, item.text]);
+  if (hideBubble) return <>{before}</>;
   return (
     <div className="w-full" data-testid="task-chat-final-response">
       {before}
-      <div ref={reply}>
+      <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined}>
         <MarkdownWordStreaming.Provider value={streaming}>
           <TaskChatBubble
             item={{ ...item, timestamp: item.timestamp ?? formatTaskChatTimestamp(item.atMs) }}
@@ -251,13 +257,21 @@ function TaskChatRunnerReply({ item, streaming, before, footer }: {
   );
 }
 
-export function TaskChatRunnerTurn({
+export function TaskChatRunnerTurn(props: Parameters<typeof RunnerTurnContent>[0]) {
+  return <RunnerReasoningDisplay><RunnerTurnContent {...props} /></RunnerReasoningDisplay>;
+}
+
+function RunnerTurnContent({
   runId,
   agentName,
   agentIcon,
   agent,
   items,
   finalResponse,
+  savedFinalIsStopMarker = false,
+  nativeStopMarkerId,
+  savedStopMarkerId,
+  finalCommentAnchorId,
   savedResponses,
   readReceipt,
   status,
@@ -267,6 +281,7 @@ export function TaskChatRunnerTurn({
   startupSessionResumed = false,
   startedAtMs,
   finishedAtMs,
+  finalRunClock,
   activityUnavailable = false,
   workHistory,
   allowSummaryFallback = true,
@@ -291,6 +306,13 @@ export function TaskChatRunnerTurn({
   items: readonly TaskChatItem[];
   /** Thread-owned final; null leaves saved replies in their own bubbles. */
   finalResponse?: TaskChatMessageItem | null;
+  /** The selected final is the receipt-identified saved marker. */
+  savedFinalIsStopMarker?: boolean;
+  /** The exact native and saved copies may also be present outside the final slot. */
+  nativeStopMarkerId?: string;
+  savedStopMarkerId?: string;
+  /** Saved-comment permalink whose standalone wrapper was removed. */
+  finalCommentAnchorId?: string;
   /** Every durable answer owned by this segment, in addition to its final. */
   savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
@@ -303,6 +325,7 @@ export function TaskChatRunnerTurn({
   startupSessionResumed?: boolean;
   startedAtMs: number | null;
   finishedAtMs?: number | null;
+  finalRunClock?: TaskChatRunClock;
   activityUnavailable?: boolean;
   workHistory?: import("./task-chat-model").TaskChatTurnItem["workHistory"];
   allowSummaryFallback?: boolean;
@@ -333,6 +356,9 @@ export function TaskChatRunnerTurn({
     decision: TaskChatRuntimeRequestDecision,
   ) => void | Promise<void>;
 }) {
+  const inlineReasoning = useFinishedInlineReasoning();
+  const [workHistoryExpanded, setWorkHistoryExpanded] = useTaskChatExpansion(`${turnId}:work`, false);
+  const [stoppedWorkExpanded, setStoppedWorkExpanded] = useTaskChatExpansion(`${turnId}:stopped-work`, true);
   const answerFor = useTaskChatAnswerLookup();
   const dockRunId = useTaskChatSessionRun();
   const placeWorkAt = useTaskChatRunItemPlacement(runId, true);
@@ -395,7 +421,7 @@ export function TaskChatRunnerTurn({
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
   const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
-    item.kind !== "message" || !savedIds.has(answerFor(item.id)?.answerId ?? item.id),
+    item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
@@ -405,29 +431,66 @@ export function TaskChatRunnerTurn({
   const streamingProse = latestItem?.kind === "message" && latestItem.author === "agent" &&
     latestItem.streaming && latestItem.text.trim() && !waitingForContinuation ? latestItem : undefined;
   const response = final ?? streamingProse;
+  const savedMarkerResponse = response != null && response === final && savedFinalIsStopMarker && response.id === finalResponse?.id;
+  // A saved final uses the handoff even if the native id also matches.
+  const nativeMarkerResponse = !savedMarkerResponse && response != null && response === final && response.id === nativeStopMarkerId;
+  // The parent supplies answer completion, or the stored terminal run end
+  // only when no final exists. First draw and wall time never end the clock.
+  const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
+    ? null : finishedAtMs - startedAtMs);
+  const showFooter = Boolean((terminal || pendingWait) &&
+    (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice));
+  // Only this segment's timed Stop footer replaces a saved marker. A wait
+  // or another notice can occupy the footer without rendering that label.
+  const replacesSavedStopMarker = showFooter && personStopped && duration != null && pendingWait == null && !footerNotice;
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, response?.text),
+    omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text),
     !terminal && status !== "stopping",
     Boolean(final),
   ));
+  // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
+  const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff");
+  const completedDisclosure = !failed && !personStopped && !carriesTaskCards && Boolean(response || savedResponses?.length);
+  const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
+  const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
+    row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
+  const compactWorkDisclosure = completedDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
+  const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
-  const renderRow = (row: (typeof timelineRows)[number]) => <div
-    key={`${runId ?? "run"}:${row.id}`}
-    className="min-w-0"
-    data-testid="task-chat-turn-timeline-row"
-    data-timeline-row-id={row.id}
-    data-thread-anchor={row.id}
-  >
-    <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
-    {row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row} />
+  const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
+    row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row}
+      expanded={personStopped ? stoppedWorkExpanded : compactWorkDisclosure ? workHistoryExpanded : undefined}
+      onExpandedChange={personStopped ? setStoppedWorkExpanded : compactWorkDisclosure ? setWorkHistoryExpanded : undefined} />
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
       : row.kind === "marker" ? <TaskChatMarker item={row} />
       : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
-      : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null}
-  </div>;
+      : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null;
+
+  const renderRow = (row: (typeof timelineRows)[number], history?: typeof workHistory) => {
+    const disclosureRow = row.kind === "activity_phase" || row.kind === "subagent_group";
+    return <div
+      key={`${runId ?? "run"}:${row.id}`}
+      className="min-w-0"
+      data-testid="task-chat-turn-timeline-row"
+      data-timeline-row-id={row.id}
+      data-thread-anchor={row.id}
+    >
+      <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
+      {disclosureRow && completedDisclosure ? <TaskChatRunnerTimeline
+        turnId={`${turnId}:${row.id}`}
+        rows={[row]}
+        completed
+        history={history}
+        spanScope={inlineOwnsReasoning ? turnId : undefined}
+        renderChild={renderTimelineChild}
+        expanded={workHistoryExpanded}
+        onExpandedChange={setWorkHistoryExpanded}
+      /> : renderTimelineChild(row)}
+    </div>;
+  };
   const finalId = response ? readReceipt?.id ?? response.id : undefined;
   const parts: (AnswerGroupPart & { authoredAtMs?: number })[] = [];
   // A newer native final can advance the segment clock while an earlier saved
@@ -443,9 +506,10 @@ export function TaskChatRunnerTurn({
   </> });
   // The compact disclosure can fetch omitted work, but that work must render
   // back through its authored slots, not as one block above the reply.
-  if (workHistory?.label && !failed && (final || savedResponses?.length)) {
+  if (compactWorkDisclosure && !historyDisclosurePhaseId) {
     parts.push({ key: "inspect-work-history", content: <TaskChatRunnerTimeline
-      key={turnId} turnId={turnId} rows={[]} completed history={workHistory} renderChild={() => null} /> });
+      key={turnId} turnId={turnId} rows={[]} completed history={workHistory} renderChild={() => null}
+      expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
   }
   for (const row of timelineRows) {
     if (row.kind !== "activity_phase") {
@@ -474,14 +538,24 @@ export function TaskChatRunnerTurn({
       // A tool-only fragment must not inherit the phase's earlier prose.
       const fragment = pieces.length === 1 ? row : { ...row, ...piece, interstitial: piece.interstitial, id: `${row.id}:receipt:${index}` };
       const answerId = piece.interstitial && answerFor(piece.interstitial.id) ? piece.interstitial.id : undefined;
-      parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment) });
+      const fragmentHistory = !compactRows && !inlineOwnsReasoning && row.id === historyDisclosurePhaseId && index === pieces.length - 1 ? workHistory : undefined;
+      parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment, fragmentHistory) });
     }
+  }
+  if (compactRows && workHistory) for (const row of compactRows) {
+    const index = parts.findIndex(part => part.authoredAtMs !== undefined && part.authoredAtMs > row.atMs);
+    parts.splice(index < 0 ? parts.length : index, 0, {
+      key: row.id, authoredAtMs: row.atMs, timeline: true,
+      placement: placeWorkAt(row.atMs, row.eventSeq),
+      content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory} />,
+    });
   }
   // Earlier saved answers remain in this segment when a newer final arrives.
   // Their native first-authored times choose insertion points independently of
   // the current final's completion clock or the order of persistence receipts.
   for (const reply of savedResponses ?? []) {
-    if (reply.id === final?.id) continue;
+    const savedStopMarker = reply.id === savedStopMarkerId;
+    if (reply.id === final?.id || (savedStopMarker && replacesSavedStopMarker)) continue;
     const authoredAtMs = reply.authoredAtMs ?? taskChatAuthoredAt(reply);
     const laterIndex = authoredAtMs === undefined ? -1 : parts.findIndex(part =>
       part.authoredAtMs !== undefined && part.authoredAtMs > authoredAtMs);
@@ -491,23 +565,22 @@ export function TaskChatRunnerTurn({
       content: <div className="w-full" data-testid="task-chat-saved-response">
         <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
-          animateEntry={false} hideAgentIdentity footer={
+          animateEntry={false} hideAgentIdentity footer={savedStopMarker ? null :
             <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} />
           } />
       </div>,
     });
   }
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length);
-  // The parent supplies answer completion, or the stored terminal run end
-  // only when no final exists. First draw and wall time never end the clock.
-  const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
-    ? null : finishedAtMs - startedAtMs);
+  // A response wake can complete the answer while leaving the conversation open.
+  const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
+    !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
   // A person's Stop has one run ending, even if the provider seals its answer
   // and later reports success. Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} endingOwnedByRun={personStopped} /> : null;
-  const footer = (terminal || pendingWait) && (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
+        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse} /> : null;
+  const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
       ? "" : answerEndState({ duration, failed, personStopped,
@@ -522,7 +595,9 @@ export function TaskChatRunnerTurn({
       part.authoredAtMs !== undefined && part.authoredAtMs > finalAuthoredAt);
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: "response-shell", answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <TaskChatRunnerReply
       item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent }}
+      commentAnchorId={finalId === finalCommentAnchorId ? finalCommentAnchorId : undefined}
       streaming={!terminal && Boolean(response.streaming)} footer={answerFooter}
+      hideBubble={nativeMarkerResponse || (savedMarkerResponse && replacesSavedStopMarker)}
       before={<><TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} />
         <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /></>}
     /> });
@@ -548,7 +623,7 @@ export function TaskChatRunnerTurn({
   };
 
   return (
-    <RunnerReasoningDisplay><TaskChatShimmerScope items={items}><ToolCallProgressRunProvider runId={runId}><div
+    <TaskChatShimmerScope items={items}><ToolCallProgressRunProvider runId={runId}><div
       className="group/runner flex min-w-0 flex-col"
       data-testid="task-chat-runner-turn"
       data-phase={status === "queued" ? "startup" : undefined}
@@ -563,6 +638,6 @@ export function TaskChatRunnerTurn({
       {footer}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
-    </div></ToolCallProgressRunProvider></TaskChatShimmerScope></RunnerReasoningDisplay>
+    </div></ToolCallProgressRunProvider></TaskChatShimmerScope>
   );
 }

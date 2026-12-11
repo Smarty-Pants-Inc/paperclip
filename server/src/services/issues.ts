@@ -31,10 +31,11 @@ import { assertOnboardingFirstTaskCreationAllowed, assertOnboardingFirstTaskDepe
 import { readPersistedConfirmationDecision } from "./confirmation-decision.js";
 import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuationWake } from "./chat-interaction-continuation.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
+import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-final-comment-receipt.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
-import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
+import { assertNoCaseHandoffMutation, bindTerminalCaseHandoffToReviewEntry, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
@@ -231,11 +232,15 @@ import {
 } from "./native-runtime/native-chat-review-presentation.js";
 import {
   applyIssueExecutionPolicyTransition,
+  assertExpectedExecutionStageMatch,
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
 } from "./issue-execution-policy.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { sandboxProviderForAssignee } from "./agent-runner-selection.js";
+import { resolvePluginSandboxProviderConfigSchema } from "./plugin-environment-driver.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { redactSensitiveText } from "../redaction.js";
 import {
@@ -246,6 +251,7 @@ import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { getDefaultCompanyGoal } from "./goals.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
+import { assertAssigneesNotRetired, lockAgentWork } from "./hiring-manager.js";
 import {
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
   isExternalChatPresentationContext,
@@ -2148,6 +2154,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   allowDuplicate?: boolean;
   assertCanReuseIssue?: (issue: typeof issues.$inferSelect, tx: Db) => Promise<void>;
   assertCanCreateIssue?: (tx: DbTransaction) => Promise<void>;
+  /** Route check for a new task only: runs in the transaction once the idempotency lookup finds no stored task, before any insert. */
+  assertNewIssueAllowed?: () => Promise<void>;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
 };
 type IssueChildCreateInput = IssueCreateInput & {
@@ -2163,6 +2171,8 @@ type AcceptedPlanDecompositionInput = {
   actorAgentId?: string | null;
   actorUserId?: string | null;
   actorRunId?: string | null;
+  /** Route check for a new claim only: runs in the claim transaction once its lookup finds no claim, before any write. */
+  assertNewClaimAllowed?: () => Promise<void>;
 };
 type AcceptedPlanDocumentInteraction = {
   id: string;
@@ -6825,7 +6835,19 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
   const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
     eq(issues.id, comment.issueId), eq(issues.companyId, comment.companyId),
   )).for("no key update");
+  if (issue) await refuseParkedMessageWithAgent(tx, comment.issueId, comment.companyId, commentId);
   return Boolean(issue);
+}
+
+async function refuseParkedMessageWithAgent(tx: DbTransaction, issueId: string, companyId: string, commentId: string) {
+  const [locked] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
+    .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update");
+  const [live] = locked?.executionRunId ? await tx.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, locked.executionRunId), eq(heartbeatRuns.status, "running"))) : [];
+  const context = (live?.contextSnapshot ?? {}) as Record<string, { runId?: unknown; commentIds?: unknown } | undefined>;
+  const scoped = (list: { runId?: unknown; commentIds?: unknown } | undefined) => list?.runId === live?.id && Array.isArray(list?.commentIds) ? list.commentIds : null;
+  const held = scoped(context.parkedInputOpening) ?? scoped(context.parkedInputTaken) ?? [];
+  if (held.includes(commentId)) throw conflict("The message is already with the agent");
 }
 
 export function issueService(db: Db) {
@@ -8531,7 +8553,7 @@ export function issueService(db: Db) {
         assigneeAdapterOverrides: isCompactProjection ? sql<IssueRow["assigneeAdapterOverrides"]>`null` : issueListSelect.assigneeAdapterOverrides,
         originFingerprint: isCompactProjection ? sql<IssueRow["originFingerprint"]>`''` : issueListSelect.originFingerprint,
         monitorNotes: isCompactProjection ? sql<IssueRow["monitorNotes"]>`null` : issueListSelect.monitorNotes,
-        unblockDescriptor: isCompactProjection ? sql<IssueRow["unblockDescriptor"]>`null` : issueListSelect.unblockDescriptor,
+        unblockDescriptor: issueListSelect.unblockDescriptor,
         displayStatus: options?.omitDisplayStatus
           ? sql<IssueDisplayStatus>`${issues.status}`
           : issueListSelect.displayStatus,
@@ -10191,6 +10213,8 @@ export function issueService(db: Db) {
 
         const now = new Date();
         if (!existing) {
+          // An existing claim with the same request resumes or replays below without it, as a keyed replay does.
+          await data.assertNewClaimAllowed?.();
           const [created] = await tx
             .insert(issuePlanDecompositions)
             .values({
@@ -10503,6 +10527,7 @@ export function issueService(db: Db) {
         allowDuplicate,
         assertCanReuseIssue,
         assertCanCreateIssue,
+        assertNewIssueAllowed,
         onDeduplicated,
         parentDepthPolicy = "flatten",
         expectedParentId,
@@ -10526,6 +10551,8 @@ export function issueService(db: Db) {
         runIds: [actorRunId, issueData.originRunId],
       });
       issueData.title = resolvedTitle;
+      const { sandboxSize, ...workspaceSettings } = issueData.executionWorkspaceSettings ?? {};
+      if (sandboxSize !== undefined) issueData.executionWorkspaceSettings = Object.keys(workspaceSettings).length ? workspaceSettings : undefined;
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
@@ -10560,6 +10587,7 @@ export function issueService(db: Db) {
       }
       const persist = async (tx: DbTransaction) => {
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        if (issueData.assigneeAgentId) await lockAgentWork(tx as unknown as Db, companyId, issueData.assigneeAgentId);
         if (generateConversationTitle) {
           if (!issueData.conversationAgentId || !issueData.conversationUserId) throw unprocessable("Generated chat titles require a conversation");
           const [conversationAgent] = await tx.select({ name: agents.name }).from(agents).where(and(
@@ -10660,6 +10688,15 @@ export function issueService(db: Db) {
             .limit(1)
             .then((rows) => rows.map((row) => row.issues));
           if (existingIssue) deduplicationReason = "idempotency_key";
+        }
+        // Internal callers only, as assertCanCreateIssue: a keyed replay above skips it.
+        if (!existingIssue && typeof assertNewIssueAllowed === "function") await assertNewIssueAllowed();
+        if (!existingIssue && sandboxSize !== undefined) {
+          if (workspaceSelectionActor?.type !== "board") throw forbidden("Only board users can choose a sandbox size.");
+          const provider = issueData.assigneeAgentId && await sandboxProviderForAssignee(tx as unknown as Db, companyId, issueData.assigneeAgentId);
+          const schema = provider ? await resolvePluginSandboxProviderConfigSchema({ db: tx as unknown as Db, driverKey: provider }) : null;
+          const declared = schema?.["x-paperclip-task-sandbox-sizes"];
+          if (!Array.isArray(declared) || !declared.includes(sandboxSize)) throw unprocessable("The selected sandbox size isn't offered by this task's provider.");
         }
         if (!existingIssue && deduplicateByTitle) {
           [existingIssue] = await tx
@@ -11132,7 +11169,7 @@ export function issueService(db: Db) {
           projectWorkspaceId,
           executionWorkspaceId,
           executionWorkspacePreference,
-          executionWorkspaceSettings,
+          executionWorkspaceSettings: sandboxSize === undefined ? executionWorkspaceSettings : { ...executionWorkspaceSettings, sandboxSize },
           companyId,
           issueNumber,
           identifier,
@@ -11276,6 +11313,11 @@ export function issueService(db: Db) {
       ).enableIsolatedWorkspaces;
       await db.transaction(async (tx) => {
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        // Before the interaction locks: serialize with a manager's retirement of each assignee
+        // (one sorted lock order) and refuse a retired one.
+        for (const agentId of [...new Set(rows.map(row => row.assigneeAgentId).filter((id): id is string => Boolean(id)))].sort()) {
+          await lockAgentWork(tx as unknown as Db, companyId, agentId);
+        }
         const newIssueIds = new Set(rows.map(row => row.id));
         for (const row of rows) await assertAgentInteraction(tx, {
           companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined, operation: "assign", targetAgentId: row.assigneeAgentId,
@@ -11608,11 +11650,16 @@ export function issueService(db: Db) {
         actorRunId?: string | null;
         /** Server-owned transfer being applied; never accepted from HTTP input. */
         caseHandoffId?: string;
+        /** Task version at which the server policy advanced to a pending stage. */
+        forwardExecutionStageVersion?: number;
+        nativeFinalizingRunId?: string;
         actorRunStopId?: string | null;
         actorUserId?: string | null;
         companyGuard?: string;
         workspaceSelectionActor?: AuthorizationActor;
         expectedExecutionPolicy?: typeof issues.$inferInsert.executionPolicy;
+        expectedExecutionStageId?: string;
+        expectedExecutionStageAttemptId?: string | null;
         expectedStatusVersion?: number;
         /**
          * The execution lock the caller checked before allowing a status change
@@ -11714,11 +11761,15 @@ export function issueService(db: Db) {
         actorAgentId,
         actorRunId,
         caseHandoffId,
+        forwardExecutionStageVersion,
+        nativeFinalizingRunId,
         actorRunStopId,
         actorUserId,
         companyGuard,
         workspaceSelectionActor,
         expectedExecutionPolicy,
+        expectedExecutionStageId,
+        expectedExecutionStageAttemptId,
         expectedStatusVersion,
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
@@ -11727,9 +11778,12 @@ export function issueService(db: Db) {
         originIssueId: _originIssueId,
         ...issueData
       } = data;
+      if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
+        throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
+      }
       if (expectedStatusVersion !== undefined && (
         issueData.status !== "todo" || Object.keys(issueData).some(key => key !== "status") ||
-        nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
+        nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined || expectedExecutionStageId !== undefined || expectedExecutionStageAttemptId !== undefined
       )) {
         throw unprocessable("expectedStatusVersion requires a status-only backlog-to-todo promotion");
       }
@@ -11769,6 +11823,11 @@ export function issueService(db: Db) {
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
+      const savedSandboxSize = existing.executionWorkspaceSettings?.sandboxSize;
+      const requestedSandboxSize = issueData.executionWorkspaceSettings?.sandboxSize;
+      if (requestedSandboxSize !== undefined && requestedSandboxSize !== savedSandboxSize) {
+        throw unprocessable("Sandbox size can only be set when creating a task.");
+      }
       if (options.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
         if (!workspaceId) {
@@ -11934,9 +11993,9 @@ export function issueService(db: Db) {
               existing.executionWorkspaceSettings,
             );
       if (issueData.executionWorkspaceSettings !== undefined) {
-        patch.executionWorkspaceSettings = nextExecutionWorkspaceSettings
-          ? { ...nextExecutionWorkspaceSettings }
-          : null;
+        patch.executionWorkspaceSettings = savedSandboxSize !== undefined
+          ? { ...nextExecutionWorkspaceSettings, sandboxSize: savedSandboxSize }
+          : nextExecutionWorkspaceSettings ? { ...nextExecutionWorkspaceSettings } : null;
       }
       if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId, dbOrTx);
       if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId, dbOrTx);
@@ -12104,6 +12163,14 @@ export function issueService(db: Db) {
             code: "execution_policy_changed",
           });
         }
+        if (expectedExecutionStageId !== undefined) {
+          assertExpectedExecutionStageMatch({
+            executionState: receiptExisting.executionState,
+            expectedStageId: expectedExecutionStageId,
+            expectedStageAttemptId: expectedExecutionStageAttemptId,
+            actor: { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
+          });
+        }
         if (changesPrivacy) {
           // Privacy inherited through task ancestry can authorize saved notices
           // on descendants as well as this task.
@@ -12248,10 +12315,39 @@ export function issueService(db: Db) {
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
             reason: `Task was marked ${issueData.status}`, agentTransfersOnly: issueData.status === "done", publications: activityPublications });
         }
-        if ((issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== receiptExisting.assigneeAgentId)
-          || (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== receiptExisting.assigneeUserId)) {
+        const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
+          || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
+        // Only a forward policy transition can preserve the submitting worker's intent.
+        // A person picking the same reviewer explicitly is still a reassignment.
+        const nextStage = parseIssueExecutionState(patch.executionState);
+        const reviewer = nextStage?.status === "pending" && forwardExecutionStageVersion === receiptExisting.statusVersion
+          ? nextStage.currentParticipant : null;
+        const nextAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : receiptExisting.assigneeAgentId;
+        const nextUserId = patch.assigneeUserId !== undefined ? patch.assigneeUserId : receiptExisting.assigneeUserId;
+        const stageHandOver = reviewer?.type === "agent" ? reviewer.agentId === nextAgentId && !nextUserId
+          : reviewer?.type === "user" ? reviewer.userId === nextUserId && !nextAgentId : false;
+        // Entering review keeps only the outgoing holder's own request, also when
+        // the holder stays; if the holder did not submit, not one an earlier entry
+        // bound. A later stage keeps only a request that an entry bound to its
+        // holder's submission.
+        const enteringReview = nextStage?.status === "pending" && parseIssueExecutionState(receiptExisting.executionState)?.status !== "pending";
+        if (assigneeChanged || enteringReview) {
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
-            reason: "Task assignment changed", exceptId: caseHandoffId, publications: activityPublications });
+            reason: "Task assignment changed", exceptId: caseHandoffId,
+            agentTransfersOnly: stageHandOver || !assigneeChanged, terminalIntentsOnly: !assigneeChanged,
+            keepTerminalIntentFromAgentId: enteringReview && (stageHandOver || !assigneeChanged) ? receiptExisting.assigneeAgentId : undefined,
+            dropBoundTerminalIntents: enteringReview && !stageHandOver,
+            dropUnboundTerminalIntents: stageHandOver && !enteringReview,
+            publications: activityPublications });
+          // Bound only for the locked holder's own submission: a writer that names
+          // its acting agent must name that holder.
+          if (stageHandOver && enteringReview && receiptExisting.assigneeAgentId &&
+              (actorAgentId == null || actorAgentId === receiptExisting.assigneeAgentId)) {
+            await bindTerminalCaseHandoffToReviewEntry(tx, { companyId: receiptExisting.companyId, issueId: id,
+              fromAgentId: receiptExisting.assigneeAgentId, statusVersion: receiptExisting.statusVersion });
+          }
+        }
+        if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
@@ -12367,9 +12463,16 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        // A hiring manager's retirement of the new assignee cannot interleave (see the helper). It runs after
+        // the write, so a caller that locked the task row first (an agent's PATCH with a comment) keeps one order.
+        if (updated.assigneeAgentId && updated.assigneeAgentId !== receiptExisting.assigneeAgentId) {
+          await assertAssigneesNotRetired(tx, updated.companyId, [updated.assigneeAgentId]);
+        }
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
-            publications: activityPublications });
+            priorReviewDecisionId: receiptExisting.status === "in_review"
+              ? parseIssueExecutionState(receiptExisting.executionState)?.lastDecisionId ?? null : undefined,
+            nativeFinalizingRunId, publications: activityPublications });
         }
         if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
           await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({
@@ -13557,7 +13660,7 @@ export function issueService(db: Db) {
       }
 
       const query = db
-        .select()
+        .select(commentReadFields)
         .from(issueComments)
         .where(and(...conditions))
         .orderBy(
@@ -13569,7 +13672,7 @@ export function issueService(db: Db) {
 
       const comments = limit ? await query.limit(limit) : await query;
       const { censorUsernameInLogs } = await instanceSettings.getGeneral();
-      const projectedComments = await projectHistoricalRunComments(comments);
+      const projectedComments = await projectHistoricalRunComments(comments.map(omitAbsentStoppedFinalReceipt));
       const attributedComments =
         await enrichCommentsWithDerivedAgentAttribution(projectedComments);
       const enrichedComments =
@@ -13611,10 +13714,10 @@ export function issueService(db: Db) {
       if (!CANONICAL_UUID_PATTERN.test(commentId)) return null;
       const { censorUsernameInLogs } = await instanceSettings.getGeneral();
       const comment = await db
-        .select()
+        .select(commentReadFields)
         .from(issueComments)
         .where(eq(issueComments.id, commentId))
-        .then((rows) => rows[0] ?? null);
+        .then(([row]) => row ? omitAbsentStoppedFinalReceipt(row) : null);
       if (!comment) return null;
       const [projectedComment] = await projectHistoricalRunComments([comment]);
       const [attributedComment] = await enrichCommentsWithDerivedAgentAttribution(
@@ -14593,6 +14696,7 @@ export function issueService(db: Db) {
         if (input.issueCommentId && !parentComment) {
           throw notFound("Issue comment not found");
         }
+        if (input.issueCommentId) await refuseParkedMessageWithAgent(tx, issue.id, issue.companyId, input.issueCommentId);
         if (
           parentComment &&
           (parentComment.companyId !== issue.companyId ||

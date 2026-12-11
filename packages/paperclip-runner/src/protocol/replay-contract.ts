@@ -102,6 +102,13 @@ export interface PrpEvent {
     answers?: string[];
   };
   debug?: Record<string, unknown>;
+  /**
+   * Controller-side only, never sent to a Runner: the Runner event a driver
+   * mapped into this event. The run's transcript holds it, so a controller
+   * that reattaches resumes from the Runner event the transcript last
+   * applied instead of from the Runner's acknowledgement.
+   */
+  runnerDelivery?: { sourceEventId: string; sourceSeq: number; ordinal: number };
 }
 /** Runtime-validated composition of the JSON-Schema-derived contract types. */
 export interface PrpFixture {

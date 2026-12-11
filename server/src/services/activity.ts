@@ -29,9 +29,13 @@ import {
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { inUuidArray } from "../database-id-filter.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
+import { latestRunSpanAtSql, runSpanCountSql } from "./heartbeat/run-span-index.js";
+import { readArchivedRunLogExcerpts } from "./run-log-excerpts.js";
+import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
 
 export interface ActivityFilters {
   companyId: string;
@@ -57,6 +61,9 @@ const RUN_LIVENESS_BACKFILL_BATCH = 20;
 // that missed it (older rows or a failed finalization), so a delay is safe.
 const RUN_LIVENESS_CLEAN_TTL_MS = 10 * 60_000;
 const RUN_LIVENESS_CLEAN_MAX_ENTRIES = 10_000;
+const RUN_LIVENESS_ARCHIVE_MAX_IN_FLIGHT = 4;
+const RUN_LIVENESS_ARCHIVE_BUDGET_MS = 5_000;
+let runLivenessArchiveReads = 0;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -226,6 +233,19 @@ export function activityService(db: Db) {
         ),
         'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',
         'personStop', ${heartbeatRuns.resultJson} -> 'personStop',
+        'stoppedFinalReceipt', case
+          when jsonb_typeof(${heartbeatRuns.resultJson} #> '{personStop,requestedAt}') = 'string'
+            and ${heartbeatRuns.resultJson} #>> '{personStop,requestedAt}' ~ '[^[:space:]]'
+            and (${heartbeatRuns.resultJson} -> 'presentationDecision') @>
+              '{"schema":"paperclip.run_presentation_decision.v1","chosenSource":"final_agent_message","commentAction":"create"}'::jsonb
+            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}') = 'string'
+            and ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}' ~ '[^[:space:]]'
+            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}') = 'string'
+            and ${heartbeatRuns.resultJson} #>> '{presentationDecision,sourceEventId}' ~ '[^[:space:]]'
+          then jsonb_build_object(
+            'commentId', ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}',
+            'sourceEventId', ${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}'
+          ) end,
         'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'operator'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,initiator,type}' = 'user'
@@ -289,7 +309,29 @@ export function activityService(db: Db) {
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
       .then((rows) => rows[0] ?? null);
 
+    let incomplete = false;
+    let archiveDeadline: AbortSignal | undefined;
     for (const run of runs) {
+      let excerpts: Awaited<ReturnType<typeof readArchivedRunLogExcerpts>> = null;
+      if (run.status === "succeeded" && run.stdoutExcerpt === null && run.stderrExcerpt === null &&
+        run.logExcerptRef != null && run.resultJson?.[RUN_CONTENT_DELETED_MARKER] == null) {
+        if (!archiveDeadline?.aborted && runLivenessArchiveReads < RUN_LIVENESS_ARCHIVE_MAX_IN_FLIGHT) {
+          runLivenessArchiveReads++;
+          try {
+            archiveDeadline ??= AbortSignal.timeout(RUN_LIVENESS_ARCHIVE_BUDGET_MS);
+            excerpts = await readArchivedRunLogExcerpts(run, { signal: archiveDeadline });
+          } catch (err) {
+            logger.warn({ err, companyId, runId: run.id }, "archived excerpts unavailable for run liveness backfill");
+          } finally {
+            runLivenessArchiveReads--;
+          }
+        }
+        if (!excerpts) {
+          incomplete = true;
+          continue;
+        }
+      }
+
       const context = asRecord(run.contextSnapshot);
       const continuationAttempt =
         readNumber(context?.continuationAttempt) ??
@@ -359,20 +401,35 @@ export function activityService(db: Db) {
         .from(activityLog)
         .where(and(eq(activityLog.companyId, companyId), eq(activityLog.runId, run.id)));
 
-      const [eventStats] = await db
-        .select({
-          count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
-          latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
-        })
-        .from(heartbeatRunEvents)
-        .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, run.id)));
+      // Only a run with a span index has spans in its S3 log to count.
+      const [eventStats] = await (run.logSpanIndexed
+        ? db
+          .select({
+            count: sql<number>`count(${heartbeatRunEvents.runId}) + ${runSpanCountSql}`.mapWith(Number),
+            latestAt: sql<Date | null>`greatest(max(${heartbeatRunEvents.createdAt}), ${latestRunSpanAtSql})`,
+          })
+          .from(heartbeatRuns)
+          .leftJoin(heartbeatRunEvents, and(
+            eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
+            eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+            sql`${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error')`,
+          ))
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)))
+          .groupBy(heartbeatRuns.id)
+        : db
+          .select({
+            count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
+            latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+          })
+          .from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, run.id))));
 
       const classification = classifyRunLiveness({
         runStatus: run.status,
         issue,
         resultJson: asRecord(run.resultJson),
-        stdoutExcerpt: run.stdoutExcerpt,
-        stderrExcerpt: run.stderrExcerpt,
+        stdoutExcerpt: excerpts?.stdoutExcerpt ?? run.stdoutExcerpt,
+        stderrExcerpt: excerpts?.stderrExcerpt ?? run.stderrExcerpt,
         error: run.error,
         errorCode: run.errorCode,
         continuationAttempt,
@@ -395,7 +452,7 @@ export function activityService(db: Db) {
         },
       });
 
-      await db
+      const update = db
         .update(heartbeatRuns)
         .set({
           livenessState: classification.livenessState,
@@ -405,9 +462,24 @@ export function activityService(db: Db) {
           nextAction: classification.nextAction,
           updatedAt: new Date(),
         })
-        .where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.livenessState)));
+        .where(and(
+          eq(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.companyId, companyId),
+          isNull(heartbeatRuns.livenessState),
+          excerpts ? and(
+            eq(heartbeatRuns.status, run.status),
+            sql`${heartbeatRuns.logExcerptRef} = ${JSON.stringify(run.logExcerptRef)}::jsonb`,
+            sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`,
+          ) : undefined,
+        ));
+      if (excerpts) {
+        const updated = await update.returning({ id: heartbeatRuns.id });
+        if (!updated.length) incomplete = true;
+      } else {
+        await update;
+      }
     }
-    return runs.length;
+    return incomplete ? null : runs.length;
   }
 
   function scheduleRunLivenessBackfill(companyId: string, issueId: string) {
@@ -423,7 +495,7 @@ export function activityService(db: Db) {
       .then((found) => {
         // A partial batch means this pass classified every remaining candidate.
         // Skip this issue for a while, so page reads do not repeat the lookup.
-        if (found < RUN_LIVENESS_BACKFILL_BATCH) rememberLivenessClean(key);
+        if (found !== null && found < RUN_LIVENESS_BACKFILL_BATCH) rememberLivenessClean(key);
       })
       .catch((err: unknown) => {
         logger.warn({ err, companyId, issueId }, "run liveness backfill failed");
@@ -476,7 +548,9 @@ export function activityService(db: Db) {
 
     inputFactsForIssue: async (companyId: string, issueId: string, commentIds: string[]) => {
       if (!commentIds.length) return [];
-      const commentId = sql<string>`${activityLog.details}->>'commentId'`;
+      const commentId = sql<string>`case when ${activityLog.action} = 'issue.conversation_session_started'
+        then ${activityLog.details}->>'boundaryCommentId'
+        else ${activityLog.details}->>'commentId' end`;
       return db.selectDistinctOn([commentId, activityLog.action])
         .from(activityLog)
         .where(and(
@@ -484,7 +558,7 @@ export function activityService(db: Db) {
           eq(activityLog.entityType, "issue"),
           eq(activityLog.entityId, issueId),
           inArray(commentId, commentIds),
-          inArray(activityLog.action, ["issue.queued_comment_steered", "issue.comment_added"]),
+          inArray(activityLog.action, ["issue.queued_comment_steered", "issue.comment_added", "issue.conversation_session_started"]),
           sql`${activityLog.details}->>'duplicate' is distinct from 'true'`,
         ))
         .orderBy(commentId, activityLog.action, asc(activityLog.createdAt), asc(activityLog.id));
@@ -631,7 +705,9 @@ export function activityService(db: Db) {
           ),
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
-      const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));
+      // A read-only SELECT on the pooled Db, outside any transaction. Each await
+      // of the built query sends it again, so a dropped connection is replayed.
+      const runs = await retryIdempotentDatabaseOperation(() => limit === undefined ? runsQuery : runsQuery.limit(limit));
 
       if (runs.length === 0) return [];
       const runIds = runs.map((run) => run.runId);

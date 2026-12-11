@@ -19,7 +19,9 @@ import { issueService } from "../issues.js";
 import * as nativeResponseNotifications from "../native-response-presentation-notifications.js";
 import { compactRunLogChunk } from "../heartbeat/run-log.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
-import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { prepareConversationTurn } from "../agent-conversations.js";
+import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 
 const runLogReads = vi.hoisted(() => [] as unknown[]);
 const presentationAuthorization = vi.hoisted(() => ({ override: null as string | null }));
@@ -182,9 +184,19 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
       nativeIssueId: f.issueId, nativeSessionId: sessionId, runtimeMode: "native", status: "running", responsibleUserId: f.userId,
       contextSnapshot: { issueId: f.issueId, conversationSessionGeneration: 0, wakeCommentId: next.id } });
     await db.update(issues).set({ status: "in_progress", conversationState: "active", executionRunId: nextRunId }).where(eq(issues.id, f.issueId));
-    const input = await claimFirstTurnQueuedInput(db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, runId: nextRunId });
-    for (const id of ids.slice(0, 3)) expect(input).toContain(id);
-    expect(ids.slice(0, 3).map(id => input!.indexOf(id))).toEqual([...ids.slice(0, 3).map(id => input!.indexOf(id))].sort((a, b) => a - b));
+    const [nextRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nextRunId));
+    const { context } = await prepareConversationTurn(db, nextRun);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const { paperclipWakePayload: wake } = await prepareHeartbeatTaskContext(db, { run: nextRun, agent,
+      task: { issueRef: issue as never, issueContext: issue as never, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} as never, recovering: false },
+      services: { issuesSvc: { getAncestors: async () => [] } as never, getPinnedSkillTestContext: async () => null } });
+    expect(wake?.comments.map(comment => comment.id)).toEqual(ids);
+    const prompt = renderPaperclipWakePrompt(wake);
+    const places = [0, 1, 2].map(i => prompt.indexOf(`Outage message ${i}`));
+    for (const i of [0, 1, 2]) expect(prompt.split(`Outage message ${i}`).length - 1).toBe(1);
+    expect([...places, prompt.indexOf("The environment is back")]).toEqual([...places, prompt.indexOf("The environment is back")].sort((a, b) => a - b));
     for (const id of runs) {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
       expect(run.scheduledRetryAttempt).toBe(2);

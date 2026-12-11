@@ -7,13 +7,12 @@ import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
-import { reportFinalizedRunDiagnostics } from "./run-platform-diagnostics.js";
+import { reportFinalizedRunDiagnostics, runDiagnosticArchiveColumns, type FinalizedRunDiagnosticsInput } from "./run-platform-diagnostics.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
-type TelemetryRun = Pick<HeartbeatRun,
-  "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
-  | "errorCode" | "resultJson">
-  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
+type TelemetryRun = FinalizedRunDiagnosticsInput & Pick<HeartbeatRun,
+  "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot" | "errorCode" | "resultJson">
+  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "nativePhase">>;
 
 export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
 export type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase">;
@@ -113,7 +112,6 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   codex_transient_upstream: "provider_error",
   provider_failed: "provider_error",
   native_turn_prompt_exceeds_command_bound: "waiting_for_person",
-  command_payload_too_large: "waiting_for_person",
   issue_waiting_for_response: "waiting_for_person",
   claude_cli_version_incompatible: "waiting_for_person",
   issue_continuation_waiting_on_review: "waiting_for_person",
@@ -362,6 +360,7 @@ export async function emitAgentTaskRunById(
         driverKind: heartbeatRuns.driverKind,
         runtimeMode: heartbeatRuns.runtimeMode,
         nativePhase: heartbeatRuns.nativePhase,
+        ...runDiagnosticArchiveColumns,
         resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('providerFailure', jsonb_build_object('category', ${heartbeatRuns.resultJson}->'providerFailure'->'category'))`,
       })
       .from(heartbeatRuns)

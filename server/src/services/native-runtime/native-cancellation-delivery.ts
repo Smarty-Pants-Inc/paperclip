@@ -1,69 +1,97 @@
 import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { durableNativeResponsesEnabled, notifyNativeCommand, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { deliverOwnedPersonStops, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
+import { CONTROLLER_LEASE_FENCE_GRACE_MS, CONTROLLER_LEASE_TTL_MS, fenceBootWithoutInstanceRow } from "../controller-instance-lease.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-export const notifyNativeCancellation = (tx: object) => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeCancellation);
+export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
+
+/** The run names a controller that can still acknowledge: this boot, or one
+ * that is neither fenced nor stopped. Fenced and stopped cannot change back. */
+export function nativeCancellationOwnerCondition(bootId: string) {
+  return sql`${nativeRunFinalizations.controllerBootId} is not null and (${nativeRunFinalizations.controllerBootId} = ${bootId}
+    or not exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${nativeRunFinalizations.controllerBootId}
+      and (${controllerInstances.fencedAt} is not null or ${controllerInstances.stoppedAt} is not null)))`;
+}
 
 /** Called only when this process has neither an active handle nor a startup.
- * Expiry/release authorizes recovery, not a no-op acknowledgement: the remote
- * execution can still be alive while its next controller is attaching. */
+ * In volume-free mode, expiry/release authorizes recovery, not a no-op
+ * acknowledgement: the remote execution can still be alive while its next
+ * controller is attaching.
+ * Across processes, only a controller that claimed the run can acknowledge:
+ * this boot, or another boot until it is fenced or stopped. An expired lease
+ * is not death, so the accepting process never acts on one alone: a Stop for
+ * a dead owner's run waits for the fence. The Stop intent is committed before
+ * this read, and a claim refuses a fresh start under it. Any other run has no
+ * owner to wait for, so the accepting process stops it as a single server does. */
 export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string): Promise<boolean> {
-  if (process.env.PAPERCLIP_EPHEMERAL_SERVER !== "true") return false;
+  if (!durableNativeResponsesEnabled()) return false;
+  const bootId = crossProcessWorkEnabled() ? currentControllerBootId() : null;
+  if (bootId !== null) await fenceUnregisteredClaimOwner(db, runId, bootId);
   const [owner] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
     .where(and(eq(nativeRunFinalizations.runId, runId), isNull(nativeRunFinalizations.resultId),
-      inArray(heartbeatRuns.status, ["running", "queued"]))).limit(1);
+      inArray(heartbeatRuns.status, ["running", "queued"]),
+      bootId === null ? undefined : nativeCancellationOwnerCondition(bootId))).limit(1);
   return Boolean(owner);
+}
+
+/** A boot that claimed the run but never registered an instance row can never be fenced by its lease.
+ * Once its claim was last written more than the lease TTL plus the fence grace ago, fence it, so the
+ * owner condition above (and the acknowledgement's re-check under the coordinator lock) rests on a fact
+ * that cannot change back. */
+async function fenceUnregisteredClaimOwner(db: Db, runId: string, bootId: string) {
+  // A row the boot registered itself is judged by its lease; a closing row the helper decided is finished by it.
+  const [claim] = await db.select({ bootId: nativeRunFinalizations.controllerBootId,
+    registered: sql<boolean>`exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${nativeRunFinalizations.controllerBootId}
+      and (${controllerInstances.fencedByEpoch} is null or ${controllerInstances.fencedAt} is not null or ${controllerInstances.stoppedAt} is not null))` })
+    .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1);
+  if (!claim?.bootId || claim.bootId === bootId || claim.registered) return;
+  const owner = claim.bootId;
+  const named = and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.controllerBootId, owner));
+  await fenceBootWithoutInstanceRow(db, owner, async tx => {
+    // Lock the claim first, then read the clock: the claim is untouched past the lease and grace.
+    if (!(await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(named).for("update")).length) return false;
+    return (await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(named,
+      sql`${nativeRunFinalizations.updatedAt} < clock_timestamp()
+        - (${CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS} * interval '1 millisecond')`))).length > 0;
+  });
 }
 
 /** The accepting HTTP server waits for the real owner's audited ACK. Subscribe
  * before reading so a commit between admission and subscription cannot be lost.
  * The existing intent remains recoverable after timeout or process replacement. */
 export function waitForNativeCancellation(db: Db, input: { companyId: string; runId: string; intentId: string }, timeoutMs = 20_000) {
-  return new Promise<{ dispatched: true; decisionId: string | null; auditId: string }>((resolve, reject) => {
-    let settled = false, reading = false, dirty = false;
-    const finish = (error?: unknown, result?: { dispatched: true; decisionId: string | null; auditId: string }) => {
-      if (settled) return;
-      settled = true; clearTimeout(timeout); unsubscribe();
-      if (error) reject(error); else resolve(result!);
-    };
-    const check = async () => {
-      dirty = true;
-      if (reading || settled) return;
-      reading = true;
-      try {
-        do {
-          dirty = false;
-          const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-            .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
-          const intent = object(run?.result?.nativeCancellation);
-          if (intent.intentId !== input.intentId) throw new Error("native_cancellation_intent_conflict");
-          if (intent.dispatchState === "acknowledged" && intent.dispatched === true && typeof intent.acknowledgementAuditId === "string") {
-            finish(undefined, { dispatched: true, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
-              auditId: intent.acknowledgementAuditId });
-          }
-        } while (dirty && !settled);
-      } catch (error) { finish(error); }
-      finally { reading = false; }
-    };
-    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeCancellation, event => { if (event === "settled") void check(); });
-    const timeout = setTimeout(() => finish(new Error("native_cancellation_pending_recovery")), timeoutMs);
-    void check();
-  });
+  return waitForNativeCommandAck(db, DELIVERY_QUEUES.nativeCancellation, input.runId, timeoutMs,
+    () => new Error("native_cancellation_pending_recovery"), async () => {
+      const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+      const intent = object(run?.result?.nativeCancellation);
+      if (intent.intentId !== input.intentId) throw new Error("native_cancellation_intent_conflict");
+      if (intent.dispatchState === "acknowledged" && intent.dispatched === true && typeof intent.acknowledgementAuditId === "string") {
+        return { dispatched: true as const, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
+          auditId: intent.acknowledgementAuditId };
+      }
+    });
 }
 
 /** Reconcile only this controller's live executions. Intent lives on the run;
  * no idle scan, new command table, or competing execution claim is introduced. */
-export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) {
+export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  options: { personStopRunCancellation?: PersonStopRunCancellation } = {}) {
+  let personStopRecheck = false;
   const worker = coordinator.register(DELIVERY_QUEUES.nativeCancellation, {
     retryMs: 1000, runDuringDrain: true,
     async run(signal) {
+      personStopRecheck = false;
       const ids = [...activeNativeExecutionRunIds];
       if (!ids.length) return;
       const identity = await currentNativeControllerIdentity();
@@ -85,9 +113,14 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
           ...(typeof startup.cancellationRequestId === "string" ? { cancellationRequestId: startup.cancellationRequestId } : {}),
         });
       }
+      // A person's Stop interrupts the live turn only; its attempt lives on the run.
+      if (crossProcessWorkEnabled()) personStopRecheck = await deliverOwnedPersonStops(db, ids, identity.bootId, signal, options.personStopRunCancellation);
     },
-    hasPending: async () => false,
+    // A held Stop waits for its turn to be published, or an owed run cancellation
+    // failed; recheck until it binds or is requested.
+    hasPending: async () => personStopRecheck,
   });
   const unsubscribe = subscribeActiveNativeExecutions(worker.wake);
-  return { ready: worker.ready, async stop() { unsubscribe(); await worker.stop(); } };
+  const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(worker.wake);
+  return { ready: worker.ready, async stop() { unsubscribe(); unsubscribeAttachment?.(); await worker.stop(); } };
 }

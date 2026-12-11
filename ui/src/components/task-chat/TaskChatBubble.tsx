@@ -21,6 +21,7 @@ import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { chatReplayContent } from "@/lib/analytics/privacy";
 import {
   ImageGalleryModal,
   type GalleryMediaItem,
@@ -55,6 +56,8 @@ import { safeNavigableUrl } from "@/lib/safe-url";
 
 interface TaskChatBubbleProps {
   item: TaskChatMessageItem;
+  /** The text on screen is not whole yet (it is still typing), so replays mask it. */
+  replayPartial?: boolean;
   /** Requeues a blocked task after a no-live-execution-path recovery notice. */
   onTryAgainNoLiveExecutionPath?: () => Promise<void> | void;
   tryAgainNoLiveExecutionPathPending?: boolean;
@@ -69,6 +72,8 @@ interface TaskChatBubbleProps {
    * Supplied by TaskChatThreadView when `item.attachedTurn` is set.
    */
   attachedTurn?: ReactNode;
+  /** New-runner Worked header, rendered above the durable final response. */
+  beforeTurn?: ReactNode;
   /** The durable runner turn already owns the shared agent identity row. */
   hideAgentIdentity?: boolean;
   /**
@@ -163,9 +168,11 @@ function uniqueAttachmentRefs(refs: AttachmentRef[]): AttachmentRef[] {
   );
 }
 
-export function TaskChatMessageBody({ item, text = item.text, testId, onImageClick, children, unheard = false }: {
+export function TaskChatMessageBody({ item, text = item.text, testId, onImageClick, replayPartial = false, children, unheard = false }: {
   item: TaskChatMessageItem;
   text?: string;
+  /** The text on screen is not whole yet, so replays mask it (see `chatReplayContent`). */
+  replayPartial?: boolean;
   testId?: string;
   unheard?: boolean;
   onImageClick?: (src: string) => void;
@@ -191,7 +198,8 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
       )}
     >
       <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
-        softBreaks linkIssueReferences onImageClick={onImageClick}>
+        softBreaks linkIssueReferences onImageClick={onImageClick}
+        replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
         {text}
       </MarkdownBody>
       {children}
@@ -215,6 +223,7 @@ function TaskChatBubbleContent({
   animateEntry = true,
   queuedAction,
   attachedTurn,
+  beforeTurn,
   hideAgentIdentity = false,
   actions,
   footer,
@@ -222,6 +231,7 @@ function TaskChatBubbleContent({
   unheard = false,
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending,
+  replayPartial = false,
 }: TaskChatBubbleProps) {
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
@@ -328,7 +338,7 @@ function TaskChatBubbleContent({
       ? -1
       : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
   if (currentRunId && (!item.sourceRunId || item.sourceRunId === currentRunId) && item.author === "agent" &&
-      !bodyText.trim() && imageRefs.length === 0 && attachmentRefs.length === 0) return null;
+      !bodyText.trim() && imageRefs.length === 0 && attachmentRefs.length === 0 && !beforeTurn) return null;
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
@@ -340,6 +350,7 @@ function TaskChatBubbleContent({
       )}
     >
       {!isHuman && Boolean(imageRefs.length || attachmentRefs.length || item.verificationCaveats?.length || item.chatMessage) ? <TaskChatRetainedContent /> : null}
+      {beforeTurn ? <div className="w-full pb-1">{beforeTurn}</div> : null}
       {item.chatMessage && <Link to={`/issues/${item.chatMessage.sourceTaskIdentifier}`} className="px-1 text-xs text-muted-foreground underline underline-offset-4">
         From {item.chatMessage.sourceTaskIdentifier}
       </Link>}
@@ -356,7 +367,7 @@ function TaskChatBubbleContent({
       {bodyText.length > 0 ? (
         <TaskChatPlacedAnswer disabled={isHuman} itemId={item.id} atMs={item.authoredAtMs ?? item.atMs ?? (item.createdAtIso ? Date.parse(item.createdAtIso) : undefined)}
           identity={item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : undefined}>
-          <TaskChatMessageBody item={item} text={bodyText} onImageClick={openImage} unheard={unheard}>
+          <TaskChatMessageBody item={item} text={bodyText} onImageClick={openImage} replayPartial={replayPartial} unheard={unheard}>
             <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
             <CommentKvLabelsBar kvLabels={item.kvLabels} />
           </TaskChatMessageBody>
@@ -513,7 +524,11 @@ function TaskChatBubbleContent({
       ) : actions ? (
         streamlined ? (
           <div className="flex w-full items-center justify-between gap-2 px-1">
-            <span className="text-(length:--text-micro) text-muted-foreground">{timestamp}</span>
+            {timestamp ? (
+              <span className="text-(length:--text-micro) text-muted-foreground">
+                {timestamp}
+              </span>
+            ) : null}
             {actions}
           </div>
         ) : (

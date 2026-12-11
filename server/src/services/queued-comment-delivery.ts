@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -42,6 +42,19 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
         and (coalesce(delivered_run.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${issueComments.id}::text
           or (delivered_run.retry_of_run_id is not null and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text))
+            /* A native turn bounds its history and keeps the complete envelope
+               on the run. Only a message its sent prompt delivered whole counts. */
+            and (jsonb_typeof(delivered_run.runner_profile_json->'nativeDeliveredContinuationMessages') is distinct from 'object'
+              or delivered_run.runner_profile_json->'nativeDeliveredContinuationMessages' ? ${issueComments.id}::text
+              /* A failed resume submits the bootstrap envelope instead of the compact delta. */
+              or (delivered_run.runner_profile_json->'nativeBootstrapDeliveredContinuationMessages' ? ${issueComments.id}::text
+                and exists (select 1 from ${heartbeatRunEvents} submitted
+                  where submitted.company_id = ${companyId} and submitted.run_id = delivered_run.id
+                    and submitted.event_type = 'turn.submitted'
+                    and position('"schema":"paperclip.native-continuation.v1"' in left(coalesce(submitted.payload #>> '{prpEvent,payload,text}', ''), 200)) = 0
+                    /* Recovery turns replace the task prompt with short instructions; only a
+                       turn that carries the continuation section delivered the bootstrap history. */
+                    and position('## Current request and continuation context' in coalesce(submitted.payload #>> '{prpEvent,payload,text}', '')) > 0)))
           or jsonb_path_exists(delivered_run.context_snapshot, '$.paperclipWake.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text)))))
     or ${firstTurnDeliveredSql(companyId, issueId, input.agentId)}
@@ -99,6 +112,30 @@ export async function recordTaskHistoryRead(db: Db, input: {
   await appendHeartbeatRunEvent(db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: TASK_HISTORY_READ_EVENT, stream: "system", level: "info",
     payload: { comments: Object.fromEntries(input.comments.map(comment => [comment.id, comment.updatedAt.toISOString()])) } });
+}
+
+const FULL_CONTEXT_PROGRESS_EVENT = "task_context.full_read_progress";
+
+/** Saves how far a run has read its full context in order, so a restart can continue it. */
+export async function recordFullContextProgress(db: Db, input: {
+  companyId: string; agentId: string; runId: string; contextDigest: string; nextOffset: number;
+}): Promise<void> {
+  await appendHeartbeatRunEvent(db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
+    eventType: FULL_CONTEXT_PROGRESS_EVENT, stream: "system", level: "info",
+    payload: { contextDigest: input.contextDigest, nextOffset: input.nextOffset } });
+}
+
+/** The next unread offset a run reached for this context digest, or null. */
+export async function readFullContextProgress(db: Pick<Db, "select">, input: {
+  companyId: string; runId: string; contextDigest: string;
+}): Promise<number | null> {
+  const [row] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, input.runId),
+      eq(heartbeatRunEvents.eventType, FULL_CONTEXT_PROGRESS_EVENT),
+      sql`${heartbeatRunEvents.payload}->>'contextDigest' = ${input.contextDigest}`))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const nextOffset = row?.payload?.nextOffset;
+  return typeof nextOffset === "number" && Number.isSafeInteger(nextOffset) ? nextOffset : null;
 }
 
 export async function taskHistoryReadsForRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<Array<{
@@ -197,8 +234,7 @@ export async function readByEarlierTurnCommentIds(tx: Pick<Db, "select">, input:
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     inArray(issueComments.id, input.commentIds),
     sql`(${historyReadSql(companyId, agentId, sql`reading_run.native_issue_id = ${issueId}`, notCurrent, generationCondition)}
-      or ${historyReadSql(companyId, agentId, sql`reading_run.context_snapshot->>'issueId' = ${issueId}`, notCurrent, generationCondition)}
-      or ${firstTurnDeliveredSql(companyId, issueId, agentId, input.currentRunId, generation)})`));
+      or ${historyReadSql(companyId, agentId, sql`reading_run.context_snapshot->>'issueId' = ${issueId}`, notCurrent, generationCondition)})`));
   return new Set(rows.map(row => row.id));
 }
 
@@ -226,11 +262,9 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * The comment row was taken into an accepted first provider turn of a run of
  * this agent on this task, and not edited after that run sealed its input.
  */
-function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: string, currentRunId?: string | null,
-  generation?: { nativeSessionId: string | null; providerSessionId: string | null }) {
+function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: string) {
   return sql`exists (select 1 from ${heartbeatRuns} first_turn_run
       where first_turn_run.company_id = ${companyId} and first_turn_run.agent_id = ${agentId}
-        ${currentRunId ? sql`and first_turn_run.id <> ${currentRunId}` : sql``}
         and (first_turn_run.native_issue_id = ${issueId} or first_turn_run.context_snapshot->>'issueId' = ${issueId})
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'schema' = 'paperclip.first-turn-queued-input.v1'
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'runId' = first_turn_run.id::text
@@ -238,15 +272,7 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
         and (first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'claimedAt')::timestamptz >= date_trunc('milliseconds', ${issueComments.updatedAt})
         and exists (select 1 from ${heartbeatRunEvents} accepted
           where accepted.company_id = ${companyId} and accepted.run_id = first_turn_run.id
-            and accepted.event_type in ('turn.accepted', 'turn.started')
-            ${generation ? sql`and coalesce(first_turn_run.native_session_id::text,
-                first_turn_run.runner_profile_json->'sessionCheckpoint'->>'sessionId') = ${generation.nativeSessionId}
-              and (select generation_event.payload->'prpEvent'->'payload'->>'providerSessionId'
-                from ${heartbeatRunEvents} generation_event
-                where generation_event.company_id = ${companyId} and generation_event.run_id = first_turn_run.id
-                  and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-                  and generation_event.seq <= accepted.seq
-                order by generation_event.seq desc limit 1) = ${generation.providerSessionId}` : sql``}))`;
+            and accepted.event_type in ('turn.accepted', 'turn.started')))`;
 }
 
 /**

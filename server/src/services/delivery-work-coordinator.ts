@@ -1,11 +1,13 @@
-import { subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork } from "@paperclipai/db/work-signals";
+import { subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork, registerDatabaseWorkNotificationDefaults } from "@paperclipai/db/work-signals";
 import { withDatabaseOperation } from "@paperclipai/db";
 import { createWorkScheduler } from "./work-scheduler.js";
-import { type DeliveryQueue } from "./delivery-work-notifications.js";
+import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 
 export function createDeliveryWorkCoordinator(input: {
   owner: object;
+  enabled?: boolean;
+  crossProcessQueues?: boolean;
   canRun: () => boolean;
   // Idle drain may reconcile admitted writes without dispatching new work.
   // Warm standby can disable both operations.
@@ -15,6 +17,16 @@ export function createDeliveryWorkCoordinator(input: {
   const scheduler = createWorkScheduler();
   const workers = new Map<DeliveryQueue, { wake: () => void; stop: () => Promise<void> }>();
   let stopped = false;
+  let unregisterDefaults: (() => void) | undefined;
+  if (input.crossProcessQueues) {
+    const queues = new Set<string>(Object.values(DELIVERY_QUEUES));
+    unregisterDefaults = registerDatabaseWorkNotificationDefaults(input.owner, {
+      publishes: topic => queues.has(topic),
+      // A queue can have workers on another coordinator or direct observers of
+      // this database scope; each reads durable state when it is woken.
+      accepts: (topic, role) => role === "controller" && input.enabled !== false && queues.has(topic),
+    });
+  }
 
   return {
     // Only these registered tasks are represented; not yet the whole instance.
@@ -44,6 +56,11 @@ export function createDeliveryWorkCoordinator(input: {
     }) {
       if (stopped) throw new Error("Delivery coordinator is stopped");
       if (workers.has(queue)) throw new Error(`Delivery worker already registered: ${queue}`);
+      if (input.enabled === false) {
+        const worker = { wake() {}, async stop() { task.onStop?.(); } };
+        workers.set(queue, worker);
+        return { ready: Promise.resolve(), ...worker };
+      }
       let dirty = false;
       let scheduledAt: number | null = null;
       let running: Promise<void> | null = null;
@@ -155,7 +172,7 @@ export function createDeliveryWorkCoordinator(input: {
     // stop() closes the retained workers and the shared scheduler as well.
     async stop(keepQueues?: ReadonlySet<DeliveryQueue>) {
       stopped = true;
-      if (!keepQueues?.size) scheduler.stop();
+      if (!keepQueues?.size) { unregisterDefaults?.(); scheduler.stop(); }
       await Promise.all(Array.from(workers, async ([queue, worker]) => {
         if (keepQueues?.has(queue)) return;
         await worker.stop();

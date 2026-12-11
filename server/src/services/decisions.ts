@@ -438,6 +438,10 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
           // Match issueService.create's company-row then privacy-tree lock order before the claim's target foreign key takes a key-share lock.
           await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, decision.companyId)).for("no key update");
           await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${decision.companyId}`}, 0))`);
+        } else if (effect.type === "assign_issue") {
+          // Take update's target lock before the claim FK can hold KEY SHARE against a blocking child.
+          await tx.select({ id: issues.id }).from(issues)
+            .where(and(eq(issues.companyId, decision.companyId), eq(issues.id, effect.targetIssueId))).for("update");
         }
         if (!execution) {
           [execution] = await tx.insert(decisionEffectExecutions).values({ decisionId: decision.id, effectIndex, effectType: effect.type, targetIssueId: effect.targetIssueId }).onConflictDoNothing().returning();

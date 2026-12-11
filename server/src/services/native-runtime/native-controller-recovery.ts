@@ -5,6 +5,8 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
@@ -13,6 +15,7 @@ import { offlineMigrationExecutionWhere } from "../offline-migration-execution.j
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { logger } from "../../middleware/logger.js";
+import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
 
 export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT };
 
@@ -105,6 +108,13 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     const cancellation = record(run?.resultJson?.nativeCancellation);
     const stop = readRunCancellation(run?.resultJson);
     const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
+    // Across processes a same-run resume claim takes a new generation before any provider attempt.
+    // The exact current resume claimant (its history entry names this boot and generation, and it
+    // holds the lease, checked below) may still wait for the retained owner.
+    const lastClaim = record(Array.isArray(owner?.recoveryHistory) ? owner.recoveryHistory.at(-1) : null);
+    const currentResumeClaimant = crossProcessWorkEnabled() && Boolean(owner) && input.leaseOwner !== undefined
+      && lastClaim.disposition === SAME_RUN_RESUME_DISPOSITION && lastClaim.controllerBootId === owner!.controllerBootId
+      && lastClaim.controllerGeneration === owner!.controllerGeneration;
     const hasProcessIdentity = Boolean(run?.processPid || run?.processGroupId || run?.processStartedAt);
     const inheritedProcessIdentity = hasProcessIdentity
       && typeof record(run?.runnerProfileJson).inheritedProcessIdentityRunId === "string"
@@ -114,7 +124,7 @@ export async function deferNativeControllerRecovery(db: Db, input: {
         inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES]))).limit(1)).length;
     if (!run || run.runtimeMode !== "native" || run.status !== "running" || task?.executionRunId !== input.runId
       || !owner || owner.phase !== "observed" || owner.resultId || owner.attempt !== 0
-      || owner.controllerGeneration !== 0 || owner.leaseOwner !== (input.leaseOwner ?? null)
+      || (owner.controllerGeneration !== 0 && !currentResumeClaimant) || owner.leaseOwner !== (input.leaseOwner ?? null)
       || (input.leaseOwner && (!owner.leaseExpiresAt || owner.leaseExpiresAt <= new Date(clock.now)))
       || (hasProcessIdentity && !inheritedProcessIdentity) || authority || progress.size
       || !record(run.runnerProfileJson).nativeExecutionInput || run.resultJson?.startupCancellation
@@ -232,7 +242,7 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string }> {
+}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -258,11 +268,18 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     && providerCrash.sandboxStop === "stop_and_retain"
     && providerCrash.providerLeaseId === target.sandboxLeaseAcquisition.providerLeaseId
     && (!owner.recoveryState || owner.recoveryState === "blocked"));
-  if (!owner || (!startFailureStopped && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
+  // A warm follow-up stopped by an acknowledged Stop before its first turn ends the same way, with no
+  // result (stoppedFollowerDidNoProviderWork). Its lease row for this exact sandbox binds the read; it too
+  // accepts nothing by itself: the Runner's own state must still say `suspended` for that run.
+  const stoppedFollower = !startFailureStopped && Boolean(owner && !owner.resultId && owner.phase === "terminal_failure"
+    && owner.failureCode === "native_retry_cancelled" && (!owner.recoveryState || owner.recoveryState === "blocked")
+    && await stoppedFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: input.runId }));
+  const stoppedWithoutResult = startFailureStopped || stoppedFollower;
+  if (!owner || (!stoppedWithoutResult && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
-    warnRetainedSandboxBindingRefusal(!owner ? "c2 finalization_row_missing" : !startFailureStopped && !owner.resultId ? "c3 result_id_null"
-      : !startFailureStopped && owner.recoveryState ? "c4 recovery_state_set" : leases.length !== 1 ? "c5 lease_rows_not_one"
+    warnRetainedSandboxBindingRefusal(!owner ? "c2 finalization_row_missing" : !stoppedWithoutResult && !owner.resultId ? "c3 result_id_null"
+      : !stoppedWithoutResult && owner.recoveryState ? "c4 recovery_state_set" : leases.length !== 1 ? "c5 lease_rows_not_one"
       : typeof recordedCwd !== "string" ? "c5 recorded_cwd_not_string"
       : !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd) ? "c6 cwd_mismatch" : "c7 lease_status_not_allowed",
       input.runId, owner, leases);
@@ -271,11 +288,12 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   if (owner.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt);
   }
-  if (owner.leaseOwner || (owner.phase !== "committed" && !startFailureStopped)) {
+  if (owner.leaseOwner || (owner.phase !== "committed" && !stoppedWithoutResult)) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
-  return { remoteCwd: recordedCwd };
+  return { remoteCwd: recordedCwd,
+    admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower" : "committed_result" };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards

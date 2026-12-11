@@ -10,7 +10,7 @@ import { Link } from "@/lib/router";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlacement } from "./TaskChatAnswerPlacement";
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
-import { taskChatAnswerElapsed } from "./answer-clock";
+import { formatAnswerDuration, taskChatAnswerElapsed } from "./answer-clock";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
@@ -24,15 +24,7 @@ export function TaskChatAnswerFooterScope({ questionId, children }: { questionId
   return <FooterQuestion.Provider value={questionId}>{children}</FooterQuestion.Provider>;
 }
 
-export function formatAnswerDuration(ms: number | null): string | null {
-  if (ms == null || !Number.isFinite(ms)) return null;
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const minutes = Math.floor(totalSeconds / 60);
-  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-  const seconds = totalSeconds % 60;
-  return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
-}
+export { formatAnswerDuration };
 
 export function answerEndState({ duration, failed, personStopped, waitingLabel }: {
   duration?: string | null; failed?: boolean; personStopped?: boolean; waitingLabel?: string | null;
@@ -120,23 +112,28 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting 
     parts={[{ key: "answer-footer", placement, identity: false, content: footer }]} /> : footer;
 }
 
+export type TaskChatRunClock = { startedAtMs: number; finishedAtMs: number | null };
+
 /** The saved/native final's own seal, never the newest answer in its run. */
-export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, endingOwnedByRun = false }: {
+export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false }: {
   answer: TaskChatMessageItem;
   runId?: string | null;
   startedAtMs: number | null;
+  runClock?: TaskChatRunClock;
   endingOwnedByRun?: boolean;
 }) {
-  // A terminal run is not this answer's seal. Only its own completion or
-  // durable saved final releases the line; an unknown start gives no number.
+  // The answer owns the seal and timestamp, but neither ends the run clock.
+  // Until the run's own finish is known the footer shows no number.
   const currentRunId = useTaskChatSessionRun();
   const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
-  const duration = end == null ? null : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: end }));
-  const sealed = duration != null && end != null && Number.isFinite(end);
+  const finishing = runClock?.finishedAtMs === null;
+  const duration = end == null || finishing ? null
+    : formatAnswerDuration(taskChatAnswerElapsed(runClock ?? { startedAtMs, finishedAtMs: end }));
+  const sealed = end != null && Number.isFinite(end) && (duration != null || finishing);
   return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot"
     data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
-      placedWithAnswer state={answerEndState({ duration })} duration={duration}
+      placedWithAnswer state={finishing ? "Finishing" : answerEndState({ duration })} duration={duration}
       at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
   </div>;
 }

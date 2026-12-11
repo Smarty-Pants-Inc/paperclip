@@ -57,6 +57,8 @@ export type FreshIssueRunStore<Run> = {
     failedChatRetryReceiptId?: string;
     adopted?: { wakeIds: string[]; payload: Record<string, unknown> };
   }): Promise<void>;
+  bindCarriedReceipt?(wakeId: string, runId: string): Promise<void>;
+  orderCommentIds?(issueId: string, commentIds: string[]): Promise<string[]>;
 };
 
 type FreshIssueRunInput = {
@@ -93,6 +95,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
+    payload.preDispatchInputOnly !== true &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
@@ -158,7 +161,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
     // independently validated owed-question attribution after legacy filtering.
-    commentIds = [...new Set([...commentIds, ...(input.retryQuestionCommentIds ?? [])])];
+    const carried = input.retryQuestionCommentIds ?? [];
+    if (carried.length) commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
+    if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
 
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();
@@ -191,6 +196,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
       } : undefined,
     });
+    await store.bindCarriedReceipt?.(primary.id, run.id);
     return run;
   };
 }

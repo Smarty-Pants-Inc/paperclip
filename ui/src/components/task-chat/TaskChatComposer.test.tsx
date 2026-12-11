@@ -4407,6 +4407,21 @@ describe("composer Stop", () => {
     expect(onAdd).not.toHaveBeenCalled();
     typeText("Check mobile too.");
     expect(stopButton()?.title).toBe("Stop response");
+    expect(sendButton().disabled).toBe(false);
+    flushSync(() => sendButton().click());
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledWith("Check mobile too.", undefined, undefined, undefined, expect.any(String));
+    expect(onStop).not.toHaveBeenCalled();
+    typeText(" \n ");
+    expect(stopButton()?.disabled).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-composer-send"]')).toBeNull();
+  });
+
+  it("leaves subtree Stop enabled beside a draft and still sends the draft after Stop", async () => {
+    const onStop = vi.fn(async () => {});
+    const onAdd = vi.fn(async () => {});
+    render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} stopScope="subtree" />);
+    typeText("Check mobile too.");
     expect(stopButton()?.disabled).toBe(false);
     expect(sendButton().disabled).toBe(false);
     flushSync(() => stopButton()!.click());
@@ -4417,9 +4432,6 @@ describe("composer Stop", () => {
     await flushAsync();
     expect(onAdd).toHaveBeenCalledWith("Check mobile too.", undefined, undefined, undefined, expect.any(String));
     expect(onStop).toHaveBeenCalledOnce();
-    typeText(" \n ");
-    expect(stopButton()?.disabled).toBe(false);
-    expect(container.querySelector('[data-testid="task-chat-composer-send"]')).toBeNull();
   });
 
   it("blocks duplicate stops and preserves text typed while stopping", async () => {
@@ -4472,13 +4484,25 @@ describe("composer Stop", () => {
     pasteFiles([new File(["notes"], "notes.txt", { type: "text/plain" })]);
     await flushAsync();
     expect(stopButton()?.title).toBe("Stop response");
-    expect(stopButton()?.disabled).toBe(false);
     expect(sendButton().disabled).toBe(true);
     if (failed) reject(new Error("Upload failed"));
     else resolve({ id: "attachment", contentPath: "/notes.txt", originalFilename: "notes.txt" } as never);
     await flushAsync();
     expect(stopButton()?.title).toBe("Stop response");
-    expect(stopButton()?.disabled).toBe(false);
     expect(sendButton().disabled).toBe(failed);
+  });
+
+  it.each([false, true])("leaves Stop enabled during and after attachment upload (failed=%s)", async (failed) => {
+    let resolve!: (value: never) => void;
+    let reject!: (error: Error) => void;
+    const onAttachImage = vi.fn(() => new Promise<never>((done, fail) => { resolve = done; reject = fail; }));
+    render(<TaskChatComposer workMode="standard" onAdd={vi.fn()} onStop={vi.fn()} onAttachImage={onAttachImage} />);
+    pasteFiles([new File(["notes"], "notes.txt", { type: "text/plain" })]);
+    await flushAsync();
+    expect(stopButton()?.disabled).toBe(false);
+    if (failed) reject(new Error("Upload failed"));
+    else resolve({ id: "attachment", contentPath: "/notes.txt", originalFilename: "notes.txt" } as never);
+    await flushAsync();
+    expect(stopButton()?.disabled).toBe(false);
   });
 });

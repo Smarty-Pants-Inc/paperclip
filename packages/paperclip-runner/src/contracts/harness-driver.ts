@@ -449,11 +449,15 @@ export interface PersistedHarnessSemanticResult {
   fingerprint: string;
   callId?: string | null;
   turnId: string;
+  /** Source sequence of the proposal event this driver emitted for it, if it emitted one. */
+  sourceSeq?: number;
 }
 
 export interface PersistedHarnessTurnTerminal {
   turnId: string;
   fingerprint: string;
+  /** Source sequence of the terminal event this driver emitted for it, if it emitted one. */
+  sourceSeq?: number;
 }
 
 export interface AcpxSessionIdentity {
@@ -499,6 +503,13 @@ export interface PersistedHarnessSession {
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
   lastSourceSequence?: number;
+  /**
+   * Set by recovery, never saved by a driver: the transcript's highest source
+   * sequence for this driver, when lastSourceSequence is above it. A driver
+   * whose transport delivers the acknowledged Runner events again restores
+   * itself to that point.
+   */
+  transcriptSourceSequence?: number;
   /** Tagged provider identity used to reject cross-profile recovery. */
   providerIdentity?: PersistedHarnessProviderIdentity;
   /** Harness state directory the driver kept this session's durable state in;
@@ -536,9 +547,6 @@ export const PROVIDER_SIDE_EFFECT_PENDING = "provider_side_effect_pending";
  * repeats on the same sandbox. */
 export const PROVIDER_PROCESS_CRASHED = "provider_process_crashed";
 const PROVIDER_PROCESS_SIGNAL_CODE = /^process_signal:(SIG[A-Z0-9]{2,12})$/;
-export function isProviderStartupCrash(failure: ProviderFailure | null | undefined): boolean {
-  return providerStartupCrashSignal(failure) !== null;
-}
 /** The signal that killed the provider process at startup (SIGSEGV...), or null. */
 export function providerStartupCrashSignal(failure: ProviderFailure | null | undefined): string | null {
   return failure?.phase === "startup" ? PROVIDER_PROCESS_SIGNAL_CODE.exec(failure.providerCode ?? "")?.[1] ?? null : null;
@@ -678,6 +686,7 @@ export interface HarnessSessionRecoveryResult {
   recovered: boolean;
   session?: HarnessSession;
   reason?: string;
+  cause?: unknown;
   /** Closed runner class of a deterministic recovery failure. */
   failureClass?: RunnerRecoveryFailureClass;
   /** Set only with PROVIDER_STATE_INCOMPATIBLE: the Runner proved it holds no
@@ -698,6 +707,46 @@ export interface HarnessSessionRecoveryResult {
    * one on this same saved session ended with the same crash in this same
    * sandbox often enough (the host's count), so replacement is allowed. */
   repeatedProviderCrash?: true;
+}
+
+export function withRecoveryCause<T extends { recovered: boolean }>(
+  result: T,
+  cause: unknown,
+): T {
+  if (cause !== undefined) {
+    Object.defineProperty(result, "cause", {
+      value: cause,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return result;
+}
+
+function ownDescriptorValue(value: unknown, key: string): unknown {
+  if (!value || typeof value !== "object") return undefined;
+  try {
+    return Object.getOwnPropertyDescriptor(value, key)?.value;
+  } catch {
+    return undefined;
+  }
+}
+
+export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
+  for (
+    let current = error, depth = 0;
+    current && depth < 5;
+    current = ownDescriptorValue(current, "cause"), depth += 1
+  ) {
+    const data = ownDescriptorValue(current, "data");
+    if (
+      ownDescriptorValue(data, "schema") === "paperclip/environment-task-error-code/v1" &&
+      ownDescriptorValue(data, "errorCode") === "runner_revision_mismatch"
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Reads the closed class of an authenticated runner command failure, or of a

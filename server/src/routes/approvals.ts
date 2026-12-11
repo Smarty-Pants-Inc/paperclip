@@ -1,19 +1,16 @@
 import { Router, type Request } from "express";
 import { and, eq } from "drizzle-orm";
-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
-  createAgentHireSchema,
   createApprovalSchema,
   requestApprovalRevisionSchema,
   resolveApprovalSchema,
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
-import { normalizePiHireConfig } from "../adapters/pi-model-selection.js";
 import { notFound, unprocessable } from "../errors.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
-import { readObject } from "../lib/objects.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
 import { validate } from "../middleware/validate.js";
@@ -24,7 +21,6 @@ import {
   heartbeatService,
   issueApprovalService,
   logActivity,
-  secretService,
 } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { redactEventPayload } from "../redaction.js";
@@ -317,29 +313,8 @@ export function approvalRoutes(
     pluginWorkerManager: options.pluginWorkerManager,
   });
   const issueApprovalsSvc = issueApprovalService(db);
-  const secretsSvc = secretService(db);
-  const strictSecretsMode = process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true";
   const { approvalReviewPathContext, lostReviewPathIssueIds, queueAdditionalApprovalReviewPathWakes } =
     approvalReviewPathWakes(db, heartbeat);
-
-  async function normalizeHirePayload(companyId: string, payload: Record<string, unknown>) {
-    const { agentId, adapterType } = payload;
-    if (adapterType != null && typeof adapterType !== "string") throw unprocessable("Expected an adapter type string");
-    let pending: Pick<typeof agents.$inferSelect, "adapterType" | "adapterConfig"> | undefined;
-    if (typeof agentId === "string") {
-      if (!createAgentHireSchema.shape.setupAgentId.safeParse(agentId).success) throw notFound("Pending agent not found");
-      [pending] = await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig }).from(agents)
-        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId), eq(agents.status, "pending_approval")));
-      if (!pending) throw notFound("Pending agent not found");
-    }
-    const config = readObject(payload.adapterConfig);
-    const provider = config?.provider ?? pending?.adapterConfig.provider;
-    if ((adapterType ?? pending?.adapterType) === "paperclip_runner" && provider === "pi_rpc") {
-      // A replacement inherits the provider, not the previous model or reasoning selection.
-      payload = { ...payload, adapterConfig: normalizePiHireConfig({ ...config, provider }) };
-    }
-    return secretsSvc.normalizeHireApprovalPayloadForPersistence(companyId, payload, { strictMode: strictSecretsMode });
-  }
 
   /** Who an approval card is for, read before a person decides it (PAP-749 plan §6). */
   async function approvalHandledFor(id: string, userId: string | null | undefined) {
@@ -427,15 +402,10 @@ export function approvalRoutes(
       : [];
     const uniqueIssueIds = Array.from(new Set(issueIds));
     const { issueIds: _issueIds, ...approvalInput } = req.body;
-    const normalizedPayload =
-      approvalInput.type === "hire_agent"
-        ? await normalizeHirePayload(companyId, approvalInput.payload)
-        : approvalInput.payload;
 
     const actor = getActorInfo(req);
     const approval = await svc.create(companyId, {
       ...approvalInput,
-      payload: normalizedPayload,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
       requestedByAgentId:
         approvalInput.requestedByAgentId ?? (actor.actorType === "agent" ? actor.actorId : null),
@@ -444,7 +414,7 @@ export function approvalRoutes(
       decidedByUserId: null,
       decidedAt: null,
       updatedAt: new Date(),
-    });
+    }, "submitted");
 
     if (uniqueIssueIds.length > 0) {
       await issueApprovalsSvc.linkManyForApproval(approval.id, uniqueIssueIds, {
@@ -692,10 +662,7 @@ export function approvalRoutes(
       return;
     }
 
-    const normalizedPayload = existing.type === "hire_agent" && req.body.payload
-      ? await normalizeHirePayload(existing.companyId, req.body.payload)
-      : req.body.payload;
-    const approval = await svc.resubmit(id, normalizedPayload);
+    const approval = await svc.resubmit(id, req.body.payload);
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: approval.companyId,

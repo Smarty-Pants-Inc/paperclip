@@ -250,11 +250,33 @@ after commitment. Existing terminal-task dispositions and explicit cancellation
 remain unchanged; this does not recover a source already destroyed by an older
 controller or claim that an unfinished export succeeded.
 
-The controller cannot verify a process on a foreign or unknown host, or orphaned
-copyback children after an abrupt parent death before the success barrier. It surfaces
+The controller cannot verify orphaned host copyback children in another PID
+namespace or on an unknown host. It surfaces
 `native_workspace_finalization_owner_unverified` as board-owned recovery, with no
-automatic provider wake. This is an intentional limit: elapsed time or a missing
-database connection never proves the old copyback process stopped.
+automatic provider wake. Elapsed time or a missing database connection never
+proves the old copyback process stopped.
+
+With `PAPERCLIP_CROSS_PROCESS_WORK=true`, controllers receive scoped wakes for
+workspace finalization and result commit. A controller waits for the recorded
+execution lease, and for a previous controller that is still alive (its lease,
+lease grace or live PID). A previous controller it cannot verify, such as one in
+another PID namespace with no lease record, is handled as with one process: its
+copyback receipt shows the board confirmation above, and the confirmation for
+that exact owner lets the work continue. For remote workspace snapshots, a stopped or fenced controller boot
+is sufficient across PID namespaces. In the same PID namespace, a dead or
+reused controller PID is sufficient. Either proof applies only while the run's
+workspace holds the matching remote authority (same epoch, with the run writing
+on its lease, or its saved snapshot); the claim rechecks it under the workspace
+row lock. Without it the receipt waits for the board's confirmation, and a local
+directory is never validated in place of the remote save. A controller can stop
+after its final remote save committed and before the finalize receipt, and
+cleanup can then destroy the sandbox and clear its location. The finalizer then
+records that committed save as the receipt, without the sandbox, when the run's
+saved reference, the workspace authority (writer released, nothing unsaved) and
+the committed snapshot name the same epoch and version. The snapshot does not copy files into a shared host workspace. The
+advisory lock, exact owner token, and workspace publication checks still apply.
+A host copyback continues to require its own process-group proof. Recovery applies the accepted result; it does not start a
+new provider turn.
 
 **Same-host restart (automatic).** A control-plane restart that kills the
 controller mid-copyback leaves a receipt whose owner can never confirm its own

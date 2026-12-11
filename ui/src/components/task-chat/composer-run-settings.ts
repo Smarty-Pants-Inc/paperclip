@@ -88,13 +88,41 @@ export function composerFastAvailable(agent: Agent | undefined, model: string): 
   return Boolean(agent && agent.adapterType === "codex_local" && isCodexLocalKnownModel(model) && isCodexLocalFastModeSupported(model));
 }
 
-export function readComposerRunSettings(overrides: IssueAssigneeAdapterOverrides | null | undefined, adapterType: string | undefined, adapterConfig?: Agent["adapterConfig"]): ComposerRunSettings {
+/** In a task's Pi level, "auto", blank and null choose nothing (smarty-dev#22761). */
+function isUnchosenPiTaskLevel(value: unknown): boolean {
+  return value === undefined || value === null || value === "auto" || (typeof value === "string" && value.trim() === "");
+}
+
+/** The level a SAVED native Pi agent config runs at. Mirrors the server's piRpcThinking
+ * (server/src/services/native-runtime/provider-profile.ts:314, `export function piRpcThinking`): canonical key first,
+ * then the aliases; null and blank are absent; "auto" is medium and "none" off. Unset returns null, and the picker
+ * falls back to medium, as the server does. */
+function savedPiLevel(config: Record<string, unknown>): string | null {
+  for (const key of ["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort"]) {
+    const value = config[key];
+    if (value === undefined || value === null || (typeof value === "string" && value.trim() === "")) continue;
+    return value === "auto" ? "medium" : value === "none" ? "off" : typeof value === "string" ? value : null;
+  }
+  return null;
+}
+
+/** `savedAgentConfig`: `overrides` holds the agent's own saved config, read as the server reads it (savedPiLevel). */
+export function readComposerRunSettings(overrides: IssueAssigneeAdapterOverrides | null | undefined, adapterType: string | undefined, adapterConfig?: Agent["adapterConfig"], savedAgentConfig = false): ComposerRunSettings {
   const config = overrides?.adapterConfig ?? {};
   const effortKey = composerEffortKey(adapterType, adapterConfig);
+  const aliases = adapterType === "codex_local" || adapterType === "paperclip_runner";
   const rawEffort = effortKey && (config[effortKey]
-    ?? (adapterType === "codex_local" || adapterType === "paperclip_runner" ? config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort : undefined));
-  const effortValue = effortKey === "piRpcThinkingLevel" && config.piRpcThinkingLevel === undefined
+    ?? (aliases ? config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort : undefined));
+  let effortValue = effortKey === "piRpcThinkingLevel" && config.piRpcThinkingLevel === undefined
     ? rawEffort === "auto" ? "medium" : rawEffort === "none" ? "off" : rawEffort : rawEffort;
+  if (effortKey === "piRpcThinkingLevel" && savedAgentConfig) effortValue = savedPiLevel(config);
+  if (effortKey === "piRpcThinkingLevel" && !savedAgentConfig) {
+    // Read a task's Pi level as the native Pi run reads it (projectPaperclipRunnerTaskConfig): unchosen values
+    // are absent, so the picker shows the agent's own default, not Medium.
+    const alias = aliases ? [config.modelReasoningEffort, config.reasoningEffort, config.effort].find(value => !isUnchosenPiTaskLevel(value)) : undefined;
+    const chosen = !isUnchosenPiTaskLevel(config.piRpcThinkingLevel) ? config.piRpcThinkingLevel : alias;
+    effortValue = chosen === "none" ? "off" : chosen;
+  }
   return {
     model: typeof config.model === "string" ? config.model : null,
     effort: typeof effortValue === "string" ? effortValue : null,

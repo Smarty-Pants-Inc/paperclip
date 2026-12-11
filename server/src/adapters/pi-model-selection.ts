@@ -1,10 +1,11 @@
 import type { Db } from "@paperclipai/db";
 import { aiConnectionMetadataSchema, aiRoutingBaseUrl, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { HttpError, unprocessable } from "../errors.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { listGatewayModels } from "../services/gateway-models.js";
 import { parseObject } from "./utils.js";
-import { PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
+import { isUnchosenPiTaskLevel, PI_TASK_LEVEL_KEYS, PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
+import { assertModelPolicy, loadModelPolicy, type ModelPolicyPoint } from "../services/model-policy.js";
 
 export const PI_MODEL_PROVIDER_REQUIRED = "pi_model_provider_required";
 
@@ -36,6 +37,98 @@ export function normalizePiHireConfig(adapterConfig: Record<string, unknown>, co
   if (fields.length) throw piHireChoiceError(fields, reason);
   const { piThinkingLevel, thinking, ...nativeConfig } = adapterConfig;
   return { ...nativeConfig, piRpcThinkingLevel: resolved };
+}
+
+const PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** True for a native Pi agent (Paperclip Runner with the pi_rpc provider), the agents the model policy covers. */
+export function isNativePiAgent(agent: { adapterType: string; adapterConfig: unknown } | null | undefined): boolean {
+  return agent?.adapterType === "paperclip_runner" && parseObject(agent.adapterConfig).provider === "pi_rpc";
+}
+
+/** A new native Pi agent (hire, create, approval) against the deployment's model policy, when it sets one. */
+export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>): void {
+  const policy = loadModelPolicy();
+  if (!policy) return;
+  assertModelPolicy(policy, { point: "hire", role: typeof role === "string" ? role : null, model: config.model,
+    thinking: config.piRpcThinkingLevel });
+}
+
+/** The native create_task and reassign_task tools carry no model or level (their input contracts are generated
+ * and closed), so under a model policy they cannot give a native Pi agent new work: refused before any write,
+ * wake or stop, pointing to the REST routes that can name both. */
+export function assertNativeToolModelPolicy(
+  assignee: { adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  point: Exclude<ModelPolicyPoint, "hire">,
+): void {
+  if (!isNativePiAgent(assignee)) return;
+  const policy = loadModelPolicy();
+  if (!policy) return;
+  try {
+    assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: undefined, thinking: undefined });
+  } catch (error) {
+    if (!(error instanceof HttpError)) throw error;
+    throw unprocessable(`${error.message} This tool cannot name them: use POST /api/companies/{companyId}/issues or `
+      + "PATCH /api/issues/{issueId} with assigneeAdapterOverrides.adapterConfig.model and .piRpcThinkingLevel.", error.details);
+  }
+}
+
+/** A new assignment of a native Pi agent by another agent: under a model policy the submitted override itself
+ * names both the provider/model and the level (nothing is inherited from the assignee), checked against the
+ * assignee's role. Other assignees and servers without a policy keep stock behavior. */
+export function assertAgentTaskModelPolicy(
+  assignee: { adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  overrides: unknown,
+  point: Exclude<ModelPolicyPoint, "hire">,
+): void {
+  if (!isNativePiAgent(assignee)) return;
+  const policy = loadModelPolicy();
+  if (!policy) return;
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  const thinking = PI_TASK_LEVEL_KEYS.map(key => config[key]).find(value => !isUnchosenPiTaskLevel(value));
+  assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: config.model, thinking });
+}
+
+/** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761): an incomplete request
+ * is sent back with where to look. Callers pass an agent's SUBMITTED override and the agent that will hold
+ * the task. Only for a native Pi assignee (a `pi_rpc` Runner agent; never decided by a tag inside the
+ * override). It judges the EFFECTIVE submitted choice: "auto", blank and null on a level key the native Pi
+ * run reads choose nothing and are dropped first (as projectPaperclipRunnerTaskConfig drops them). The request
+ * is refused only when such a placeholder was sent and no read level key carries an explicit level, so
+ * {effort:"auto", piRpcThinkingLevel:"low"} passes and runs low. Every other request keeps stock behavior.
+ */
+export function assertAgentPiTaskLevel(
+  assignee: { id?: string; adapterType: string; adapterConfig: unknown } | null,
+  overrides: unknown,
+): void {
+  if (assignee?.adapterType !== "paperclip_runner" || parseObject(assignee.adapterConfig).provider !== "pi_rpc") return;
+  if (!piTaskLevelUnchosen(overrides)) return;
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  const sent = PI_TASK_LEVEL_KEYS.filter(key => Object.prototype.hasOwnProperty.call(config, key));
+  // Name what the run would use instead, by the projection's own precedence: the assignee's saved level.
+  let fallback = "";
+  try { fallback = ` (without one, this task would run at this assignee's own saved level, ${piRpcThinking(projectPaperclipRunnerTaskConfig("pi_rpc", assignee.adapterConfig, config))})`; } catch { /* stock validation reports it */ }
+  throw unprocessable(
+    `Choose the Pi reasoning level for this task yourself and send it as assigneeAdapterOverrides.adapterConfig.piRpcThinkingLevel, one of ${PI_LEVELS.join(", ")}, `
+    + `with the provider/model you chose, for example {"assigneeAdapterOverrides":{"adapterConfig":{"model":"<provider/model>","piRpcThinkingLevel":"high"}}}. `
+    + `This request sent ${sent.map(key => `${key}: ${JSON.stringify(config[key] ?? null)}`).join(", ")} and no level, so nothing was saved: "auto", blank and null choose no level${fallback}. `
+    + `Read the company skill hiring-models for the models and levels to choose from; GET /api/agents/${assignee.id ?? "{agentId}"} shows this assignee's own saved model and level.`,
+    { code: "pi_task_level_required", fields: sent, allowed: PI_LEVELS },
+  );
+}
+
+/** The level keys the native Pi run reads, as an override carries them (present keys only). */
+export function piTaskLevelFields(overrides: unknown): Record<string, unknown> {
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  return Object.fromEntries(PI_TASK_LEVEL_KEYS.filter(key => Object.prototype.hasOwnProperty.call(config, key)).map(key => [key, config[key]]));
+}
+
+/** The override part of assertAgentPiTaskLevel: a placeholder was sent and no read level key carries an explicit level. */
+export function piTaskLevelUnchosen(overrides: unknown): boolean {
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  const sent = PI_TASK_LEVEL_KEYS.filter(key => Object.prototype.hasOwnProperty.call(config, key));
+  return sent.some(key => isUnchosenPiTaskLevel(config[key]))
+    && !sent.some(key => !isUnchosenPiTaskLevel(config[key]) && [...PI_LEVELS, "none"].includes(config[key] as string));
 }
 
 /** Validate the same effective reasoning selection that the Pi runtime consumes. */

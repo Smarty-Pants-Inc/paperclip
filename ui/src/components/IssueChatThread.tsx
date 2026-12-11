@@ -1,5 +1,5 @@
 import { createUuid } from "@/lib/uuid";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 import { useCurrentWorkspaceRetry, useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "./WorkspaceBaseRefRecovery";
@@ -538,7 +538,7 @@ export interface IssueChatComposerHandle {
   /** false when the text could not be kept in the draft store (the caller must not delete its source). */
   restoreDraft: (submittedBody: string) => boolean | void;
   /** IDs whose own copies were written and read back from durable storage. */
-  restoreStoppedMessages?: (comments: readonly { id: string; body: string }[]) => readonly string[];
+  restoreStoppedMessages?: (comments: readonly { id: string; body: string }[], orderedIds?: readonly string[]) => readonly string[];
 }
 
 interface IssueChatComposerProps {
@@ -598,7 +598,7 @@ interface IssueChatThreadProps {
    */
   workModeChanges?: IssueWorkModeChange[];
   liveRuns?: LiveRunForIssue[];
-  activeRun?: ActiveRunForIssue | null;
+  activeRun?: ActiveRunForIssue | LiveRunForIssue | null;
   issueId?: string | null;
   blockedBy?: IssueRelationIssueSummary[];
   /** Company-wide set of issue ids with a live (queued/running) run. */
@@ -677,6 +677,8 @@ interface IssueChatThreadProps {
   suggestedAssigneeValue?: string;
   mentions?: MentionOption[];
   composerPause?: TaskComposerPause | null;
+  /** Whether owner-only Agent Chat projections can be loaded for this viewer. */
+  canReadConversationDetails?: boolean;
   composerDisabledReason?: string | null;
   composerHint?: string | null;
   onWorkModeChange?: (workMode: IssueWorkMode) => Promise<void> | void;
@@ -693,6 +695,12 @@ interface IssueChatThreadProps {
    * header stays in the page flow.
    */
   threadHeader?: ReactNode;
+  /**
+   * The task's title and description, kept at the top of the chat-style
+   * thread's scroll viewport while the messages scroll under it. This thread
+   * ignores it, as it does `threadHeader`.
+   */
+  pinnedThreadHeader?: ReactNode;
   /**
    * The task description rendered as the requester's first chat bubble
    * (PAP-375). Only the chat-style TaskChatThread consumes it; this thread
@@ -1045,14 +1053,26 @@ function commentDateLabel(date: Date | string | undefined): string {
   return formatShortDate(date);
 }
 
+/** Replay content of a chat message's text (see `chatReplayContent`). */
+function messageReplayContent(message: ThreadMessage) {
+  const custom = (message.metadata?.custom ?? {}) as Record<string, unknown>;
+  const commentMetadata = isIssueCommentMetadata(custom.commentMetadata) ? custom.commentMetadata : null;
+  return chatReplayContent({
+    sourceChannel: commentMetadata?.sourceChannel,
+    partial: message.role === "assistant" && message.status?.type === "running",
+  });
+}
+
 const IssueChatTextPart = memo(function IssueChatTextPart({
   text,
   recessed,
   onAccent,
+  replayContent,
 }: {
   text: string;
   recessed?: boolean;
   onAccent?: boolean;
+  replayContent: "customer" | "work";
 }) {
   const { onImageClick, externalReferences, linkCaseReferences } =
     useContext(IssueChatCtx);
@@ -1067,6 +1087,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
   }
   return (
     <WorkspaceFileMarkdownBody
+      replayContent={replayContent}
       className={cn(
         "text-sm leading-6",
         onAccent && "paperclip-markdown-on-accent",
@@ -1880,6 +1901,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
   recessed?: boolean;
   onAccent?: boolean;
 }) {
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {message.content
@@ -1890,6 +1912,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
             text={part.text}
             recessed={recessed}
             onAccent={onAccent}
+            replayContent={replayContent}
           />
         ))}
     </>
@@ -1947,6 +1970,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
     () => groupAssistantParts(message.content),
     [message.content],
   );
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {groupedParts.map((group) => {
@@ -1956,6 +1980,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
               key={`${message.id}:text:${group.index}`}
               text={group.part.text}
               recessed={hasCoT}
+              replayContent={replayContent}
             />
           );
         }
@@ -5952,7 +5977,7 @@ export function IssueChatThread({
       deduped.set(activeRun.id, {
         id: activeRun.id,
         status: activeRun.status,
-        runModel: activeRun.runModel,
+        runModel: activeRun.runModel ?? null,
         invocationSource: activeRun.invocationSource,
         triggerDetail: activeRun.triggerDetail,
         contextCommentId: activeRun.contextCommentId,

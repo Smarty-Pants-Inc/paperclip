@@ -16,6 +16,7 @@ export type FindCandidateSilentRunsInput = {
   runId?: string;
   suspicionBefore: Date;
   issueCreatedAtGte?: Date | null;
+  controllerBootId?: string;
 };
 
 export type FindLatestDecisionResult = {
@@ -53,7 +54,7 @@ export type RunningAgentSnapshot = {
  */
 export interface WatchdogRunReader {
   findCandidateSilentRuns(input: FindCandidateSilentRunsInput): Promise<RunSnapshot[]>;
-  findRunForCompany(companyId: string, runId: string): Promise<RunSnapshot | null>;
+  findRunForCompany(companyId: string, runId: string, controllerBootId?: string): Promise<RunSnapshot | null>;
   isRuntimeSettlementPending(companyId: string, runId: string): Promise<boolean>;
   findLatestDecision(companyId: string, runId: string, now: Date): Promise<FindLatestDecisionResult>;
   findLatestDecisions(companyId: string, runIds: readonly string[], now: Date): Promise<Map<string, FindLatestDecisionResult>>;

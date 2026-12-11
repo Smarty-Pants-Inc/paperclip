@@ -15,7 +15,7 @@ import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import {
-  adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
+  adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
   type EnvironmentLease,
 } from "@paperclipai/shared";
@@ -35,6 +35,7 @@ import {
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, hasRemoteRecoveryAttachment,
   requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
+  initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
 import {
   beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
@@ -73,6 +74,8 @@ type RemoteWorkspaceSaveTiming = RemoteWorkspaceSavePhaseTiming & {
   /** Read the archive manifest and commit the saved authority. */
   publishMs?: number;
   reusedUpload?: boolean;
+  /** The upload used the server's known first version of a just-made folder; nothing ran on the sandbox. */
+  initialSeed?: boolean;
   /** Where the upload spent its time, and the storage requests it sent. */
   storage?: WorkspaceSnapshotStorageTiming;
 };
@@ -452,6 +455,8 @@ export async function prepareRemoteWorkspace(input: {
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
+  // This call made the standard folder (no repositories), so its first version is known without a capture.
+  let createdStandardFolder = false;
   // Where the restore spent its time and the storage requests it sent.
   const restoreTiming = newWorkspaceSnapshotStorageTiming();
   if (sameAllocation && !await cleanupSavedExports({ db: input.db, companyId: input.workspace.companyId,
@@ -505,9 +510,11 @@ export async function prepareRemoteWorkspace(input: {
       }
     } else {
       try {
-        await prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source: initial.source,
+        createdStandardFolder = await prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source: initial.source,
           preparationIdentity,
-          resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) });
+          reportCreated: initialWorkspaceSeedEnabled() && target.transport === "sandbox" && migration === null
+            && initial.source.kind === "empty" && !initial.source.repositories?.length,
+          resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) }) === true;
       } catch (error) {
         if (error instanceof RemoteWorkspaceOperationTimeoutError && error.operation === "prepare"
           && !initial.dirty && !initial.location) {
@@ -643,8 +650,16 @@ export async function prepareRemoteWorkspace(input: {
       runId: input.runId, epoch: initial.epoch, remoteCwd: remoteRoot, target, assertOwned: input.assertOwned,
       commands: [!initial.snapshotId ? input.provisionCommand : null, input.runtimeProvisionCommand] });
     if (!initial.snapshotId) {
+      // Nothing has written to the folder since this call made it: no repository, import, recovered file or provision command.
+      const effective = input.source ?? initial.source, metadata = prepared.workspace.metadata ?? {};
+      const seed = createdStandardFolder && recoveredFiles.length === 0 && effective.kind === "empty" && !effective.repositories?.length
+        && !input.provisionCommand?.trim() && !input.runtimeProvisionCommand?.trim()
+        // Mode is no fence here: the one-writer authority is. Operator branches stay stock until measured.
+        && prepared.workspace.status === "active" && prepared.workspace.mode !== "operator_branch"
+        && metadata.remoteWorkspaceMigration === undefined && metadata.workspaceFilesUnavailable === undefined
+        ? peekStandardInitialSeed() : null;
       await saveRemoteWorkspace({ ...input, workspace: prepared.workspace, lease: prepared.lease, target,
-        assertOwned: input.assertOwned ?? (async () => undefined), boundary: "initial" });
+        assertOwned: input.assertOwned ?? (async () => undefined), boundary: "initial", initialSeed: seed ?? undefined });
       const [workspace] = await input.db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspace.id), eq(executionWorkspaces.companyId, input.workspace.companyId)));
       prepared.workspace = workspace!;
       prepared.reference = reference(workspace!.id, readRemoteWorkspaceAuthority(workspace!.metadata)!, "prepared");
@@ -757,10 +772,33 @@ async function settleSaveInvocation(input: { db: Db; workspace: Workspace; runId
   });
 }
 
+/**
+ * The final save this run already committed, so a finalizer that resumes after its controller stopped
+ * between that commit and the finalize receipt can record it without the sandbox, which cleanup may
+ * since have destroyed. The run's saved reference is written in the transaction that commits that
+ * save, so with its snapshot it records that this run saved; that cannot change back. It says nothing
+ * about who writes the workspace now.
+ */
+export async function committedRemoteWorkspaceFinalSave(db: Db, input: { companyId: string; workspaceId: string; runId: string }) {
+  const [row] = await db.select({ reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`,
+    snapshot: executionWorkspaceSnapshots }).from(heartbeatRuns)
+    .innerJoin(executionWorkspaceSnapshots, and(eq(executionWorkspaceSnapshots.companyId, heartbeatRuns.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspaceId),
+      sql`${executionWorkspaceSnapshots.id}::text = ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,snapshotId}'`))
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(row?.reference);
+  if (!row || !reference.success || reference.data.state !== "saved" || reference.data.workspaceId !== input.workspaceId
+    || !["committed", "superseded"].includes(row.snapshot.status) || !row.snapshot.sha256) return null;
+  return { snapshotId: row.snapshot.id, generation: row.snapshot.generation, sha256: row.snapshot.sha256,
+    savedAt: row.snapshot.updatedAt.toISOString() };
+}
+
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
+  /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
+  initialSeed?: InitialWorkspaceSeed;
 }) {
   const saveStarted = performance.now();
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
@@ -824,11 +862,18 @@ export async function saveRemoteWorkspace(input: {
     ) as generation`);
     const generation = Number(reservation?.generation) + 1;
     if (!Number.isSafeInteger(generation) || generation < 1) throw new Error("remote_workspace_snapshot_generation_invalid");
+    // The seed becomes this operation's content only here, once: every later invocation of the
+    // operation (a join, or a replacement controller) reads it from the row, never from the sandbox.
+    const elect = Boolean(input.initialSeed) && boundary === "initial" && generation === 1 && current.snapshotId === null
+      && current.writerRunId === input.runId && current.source.kind === "empty" && !current.source.repositories?.length
+      && sameExportLocation(current.location, expected.location!);
     const [created] = await tx.insert(workspaceOperations).values({ companyId: workspace.companyId, executionWorkspaceId: workspace.id,
       heartbeatRunId: input.runId, issueId, phase: "remote_workspace_snapshot", status: "running",
       metadata: { boundary, epoch: current.epoch, parentSnapshotId: current.snapshotId, generation,
         saveWork: { schema: SAVE_WORK_SCHEMA, activeIds: [invocationId], unknown: false, quiescedAt: null, owners: owner },
-        exportCleanup: { ...current.location, state: "pending" } },
+        // An elected seed makes no export on the sandbox, so there is nothing to clean.
+        exportCleanup: { ...current.location, state: elect ? "cleaned" : "pending" },
+        ...(elect ? { initialSeed: input.initialSeed } : {}) },
     }).returning();
     return { kind: "registered" as const, operation: created! };
   }).catch(error => { liveSaveInvocationIds.delete(invocationId); throw error; });
@@ -871,17 +916,27 @@ export async function saveRemoteWorkspace(input: {
     const existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
       workspaceId: input.workspace.id, snapshotId: snapshot.id }) : null;
     if (existingUpload) timing.reusedUpload = true;
-    captured = existingUpload ? null : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
-      // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
-      target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing });
-    await input.assertOwned();
-    const uploadStarted = performance.now();
+    const seed = operation.metadata?.initialSeed === undefined ? null : readInitialWorkspaceSeed(operation.metadata.initialSeed);
+    if (seed) { timing.initialSeed = true; timing.byteSize = seed.byteSize; timing.entries = seed.entries; }
     const storage = input.storage ?? getStorageService();
     const storageTiming = timing.storage ??= newWorkspaceSnapshotStorageTiming();
-    const unchanged = captured && readSaveWork(operation.metadata)?.unknown === false
-      ? await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: captured.manifestDigest,
-        archiveSha256: captured.sha256, archiveBytes: captured.byteSize, timing: storageTiming }) : null;
+    // An archive identical to the committed parent is not saved again. Decide that from the
+    // sandbox's capture receipt, before the archive is downloaded; the same check runs either way.
+    let unchanged: Awaited<ReturnType<typeof findUnchangedWorkspaceSnapshot>> = null, unchangedChecked = false;
+    const findUnchanged = async (receipt: { manifestDigest: string; sha256: string; byteSize: number }) => {
+      unchangedChecked = true;
+      return unchanged = await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: receipt.manifestDigest,
+        archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
+    };
+    const reusable = readSaveWork(operation.metadata)?.unknown === false;
+    captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
+      // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
+      target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
+      operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+    await input.assertOwned();
+    const uploadStarted = performance.now();
+    if (captured && reusable && !unchangedChecked) await findUnchanged(captured);
+    if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
     const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
       companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
       manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,

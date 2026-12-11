@@ -605,6 +605,8 @@ function Setup({
     if (isDot && !allowUnmeteredProvider) throw new Error("Acknowledge external provider billing before creating your Dot agent.");
     if (multiProvider && (!model.trim() || !model.includes("/")))
       throw new Error("Choose or enter a model in provider/model format.");
+    if (nativePi && !model.trim()) throw new Error("Select a model.");
+    if (nativePi && !effort.trim()) throw new Error("Select a level.");
     if (
       adapterType === "cursor_cloud" &&
       !/^https:\/\/github\.com\/[^/]+\/[^/]+/.test(repository.trim())
@@ -1317,8 +1319,8 @@ function Setup({
                                 }}
                                 open={modelOpen}
                                 onOpenChange={setModelOpen}
-                                allowDefault={!isKimi && !multiProvider && !accountBoundCatalog && !nativeCursorCloud}
-                                required={isKimi || multiProvider || accountBoundCatalog || nativeCursorCloud}
+                                allowDefault={!nativePi && !isKimi && !multiProvider && !accountBoundCatalog && !nativeCursorCloud}
+                                required={nativePi || isKimi || multiProvider || accountBoundCatalog || nativeCursorCloud}
                                 creatable={brandType !== "copilot_runtime"}
                                 groupByProvider={multiProvider && !connectionModels}
                                 preserveOrder={Boolean(connectionModels) || adapterCuratesModelOrder(brandType) || brandType === "antigravity_runtime"}
@@ -1331,13 +1333,14 @@ function Setup({
                                   onValueChange={value => { setEffort(value); resetTest(); }}
                                   options={[{ value: "", label: "Auto" }, ...efforts.map(value => ({ value, label: value }))]} /> : <NativeSelect
                                   aria-label="Thinking effort"
+                                  required={nativePi}
                                   value={effort}
                                   onChange={(event) => {
                                     setEffort(event.target.value);
                                     resetTest();
                                   }}
                                 >
-                                  <option value="" disabled={nativePi}>{nativePi ? "Choose a level" : "Auto"}</option>
+                                  <option value="" disabled={nativePi}>{nativePi ? "Select level (required)" : "Auto"}</option>
                                   {efforts.map((value) => (
                                     <option key={value} value={value}>
                                       {value}
@@ -1627,6 +1630,7 @@ function Setup({
                       </Button> : <Button
                         type="submit"
                         disabled={
+                          nativePi && (!model.trim() || !effort.trim()) ||
                           !ready ||
                           pendingAntigravity ||
                           busy ||

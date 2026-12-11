@@ -35,8 +35,9 @@ import {
   validatePrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeartbeatRunEventInput,
-  type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
+  type AppendHeartbeatRunEventResult, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createFreshSessionStartNotice } from "./fresh-session-start.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -47,6 +48,8 @@ import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransac
   type NativeTaskSessionPublicationContext, type NativeTaskSessionPublicationIssue } from "./native-task-session-publication.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import { lockNativeRunnerCheckpointOwner, nativeRunnerCheckpointOwnerLock, validateNativeRunnerCheckpointOwner, inspectNativeRunnerUpgradeHeader, type NativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
+import { NATIVE_SESSION_EXECUTION_LEASE_TTL_MS, nativeExecutionLeaseHeldCondition } from "./native-execution-lease.js";
+import { holdControllerInstanceForLeaseWrite } from "../controller-instance-lease.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { recordRunEventCommitted } from "../server-metrics.js";
@@ -118,6 +121,11 @@ function assertTerminal(value: unknown): asserts value is PrpTerminalState {
   }
 }
 
+/** The coordinator no longer names this checkpoint owner's boot and generation. */
+class CheckpointOwnerTakenError extends Error {
+  constructor() { super("native_runner_checkpoint_owner_lost"); }
+}
+
 /** Production implementation of the runner package's deliberately narrow persistence port. */
 export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #db: Db;
@@ -135,6 +143,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
   readonly #taskSessionPublication?: NativeTaskSessionPublicationContext;
   readonly #taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
+  readonly #resultOwner?: NativeRunnerCheckpointOwner;
+  readonly #onOwnerLost?: () => void;
   readonly #deferredEventObservers = new Map<string, Promise<void>>();
   #deferredObserverFailure: { error: unknown } | null = null;
   /**
@@ -175,6 +185,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
       taskSessionPublication?: NativeTaskSessionPublicationContext;
       taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
+      /** With cross-process work, the local claim whose lease a result must still hold. */
+      resultOwner?: NativeRunnerCheckpointOwner;
+      /**
+       * Called, before the write fails, when the run's coordinator refuses this owner: an owned event
+       * append, or with cross-process work a remote checkpoint. Another controller holds the run.
+       */
+      onOwnerLost?: () => void;
       /** How long a text delta that is not the first after another event may wait for its batch. */
       streamingBatchMs?: number;
     } = {},
@@ -192,6 +209,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#nativeRecovery = options.nativeRecovery;
     this.#taskSessionPublication = options.taskSessionPublication ? structuredClone(options.taskSessionPublication) : undefined;
     this.#taskSessionPublicationOwner = options.taskSessionPublicationOwner;
+    this.#resultOwner = options.resultOwner;
+    this.#onOwnerLost = options.onOwnerLost;
+  }
+
+  #noticeOwnerLost(error: unknown): void {
+    if (error instanceof RunEventOwnerLostError
+      || (error instanceof CheckpointOwnerTakenError && this.#nativeRecovery && crossProcessWorkEnabled())) this.#onOwnerLost?.();
   }
 
   #assertActive(options?: { signal: AbortSignal }): void {
@@ -372,7 +396,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         .then((rows) => rows[0] ?? null);
       const run = selected?.run;
       this.#assertActive(options);
-      if (owner && !selected) throw new Error("native_runner_checkpoint_owner_lost");
+      if (owner && !selected) throw new CheckpointOwnerTakenError();
       if (!run || !this.#matchesPersistedBinding(run)) {
         throw new Error("native_session_checkpoint_binding_mismatch");
       }
@@ -414,7 +438,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         updatedAt: new Date(),
       }).where(eq(heartbeatRuns.id, this.#binding.runId));
       this.#assertActive(options);
-    });
+    }).catch((error: unknown) => { this.#noticeOwnerLost(error); throw error; });
   }
 
   async appendEvent(value: NativeRunEvent | PrpEvent, options?: { signal: AbortSignal; deferPostCommitObservers?: true; streaming?: true }) {
@@ -492,6 +516,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         canonicalPayload: event as unknown as Record<string, unknown>,
       },
       assertWritable: () => this.#assertActive(options),
+      // Across processes a remote run's events commit only while its coordinator still names this owner.
+      ...(this.#nativeRecovery && crossProcessWorkEnabled() ? { owner: this.#nativeRecovery.owner } : {}),
     };
     if (this.pipelinedEventTypes.has(event.eventType) && !options?.deferPostCommitObservers) {
       return this.#appendStreamingEvent({ event, input, options, startedAtMs: persistenceStartedAt, startedClock: persistenceClock },
@@ -502,7 +528,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#streamedSinceBoundary = false;
     this.#assertActive(options);
     const pendingObservation = this.#deferredEventObservers.get(observerKey);
-    const persisted = await appendHeartbeatRunEvent(this.#db, input);
+    const persisted = await appendHeartbeatRunEvent(this.#db, input)
+      .catch((error: unknown) => { this.#noticeOwnerLost(error); throw error; });
     if (event.eventType === "usage.reported" && event.sourceKind === "runner"
       && event.payload.provider === "pi_rpc" && typeof event.payload.model === "string" && event.payload.model.trim()) {
       // Pi's upgraded proxy puts only message_end.responseModel in params.model.
@@ -655,7 +682,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
             level: persisted.row.level,
             payload: persisted.row.payload,
           },
-        });
+        }, crossProcessWorkEnabled() ? { runEventId: persisted.row.id } : undefined);
       } catch {
       }
       await this.#onCommittedEvent?.(event, persisted.row.seq);
@@ -750,6 +777,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       receipts = await appendHeartbeatRunEventBatch(this.#db, batch.map(pending => pending.input), assertWritable);
       assertWritable();
     } catch (error) {
+      this.#noticeOwnerLost(error);
       for (const pending of batch) pending.reject(error);
       return;
     }
@@ -862,7 +890,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       // A replay must follow that order too: holding the issue while waiting
       // for the coordinator deadlocks a status commit's issue UPDATE lock.
       const recovery = this.#nativeRecovery;
-      const owner = recovery ? await lockNativeRunnerCheckpointOwner(tx, recovery.owner) : null;
+      // Across processes a local owner's result is fenced as a remote one's is.
+      const localOwner = !recovery && crossProcessWorkEnabled() ? this.#resultOwner : undefined;
+      const fenceOwner = recovery?.owner ?? localOwner;
+      const owner = fenceOwner ? await lockNativeRunnerCheckpointOwner(tx, fenceOwner) : null;
       // Result insertion checks the task FK. Keep its parent lock before run.
       await tx.select({ id: issues.id }).from(issues)
         .where(and(eq(issues.id, this.#binding.issueId), eq(issues.companyId, this.#binding.companyId)))
@@ -874,9 +905,26 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       if (!run || !this.#matchesPersistedBinding(run)) {
         throw new Error("native_result_binding_mismatch");
       }
+      // Across processes another server can cancel the run while this owner is
+      // suspended. Under the run lock, a cancelled run accepts no late result.
+      if (crossProcessWorkEnabled() && run.status === "cancelled") throw new Error("native_result_run_cancelled");
       if (recovery && owner) {
         const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
         await validateNativeRunnerCheckpointOwner(tx, recovery.owner, { ...owner, now: clock.now }, false);
+      }
+      if (localOwner) {
+        // Every lock is held: the database clock decides the lease here. A lapsed
+        // lease nobody touched is taken back, as the owner's renewal would.
+        if (!await holdControllerInstanceForLeaseWrite(tx, localOwner.bootId)) throw new Error("native_session_lease_lost");
+        const [held] = await tx.update(nativeRunFinalizations).set({ leaseExpiresAt: sql`case when ${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()
+            then ${nativeRunFinalizations.leaseExpiresAt}
+            else clock_timestamp() + (${NATIVE_SESSION_EXECUTION_LEASE_TTL_MS} * interval '1 millisecond') end` })
+          .where(and(eq(nativeRunFinalizations.runId, localOwner.authorityRunId), eq(nativeRunFinalizations.companyId, localOwner.companyId),
+            eq(nativeRunFinalizations.controllerBootId, localOwner.bootId), eq(nativeRunFinalizations.controllerGeneration, localOwner.generation),
+            eq(nativeRunFinalizations.leaseOwner, localOwner.leaseOwner),
+            nativeExecutionLeaseHeldCondition({ remote: false, controllerGeneration: localOwner.generation })))
+          .returning({ runId: nativeRunFinalizations.runId });
+        if (!held) throw new Error("native_session_lease_lost");
       }
 
       const callerConditions = [eq(nativeRunResults.serverFingerprint, serverFingerprint)];
@@ -891,6 +939,11 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         return false;
       }
       if (owner?.resultId) throw new Error("structured_result_replay_conflict");
+      // A Stop recorded for the run wins over a result that has not committed yet.
+      const stop = record(record(run.resultJson).nativeCancellation);
+      if (crossProcessWorkEnabled() && stop.scope === "run" && stop.dispatchState === "pending") {
+        throw new Error("native_result_stop_pending");
+      }
       const acceptedOutcome = value.terminal.runTerminalState === "failed" && value.terminal.reportedWorkDisposition === "done"
         ? deriveNativeAcceptedOutcome({ terminal: value.terminal,
           ...await readPersistedNativeFailureEvidence(tx as unknown as Db, run, value.turnId ?? null, value.terminal) })

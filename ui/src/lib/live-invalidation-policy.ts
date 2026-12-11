@@ -739,7 +739,12 @@ export function shouldReconcileOnInitialHealthyOpen(
       return false;
     }
   }
-  if (query.state.fetchStatus === "fetching") return false;
+  // A read started before the first subscription can miss a card or queue
+  // change in that gap. These reads reconcile again after the in-flight read settles.
+  if (query.state.fetchStatus === "fetching") {
+    return startsWithQueryKey(queryKey, ["issues", "interactions"]) ||
+      startsWithQueryKey(queryKey, ["issues", "queued-comments"]);
+  }
   const updatedAt = query.state.dataUpdatedAt;
   if (
     isInitialOpenFreshSkippableQuery(companyId, queryKey, options?.onAttentionSurface ?? false) &&

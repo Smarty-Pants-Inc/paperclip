@@ -33,8 +33,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import type {
   PaperclipPluginManifestV1,
   PluginLauncherDeclaration,
@@ -49,7 +51,7 @@ import { announcePluginManifestChange } from "./plugin-manifest-revision.js";
 import type { PluginWorkerManager, WorkerStartOptions, WorkerToHostHandlers } from "./plugin-worker-manager.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginJobScheduler } from "./plugin-job-scheduler.js";
-import type { PluginJobStore } from "./plugin-job-store.js";
+import { pluginJobStore, type PluginJobStore } from "./plugin-job-store.js";
 import type { PluginToolDispatcher } from "./plugin-tool-dispatcher.js";
 import type { PluginLifecycleManager } from "./plugin-lifecycle.js";
 import { pluginDatabaseService } from "./plugin-database.js";
@@ -422,6 +424,7 @@ export interface PluginRuntimeServices {
    * scoped to its capabilities and plugin ID.
    */
   buildHostHandlers: (pluginId: string, manifest: PaperclipPluginManifestV1) => WorkerToHostHandlers;
+  disposeHostHandlers?: (pluginId: string) => void;
   /**
    * Host instance information passed to the worker during initialization.
    * Includes the instance ID and host version.
@@ -476,9 +479,24 @@ export interface PluginLoadSingleOptions {
   markErrorOnFailure?: boolean;
 }
 
+/** The stored plugin revision a conditional publication was decided on. */
+export interface PluginRevisionSource {
+  status: string;
+  version: string;
+  manifestJson: unknown;
+  packagePath?: string | null;
+}
+
+/** `current`: already published (a replay); `superseded`: the row changed, nothing written. */
+export type PluginRevisionOutcome = "published" | "current" | "superseded";
+
+const sameManifest = (stored: unknown, manifest: unknown) =>
+  isDeepStrictEqual(JSON.parse(JSON.stringify(stored ?? null)), JSON.parse(JSON.stringify(manifest ?? null)));
+
 interface PluginActivateOptions {
   markErrorOnFailure: boolean;
   activationTimeoutRetry?: number;
+  localOnly?: boolean;
 }
 
 /**
@@ -678,7 +696,7 @@ export interface PluginLoader {
    *
    * @see PLUGIN_SPEC.md §8.5 — Uninstall Process
    */
-  unloadSingle(pluginId: string, pluginKey: string): Promise<void>;
+  unloadSingle(pluginId: string, pluginKey: string, drainJobs?: boolean): Promise<void>;
 
   /**
    * Re-activate a plugin that is in `error` only because its worker's
@@ -686,6 +704,22 @@ export interface PluginLoader {
    * activation is now in flight; the caller treats the plugin as starting.
    */
   requestActivationTimeoutRecovery(plugin: { id: string; status: string; lastError: string | null }): boolean;
+
+  isRuntimeCurrent(plugin: PluginRecord): boolean;
+  runtimePluginIds(): Iterable<string>;
+  reconcileRuntime(pluginId: string, configCompanies?: ReadonlySet<string> | "all"): Promise<boolean>;
+  /**
+   * With cross-process work, publish a package revision only together with its
+   * plugin migrations and job declarations, because every process activates
+   * the published revision without preparing it.
+   */
+  publishPreparedRevision(pluginId: string, revision: {
+    manifest: PaperclipPluginManifestV1; packageRoot: string; packagePath?: string;
+    /** False for a revision that waits for approval: the operator's enable prepares it. */
+    prepare?: boolean; status?: "upgrade_pending";
+    /** The stored revision the caller decided on; under the plugin lock nothing is written unless it is still current. */
+    expected?: PluginRevisionSource;
+  }): Promise<PluginRevisionOutcome>;
 
   /** Cancel pending activation-timeout retries and await the ones already running. */
   stopActivationTimeoutRecovery(): Promise<void>;
@@ -1221,6 +1255,82 @@ export function pluginLoader(
   const activeActivationRecoveries = new Set<Promise<unknown>>();
   const onDemandActivations = new Map<string, { at: number; inFlight: boolean }>();
   let shuttingDown = false;
+  const localRuntime = crossProcessWorkEnabled() ? {
+    activations: new Map<string, PluginLoadResult>(),
+    operations: new Map<string, Promise<unknown>>(),
+    reconciles: new Map<string, Promise<boolean>>(),
+  } : null;
+  const localActivations = localRuntime?.activations;
+
+  function serializeRuntime<T>(pluginId: string, operation: () => Promise<T>): Promise<T> {
+    if (!localRuntime) return operation();
+    const runtimeOperations = localRuntime.operations;
+    const prior = runtimeOperations.get(pluginId);
+    const next = (prior ? prior.catch(() => undefined).then(operation) : Promise.resolve().then(operation))
+      .finally(() => { if (runtimeOperations.get(pluginId) === next) runtimeOperations.delete(pluginId); });
+    runtimeOperations.set(pluginId, next);
+    return next;
+  }
+
+  function isRuntimeCurrent(plugin: PluginRecord): boolean {
+    const active = localActivations?.get(plugin.id)?.plugin;
+    return Boolean(active && active.version === plugin.version && active.packageName === plugin.packageName
+      && active.packagePath === plugin.packagePath && isDeepStrictEqual(active.manifestJson, plugin.manifestJson)
+      && runtimeServices?.workerManager.isRunning(plugin.id));
+  }
+
+  function reconcileRuntime(pluginId: string, configCompanies?: ReadonlySet<string> | "all"): Promise<boolean> {
+    if (!localRuntime || !runtimeServices || shuttingDown) return Promise.resolve(false);
+    const { reconciles, activations } = localRuntime;
+    // Join only a pass that has not read the registry yet. A pass that already
+    // read it cannot see a change committed since, so a request (such as a
+    // disable hint during an on-demand start) queues a fresh read behind it.
+    const queued = reconciles.get(pluginId);
+    if (!configCompanies && queued) return queued;
+    const operation: Promise<boolean> = serializeRuntime(pluginId, async () => {
+      if (reconciles.get(pluginId) === operation) reconciles.delete(pluginId);
+      if (shuttingDown) return false;
+      const plugin = await registry.getById(pluginId);
+      const { workerManager } = runtimeServices;
+      const local = activations.get(pluginId)?.plugin;
+      if (plugin?.status !== "ready") {
+        if (local || (plugin && workerManager.getWorker(pluginId))) {
+          await teardownPluginRuntime(pluginId, (local ?? plugin)!.pluginKey, true);
+        }
+        return false;
+      }
+      if (!isRuntimeCurrent(plugin)) {
+        if (local || workerManager.getWorker(pluginId)) await teardownPluginRuntime(pluginId, plugin.pluginKey, true);
+        return (await activatePluginRuntime(plugin, { markErrorOnFailure: false, localOnly: true })).success;
+      }
+      if (configCompanies) {
+        const configs = await registry.listConfigs(pluginId);
+        workerManager.setProactiveCompanyScopes(pluginId, configs.map(row => row.companyId));
+        for (const row of configs) {
+          if (configCompanies !== "all" && !configCompanies.has(row.companyId)) continue;
+          try {
+            await workerManager.call(pluginId, "configChanged", { config: row.configJson ?? {}, companyId: row.companyId });
+          } catch (error) {
+            if ((error as { code?: number } | null)?.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED) {
+              await teardownPluginRuntime(pluginId, plugin.pluginKey, true, true);
+              const latest = await registry.getById(pluginId);
+              return latest?.status === "ready"
+                && (await activatePluginRuntime(latest, { markErrorOnFailure: false, localOnly: true })).success;
+            }
+            // The worker's error text can repeat the config it rejected; log identifiers and the code only.
+            const code = (error as { code?: unknown } | null)?.code;
+            log.warn({ pluginId, companyId: row.companyId, code: typeof code === "number" ? code : null },
+              "Could not deliver plugin config to local worker");
+          }
+        }
+      }
+      return workerManager.isRunning(pluginId);
+    }).finally(() => {
+      if (reconciles.get(pluginId) === operation) reconciles.delete(pluginId);
+    });
+    reconciles.set(pluginId, operation);
+    return operation;
+  }
 
   function trackActivationRecovery(work: () => Promise<unknown>, label: string, pluginId: string) {
     const running = work().catch((err: unknown) => {
@@ -1234,6 +1344,7 @@ export function pluginLoader(
     shuttingDown = true;
     activationRetryScheduler.stop();
     while (activeActivationRecoveries.size > 0) await Promise.allSettled([...activeActivationRecoveries]);
+    if (localRuntime) await Promise.allSettled([...localRuntime.operations.values()]);
   }
 
   async function activateForRecovery(plugin: PluginRecord, activationTimeoutRetry: number) {
@@ -1490,23 +1601,57 @@ export function pluginLoader(
     }
 
     assertPackageActivation?.({ packageRoot, installedPackagePath: plugin.packagePath, pluginKey: plugin.pluginKey, manifest, previousManifest: plugin.manifestJson });
-    if (isDeepStrictEqual(manifest, plugin.manifestJson)) {
+    const registryManifest = crossProcessWorkEnabled() ? JSON.parse(JSON.stringify(manifest)) as PaperclipPluginManifestV1 : manifest;
+    if (isDeepStrictEqual(registryManifest, plugin.manifestJson)) {
       return plugin;
     }
 
-    await registry.update(plugin.id, {
-      packageName: plugin.packageName,
-      version: manifest.version,
-      manifest,
-    });
+    if (localRuntime) {
+      const outcome = await prepareAndPublishPluginPackage(plugin.id, plugin.packageName, manifest, packageRoot,
+        { expected: { status: plugin.status, version: plugin.version, manifestJson: plugin.manifestJson } });
+      if (outcome === "superseded") throw new Error(`Plugin ${plugin.pluginKey} changed while its package was read; activation stopped`);
+    } else {
+      await registry.update(plugin.id, { packageName: plugin.packageName, version: manifest.version, manifest });
+    }
 
     return {
       ...plugin,
       version: manifest.version,
       apiVersion: manifest.apiVersion,
       categories: manifest.categories,
-      manifestJson: manifest,
+      manifestJson: registryManifest,
     };
+  }
+
+  async function prepareAndPublishPluginPackage(
+    pluginId: string, packageName: string | undefined, manifest: PaperclipPluginManifestV1, packageRoot: string,
+    options: { packagePath?: string; prepare?: boolean; status?: "upgrade_pending"; expected?: PluginRevisionSource } = {},
+  ): Promise<PluginRevisionOutcome> {
+    const { packagePath, status, expected } = options;
+    const prepare = options.prepare !== false;
+    const installDb = prepare && manifest.database ? migrationDb : db;
+    return installDb.transaction(async tx => {
+      const txDb = tx as unknown as Db;
+      // Processes that boot together publish one at a time, and a publication
+      // decided on an earlier read is made only while that read is still true.
+      const [row] = await txDb.execute(sql`select status, version, manifest_json as "manifestJson",
+        package_path as "packagePath" from plugins where id = ${pluginId} for update`) as unknown as PluginRevisionSource[];
+      if (expected) {
+        if (row && row.version === manifest.version && sameManifest(row.manifestJson, manifest)
+          && (packagePath === undefined || row.packagePath === packagePath) && (status === undefined || row.status === status)) return "current";
+        if (!row || row.status !== expected.status || row.version !== expected.version || !sameManifest(row.manifestJson, expected.manifestJson)
+          || (expected.packagePath !== undefined && row.packagePath !== expected.packagePath)) return "superseded";
+      }
+      if (prepare && manifest.database) {
+        await pluginDatabaseService(txDb).applyMigrations(pluginId, manifest, packageRoot, { persistFailure: false });
+      }
+      if (prepare) await pluginJobStore(txDb).syncJobDeclarations(pluginId, manifest.jobs ?? []);
+      await pluginRegistryService(txDb).update(pluginId, {
+        packageName, version: manifest.version, manifest, ...(packagePath === undefined ? {} : { packagePath }),
+        ...(status === undefined ? {} : { status }),
+      });
+      return "published";
+    });
   }
 
   /**
@@ -1856,6 +2001,7 @@ export function pluginLoader(
             { persistFailure: false },
           );
         }
+        if (localRuntime) await pluginJobStore(txDb).syncJobDeclarations(installed.id, manifest.jobs ?? []);
       }).finally(announcePluginManifestChange);
 
       log.info(
@@ -1949,11 +2095,15 @@ export function pluginLoader(
       }
 
       // 4. Update the existing record
-      await registry.update(pluginId, {
-        packageName: discovered.packageName,
-        version: discovered.version,
-        manifest: newManifest,
-      });
+      if (localRuntime) {
+        await prepareAndPublishPluginPackage(pluginId, discovered.packageName, newManifest, discovered.packagePath);
+      } else {
+        await registry.update(pluginId, {
+          packageName: discovered.packageName,
+          version: discovered.version,
+          manifest: newManifest,
+        });
+      }
 
       return {
         oldManifest,
@@ -2068,7 +2218,7 @@ export function pluginLoader(
       // activation: the error status only legally transitions to ready or
       // uninstalled, so a retry that failed while still in error status could
       // not re-mark itself as errored.
-      const erroredPlugins = (await registry.listByStatus("error")) as PluginRecord[];
+      const erroredPlugins = localRuntime ? [] : (await registry.listByStatus("error")) as PluginRecord[];
       const retriedPlugins: PluginRecord[] = [];
       for (const plugin of erroredPlugins) {
         try {
@@ -2106,7 +2256,9 @@ export function pluginLoader(
 
       // Load plugins in parallel
       const results = await Promise.allSettled(
-        pluginsToLoad.map((plugin) => activatePlugin(plugin))
+        pluginsToLoad.map((plugin) => localRuntime
+          ? activatePlugin(plugin, { markErrorOnFailure: false, localOnly: true })
+          : activatePlugin(plugin))
       );
 
       const loadResults = results.map((r, i) => {
@@ -2199,7 +2351,7 @@ export function pluginLoader(
     // unloadSingle
     // -----------------------------------------------------------------------
 
-    async unloadSingle(pluginId: string, pluginKey: string): Promise<void> {
+    async unloadSingle(pluginId: string, pluginKey: string, drainJobs = false): Promise<void> {
       if (!runtimeServices) {
         throw new Error(
           "Cannot unloadSingle: no PluginRuntimeServices provided.",
@@ -2211,7 +2363,12 @@ export function pluginLoader(
         "plugin-loader: unloading single plugin",
       );
 
-      await teardownPluginRuntime(pluginId, pluginKey);
+      // With cross-process work the status change that takes the plugin out of
+      // `ready` cancels its unstarted job runs in its own transaction; every
+      // process, the operator's included, only detaches here.
+      if (localRuntime) {
+        await serializeRuntime(pluginId, () => teardownPluginRuntime(pluginId, pluginKey, true, drainJobs));
+      } else await teardownPluginRuntime(pluginId, pluginKey);
 
       log.info(
         { pluginId, pluginKey },
@@ -2244,6 +2401,11 @@ export function pluginLoader(
       return true;
     },
 
+    isRuntimeCurrent,
+    runtimePluginIds: () => localRuntime ? new Set([...localRuntime.activations.keys(), ...localRuntime.operations.keys()]) : [],
+    reconcileRuntime,
+    publishPreparedRevision: (pluginId, { manifest, packageRoot, ...options }) =>
+      prepareAndPublishPluginPackage(pluginId, undefined, manifest, packageRoot, options),
     stopActivationTimeoutRecovery,
 
     async shutdownAll(): Promise<void> {
@@ -2277,8 +2439,11 @@ export function pluginLoader(
   async function teardownPluginRuntime(
     pluginId: string,
     pluginKey: string,
+    localOnly = false,
+    drainJobs = false,
   ): Promise<void> {
     if (!runtimeServices) return;
+    localActivations?.delete(pluginId);
 
     const {
       workerManager,
@@ -2289,7 +2454,8 @@ export function pluginLoader(
 
     // 1. Unregister from job scheduler (cancels in-flight runs)
     try {
-      await jobScheduler.unregisterPlugin(pluginId);
+      if (localOnly) await jobScheduler.detachPlugin?.(pluginId, drainJobs);
+      else await jobScheduler.unregisterPlugin(pluginId);
     } catch (err) {
       log.warn(
         { pluginId, err: err instanceof Error ? err.message : String(err) },
@@ -2305,7 +2471,7 @@ export function pluginLoader(
 
     // 4. Stop the worker process
     try {
-      if (workerManager.isRunning(pluginId)) {
+      if (localOnly ? workerManager.getWorker(pluginId) : workerManager.isRunning(pluginId)) {
         await workerManager.stopWorker(pluginId);
       }
     } catch (err) {
@@ -2313,6 +2479,8 @@ export function pluginLoader(
         { pluginId, err: err instanceof Error ? err.message : String(err) },
         "plugin-loader: failed to stop worker during unload (best-effort)",
       );
+    } finally {
+      if (crossProcessWorkEnabled()) runtimeServices.disposeHostHandlers?.(pluginId);
     }
   }
 
@@ -2328,7 +2496,25 @@ export function pluginLoader(
    * Failures are caught and reported in the result. By default the plugin is
    * marked as `error` in the database when activation fails.
    */
-  async function activatePlugin(
+  function activatePlugin(plugin: PluginRecord, options?: PluginActivateOptions): Promise<PluginLoadResult> {
+    if (!localRuntime) return activatePluginRuntime(plugin, options);
+    return serializeRuntime(plugin.id, async () => {
+      const latest = await registry.getById(plugin.id);
+      if (latest?.status !== "ready") return {
+        plugin: latest ?? plugin, success: false, error: "Plugin is no longer ready to activate",
+        registered: { worker: false, eventSubscriptions: 0, jobs: 0, webhooks: 0, tools: 0 },
+      };
+      plugin = latest;
+      const existing = localRuntime.activations.get(plugin.id);
+      if (existing && isRuntimeCurrent(plugin)) return existing;
+      if (existing || runtimeServices?.workerManager.getWorker(plugin.id)) {
+        await teardownPluginRuntime(plugin.id, plugin.pluginKey, true);
+      }
+      return activatePluginRuntime(plugin, { ...options, markErrorOnFailure: false });
+    });
+  }
+
+  async function activatePluginRuntime(
     plugin: PluginRecord,
     options: PluginActivateOptions = { markErrorOnFailure: true },
   ): Promise<PluginLoadResult> {
@@ -2377,7 +2563,7 @@ export function pluginLoader(
       // ------------------------------------------------------------------
       const packageRoot = resolvePackageRoot ? resolvePackageRoot(activePlugin) : resolvePluginPackageRoot(activePlugin, localPluginDir);
       assertPackageActivation?.({ pluginKey, packageRoot, installedPackagePath: activePlugin.packagePath });
-      activePlugin = await refreshPluginManifestFromPackage(activePlugin, packageRoot);
+      if (!options.localOnly) activePlugin = await refreshPluginManifestFromPackage(activePlugin, packageRoot);
       manifest = activePlugin.manifestJson;
       const verifiedDistribution = assertPackageActivation?.({ pluginKey, packageRoot, installedPackagePath: activePlugin.packagePath, manifest });
       const workerEntrypoint = resolvePackageRoot
@@ -2387,9 +2573,9 @@ export function pluginLoader(
       // ------------------------------------------------------------------
       // 2. Apply restricted database migrations before worker startup
       // ------------------------------------------------------------------
-      const databaseNamespace = manifest.database
-        ? (await pluginDatabaseService(migrationDb).applyMigrations(pluginId, manifest, packageRoot))?.namespaceName ?? null
-        : null;
+      const databaseNamespace = !manifest.database ? null : options.localOnly
+        ? await pluginDatabaseService(db).getRuntimeNamespace(pluginId)
+        : (await pluginDatabaseService(migrationDb).applyMigrations(pluginId, manifest, packageRoot))?.namespaceName ?? null;
 
       // ------------------------------------------------------------------
       // 3. Build host handlers for this plugin
@@ -2530,7 +2716,7 @@ export function pluginLoader(
       // 6. Sync job declarations and register with scheduler
       // ------------------------------------------------------------------
       const jobDeclarations = manifest.jobs ?? [];
-      await jobStore.syncJobDeclarations(pluginId, jobDeclarations);
+      if (!options.localOnly) await jobStore.syncJobDeclarations(pluginId, jobDeclarations);
       await jobScheduler.registerPlugin(pluginId);
       if (jobDeclarations.length > 0) {
         registered.jobs = jobDeclarations.length;
@@ -2611,13 +2797,15 @@ export function pluginLoader(
         "plugin-loader: plugin activated successfully",
       );
 
-      if (activePlugin.lastError?.startsWith(PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX)) {
+      if (!options.localOnly && activePlugin.lastError?.startsWith(PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX)) {
         activePlugin = ((await registry.updateStatusIf(pluginId,
           { status: "ready", lastErrorPrefix: PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX }, { status: "ready", lastError: null })) as PluginRecord | null)
           ?? activePlugin;
       }
 
-      return { plugin: activePlugin, success: true, registered };
+      const result = { plugin: activePlugin, success: true, registered };
+      localActivations?.set(pluginId, result);
+      return result;
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
 
@@ -2668,12 +2856,12 @@ export function pluginLoader(
             "plugin-loader: failed to mark plugin as error after activation failure",
           );
         }
-      } else if (registered.worker) {
+      } else if (registered.worker || localRuntime) {
         // The shared plugin row stays untouched, but this process spawned a
         // worker before the failure — tear down the partially-registered
         // runtime so a half-activated plugin does not linger locally.
         try {
-          await teardownPluginRuntime(pluginId, pluginKey);
+          await teardownPluginRuntime(pluginId, pluginKey, Boolean(localRuntime));
         } catch (cleanupErr) {
           log.warn(
             {

@@ -94,7 +94,6 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown } from "@pap
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { nativeContinuationProviderSessionId, nativeContinuationReadState, type NativeInputRevision } from "../native-runtime/native-turn-budget.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -344,6 +343,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     authorityCwd: sshAuthority?.location?.remoteCwd ?? null,
   });
   let nativeExecution: NativeExecutionInput | null = null;
+  // Delivered continuation messages per built task prompt, reported by the builder.
+  const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
+  const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
@@ -574,21 +576,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             beforeCreatedAt: run.createdAt,
           }))
         : null;
-    // The previous provider must be witnessed by the reading run itself, not
-    // context.nativeContinuationReadState (rebuilt for the selected provider).
-    const [previousNativeGeneration] = previousNativeRun ? await db.select({ providerSessionId: sql<string | null>`coalesce(
-      (select generation_event.payload->'prpEvent'->'payload'->>'providerSessionId'
-        from ${heartbeatRunEvents} generation_event
-        -- Drizzle renders single-table columns unqualified; inside this subquery an
-        -- unqualified id / company_id would bind to heartbeat_run_events' own columns.
-        where generation_event.company_id = "heartbeat_runs"."company_id" and generation_event.run_id = "heartbeat_runs"."id"
-          and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-        order by generation_event.seq desc limit 1),
-      ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId',
-      ${heartbeatRuns.contextSnapshot}->'executionContinuation'->'coverage'->>'providerSessionId')` })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, agent.companyId),
-        eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.id, previousNativeRun.id))).limit(1) : [];
-    const previousProviderSessionId = readNonEmptyString(previousNativeGeneration?.providerSessionId);
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&
       previousNativeRun.nativeSessionId ===
@@ -871,6 +858,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         });
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
+              onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
+              onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
               agentKeyId: agentIdentity?.keyId,
               companyId: agent.companyId,
               runId: run.id,
@@ -890,17 +879,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               ].filter(Boolean).join("\n\n"),
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
               wakePayload: context.paperclipWake,
-              boundCommandBytes: agent.adapterType === "paperclip_runner",
-              inputRevision: context.nativeInputRevision as NativeInputRevision | undefined,
-              continuationReadState: nativeContinuationReadState(context.nativeContinuationReadState),
-              continuationProviderSessionId: nativeContinuationProviderSessionId(previousNativeRun, normalizedSessionId, previousProviderSessionId),
-              onContinuationBudgeted: bounded => {
-                // Called only for a full-render cut. Delta turns retain the
-                // unbounded snapshot so later deltas never resurrect old IDs.
-                // The lazy handoff loader retains this object; update in place.
-                Object.assign(parseObject(context.executionContinuation), bounded);
-                parseObject(context.paperclipWake).executionContinuation = bounded;
-              },
               caseContext: nativeReviewRequest ? null : context.paperclipCase as CaseExecutionContext | undefined,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
@@ -984,6 +962,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
+        assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
         buildExecution,
@@ -1150,6 +1129,21 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               : {}),
             nativeExecutionInput:
               lockedProfile.nativeExecutionInput ?? nativeExecution,
+            // The continuation messages this turn delivered whole, as the input
+            // builder reported them from the structures it submits (the resume
+            // delta or the bounded bootstrap history). Queued-comment delivery
+            // trusts only these for a retry.
+            nativeDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
+              ? lockedProfile.nativeDeliveredContinuationMessages ?? null
+              : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.delivered ?? {},
+            // A failed resume can fall back to the bootstrap envelope in the
+            // runner; delivery then follows the turn it actually submitted.
+            nativeBootstrapDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
+              ? lockedProfile.nativeBootstrapDeliveredContinuationMessages ?? null
+              : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.bootstrap ?? {},
+            nativeOpeningHumanResponses: lockedProfile.nativeExecutionInput
+              ? lockedProfile.nativeOpeningHumanResponses ?? null
+              : openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null,
             nativeToolRefreshOnResume: lockedProfile.nativeExecutionInput
               ? lockedProfile.nativeToolRefreshOnResume === true : toolRefreshOnResume === true,
             ...(typeof lockedProfile.inheritedProcessIdentityRunId === "string"

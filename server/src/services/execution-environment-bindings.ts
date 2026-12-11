@@ -18,12 +18,17 @@ type RoutineExecutionEnvironment = {
   responsibleUserId: string | null;
 };
 
-export async function readRoutineExecutionEnvironments<T extends RoutineExecutionOrigin>(
+type RoutineExecutionEnvironmentSelection = {
+  environment: RoutineExecutionEnvironment;
+  pinnedRevision: boolean;
+};
+
+async function readRoutineExecutionEnvironmentsWithSource<T extends RoutineExecutionOrigin>(
   db: Pick<Db, "select">,
   companyId: string,
   origins: readonly T[],
 ) {
-  const result = new Map<T, RoutineExecutionEnvironment>();
+  const result = new Map<T, RoutineExecutionEnvironmentSelection>();
   const routineOrigins = origins.filter((origin): origin is T & { originId: string } =>
     origin.originKind === "routine_execution" && Boolean(origin.originId));
   if (!routineOrigins.length) return result;
@@ -68,15 +73,18 @@ export async function readRoutineExecutionEnvironments<T extends RoutineExecutio
       });
       if (candidates.length) retiredCandidates.set(origin, candidates);
     }
-    result.set(origin, snapshot?.version === 1 ? {
-      routineId: origin.originId,
-      env: snapshot.routine.env ?? null,
-      responsibleUserId: matchingRun?.runResponsibleUserId ?? matchingRun?.revisionResponsibleUserId
-        ?? snapshot.routine.responsibleUserId ?? null,
-    } : {
-      routineId: origin.originId,
-      env: routine?.env ?? null,
-      responsibleUserId: matchingRun?.runResponsibleUserId ?? routine?.responsibleUserId ?? null,
+    result.set(origin, {
+      environment: snapshot?.version === 1 ? {
+        routineId: origin.originId,
+        env: snapshot.routine.env ?? null,
+        responsibleUserId: matchingRun?.runResponsibleUserId ?? matchingRun?.revisionResponsibleUserId
+          ?? snapshot.routine.responsibleUserId ?? null,
+      } : {
+        routineId: origin.originId,
+        env: routine?.env ?? null,
+        responsibleUserId: matchingRun?.runResponsibleUserId ?? routine?.responsibleUserId ?? null,
+      },
+      pinnedRevision: snapshot?.version === 1 && Boolean(routine),
     });
   }
   const candidateIds = [...new Set([...retiredCandidates.values()].flatMap((entries) => entries.map(({ secretId }) => secretId)))];
@@ -85,7 +93,7 @@ export async function readRoutineExecutionEnvironments<T extends RoutineExecutio
       .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, candidateIds), ne(companySecrets.status, "deleted")));
     const existing = new Set(retainedSecrets.map(({ id }) => id));
     for (const [origin, candidates] of retiredCandidates) {
-      const runtime = result.get(origin)!;
+      const runtime = result.get(origin)!.environment;
       const current = byRoutine.get(origin.originId!)?.env;
       const env = { ...runtime.env };
       for (const { key, secretId } of candidates) {
@@ -102,6 +110,27 @@ export async function readRoutineExecutionEnvironments<T extends RoutineExecutio
   return result;
 }
 
+export async function readRoutineExecutionEnvironments<T extends RoutineExecutionOrigin>(
+  db: Pick<Db, "select">,
+  companyId: string,
+  origins: readonly T[],
+) {
+  const selected = await readRoutineExecutionEnvironmentsWithSource(db, companyId, origins);
+  return new Map([...selected].map(([origin, value]) => [origin, value.environment]));
+}
+
+export async function readRoutineExecutionEnvironmentsForLaunch<T extends RoutineExecutionOrigin>(
+  db: Pick<Db, "select">,
+  companyId: string,
+  origins: readonly T[],
+) {
+  const selected = await readRoutineExecutionEnvironmentsWithSource(db, companyId, origins);
+  return new Map([...selected].map(([origin, value]) => [origin, {
+    ...value.environment,
+    liveRoutineId: value.pinnedRevision ? null : value.environment.routineId,
+  }]));
+}
+
 export async function readRoutineExecutionEnvironment(
   db: Pick<Db, "select">,
   companyId: string,
@@ -110,4 +139,14 @@ export async function readRoutineExecutionEnvironment(
   const origin = issueContext
     ? (await readRoutineExecutionEnvironments(db, companyId, [issueContext])).get(issueContext) : undefined;
   return origin ?? { routineId: null, env: null, responsibleUserId: null };
+}
+
+export async function readRoutineExecutionEnvironmentForLaunch(
+  db: Pick<Db, "select">,
+  companyId: string,
+  issueContext: RoutineExecutionOrigin | null,
+): Promise<RoutineExecutionEnvironment & { liveRoutineId?: string | null }> {
+  const origin = issueContext
+    ? (await readRoutineExecutionEnvironmentsForLaunch(db, companyId, [issueContext])).get(issueContext) : undefined;
+  return origin ?? { routineId: null, env: null, responsibleUserId: null, liveRoutineId: null };
 }

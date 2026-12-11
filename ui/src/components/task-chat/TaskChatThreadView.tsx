@@ -6,7 +6,7 @@ import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
 import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
 import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
-import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { motionTokenMs } from "./motion-tokens";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -60,6 +60,13 @@ interface TaskChatThreadViewProps {
    * messages instead of staying pinned above the thread.
    */
   header?: ReactNode;
+  /**
+   * Keeps `header` at the top of the scroll viewport while the messages scroll
+   * under it (the task's title and description). `headerDetails` then holds
+   * the rest of the header, which still scrolls away.
+   */
+  stickyHeader?: boolean;
+  headerDetails?: ReactNode;
   onApprovalDecision?: (statusItemId: string, optionId: string) => void;
   onRuntimeRequestDecision?: (
     item: TaskChatRuntimeRequestItem,
@@ -94,6 +101,8 @@ interface TaskChatThreadViewProps {
   renderQueuedAction?: (item: TaskChatMessageItem) => ReactNode;
   /** A streaming turn keeps its chronological keyed slot when it settles. */
   renderTurn?: (item: TaskChatTurnItem) => ReactNode;
+  /** Renders the authorized Pause action for an eligible stopped turn. */
+  renderStoppedRunPause?: (item: TaskChatTurnItem) => ReactNode;
   /** One execution notice, replacing its current slot or following the last turn. */
   executionNotice?: { itemId?: string; content: ReactNode };
   /** Requeues a blocked task from its no-live-execution-path failure surfaces. */
@@ -151,7 +160,8 @@ function TypewrittenWelcome({ item, historyVisible, onComplete }: {
     className={playing ? "tc-onboarding-welcome" : "invisible"}
     onAnimationStart={event => { if (event.target === event.currentTarget) setEntranceStarted(true); }}
     onAnimationEnd={event => { if (event.target === event.currentTarget) setEntranceFinished(true); }}>
-    <TaskChatBubble item={{ ...item, text, timestamp: undefined, createdAtIso: undefined }} animateEntry={false} />
+    <TaskChatBubble item={{ ...item, text, timestamp: undefined, createdAtIso: undefined }} animateEntry={false}
+      replayPartial={!reducedMotion && !finished} />
   </div>;
 }
 
@@ -176,8 +186,9 @@ function renderItem(
   onOpenSkill?: (skillId: string, name: string) => void,
   onOpenBrowser?: (browserId: string) => void,
   unheard = false,
+  renderStoppedRunPause?: (item: TaskChatTurnItem) => ReactNode,
 ) {
-  const footerRetryFor = (turn: TaskChatTurnItem) => {
+  const footerActionFor = (turn: TaskChatTurnItem) => {
     const actions = turn.footerNotice?.kind === "message" ? renderMessageActions?.(turn.footerNotice) : null;
     if (actions) return actions;
     const marker = turn.footerRetryMarker;
@@ -185,7 +196,7 @@ function renderItem(
     return retry ? <Button type="button" variant="outline" size="xs" disabled={retryFailedRunId === marker?.runId}
       data-testid="task-chat-run-failed-try-again"
       onClick={() => { void Promise.resolve().then(retry).catch(() => undefined); }}>
-      {retryFailedRunId === marker?.runId ? "Trying again..." : "Try again"}</Button> : null;
+      {retryFailedRunId === marker?.runId ? "Trying again..." : "Try again"}</Button> : renderStoppedRunPause?.(turn) ?? null;
   };
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
@@ -260,6 +271,7 @@ function renderItem(
                 : actions
           }
           queuedAction={renderQueuedAction?.(item)}
+          beforeTurn={item.attachedTurn?.standaloneHeader ? <>{turn}{appViews}</> : undefined}
           attachedTurn={item.attachedTurn?.standaloneHeader ? undefined : turn}
           hideAgentIdentity={Boolean(item.attachedTurn?.standaloneHeader)}
           footer={attachedTurnItem?.standaloneHeader && attachedTurnItem.settled ? <TaskChatAnswerFooter placedWithAnswer runId={attachedTurnItem.id.split(":turn")[0]} failed={attachedTurnItem.summary.failed && !attachedTurnItem.summary.personStopped} waiting={Boolean(attachedTurnItem.waitingLabel)}
@@ -268,7 +280,7 @@ function renderItem(
             at={attachedTurnItem.finishedAtMs ?? item.createdAtIso ?? item.atMs}
             timestamp={item.timestamp} copyText={item.text} actions={actions}
             notice={attachedTurnItem.footerNotice}
-            retry={footerRetryFor(attachedTurnItem)}
+            retry={footerActionFor(attachedTurnItem)}
           /> : undefined}
           onTryAgainNoLiveExecutionPath={onTryAgainNoLiveExecutionPath}
           tryAgainNoLiveExecutionPathPending={
@@ -277,7 +289,7 @@ function renderItem(
           attachments={attachments}
         />
       );
-      return <>{item.attachedTurn?.standaloneHeader && turn}{appViews}{bubble}</>;
+      return appViews && !item.attachedTurn?.standaloneHeader ? <>{appViews}{bubble}</> : bubble;
     }
     case "marker":
       return (
@@ -339,7 +351,7 @@ function renderItem(
       return (
         <TaskChatTurn
           item={item}
-          footerRetry={footerRetryFor(item)}
+          footerRetry={footerActionFor(item)}
           renderChild={(child) =>
             renderItem(
               child,
@@ -411,6 +423,8 @@ export function TaskChatThreadView({
   inputHeardPoints,
   runOutputRuns,
   header,
+  stickyHeader = false,
+  headerDetails,
   onApprovalDecision,
   onRuntimeRequestDecision,
   renderInteraction,
@@ -419,6 +433,7 @@ export function TaskChatThreadView({
   renderMessageActions,
   renderQueuedAction,
   renderTurn,
+  renderStoppedRunPause,
   executionNotice,
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending = false,
@@ -508,6 +523,7 @@ export function TaskChatThreadView({
         runRetry ?? onTryAgainNoLiveExecutionPath,
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+        false, renderStoppedRunPause,
       );
     };
     const replayClass = (item: TaskChatItem) => replayMask
@@ -596,11 +612,27 @@ export function TaskChatThreadView({
     return { history, tailSpacing: taskChatItemSpacingClass("message", renderedItems.at(-1)?.item) };
   }, [
     visibleItems, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
-    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, executionNotice, onboardingWelcomeAnimation, historyVisible,
+    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, renderStoppedRunPause, executionNotice, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
     replayMask,
   ]);
+  const headerRef = useRef<HTMLDivElement>(null);
+  const hasHeader = Boolean(header);
+  useLayoutEffect(() => {
+    const pinned = stickyHeader ? headerRef.current : null;
+    const viewport = pinned?.closest<HTMLElement>(".task-chat-scroll-viewport");
+    if (!pinned || !viewport || typeof ResizeObserver === "undefined") return;
+    // A link to a message on this page, or a focus move, lands below the pinned header, not under it.
+    const sync = () => { viewport.style.scrollPaddingTop = `${pinned.offsetHeight}px`; };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(pinned);
+    return () => {
+      observer.disconnect();
+      viewport.style.scrollPaddingTop = "";
+    };
+  }, [stickyHeader, hasHeader]);
   const body = (
     <div
       className={cn(
@@ -611,19 +643,33 @@ export function TaskChatThreadView({
     >
       {header ? (
         <div
-          className={cn("flex flex-col gap-6", streamlined ? "pb-4" : "pb-2", replayMask && ANALYTICS_MASK_CLASS)}
+          className={cn(
+            "flex flex-col gap-6",
+            streamlined ? "pb-4" : "pb-2",
+            // Opaque and above the messages. The height cap is a guard: a header
+            // taller than the viewport would leave no room to read the thread.
+            stickyHeader && "sticky top-0 z-10 mb-4 max-h-(--sz-70vh) overflow-y-auto border-b border-border bg-background pt-3",
+            replayMask && ANALYTICS_MASK_CLASS,
+          )}
+          ref={headerRef}
           data-testid="task-chat-thread-header"
+          data-pinned-thread-header={stickyHeader ? "" : undefined}
         >
           {header}
+        </div>
+      ) : null}
+      {headerDetails ? (
+        <div className={cn("flex flex-col gap-6 empty:hidden", streamlined ? "pb-4" : "pb-2", replayMask && ANALYTICS_MASK_CLASS)}>
+          {headerDetails}
         </div>
       ) : null}
       <TaskChatQuestionOrder items={visibleItems}>
       {history}
       {tail ? <TaskChatQuestionGroup questionId={visibleItems.findLast(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", tailSpacing, replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div></TaskChatQuestionGroup> : null}
-      {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4")}>{executionNotice.content}</div> : null}
-      {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-thread-item-kind="human" className={streamlined ? taskChatItemSpacingClass(spacingKind(item), pinnedItems[index - 1] ?? visibleItems.at(-1)) : undefined}>
+      {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{executionNotice.content}</div> : null}
+      {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-thread-item-kind="human" className={cn(streamlined && taskChatItemSpacingClass(spacingKind(item), pinnedItems[index - 1] ?? visibleItems.at(-1)), replayMask && ANALYTICS_MASK_CLASS)}>
         <TaskChatQuestionGroup questionId={item.id}>
-          {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true)}
+          {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true, renderStoppedRunPause)}
         </TaskChatQuestionGroup>
       </div>)}
       </TaskChatQuestionOrder>

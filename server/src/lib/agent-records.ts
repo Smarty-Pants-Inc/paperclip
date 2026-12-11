@@ -3,7 +3,7 @@ import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
-  agentAppearanceSchema, resolveAgentAppearance, agentAvatarUrl,
+  agentAppearanceSchema, createAgentHireSchema, resolveAgentAppearance, agentAvatarUrl,
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS, agentRuntimeConfigSchema, getAgentWorkEligibility,
   normalizeAgentUrlKey, type AgentEligibilityAgent, type AgentRunnerChoice,
 } from "@paperclipai/shared";
@@ -435,13 +435,12 @@ export function agentRecordQueries(db: Db) {
     }));
   }
 
-  async function getById(id: string) {
-    const row = await db
-      .select()
-      .from(agents)
-      .where(eq(agents.id, id))
-      .then((rows) => rows[0] ?? null);
+  async function getById(id: string, lockForCompany?: string) {
+    if (lockForCompany && !createAgentHireSchema.shape.setupAgentId.safeParse(id).success) throw unprocessable("Expected a valid pending agent ID");
+    const query = db.select().from(agents).where(eq(agents.id, id));
+    const [row] = await (lockForCompany ? query.for("no key update") : query);
     if (!row) return null;
+    if (lockForCompany && row.companyId !== lockForCompany) return null;
     const [chainRows, hydrated] = await Promise.all([
       readAgentReportingChain(db, row),
       hydrateAgentSpend([row]).then((rows) => rows[0]!),

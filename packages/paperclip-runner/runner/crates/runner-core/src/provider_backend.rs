@@ -703,6 +703,16 @@ fn admit_terminal_tool_authority(
     }
 }
 
+fn pi_context_usage(params: &Value) -> Option<Value> {
+    let context = params.pointer("/tokenUsage/context")?;
+    let used = context.get("usedTokens")?.as_u64()?;
+    let window = context
+        .get("windowTokens")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)?;
+    Some(json!({"usedTokens": used, "windowTokens": window}))
+}
+
 fn normalize_provider_notification(
     state: &mut CodexProviderState,
     method: &str,
@@ -838,10 +848,18 @@ fn normalize_provider_notification(
         return Ok(events);
     }
     if method != "paperclip/runResult" {
+        let provider = state.config.provider.as_str();
         return Ok(
             normalize_codex_notification_in(method, params, Some(&state.config.cwd))
                 .into_iter()
-                .map(|event| relabel_provider_event(event, &state.config.provider))
+                .map(|mut event| {
+                    if provider == "pi_rpc" && event.event_type == "usage.reported" {
+                        if let Some(context) = pi_context_usage(params) {
+                            event.payload["context"] = context;
+                        }
+                    }
+                    relabel_provider_event(event, provider)
+                })
                 .collect(),
         );
     }
@@ -3799,6 +3817,15 @@ impl CodexCommandExecutor {
                         )))
             {
                 next_state.config.instructions = config.instructions.clone();
+                // A prepared checkpoint can still belong to the same run.
+                // Only a fresh run may rebind the model for the next Pi launch.
+                if config.provider == "pi_rpc"
+                    && self.awaiting_new_run_attach
+                    && next_state.provider_process_generation > 0
+                    && config.model.is_some()
+                {
+                    next_state.config.model = config.model.clone();
+                }
             }
             if config != next_state.config {
                 return Err(DurableRunnerError::invalid(

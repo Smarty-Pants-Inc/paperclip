@@ -15,7 +15,7 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
-import { preservePersonStopResultSql } from "../person-stop-result.js";
+import { personStopHoldsRunEndRecovery, preservePersonStopResultSql } from "../person-stop-result.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -39,7 +39,8 @@ import {
 } from "./run-state.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE } from "./run-preparation.js";
 import { WORKSPACE_VALIDATION_FAILURE_CODE } from "./workspaces.js";
-import { boundHeartbeatRunEventPayloadForStorage } from "./run-log.js";
+import { sanitizeStructuredRunEventContent } from "./run-log.js";
+import { latestRunSpanAtSql, runSpanCountSql } from "./run-span-index.js";
 import { preserveWorkspaceRestoreRecoveryMetadata } from "../workspace-restore-recovery-state.js";
 import { pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
@@ -80,6 +81,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -112,6 +114,7 @@ import {
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import {
   appendHeartbeatRunEvent,
   appendHeartbeatRunEventBatch,
@@ -137,6 +140,7 @@ import {
   completedPlanProposalIds,
   readCompletedAssistantMessageCandidate,
   selectHeartbeatRunFinalAgentMessage,
+  type CompletedFinalAgentMessageCandidate,
   type RunPresentationDecision,
 } from "../heartbeat-run-summary.js";
 import {
@@ -187,13 +191,9 @@ import { resolveRequiredSuccessfulRunHandoffOnValidPath } from "../successful-ru
 import { escalateExhaustedIssueReviewPathRecovery } from "../recovery/review-path-recovery-escalation.js";
 import {
   redactCurrentUserText,
-  redactCurrentUserValue,
   type CurrentUserRedactionOptions,
 } from "../../log-redaction.js";
-import {
-  redactEventPayload,
-  redactSensitiveText,
-} from "../../redaction.js";
+import { redactSensitiveText } from "../../redaction.js";
 import {
   type RuntimeStatusUpdate,
 } from "@paperclipai/adapter-utils";
@@ -222,9 +222,28 @@ import type { recoveryService } from "../recovery/index.js";
 import type { companySkillService } from "../company-skills.js";
 import type { budgetService, BudgetServiceHooks } from "../budgets.js";
 import type { issueTreeControlService } from "../issue-tree-control.js";
-import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
+import { presentStorageFailureMessage, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE } from "../../storage/storage-unavailable.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
+
+// With cross-process work a claim can still be released while the plugin
+// worker for its environment starts, so plugins hear agent.run.started after
+// that preflight. A run that ends first (a /new reset, an early failure)
+// publishes the held start just before its terminal event.
+let deferredRunStarts: Map<string, HeartbeatRun> | undefined;
+const MAX_DEFERRED_RUN_STARTS = 10_000;
+
+export function deferRunStartPluginEvent(run: HeartbeatRun): void {
+  deferredRunStarts ??= new Map();
+  deferredRunStarts.set(run.id, run);
+  if (deferredRunStarts.size > MAX_DEFERRED_RUN_STARTS) deferredRunStarts.delete(deferredRunStarts.keys().next().value!);
+}
+
+/** Removes the held start; true when the caller now owes the start event. */
+export function takeDeferredRunStart(runId: string): boolean {
+  return deferredRunStarts?.delete(runId) ?? false;
+}
+
 type RunEvent = AdapterRuntimeEvent & {
   retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
 };
@@ -347,7 +366,7 @@ type HeartbeatRunRuntimeStatusRunLike = {
   contextSnapshot?: Record<string, unknown> | null;
 };
 
-function readRuntimeStatusIssueIdCandidate(
+export function readRuntimeStatusIssueIdCandidate(
   run: HeartbeatRunRuntimeStatusRunLike,
 ): string | null | undefined {
   if ("issueId" in run) return readNonEmptyString(run.issueId) ?? null;
@@ -1244,9 +1263,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure: true },
+    options?: { setupFailure?: true; writeCondition?: SQL },
+    terminalStderrExcerpt?: string,
   ) {
-    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
+    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined,
+      terminalStderrExcerpt === undefined ? options : { ...options, terminalStderrExcerpt });
   }
 
   // Move a run to a new status only when its current status is one of
@@ -1263,6 +1284,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
     options?: {
       setupFailure?: true;
+      writeCondition?: SQL;
+      terminalStderrExcerpt?: string;
       /**
        * Write only while no native executor lease on the run is live. Locks the
        * coordinator row first, the order the owner takes back a lapsed lease in
@@ -1339,7 +1362,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             patch,
             fromStatuses,
             reconcileIfNeeded: true,
-            writeConditions: [nativeRunnerOwnershipNotHeldCondition(), ...(cancellationCondition ? [cancellationCondition] : [])],
+            writeConditions: [nativeRunnerOwnershipNotHeldCondition(),
+              ...(cancellationCondition ? [cancellationCondition] : []),
+              ...(options?.writeCondition ? [options.writeCondition] : []),
+            ],
           })
         : writer
             .update(heartbeatRuns)
@@ -1368,7 +1394,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                     sql`${heartbeatRuns}.xmin::text = ${previous?.rowVersion ?? null}`,
                   ]
                   : []),
-                ...(cancellationCondition ? [cancellationCondition] : []),
+                cancellationCondition,
+                options?.writeCondition,
                 ...(isHeartbeatRunTerminalStatus(status)
                   ? [nativeRunnerOwnershipNotHeldCondition()]
                   : []),
@@ -1400,7 +1427,14 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         payload: buildHeartbeatRunStatusLiveEventPayload(updated),
       });
       publishRunLifecyclePluginEvent(updated);
-      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
+      const expected = patch?.logExcerptRef;
+      const committed = updated.logExcerptRef;
+      const stderrExcerpt = options?.terminalStderrExcerpt;
+      const telemetryRun = updated.status === "succeeded" && stderrExcerpt !== undefined &&
+        expected?.offset !== undefined && expected.sha256 !== undefined && committed &&
+        committed.attemptId === expected.attemptId && committed.offset === expected.offset && committed.sha256 === expected.sha256
+        ? { ...updated, stderrExcerpt } : updated;
+      emitTerminalAgentTaskRun(telemetryRun, previousStatus?.status ?? null, failureReport);
       return { run: updated, updated: true as const };
     }
 
@@ -1557,6 +1591,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               ? "agent.run.cancelled"
               : null;
     if (!eventType) return;
+    const heldStart = deferredRunStarts?.get(run.runId);
+    if (heldStart) {
+      deferredRunStarts!.delete(run.runId);
+      if (eventType !== "agent.run.started") publishRunLifecyclePluginEvent(heldStart);
+    }
     publishPluginDomainEvent({
       eventId: randomUUID(),
       eventType,
@@ -2237,6 +2276,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       return;
     }
     if (decision.kind !== "enqueue") return;
+    // Seams 0233/0260: no recovery starts after a person's Stop that ended this run's turn; one still settling defers it.
+    if (await personStopHoldsRunEndRecovery(db, run)) return;
 
     const recoveryRun = await enqueueWakeup(issue.assigneeAgentId, {
       source: "automation",
@@ -2278,23 +2319,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     eventAt: Date,
     currentUserRedactionOptions: CurrentUserRedactionOptions,
   ) {
-    const sanitizedMessage = event.message
-      ? redactSensitiveText(
-          redactCurrentUserText(event.message, currentUserRedactionOptions),
-        )
-      : event.message;
-    const boundedPayload = event.payload
-      ? boundHeartbeatRunEventPayloadForStorage(event.payload)
-      : event.payload;
-    const secretSanitizedPayload = boundedPayload
-      ? redactEventPayload(boundedPayload)
-      : boundedPayload;
-    const sanitizedPayload = secretSanitizedPayload
-      ? redactCurrentUserValue(
-          secretSanitizedPayload,
-          currentUserRedactionOptions,
-        )
-      : secretSanitizedPayload;
+    const { message: sanitizedMessage, payload: sanitizedPayload } =
+      sanitizeStructuredRunEventContent(event, currentUserRedactionOptions);
     const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
     const progress = buildRunEventRuntimeProgress({
       eventType: event.eventType,
@@ -2324,6 +2350,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   ) {
     if (persistedEvent.disposition === "duplicate") return;
     const seq = persistedEvent.row.seq;
+    const rowBacked = crossProcessWorkEnabled() && !(event.eventType === "error"
+      && (input.message === STORAGE_UNAVAILABLE_MESSAGE || input.message === STORAGE_CREDENTIALS_REJECTED_MESSAGE));
 
     publishLiveEvent({
       companyId: run.companyId,
@@ -2346,7 +2374,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         ...(persistedEvent.row.payload?.prpEvent == null ? { transcriptBody: false } : {}),
         payload: input.payload ?? null,
       },
-    });
+    }, rowBacked ? { runEventId: persistedEvent.row.id } : undefined);
     if (progress && isHeartbeatRunRuntimeStatusActive(run.status)) {
       const status = setHeartbeatRunRuntimeStatus({
         companyId: run.companyId,
@@ -2488,6 +2516,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .select({
         seq: heartbeatRunEvents.seq,
         payload: heartbeatRunEvents.payload,
+        sourceEventId: heartbeatRunEvents.sourceEventId,
+        protocolSchemaVersion: heartbeatRunEvents.protocolSchemaVersion,
       })
       .from(heartbeatRunEvents)
       .where(
@@ -2499,12 +2529,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       )
       .orderBy(desc(heartbeatRunEvents.seq))
       .limit(200);
-    const candidates: Array<{
-      seq: number;
-      text: string;
-      sourceEventId: string | null;
-      channel: "final" | "unknown";
-    }> = [];
+    const candidates: CompletedFinalAgentMessageCandidate[] = [];
     const proposedItemIds = completedPlanProposalIds(await db
       .select({ payload: heartbeatRunEvents.payload })
       .from(heartbeatRunEvents)
@@ -2521,6 +2546,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       const candidate = readCompletedAssistantMessageCandidate({
         seq: row.seq,
         prpEvent,
+        nativeSource: { runId, sourceEventId: row.sourceEventId, protocolSchemaVersion: row.protocolSchemaVersion },
         proposedItemIds,
       });
       if (candidate) candidates.push(candidate);
@@ -3183,19 +3209,34 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         ),
       );
 
-    const [eventStats] = await db
-      .select({
-        count: sql<number>`count(*)::int`,
-        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt})`,
-      })
-      .from(heartbeatRunEvents)
-      .where(
-        and(
-          eq(heartbeatRunEvents.companyId, run.companyId),
-          eq(heartbeatRunEvents.runId, run.id),
+    // Only a run with a span index has spans in its S3 log to count.
+    const [eventStats] = await (run.logSpanIndex != null
+      ? db
+        .select({
+          count: sql<number>`count(${heartbeatRunEvents.runId}) + ${runSpanCountSql}`.mapWith(Number),
+          latestAt: sql<Date | null>`greatest(max(${heartbeatRunEvents.createdAt}), ${latestRunSpanAtSql})`,
+        })
+        .from(heartbeatRuns)
+        .leftJoin(heartbeatRunEvents, and(
+          eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
+          eq(heartbeatRunEvents.runId, heartbeatRuns.id),
           notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
-        ),
-      );
+        ))
+        .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)))
+        .groupBy(heartbeatRuns.id)
+      : db
+        .select({
+          count: sql<number>`count(*)::int`,
+          latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt})`,
+        })
+        .from(heartbeatRunEvents)
+        .where(
+          and(
+            eq(heartbeatRunEvents.companyId, run.companyId),
+            eq(heartbeatRunEvents.runId, run.id),
+            notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
+          ),
+        ));
 
     return {
       runStatus: run.status,

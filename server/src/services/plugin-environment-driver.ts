@@ -377,9 +377,11 @@ export async function resolvePluginSandboxProviderDriverByKey(input: {
   driverKey: string;
   workerManager?: PluginWorkerManager;
   requireRunning?: boolean;
+  preferReady?: boolean;
 }): Promise<{ plugin: Awaited<ReturnType<ReturnType<typeof pluginRegistryService>["list"]>>[number]; driver: PluginEnvironmentDriverDeclaration } | null> {
   const pluginRegistry = pluginRegistryService(input.db);
   const plugins = await pluginRegistry.list({ sandboxProviderDriverKey: input.driverKey });
+  let fallback: { plugin: (typeof plugins)[number]; driver: PluginEnvironmentDriverDeclaration } | null = null;
   for (const plugin of plugins) {
     const driver = plugin.manifestJson.environmentDrivers?.find(
       (candidate) => candidate.driverKey === input.driverKey && candidate.kind === "sandbox_provider",
@@ -388,10 +390,14 @@ export async function resolvePluginSandboxProviderDriverByKey(input: {
     if (input.requireRunning) {
       if (plugin.status !== "ready") continue;
       if (!input.workerManager?.isRunning(plugin.id)) continue;
+    } else if (input.preferReady) {
+      if (plugin.status === "ready" && input.workerManager?.isRunning(plugin.id)) return { plugin, driver };
+      if (!fallback || (fallback.plugin.status !== "ready" && plugin.status === "ready")) fallback = { plugin, driver };
+      continue;
     }
     return { plugin, driver };
   }
-  return null;
+  return fallback;
 }
 
 /**

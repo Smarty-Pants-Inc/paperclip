@@ -452,6 +452,20 @@ the wake for that Stop; a later Stop permits a new numbered wake. This neither
 resolves the card nor changes task status, assignee, decision, or execution stage.
 It is not an automatic retry, and comments and mentions keep their usual meaning.
 
+With `canResumeReview` the server sends `resumeReviewOffer`, a name for that one
+offer: the stopped reviewer run and which resume of the review it would be. The
+name changes after every Stop and after every accepted Resume. A page records each
+Resume it sends under the name of the offer it used and, while it stays open, does
+not draw an offer whose Resume was acknowledged, and draws the next one as soon as
+any read carries it. A yes from saved reads is disabled while the list is exactly
+as restored; any write lifts it; then the server decides (a stale offer gets 409
+and nothing starts). The page sends that name as `offer` in the Resume request.
+Under the same locks the server admits only the offer that is open now: a repeat
+of the offer already admitted for this Stop, arriving before its reviewer run
+exists, gets its wake back, and any other name is refused with 409 and starts
+nothing. A request with no `offer` (a page from before offers had names) is
+answered as before.
+
 Admission claims the reviewer run, its wake, and the child execution lock in
 one transaction. If another run holds the lock, the reviewer stays queued.
 The provider does not start without this claim.

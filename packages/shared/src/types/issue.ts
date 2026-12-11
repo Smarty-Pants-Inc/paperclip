@@ -841,6 +841,8 @@ export interface IssueReviewRequest {
 export interface IssueExecutionState {
   status: IssueExecutionStateStatus;
   currentStageId: string | null;
+  /** Unique token minted each time a stage enters pending (or changes active participant). */
+  currentStageAttemptId?: string | null;
   currentStageIndex: number | null;
   currentStageType: IssueExecutionStageType | null;
   currentParticipant: IssueExecutionStagePrincipal | null;
@@ -912,6 +914,8 @@ export type IssueSummary = Pick<
   externalConversationState: "active" | "waiting" | null;
   /** Present for blocked tasks so summary views resolve the same status glyph as detail views. */
   blockerAttention?: IssueBlockerAttention;
+  /** Navigation only: the task is in review and assigned to a person. */
+  personReview?: boolean;
   /** Navigation-only projection. Counts include only readable direct children. */
   parentId?: string | null;
   /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
@@ -930,8 +934,8 @@ export type IssueSummary = Pick<
 export interface Issue {
   /** Read-only status for task presentation; never use it for execution admission. */
   displayStatus?: IssueDisplayStatus;
-  /** Collection projections omit task bodies and cannot seed the detail cache. */
-  listProjection?: "index" | "rows";
+  /** Collection projections omit task bodies or run settings and cannot seed the detail cache. */
+  listProjection?: "index" | "rows" | "compact";
   statusVersion?: number;
   /** True only while the title is the provisional slice of the initial prompt. */
   titleNeedsGeneration?: boolean;
@@ -1173,6 +1177,8 @@ export interface IssueComment {
   /** Responsible user attribution. Legacy and plugin-provided comment values may omit it. */
   onBehalfOfUserId?: string | null;
   createdByRunId?: string | null;
+  /** Server-derived on reads, only for the saved comment owned by a native person Stop marker. */
+  stoppedFinalReceipt?: { runId: string; commentId: string; sourceEventId: string };
   derivedAuthorAgentId?: string | null;
   derivedCreatedByRunId?: string | null;
   derivedAuthorSource?: IssueCommentDerivedAuthorSource | null;
@@ -1706,6 +1712,7 @@ export interface ConnectionIntentResult {
 }
 
 export interface RequestConfirmationPayload {
+  projectGitAuthorization?: { version: 1; projectId: string };
   qualityReview?: QualityReviewBinding;
   version: 1;
   prompt: string;
@@ -1880,6 +1887,7 @@ export interface RequestConfirmationInteraction extends IssueThreadInteractionBa
   kind: "request_confirmation";
   /** Actor-scoped read projection; POST revalidates the same pending review under locks. */
   canResumeReview?: boolean;
+  resumeReviewOffer?: string | null;
   payload: RequestConfirmationPayload;
   result?: RequestConfirmationResult | null;
 }

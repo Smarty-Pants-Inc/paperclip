@@ -51,7 +51,13 @@ import {
 import { getRecentProjectIds } from "../../lib/recent-projects";
 import { orderItemsBySelectedAndRecent } from "../../lib/recent-selections";
 import { formatAssigneeUserLabel, formatUserLabel } from "../../lib/assignees";
-import { buildExecutionPolicy, stageParticipantValues } from "../../lib/issue-execution-policy";
+import {
+  buildExecutionPolicy,
+  getPendingExecutionStageForUser,
+  stageParticipantValues,
+  statusRequiresExecutionStageDecision,
+} from "../../lib/issue-execution-policy";
+import { ExecutionStageDecisionCard } from "../ExecutionStageDecisionCard";
 import { useExecutionPolicy } from "../../hooks/useExecutionPolicy";
 import {
   areAutomaticMonitorChecksPaused,
@@ -143,6 +149,7 @@ import { issueReviewPolicyBadge } from "../../lib/review-policy";
 import { IssueCasesPanel } from "../IssueCasesPanel";
 import { ExpandRelationListButton, RemovableIssueReferencePill } from "./relation-controls";
 import { RoutineOriginRow } from "./routine-origin-row";
+import { readComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { Badge } from "@/components/ui/badge";
 import {
   TaskDetailReferencesPanel,
@@ -213,6 +220,8 @@ interface IssuePropertiesProps {
   issueLinkState?: unknown;
   onAddSubIssue?: () => void;
   onUpdate: (data: Record<string, unknown>) => void;
+  onFocusExecutionDecision?: () => void;
+  onSubmitExecutionDecision?: (data: Record<string, unknown>) => Promise<boolean>;
   inline?: boolean;
   /** Whether an agent run is currently in flight on this issue, so the assignee
    * picker can warn that reassigning will interrupt it. */
@@ -264,6 +273,8 @@ export function IssueProperties({
   issueLinkState,
   onAddSubIssue,
   onUpdate,
+  onFocusExecutionDecision,
+  onSubmitExecutionDecision,
   inline,
   hasActiveRun = false,
   externalObjects,
@@ -792,10 +803,10 @@ export function IssueProperties({
   const assigneePrimaryModel =
     typeof assigneePrimaryAdapterConfig.model === "string" ? assigneePrimaryAdapterConfig.model : "";
   const effectiveAssigneeModel = assigneeOverrideModel || assigneePrimaryModel;
-  const assigneeOverrideThinkingEffort = thinkingEffortValueFor(
-    assigneeAdapterType,
-    assigneeOverrideAdapterConfig,
-  );
+  // A native Pi task level reads as the run and the task composer read it: unchosen values show as Default.
+  const assigneeOverrideThinkingEffort = assigneeAdapterType === "paperclip_runner" && assigneePrimaryAdapterConfig.provider === "pi_rpc"
+    ? readComposerRunSettings(assigneeAdapterOverrides, assigneeAdapterType, assignee?.adapterConfig).effort ?? ""
+    : thinkingEffortValueFor(assigneeAdapterType, assigneeOverrideAdapterConfig);
   const assigneeOverrideChrome = assigneeAdapterType === "claude_local"
     && assigneeOverrideAdapterConfig.chrome === true;
   const catalogProvider = assigneeAdapterType === "paperclip_runner" ? String(normalizeLegacyRunnerProvider(assigneePrimaryAdapterConfig).provider ?? "codex") : undefined;
@@ -1134,6 +1145,11 @@ export function IssueProperties({
     }
     return `${stageLabel} pending${participantLabel ? ` with ${participantLabel}` : ""}`;
   })();
+  const pendingExecutionStage = useMemo(
+    () => getPendingExecutionStageForUser(issue, currentUserId),
+    [issue, currentUserId],
+  );
+  const inlineExecutionDecisionNoteRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
     setMonitorAtInput(toDateTimeLocalValue(executionPolicy?.monitor?.nextCheckAt));
     setMonitorNotesInput(executionPolicy?.monitor?.notes ?? "");
@@ -2394,7 +2410,20 @@ export function IssueProperties({
             {...taskStatusIconProps(issue)}
             glyphContainerClassName="inline-flex size-6 shrink-0 items-center justify-center"
             blockerAttention={issue.blockerAttention}
-            onChange={(status) => onUpdate({ status })}
+            onChange={(status) => {
+              if (statusRequiresExecutionStageDecision(status, pendingExecutionStage)) {
+                if (onFocusExecutionDecision) {
+                  onFocusExecutionDecision();
+                  return;
+                }
+                if (onSubmitExecutionDecision) {
+                  inlineExecutionDecisionNoteRef.current?.scrollIntoView?.({ block: "nearest" });
+                  inlineExecutionDecisionNoteRef.current?.focus();
+                  return;
+                }
+              }
+              onUpdate({ status });
+            }}
             showLabel
           />
         </PropertyRow>
@@ -2751,6 +2780,32 @@ export function IssueProperties({
             <span className="text-sm truncate min-w-0" title={currentExecutionLabel}>{currentExecutionLabel}</span>
           </PropertyRow>
         )}
+
+        {pendingExecutionStage ? (
+          onFocusExecutionDecision ? (
+            <PropertyRow label="">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onFocusExecutionDecision}
+                data-testid="issue-properties-execution-decision-action"
+              >
+                Record decision
+              </Button>
+            </PropertyRow>
+          ) : onSubmitExecutionDecision ? (
+            <div className="pt-1.5">
+              <ExecutionStageDecisionCard
+                issue={issue}
+                currentUserId={currentUserId}
+                onSubmit={onSubmitExecutionDecision}
+                noteRef={inlineExecutionDecisionNoteRef}
+                variant="compact"
+              />
+            </div>
+          ) : null
+        ) : null}
 
         {showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "workspace_busy" ? (
           <PropertyRow label="Workspace">

@@ -69,8 +69,15 @@ export function useRunnerSubmission({
       (!submission.runIds.has(run.runId) && acknowledgedAt !== null &&
         new Date(run.createdAt).getTime() >= acknowledgedAt)
     )) : [];
+  // A person's Stop hands back the messages no run took (resultJson.personStop.returned).
+  // Nothing will start for a returned send, so it no longer owns a "Starting" line.
+  const returnedByStop = Boolean(submission && linkedRuns.some(run => {
+    const returned = (run.resultJson?.personStop as { returned?: unknown } | undefined)?.returned;
+    return Array.isArray(returned) && comments.some(comment =>
+      comment.clientRequestId === submission.clientRequestId && returned.includes(comment.id));
+  }));
   const settled = Boolean(submission && (
-    (runId && (!submission.runIds.has(runId) || Boolean(savedComment))) || startupBlocked ||
+    (runId && (!submission.runIds.has(runId) || Boolean(savedComment))) || startupBlocked || returnedByStop ||
     (isTerminalIssueStatus(issueStatus) && submission.reopeningStatus !== issueStatus) ||
     (submission.agentId !== agentId && submission.previousAgentId !== agentId) ||
     (submission.issueId && submission.issueId !== issueId) ||

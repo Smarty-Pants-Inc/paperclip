@@ -1,5 +1,6 @@
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
-import type { Db } from "@paperclipai/db";
+import { agents, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import { agentHarnessName, agentHarnessType, paperclipRunnerProfileForHarness, isEnvironmentDriverSupportedForAdapter, paperclipRunnerSupportsPlatform, type AgentRunnerChoice, type AgentRunnerAvailability } from "@paperclipai/shared";
 import { normalizeLegacyRunnerProvider, PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { resolveClaudeModel } from "@paperclipai/adapter-claude-local";
@@ -603,6 +604,15 @@ export async function resolveAgentRunnerEnvironmentForCompany(db: Db, companyId:
 export async function resolveAgentRunnerTaskDriverForCompany(db: Db, companyId: string, defaultEnvironmentId?: string | null) {
   const { environment, driver } = await resolveAgentEnvironmentForCompany(db, companyId, defaultEnvironmentId);
   return driver === "plugin" && environment ? pluginEnvironmentRunnerTaskDriver(db, environment) : undefined;
+}
+
+export async function sandboxProviderForAssignee(db: Db, companyId: string, assigneeId: string) {
+  const [assignee] = await db.select({ environmentId: agents.defaultEnvironmentId }).from(agents)
+    .where(and(eq(agents.id, assigneeId), eq(agents.companyId, companyId)));
+  if (!assignee) return undefined;
+  const { environment } = await resolveAgentEnvironmentForCompany(db, companyId, assignee.environmentId);
+  const provider = environment?.config?.provider;
+  return environment?.driver === "sandbox" && environment.status === "active" && typeof provider === "string" ? provider : undefined;
 }
 
 async function resolveAgentEnvironmentForCompany(db: Db, companyId: string, defaultEnvironmentId?: string | null) {

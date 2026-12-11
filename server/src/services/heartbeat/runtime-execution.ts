@@ -221,6 +221,7 @@ export interface HeartbeatRuntimeExecutionInput {
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
     onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>;
+    onSpanEvent?: NativeSessionInput["onSpanEvent"];
     onDeferredSpanEvents?: NativeSessionInput["onDeferredSpanEvents"];
     onAdapterMeta: AdapterExecutionContext["onMeta"];
     identityRedactor: ReturnType<typeof createAgentIdentityRedactor>;
@@ -274,6 +275,32 @@ export class NativeWorkspaceFinalizeScheduledError extends Error {
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function readClippedChatWakeComment(
+  { agent, task: { issueContext: issue, context } }: HeartbeatRuntimeExecutionInput,
+  provider: NativeExecutionInput["provider"],
+): NativeSessionInput["clippedChatWakeComment"] {
+  if (provider.kind !== "pi_rpc" || provider.conversationMode !== true ||
+      !issue || !isConversation(issue) || issue.conversationAgentId !== agent.id ||
+      context.source !== "issue.comment" || context.wakeReason !== "issue_commented" ||
+      issue.chatProvider != null || issue.originKind === "chat_channel") return;
+
+  // Task preparation rebuilds both fields from company/issue-scoped rows and
+  // redacts them. Match the selected full comment to its latest wake preview.
+  const wake = parseObject(context[PAPERCLIP_WAKE_PAYLOAD_KEY]);
+  if (wake.externalChatProvider != null || wake.externalChatExecutionBound === true || !Array.isArray(wake.comments)) return;
+
+  const { id, body, authorType, authorUserId, metadata, sourceTrust } = parseObject(context.paperclipWakeComment);
+  if (typeof id !== "string" || id !== wake.latestCommentId || typeof body !== "string" ||
+      authorType !== "user" || authorUserId !== issue.conversationUserId ||
+      parseObject(metadata).sourceChannel != null || parseObject(sourceTrust).disposition === "quarantined") return;
+
+  const preview = wake.comments.map(parseObject).find(candidate => candidate.id === id);
+  // A clip can be all whitespace. Compare the untrimmed, already-redacted text.
+  if (preview?.bodyTruncated !== true || typeof preview.body !== "string" ||
+      preview.body.length === 0 || preview.body.length >= body.length || !body.startsWith(preview.body)) return;
+  return { id, body };
 }
 
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {
@@ -689,7 +716,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
+            const clippedChatWakeComment = readClippedChatWakeComment(input, nativeExecution.provider);
             return executePaperclipNativeSession({
+              ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               casesEnabled: context.paperclipCasesEnabled === true,
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
               db,
@@ -748,6 +777,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onPersistedNativeLog: input.output.onPersistedNativeLog,
               onEvent: onAdapterEvent,
+              onSpanEvent: input.output.onSpanEvent,
               onDeferredSpanEvents: input.output.onDeferredSpanEvents,
               instructionWorkingCopy: nativeInstructionWorkingCopy(),
 

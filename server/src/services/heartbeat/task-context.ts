@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { companies } from "@paperclipai/db";
-import { nativeInputRevision } from "../native-runtime/native-turn-budget.js";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
@@ -160,10 +159,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         })
       : null;
   context.executionContinuation = executionContinuation;
-  // Server-owned canonical revisions, before provider/review projections.
-  // Always replace caller context; no message body goes into the fingerprint.
-  context.nativeInputRevision = agent.adapterType === "paperclip_runner" && issueRef && executionContinuation
-    ? nativeInputRevision(issueRef, executionContinuation.messages) : undefined;
+  let parkedWithheld: string[] = [];
   const paperclipWakePayload = await buildPaperclipWakePayload({
     db,
     companyId: agent.companyId,
@@ -171,6 +167,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     runId: run.id,
     contextSnapshot: context,
     wakeCommentRows,
+    onParkedInputOpening: ({ withheldCommentIds, ...opening }) => {
+      context.parkedInputOpening = { runId: run.id, ...opening };
+      parkedWithheld = withheldCommentIds;
+    },
     continuationSummary,
     issueSummary: issueRef
       ? {
@@ -387,6 +387,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       : null,
     ancestors: issueAncestors,
     wakeComment: safeWakeCommentContext,
+    ...(parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? { wakeComment: null } : {}),
     wakeComments: safeWakeComments,
     attachmentOmissions: paperclipWakePayload?.attachmentOmissions,
     addressedInteraction: paperclipWakePayload?.addressedInteraction ?? null,
@@ -478,6 +479,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   } else {
     delete context.paperclipWakeComment;
   }
+  if (parkedWithheld.includes(String(safeWakeCommentContext?.id))) delete context.paperclipWakeComment;
   if (taskMarkdown) {
     context.paperclipTaskMarkdown = taskMarkdown;
   } else {
@@ -566,5 +568,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
+  if (parkedWithheld.includes(String(safeWakeCommentContext?.id)))
+    return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext: null, pinnedSkillTest };
   return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
 }

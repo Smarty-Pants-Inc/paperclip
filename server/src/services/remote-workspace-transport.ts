@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -14,6 +14,7 @@ import type { GitRemoteAuthProvider } from "./git-credentials.js";
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { sandboxSyncMinimumTimeoutMs, type SandboxSyncOperation } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH } from "./remote-workspace-archive-io.js";
+import { logger } from "../middleware/logger.js";
 
 export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
   | (Extract<AdapterExecutionTarget, { transport: "ssh" }> & { runner: CommandManagedRuntimeRunner });
@@ -392,6 +393,9 @@ function bloblessCloneSource(repoUrl: string): boolean {
   return !/^[a-z]:[\/\\]/iu.test(repoUrl) && /^(?:[a-z0-9._-]+@)?(?:[a-z0-9._-]+|\[[a-f0-9:]+\]):[^\s]+$/iu.test(repoUrl);
 }
 
+/** The only file a new folder without repositories gets: it keeps Paperclip's runtime and repository folders out of Git. */
+const EMPTY_WORKSPACE_GITIGNORE = "/.paperclip-runtime/\n/.paperclip-repositories/\n";
+
 const PREPARE = String.raw`
 const fs = require('node:fs/promises'), path = require('node:path'), cp = require('node:child_process');
 const {promisify}=require('node:util'); const exec=promisify(cp.execFile);
@@ -436,21 +440,29 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
   stage='configure';await fs.mkdir(path.join(staged,'.git','info'),{recursive:true,mode:0o700});
   await fs.appendFile(path.join(staged,'.git','info','exclude'),'\n/.paperclip-runtime/\n/.paperclip-repositories/\n');
  }else{
-  stage='configure';await fs.writeFile(path.join(staged,'.gitignore'),'/.paperclip-runtime/\n/.paperclip-repositories/\n',{flag:'wx',mode:0o600});
+  stage='configure';await fs.writeFile(path.join(staged,'.gitignore'),${JSON.stringify(EMPTY_WORKSPACE_GITIGNORE)},{flag:'wx',mode:0o600});
  }
  stage='write_receipt';const runtime=path.join(staged,'.paperclip-runtime');await fs.mkdir(runtime,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});
  const runtimeStat=await fs.lstat(runtime);if(!runtimeStat.isDirectory()||runtimeStat.isSymbolicLink())throw Error('unsafe_receipt');
  await fs.writeFile(path.join(runtime,'workspace-ready.json'),JSON.stringify({preparationIdentity:input.preparationIdentity}),{flag:'wx',mode:0o600});
+ // Asked only when the server may save this folder's known first version itself: true only if
+ // this command made the standard folder (just the ignore file, mode 0600, and its own receipt).
+ let standard=false;if(input.reportCreated&&input.kind==='empty'){
+  const ignore=path.join(staged,'.gitignore'),file=await fs.lstat(ignore);
+  standard=file.isFile()&&file.nlink===1&&(file.mode&0o777)===0o600&&await fs.readFile(ignore,'utf8')===${JSON.stringify(EMPTY_WORKSPACE_GITIGNORE)}
+   &&(await fs.readdir(staged)).sort().join('/')==='.gitignore/.paperclip-runtime'&&(await fs.readdir(runtime)).join('/')==='workspace-ready.json';
+ }
  stage='publish';if(await fs.realpath(path.dirname(root))!==path.dirname(root))throw Error('unsafe_root');
  await fs.rename(staged,root);published=true;
- process.stdout.write(JSON.stringify({cwd:await fs.realpath(root)}));
+ const cwd=await fs.realpath(root);process.stdout.write(JSON.stringify(standard?{cwd,created:true}:{cwd}));
  }finally{if(!published)await fs.rm(staged,{recursive:true,force:true}).catch(()=>{});}
 })().catch(error=>{process.stderr.write(setupFailure('remote_workspace_prepare_failed',stage,error));process.exitCode=1});`;
 
+/** Returns true only when `reportCreated` was asked and this call made the standard empty folder. */
 export async function prepareRemoteWorkspaceDirectory(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; source: RemoteWorkspaceSource; resolveGitAuth: GitRemoteAuthProvider;
-  preparationIdentity: string;
-}) {
+  preparationIdentity: string; reportCreated?: boolean;
+}): Promise<true | undefined> {
   if (input.source.kind === "git") {
     const prior = JSON.parse(await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
       JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
@@ -462,9 +474,104 @@ export async function prepareRemoteWorkspaceDirectory(input: {
   const output = await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
     JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
       blobless: input.source.kind === "git" && bloblessCloneSource(input.source.repoUrl),
-      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
-  const result = JSON.parse(output) as { cwd: string };
+      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}),
+      ...(input.reportCreated ? { reportCreated: true } : {}) })], auth?.env);
+  const result = JSON.parse(output) as { cwd: string; created?: unknown };
   if (result.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
+  return input.reportCreated && input.source.kind === "empty" && result.created === true ? true : undefined;
+}
+
+export const INITIAL_WORKSPACE_SAVE_SETTING = "PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE";
+const INITIAL_SEED_SCHEMA = "paperclip.initial-workspace-seed.v1";
+const INITIAL_SEED_MAX_BYTES = 1024;
+
+/**
+ * The first saved version of a folder `prepareRemoteWorkspaceDirectory` just made without repositories:
+ * the archive of its one ignore file. The server makes it once per process from the same literal, so
+ * an initial save of such a folder needs no capture, download or cleanup on the sandbox.
+ */
+export type InitialWorkspaceSeed = {
+  schema: typeof INITIAL_SEED_SCHEMA; recipe: "empty-gitignore-v1"; archiveSchema: "paperclip.remote-workspace-archive.v1";
+  sha256: string; byteSize: number; manifestDigest: string; entries: 1; pcwsBase64: string;
+};
+
+export function initialWorkspaceSeedEnabled() {
+  return process.env[INITIAL_WORKSPACE_SAVE_SETTING] === "created-seed";
+}
+
+let initialSeed: { value: InitialWorkspaceSeed | null } | undefined;
+
+/** Controller start-up starts the one build for this process; never waited on. A failed build leaves new saves stock. */
+export function startStandardInitialSeed() {
+  if (initialSeed || !initialWorkspaceSeedEnabled()) return;
+  const state: { value: InitialWorkspaceSeed | null } = initialSeed = { value: null };
+  void buildStandardInitialSeed().then(seed => { state.value = seed; },
+    error => logger.warn({ err: error }, "Initial workspace seed unavailable; first saves capture the sandbox"));
+}
+
+/** The seed if it is ready now; null while it builds, after a failure, or when the setting is off. Never starts or waits. */
+export function peekStandardInitialSeed(): InitialWorkspaceSeed | null {
+  return initialWorkspaceSeedEnabled() ? initialSeed?.value ?? null : null;
+}
+
+async function buildStandardInitialSeed(): Promise<InitialWorkspaceSeed> {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-initial-workspace-seed-"));
+  try {
+    await chmod(scratch, 0o700);
+    const source = path.join(scratch, "source"), ignore = path.join(source, ".gitignore");
+    await mkdir(source, { mode: 0o700 });
+    await writeFile(ignore, EMPTY_WORKSPACE_GITIGNORE, { flag: "wx", mode: 0o600 });
+    if (((await lstat(ignore)).mode & 0o777) !== 0o600) throw new Error("remote_workspace_initial_seed_mode");
+    const archivePath = path.join(scratch, "workspace.pcws");
+    const receipt = await captureRemoteWorkspaceDirectory({ cwd: source, archivePath, exclude: [".paperclip-runtime"] });
+    const bytes = await readFile(archivePath);
+    if (bytes.length !== receipt.byteSize || createHash("sha256").update(bytes).digest("hex") !== receipt.sha256)
+      throw new Error("remote_workspace_initial_seed_invalid");
+    return readInitialWorkspaceSeed({ schema: INITIAL_SEED_SCHEMA, recipe: "empty-gitignore-v1", archiveSchema: receipt.schema,
+      sha256: receipt.sha256, byteSize: receipt.byteSize, manifestDigest: receipt.manifestDigest, entries: receipt.entries,
+      pcwsBase64: bytes.toString("base64") });
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
+/** Validates a seed read from an operation row (or just built); throws on anything but the exact recipe. */
+export function readInitialWorkspaceSeed(value: unknown): InitialWorkspaceSeed {
+  const seed = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  const size = seed.byteSize, encoded = seed.pcwsBase64;
+  if (seed.schema !== INITIAL_SEED_SCHEMA || seed.recipe !== "empty-gitignore-v1" || seed.archiveSchema !== "paperclip.remote-workspace-archive.v1"
+    || seed.entries !== 1 || typeof size !== "number" || !Number.isSafeInteger(size) || size <= 10 || size > INITIAL_SEED_MAX_BYTES
+    || typeof encoded !== "string" || encoded.length !== 4 * Math.ceil(size / 3)
+    || typeof seed.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(seed.sha256)
+    || typeof seed.manifestDigest !== "string" || !/^[a-f0-9]{64}$/.test(seed.manifestDigest)) throw new Error("remote_workspace_initial_seed_invalid");
+  const bytes = Buffer.from(encoded, "base64");
+  if (bytes.length !== size || bytes.toString("base64") !== encoded || createHash("sha256").update(bytes).digest("hex") !== seed.sha256
+    || bytes.subarray(0, 6).toString() !== "PCWS1\n") throw new Error("remote_workspace_initial_seed_invalid");
+  const manifestSize = bytes.readUInt32BE(6);
+  if (10 + manifestSize > size) throw new Error("remote_workspace_initial_seed_invalid");
+  const manifest = bytes.subarray(10, 10 + manifestSize);
+  if (createHash("sha256").update(manifest).digest("hex") !== seed.manifestDigest) throw new Error("remote_workspace_initial_seed_invalid");
+  const parsed = JSON.parse(manifest.toString()) as { schema?: unknown; entries?: Array<{ type?: unknown; path?: unknown }> };
+  if (parsed.schema !== "paperclip.remote-workspace-archive.v1" || !Array.isArray(parsed.entries) || parsed.entries.length !== 1
+    || parsed.entries[0]?.type !== "file" || parsed.entries[0]?.path !== ".gitignore") throw new Error("remote_workspace_initial_seed_invalid");
+  return { schema: INITIAL_SEED_SCHEMA, recipe: "empty-gitignore-v1", archiveSchema: "paperclip.remote-workspace-archive.v1",
+    sha256: seed.sha256, byteSize: size, manifestDigest: seed.manifestDigest, entries: 1, pcwsBase64: encoded };
+}
+
+/** Writes an elected seed's bytes where an upload reads a captured archive; cleanup removes only that local copy. */
+export async function materializeInitialWorkspaceSeed(seed: InitialWorkspaceSeed) {
+  const checked = readInitialWorkspaceSeed(seed);
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-upload-"));
+  try {
+    const archivePath = path.join(root, "workspace.pcws");
+    await writeFile(archivePath, Buffer.from(checked.pcwsBase64, "base64"), { flag: "wx", mode: 0o600 });
+    const written = await readFile(archivePath);
+    if (written.length !== checked.byteSize || createHash("sha256").update(written).digest("hex") !== checked.sha256)
+      throw new Error("remote_workspace_initial_seed_invalid");
+    return { schema: checked.archiveSchema, manifestDigest: checked.manifestDigest, sha256: checked.sha256, byteSize: checked.byteSize,
+      entries: checked.entries, archivePath, cleanup: () => rm(root, { recursive: true, force: true }), usedReadOnlyFallback: false as const };
+  } catch (error) {
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 export function remoteWorkspaceRepositoryPath(remoteRoot: string, repository: {
@@ -578,8 +685,16 @@ export type RemoteWorkspaceSavePhaseTiming = {
 
 const elapsedSince = (started: number) => Math.max(0, Math.round(performance.now() - started));
 
+export type CapturedWorkspaceReceipt = { manifestDigest: string; sha256: string; byteSize: number; entries: number };
+
 export async function captureRemoteWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  /**
+   * Called with the sandbox's immutable capture receipt before the archive is downloaded. When it
+   * returns true the caller has proven these exact bytes are already saved, so only the archive's
+   * manifest is fetched (`archiveBodySkipped`); the returned archive then holds no file bodies.
+   */
+  reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -671,6 +786,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
@@ -724,12 +840,21 @@ async function captureSandboxWorkspaceArchive(input: {
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0) throw new Error("remote_workspace_capture_receipt_invalid");
   timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
+  const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
+  // These exact bytes are already saved: publication needs only the manifest, which the
+  // receipt's digest proves. If the manifest cannot be fetched, download the archive as usual.
+  if (input.reusesSavedArchive && await input.reusesSavedArchive(receipt)) {
+    const manifest = await transferCapturedManifest(input.target, input.operationId, staged.directory, sandboxArchive,
+      receipt.manifestDigest).catch(() => null);
+    if (manifest) return { ...receipt, ...manifest, archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
+      ...(sandboxAvailableBytes !== undefined ? { sandboxAvailableBytes } : {}) };
+  }
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-upload-"));
   const archivePath = path.join(root, "workspace.pcws");
   try {
     const transferStarted = performance.now();
     await transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
-      files: [{ kind: "file", sourcePath: layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive, targetPath: archivePath }],
+      files: [{ kind: "file", sourcePath: sandboxArchive, targetPath: archivePath }],
     }], receipt.byteSize);
     timing.transferMs = elapsedSince(transferStarted);
     const transferred = await lstat(archivePath);
@@ -744,6 +869,48 @@ async function captureSandboxWorkspaceArchive(input: {
   } catch (error) {
     await rm(root, { recursive: true, force: true });
     if (!(error instanceof Error && error.message === REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH)) noteProviderRefusal("download", error);
+    throw error;
+  }
+}
+
+/**
+ * Copies only the archive's header and manifest out of the sandbox, and checks the manifest's digest.
+ * Each immutable capture publishes one manifest copy at a fixed path, so a retried save reuses it.
+ */
+async function transferCapturedManifest(target: RemoteWorkspaceTarget, operationId: string, directory: string,
+  sandboxArchive: string, manifestDigest: string) {
+  const manifestPath = path.posix.join(directory, `manifest-${manifestDigest}`, "workspace.pcws");
+  const extract = String.raw`const fs=require('node:fs/promises'),path=require('node:path');(async()=>{
+   const [archive,file]=process.argv.slice(1),handle=await fs.open(archive,'r');let temp;
+   try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||head.subarray(0,6).toString()!=='PCWS1\n')throw Error('invalid');
+    const size=head.readUInt32BE(6);if(size>67108864)throw Error('too_large');
+    await fs.mkdir(path.dirname(file),{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});
+    const dir=await fs.lstat(path.dirname(file)),existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});
+    if(!dir.isDirectory()||dir.isSymbolicLink())throw Error('unsafe');
+    if(!existing?.isFile()||existing.size!==10+size){
+     const manifest=Buffer.alloc(size);if((await handle.read(manifest,0,size,10)).bytesRead!==size)throw Error('truncated');
+     temp=file+'.'+require('node:crypto').randomUUID()+'.tmp';
+     await fs.writeFile(temp,Buffer.concat([head,manifest]),{mode:0o600,flag:'wx'});await fs.rename(temp,file);temp=undefined;}
+    process.stdout.write(JSON.stringify({byteSize:10+size}));
+   }finally{await handle.close();if(temp)await fs.rm(temp,{force:true}).catch(()=>{});}
+  })().catch(()=>{process.stderr.write('remote_workspace_manifest_capture_failed');process.exitCode=1});`;
+  const copied = JSON.parse(await command(target, "capture", ["-e", extract, sandboxArchive, manifestPath])) as { byteSize: number };
+  if (!Number.isSafeInteger(copied.byteSize) || copied.byteSize < 10 || copied.byteSize > 10 + 64 * 1024 * 1024) {
+    throw new Error("remote_workspace_manifest_capture_invalid");
+  }
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-manifest-"));
+  const archivePath = path.join(root, "workspace.pcws");
+  try {
+    await transferArchive(target, "syncOut", [{ operationId, files: [{ kind: "file", sourcePath: manifestPath, targetPath: archivePath }] }],
+      copied.byteSize);
+    const bytes = await readFile(archivePath);
+    if (bytes.length !== copied.byteSize || bytes.subarray(0, 6).toString() !== "PCWS1\n" || bytes.readUInt32BE(6) !== bytes.length - 10
+      || createHash("sha256").update(bytes.subarray(10)).digest("hex") !== manifestDigest) {
+      throw new Error("remote_workspace_manifest_capture_invalid");
+    }
+    return { archivePath, cleanup: () => rm(root, { recursive: true, force: true }) };
+  } catch (error) {
+    await rm(root, { recursive: true, force: true });
     throw error;
   }
 }

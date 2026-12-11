@@ -1,5 +1,5 @@
 import { TaskChatAnswerSlot, TaskChatPlacedAnswer, taskChatAuthoredAt } from "./TaskChatAnswerPlacement";
-import { useId, useState, type ReactNode } from "react";
+import { useContext, useId, useState, type ReactNode } from "react";
 import { completedActivitySummary } from "./completed-activity-summary";
 import {
   Brain,
@@ -13,7 +13,7 @@ import {
 import { useReducedMotion } from "motion/react";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { cn } from "@/lib/utils";
-import { useTaskChatExpansion } from "./expansion-state";
+import { ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
 import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
 import { AutoApprovedBadge, AutoReviewDetail } from "./TaskChatAutoReview";
 import {
@@ -609,14 +609,21 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
 export function TaskChatRunnerActivityGroup(props: {
   item: TaskChatActivityPhaseItem;
   defaultExpanded?: boolean;
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }) {
   const inline = useInlineReasoning();
-  const { item } = props;
-  if (!inline) return <FoldedActivityGroup {...props} />;
+  const { item, expanded, onExpandedChange, ...foldProps } = props;
+  const foldedProps = {
+    ...foldProps,
+    controlledExpanded: expanded,
+    onExpandedChange,
+  };
+  if (!inline) return <FoldedActivityGroup {...foldedProps} item={item} />;
   // Keep the inline tree's shape when the first reasoning line arrives: same wrapper, same key as flush() gives.
   if (!item.items.some(activity => activity.kind === "thinking" && activity.lines.some(line => line.trim()))) {
     const id = `${item.id}:${item.items[0]?.id ?? "commentary"}`;
-    return <div className="flex min-w-0 flex-col gap-2"><FoldedActivityGroup key={id} {...props} item={{ ...item, id }} /></div>;
+    return <div className="flex min-w-0 flex-col gap-2"><FoldedActivityGroup key={id} {...foldedProps} item={{ ...item, id }} /></div>;
   }
   const rows: ReactNode[] = [];
   let pending: Activity[] = [];
@@ -624,7 +631,7 @@ export function TaskChatRunnerActivityGroup(props: {
   const flush = () => {
     if (!pending.length && !interstitial) return;
     const id = `${item.id}:${pending[0]?.id ?? "commentary"}`;
-    rows.push(<FoldedActivityGroup key={id} {...props} item={{ ...item, id, interstitial, items: pending,
+    rows.push(<FoldedActivityGroup key={id} {...foldedProps} item={{ ...item, id, interstitial, items: pending,
       active: item.active && pending.at(-1) === item.items.at(-1) }} />);
     pending = [];
     interstitial = undefined;
@@ -696,14 +703,24 @@ export function CompletedActivityLabel({ icon: Icon, label, title = label }: {
 function FoldedActivityGroup({
   item,
   defaultExpanded = false,
+  controlledExpanded,
+  onExpandedChange,
 }: {
   item: TaskChatActivityPhaseItem;
   defaultExpanded?: boolean;
+  controlledExpanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }) {
-  const [expanded, setExpanded] = useTaskChatExpansion(
+  const [localExpanded, setLocalExpanded] = useTaskChatExpansion(
     item.id,
     defaultExpanded,
   );
+  const full = useContext(ToolDisplayContext)?.full;
+  const expanded = full || (controlledExpanded ?? localExpanded);
+  const setExpanded = (value: boolean) => {
+    if (controlledExpanded !== undefined) onExpandedChange?.(value);
+    else setLocalExpanded(value);
+  };
   const historyId = useId();
   const dockRunId = useTaskChatSessionRun();
   const activities = item.items.filter(
@@ -739,7 +756,7 @@ function FoldedActivityGroup({
       <TaskChatAnswerSlot atMs={item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? -Infinity} />
       {latest ? (
         <div className="min-w-0">
-          <ActivityDisclosureButton
+          {!full && <ActivityDisclosureButton
             expanded={expanded}
             controls={historyId}
             testId="task-chat-activity-phase-toggle"
@@ -768,7 +785,7 @@ function FoldedActivityGroup({
               ) : null}
               {expanded ? countLabel : item.active ? activities.length : null}
             </span>
-          </ActivityDisclosureButton>
+          </ActivityDisclosureButton>}
           {expanded ? (
             <ol
               id={historyId}
@@ -776,7 +793,7 @@ function FoldedActivityGroup({
               aria-label="Activity history"
               data-testid="task-chat-runner-activity-list"
             >
-              {foldReadRuns(activities).map((row) =>
+              {(full ? activities.map((item, index) => ({ kind: "single" as const, item, index })) : foldReadRuns(activities)).map((row) =>
                 row.kind === "reads" ? (
                   <ReadRunActivity key={row.items[0]!.id} items={row.items} />
                 ) : (

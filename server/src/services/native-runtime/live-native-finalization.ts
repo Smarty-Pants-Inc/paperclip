@@ -1,4 +1,8 @@
-import type { Db } from "@paperclipai/db";
+import { nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { currentControllerBootId } from "../controller-process-identity.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { proveOwnerGone } from "../owner-proof.js";
+import { nativeControllerOwnerStamp } from "./native-owner-stamps.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyNativeWorkspaceFinalization, releaseNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { logger } from "../../middleware/logger.js";
@@ -12,6 +16,27 @@ const reservedRuns = new Map<string, number>();
 
 export function liveNativeFinalizationReserved(runId: string): boolean {
   return reservedRuns.has(runId);
+}
+
+export const nativeFinalizationControllerColumns = {
+  controllerBootId: nativeRunFinalizations.controllerBootId,
+  controllerHostHash: nativeRunFinalizations.controllerHostHash,
+  controllerPid: nativeRunFinalizations.controllerPid,
+  controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
+  updatedAt: nativeRunFinalizations.updatedAt,
+};
+
+/** Whether another boot's controller is alive (its lease, lease grace or live PID) and so still finishes
+ * this run. An owner this process cannot verify is not held here: as with one process, the copyback
+ * receipt proof, its board confirmation and the coordinator lease decide it. */
+export async function foreignNativeFinalizationControllerHeld(row: Partial<Pick<typeof nativeRunFinalizations.$inferSelect,
+  keyof typeof nativeFinalizationControllerColumns>>): Promise<boolean> {
+  const { controllerBootId, controllerPid, controllerProcessStartedAt, updatedAt } = row;
+  if (!crossProcessWorkEnabled() || !controllerBootId || controllerBootId === currentControllerBootId()) return false;
+  if (!updatedAt || controllerPid === undefined || controllerProcessStartedAt === undefined) return true;
+  const stamp = nativeControllerOwnerStamp({ ...row, controllerBootId, controllerPid, controllerProcessStartedAt }, "native_finalization");
+  const proof = await proveOwnerGone({ ...stamp, touchedAt: updatedAt.toISOString() });
+  return proof.verdict === "alive";
 }
 
 /**

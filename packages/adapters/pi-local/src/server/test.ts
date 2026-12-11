@@ -131,9 +131,10 @@ export async function testEnvironment(
   }
   const preparedRuntimeConfig = targetIsRemote ? null : await preparePiRuntimeConfig({ env });
   try {
+    const probeEnv = preparedRuntimeConfig?.env ?? env;
     const runtimeEnv = normalizeEnv(ensurePathInEnv({
       ...sanitizeInheritedPaperclipEnv(process.env),
-      ...(preparedRuntimeConfig?.env ?? env),
+      ...probeEnv,
     }));
 
     const cwdInvalid = checks.some((check) => check.code === "pi_cwd_invalid");
@@ -150,12 +151,14 @@ export async function testEnvironment(
         target,
         adapterKey: "pi",
         installCommand: SANDBOX_INSTALL_COMMAND,
-      detectCommand: command,
-        env,
+        detectCommand: command,
+        env: probeEnv,
       });
       if (installCheck) checks.push(installCheck);
       try {
-        await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+        await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, probeEnv, {
+          localEnv: runtimeEnv,
+        });
         checks.push({
           code: "pi_command_resolvable",
           level: "info",
@@ -277,7 +280,8 @@ export async function testEnvironment(
           args,
           {
             cwd,
-            env: runtimeEnv,
+            env: probeEnv,
+            localEnv: runtimeEnv,
             timeoutSec: 60,
             graceSec: 5,
             onLog: async () => {},

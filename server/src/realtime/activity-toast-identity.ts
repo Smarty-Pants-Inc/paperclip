@@ -21,16 +21,21 @@ export async function activityToastIdentity(
     ? payload.entityId : null;
   const details = payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
     ? payload.details as Record<string, unknown> : {};
-  if (issueId && payload.action === "issue.queued_comment_steered" && typeof details.commentId === "string" && isUuidLike(details.commentId)) {
+  const commentInputId = payload.action === "issue.queued_comment_steered"
+    ? details.commentId
+    : payload.action === "issue.conversation_session_started" && details.automatic !== true
+      ? details.boundaryCommentId
+      : null;
+  if (issueId && typeof commentInputId === "string" && isUuidLike(commentInputId)) {
     // Signed-in clients need only the affected comment in the authorized task.
     try {
       const [comment] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
         eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-        eq(issueComments.id, details.commentId), isNull(issueComments.deletedAt),
+        eq(issueComments.id, commentInputId), isNull(issueComments.deletedAt),
       )).limit(1);
       return { ...actorIdentity, commentInputId: comment?.id };
     } catch (err) {
-      logger.warn({ err, companyId, issueId }, "steered comment identity lookup failed");
+      logger.warn({ err, companyId, issueId }, "comment input identity lookup failed");
       return actorIdentity;
     }
   }

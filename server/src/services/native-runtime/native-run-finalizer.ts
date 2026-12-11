@@ -1,4 +1,6 @@
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isWorkspaceGitOperationInProgress, workspaceSaveRestCause } from "./native-workspace-failure.js";
@@ -8,6 +10,7 @@ import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { projectCommittedRun, recoveredExecutionFailureMetadata, settleNativeTerminalWake } from "./native-run-projection.js";
+import { promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
@@ -83,6 +86,7 @@ import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
   commitNativeStatusDecision,
   NativeStatusRaceError,
+  nativeRunTurnStopRequested,
   type NativeStatusCommitFailpoint,
 } from "./status-decision-committer.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -239,7 +243,7 @@ async function claimCoordinator(input: {
   preserveProviderAttempt?: boolean;
 }) {
   const leaseOwner = `native-finalizer:${randomUUID()}`;
-  const now = new Date();
+  let now = new Date();
   const claimed = await input.db.transaction(async (tx) => {
     const coordinator = await tx
       .select()
@@ -270,6 +274,12 @@ async function claimCoordinator(input: {
     }
     if (coordinator.phase === "terminal_failure")
       throw new Error("native_finalization_terminal_failure");
+    // Several servers share this row: judge and grant by the database clock,
+    // read after the row lock, not by this host's clock from before the wait.
+    if (crossProcessWorkEnabled()) {
+      const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
+      now = new Date(clock.now);
+    }
     if (input.onlyWhenDue && coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
       throw new NativeFinalizationDeferredError("retry_not_due");
     if (
@@ -1048,6 +1058,7 @@ async function recoverCommittedNativeChatResponseInScope(
   let materialized = false;
   let conversationReply = false;
   let settledWithoutReply = false;
+  let promotionHeld = null as { companyId: string; issueId: string } | null;
   const entered = beginRunPhase("response.transaction.entry");
   try {
     materialized = await measureRunPhase("response.transaction", () => db.transaction(async (transaction) => {
@@ -1418,7 +1429,9 @@ async function recoverCommittedNativeChatResponseInScope(
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
-      await projectCommittedRun({ db: tx, run, coordinator });
+      // The finalizer's transaction holds the task; a wake projection met held is promoted after it.
+      promotionHeld = await projectCommittedRun({ db: tx, run, coordinator, deferPromotion: true })
+        ? { companyId: run.companyId, issueId: coordinator.issueId } : null;
       agentId = run.agentId;
       return true;
     }));
@@ -1428,6 +1441,7 @@ async function recoverCommittedNativeChatResponseInScope(
   } finally {
     entered();
   }
+  if (promotionHeld) await promoteDeferredWorkIntentsAfterCommit(db, { ...promotionHeld, trigger: "lock_released" });
   if (settledWithoutReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
   if (materialized && agentId) {
     if (conversationReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
@@ -1623,7 +1637,7 @@ export async function finalizeNativeRun(input: {
   const acceptedOutcome = readNativeAcceptedOutcome(envelope);
   const terminalState = applyNativeAcceptedOutcome(acceptedOutcome, terminal).runTerminalState;
 
-  await input.db
+  const readyForAssessment = await input.db
     .update(nativeRunFinalizations)
     .set({ phase: "ready_for_assessment", updatedAt: new Date() })
     .where(
@@ -1632,6 +1646,8 @@ export async function finalizeNativeRun(input: {
         eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner!),
       ),
     );
+  // Several servers: a token write that changed nothing means another finalizer holds the run.
+  if (crossProcessWorkEnabled() && readyForAssessment.count === 0) throw new NativeFinalizationDeferredError("lease_busy");
   const persistedIgnoredAttention = record(
     envelope.normalizationDiagnostics,
   ).ignoredAttentionRequests;
@@ -1643,8 +1659,11 @@ export async function finalizeNativeRun(input: {
   // require a visible recovery action instead of an unbounded wake loop.
   const allowIncompleteContinuation = record(sourceWake?.payload).continuationIdempotencyKey !== "native-completion-incomplete";
   let supersedesAssessmentId: string | null = coordinator.assessmentId;
+  // A routed Stop whose turn ended on its own stopped nothing: settle it from
+  // that evidence before its press mark can hold the task in progress.
+  const stopOvertaken = crossProcessWorkEnabled() && await input.db.transaction(tx => settleOvertakenPersonStop(tx, run.companyId, run.id));
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const savedStop = attempt === 0 ? run.resultJson : await input.db.select({ resultJson: heartbeatRuns.resultJson })
+    const savedStop = attempt === 0 && !stopOvertaken ? run.resultJson : await input.db.select({ resultJson: heartbeatRuns.resultJson })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
       .then(rows => rows[0]?.resultJson ?? run.resultJson);
     const stopRequested = nativeRunHasStopRequest(savedStop);
@@ -1971,10 +1990,17 @@ export async function finalizeNativeRun(input: {
       .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim()).filter(id => id.length > 0);
     if (returnedIds.length) await settleProviderReturnedStopInput(input.db, run, returnedIds);
     // A person's Stop (0236) or manual agent pause ends the turn, never the task.
-    if ((record(savedStop?.personStop).requestedAt !== undefined || record(savedStop?.pauseTurnStop).requestedAt !== undefined)
+    // A person's Stop also starts no turn by itself: its decision carries no continuation wake.
+    const stoppedContinuation = record(savedStop?.personStop).requestedAt !== undefined
+      && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation");
+    if (nativeRunTurnStopRequested(savedStop)
       && authoritativeIssue.status === "in_progress"
-      && ["done", "in_review"].includes(proposedDecision.statusAction))
+      && (["done", "in_review"].includes(proposedDecision.statusAction) || stoppedContinuation))
       proposedDecision = { ...proposedDecision, statusAction: "in_progress", toStatus: "in_progress",
+        reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    // On any other status the task keeps the status and unblock note the person gave it.
+    else if (stoppedContinuation)
+      proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
     const decision = conversationNativeDecision({
@@ -2004,7 +2030,7 @@ export async function finalizeNativeRun(input: {
       preservedMonitorWait,
       supersededMonitorWait,
     });
-    await input.db
+    const arbitrating = await input.db
       .update(nativeRunFinalizations)
       .set({
         phase: "arbitrating",
@@ -2022,6 +2048,7 @@ export async function finalizeNativeRun(input: {
           eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner!),
         ),
       );
+    if (crossProcessWorkEnabled() && arbitrating.count === 0) throw new NativeFinalizationDeferredError("lease_busy");
     try {
       const repairBoardResponseWait =
         boardResponseWait !== null &&
@@ -2046,6 +2073,7 @@ export async function finalizeNativeRun(input: {
         requireMonitorDelivery: decision.reasonCode === "scheduled_monitor_dispatched"
           ? monitorDelivery ?? undefined : undefined,
         requireSupersededMonitorWait: decision.reasonCode === "scheduled_monitor_superseded"
+          || (proposedDecision.reasonCode === "scheduled_monitor_superseded" && supersededMonitorWait?.commentId === null)
           ? supersededMonitorWait ?? undefined : undefined,
         requirePreservedMonitorWait: decision.reasonCode === "scheduled_monitor_preserved"
           ? preservedMonitorWait ?? undefined : undefined,
@@ -2089,7 +2117,10 @@ export async function finalizeNativeRun(input: {
                 gateId: governanceGate.id,
               }
             : undefined,
+        externalChatResponseTurn: externalChatResponseWaitAuthorization !== "not_applicable",
         failpoint: input.failpoint,
+        ...(crossProcessWorkEnabled() ? { requireFinalizer: { leaseOwner: claim.leaseOwner!,
+          stopRequested, turnStopRequested: nativeRunTurnStopRequested(savedStop) } } : {}),
       });
       crashPoint("native.finalize.after_decision_before_projection");
       const now = new Date();

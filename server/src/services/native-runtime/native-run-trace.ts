@@ -19,6 +19,7 @@ import {
 import { noteRunStartupStep } from "../run-startup-stage.js";
 
 export const NATIVE_RUN_SPAN_EVENT_TYPE = "run.performance.span";
+export const NATIVE_RUN_SPAN_SCHEMA = "paperclip.run-performance-span.v1";
 export const NATIVE_RUN_TRACE_SCHEMA_VERSION = 3;
 
 export type NativeRunSpanOutcome = "ok" | "failed";
@@ -276,6 +277,7 @@ export function createNativeRunTrace(input: {
   runId: string;
   startedAtMs?: number;
   onEvent?: NativeRunTraceSink;
+  onSpanEvent?: NativeRunTraceSink;
   /** Receives only spans explicitly marked deferRunLog, in completion order. */
   onDeferredSpanEvents?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
   traceContext?: StartupTraceContextHandle;
@@ -434,7 +436,7 @@ export function createNativeRunTrace(input: {
       payload: {
         // Keep the persisted schema identifier stable; traceSchemaVersion
         // describes the OTel hierarchy independently of the run-log shape.
-        schema: "paperclip.run-performance-span.v1",
+        schema: NATIVE_RUN_SPAN_SCHEMA,
         traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
         span: span.name,
         parentSpan: span.parentName ?? "task.provider_session",
@@ -451,7 +453,7 @@ export function createNativeRunTrace(input: {
 
   const emitCompletedSpanEvent = async (span: NativeRunHistoricalSpan): Promise<void> => {
     try {
-      await input.onEvent?.(completedSpanEvent(span));
+      await (input.onSpanEvent ?? input.onEvent)?.(completedSpanEvent(span));
     } catch {
       // A diagnostic sink failure must not fail the task.
     }
@@ -634,6 +636,7 @@ export function createNativeRunTrace(input: {
     options: {
       parentName?: string;
       attributes?: Record<string, string | number | boolean>;
+      deferRunLog?: boolean;
     } = {},
   ): Promise<T> => {
     const scope = start(name, options);
@@ -646,7 +649,7 @@ export function createNativeRunTrace(input: {
       if (check) annotate(scope, { check });
       throw error;
     } finally {
-      await end(scope, { outcome });
+      await end(scope, { outcome, deferRunLog: options.deferRunLog });
     }
   };
 

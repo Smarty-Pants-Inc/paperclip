@@ -65,7 +65,7 @@ function renderTailRow(
   switch (item.kind) {
     case "message": {
       if (!item.text.trim()) return null;
-      return <TaskChatMessageBody key={item.id} item={item} testId="task-chat-live-text" />;
+      return <TaskChatMessageBody key={item.id} item={item} testId="task-chat-live-text" replayPartial />;
     }
     case "tool":
       return (

@@ -12,7 +12,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
+import { gitHubAppBotIdentity, isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
@@ -643,8 +643,18 @@ export async function resolveManagedGitHubCredential(
     allowStandingDelegation?: boolean;
     explicitGrantId?: string;
     repository?: string;
+    /** When the broker request arrived (ms since epoch); the launcher's 10 s per request count from here. */
+    receivedAt?: number;
   },
-): Promise<{ configured: boolean; identitySource?: "personal" | "dedicated"; credential?: GitCredential; error?: string }> {
+): Promise<{
+  configured: boolean;
+  identitySource?: "personal" | "dedicated";
+  credential?: GitCredential;
+  error?: string;
+  /** Acquisition failed (refresh in progress, vault outage); the authorization itself may still be valid. */
+  temporary?: true;
+}> {
+  const receivedAt = context.receivedAt ?? Date.now();
   const selection = await resolveManagedGitHubIdentitySelection(db, companyId, context);
   if (!selection.configured) return { configured: false };
   if (!selection.grant) return { configured: true, identitySource: selection.identitySource, error: selection.error };
@@ -661,10 +671,16 @@ export async function resolveManagedGitHubCredential(
     }
     if (selection.connection && isGitHubAppConnection(selection.connection)) {
       const app = await resolveGitHubAppCredential(db, selection.connection, grant);
+      // The bot is only the commit author: wait for it at most 3 s, and only while the answer still leaves the
+      // launcher's 10 s per broker request, counted from the request's arrival, 2 s for the bridge both ways, the
+      // audience recheck, the summary write and the reply. Then the token goes without it.
+      const waitMs = Math.min(3_000, receivedAt + 8_000 - Date.now());
+      const githubIdentity = await gitHubAppBotIdentity(grant.connectionId, app.appSlug, app.token, waitMs);
       const current = await resolveManagedGitHubIdentitySelection(db, companyId, context);
       if (current.grant?.id !== grant.id) throw new Error("The GitHub App audience changed during acquisition");
       return { configured: true, identitySource: selection.identitySource, credential: {
         token: app.token, source: "managed_connection" as const, secretName: null, refreshPerOperation: true,
+        githubIdentity,
         identitySource: selection.identitySource, connectionId: grant.connectionId, grantId: grant.id,
       } };
     }
@@ -738,13 +754,13 @@ export async function resolveManagedGitHubCredential(
       },
     };
   };
-  let failure: { configured: boolean; identitySource?: "personal" | "dedicated"; error?: string };
+  let failure: { configured: boolean; identitySource?: "personal" | "dedicated"; error?: string; temporary?: true };
   try {
     const result = await acquire(selection);
     if (result.credential) return result;
     failure = result;
   } catch {
-    failure = { configured: true, identitySource: selection.identitySource, error: "GitHub credentials are temporarily unavailable" };
+    failure = { configured: true, identitySource: selection.identitySource, error: "GitHub credentials are temporarily unavailable", temporary: true };
   }
   if (context.explicitGrantId || (selection.connection && isGitHubAppConnection(selection.connection))) return failure;
   // Retry credential acquisition, never the GitHub operation. An alternate

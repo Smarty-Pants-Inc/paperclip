@@ -15,6 +15,7 @@ import type {
   SourceIssueSnapshot,
   EvaluationIssueSnapshot,
   FoldOutcome,
+  RunProcessCleanupOutcome,
   TerminalEvidence,
   WatchdogDecisionActor,
   WatchdogDecisionRecord,
@@ -111,6 +112,8 @@ export type FoldSourceResolvedRunUseCaseInput = {
   silenceStartedAt: Date | null;
   silenceAgeMs: number | null;
   now: Date;
+  /** With cross-process work: the controller that folds, and how long the run must have been quiet. */
+  admission?: { controllerBootId: string; quietMs: number };
 };
 
 export function createFoldSourceResolvedRun(deps: FoldSourceResolvedRunDeps) {
@@ -118,24 +121,32 @@ export function createFoldSourceResolvedRun(deps: FoldSourceResolvedRunDeps) {
     if (await deps.reader.isRuntimeSettlementPending(input.run.companyId, input.run.id)) {
       return { kind: "stale" };
     }
-    const cleanup = await deps.processController.cleanupRunProcess({
+    const processRun = {
       runId: input.run.id,
       adapterType: input.runningAgentAdapterType,
       fallbackPid: input.run.processPid,
       fallbackProcessGroupId: input.run.processGroupId,
-    });
-
-    const outcome = await deps.writer.foldSourceResolvedRun(input.run.companyId, {
+    };
+    const fold = {
       run: input.run,
       sourceIssue: input.sourceIssue,
       evidence: input.evidence,
       existingEvaluation: input.existingEvaluation,
       silenceStartedAt: input.silenceStartedAt,
       silenceAgeMs: input.silenceAgeMs,
-      cleanup,
       now: input.now,
-    });
-    return outcome.kind === "stale" && cleanup.attempted && cleanup.outcome === "termination_sent_still_running"
+    };
+    let cleanup: RunProcessCleanupOutcome | undefined;
+    // With cross-process work the writer sends the cleanup only after its fold has
+    // committed: the run locked and found, by the database clock, still its owner's
+    // to settle (owner unchanged and away), and settled in that same transaction.
+    const outcome = input.admission
+      ? await deps.writer.foldSourceResolvedRun(input.run.companyId, { ...fold, admission: { ...input.admission,
+        expectedOwnerBootId: input.run.controllerBootId ?? null, adapterType: input.runningAgentAdapterType,
+        cleanup: async () => (cleanup = await deps.processController.cleanupRunProcess(processRun)) } })
+      : await deps.writer.foldSourceResolvedRun(input.run.companyId, { ...fold,
+        cleanup: cleanup = await deps.processController.cleanupRunProcess(processRun) });
+    return outcome.kind === "stale" && cleanup?.attempted && cleanup.outcome === "termination_sent_still_running"
       ? { ...outcome, retryAt: input.now.getTime() + 30_000 } : outcome;
   };
 }
@@ -258,6 +269,7 @@ export type ScanSilentActiveRunsOptions = {
   onDeferredDeadline?: (at: number) => void;
   companyId?: string;
   issueCreatedAtGte?: Date | null;
+  controllerBootId?: string;
 };
 
 type InspectOutcome =
@@ -275,6 +287,7 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
     run: RunSnapshot;
     now: Date;
     dismissedFalsePositive: boolean;
+    admission?: FoldSourceResolvedRunUseCaseInput["admission"];
   }): Promise<InspectOutcome> {
     const runningAgent = await deps.reader.findRunningAgent(input.run.companyId, input.run.agentId);
     if (!runningAgent || runningAgent.companyId !== input.run.companyId) return { kind: "skipped" };
@@ -309,6 +322,7 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
           silenceStartedAt: silenceStartedAtValue,
           silenceAgeMs: silenceAgeMs(input.run, input.now),
           now: input.now,
+          ...(input.admission ? { admission: input.admission } : {}),
         });
         return foldOutcome.kind === "folded"
           ? { kind: "folded", evaluationIssueId: foldOutcome.evaluationIssueId }
@@ -337,6 +351,7 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
       runId: opts?.runId,
       suspicionBefore,
       issueCreatedAtGte: opts?.issueCreatedAtGte,
+      ...(opts?.controllerBootId ? { controllerBootId: opts.controllerBootId } : {}),
     });
 
     const result: ScanSilentActiveRunsResult = {
@@ -360,6 +375,8 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
         run,
         now,
         dismissedFalsePositive: decisionState.dismissedFalsePositive,
+        ...(opts?.controllerBootId
+          ? { admission: { controllerBootId: opts.controllerBootId, quietMs: deps.suspicionThresholdMs } } : {}),
       });
       if (outcome.kind === "skipped" && outcome.retryAt !== undefined) opts?.onDeferredDeadline?.(outcome.retryAt);
       if (outcome.kind === "existing") result.existing += 1;

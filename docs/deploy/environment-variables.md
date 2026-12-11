@@ -10,6 +10,10 @@ All environment variables that Paperclip uses for server configuration.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
+| `PAPERCLIP_SERVER_ROLE` | (unset) | Only read when cross-process work is enabled. `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. When cross-process work is enabled, other values fail startup. See [Split server processes](#split-server-processes). |
+| `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes need a current dispatch lease to claim queued runs. They do not yield to the newest process. Every process, `api` included, also needs the controller instance lease, which lets peers recover a stopped process's runs and claims: with `PAPERCLIP_CONTROLLER_INSTANCE_LEASE=off`, startup fails. For a persistent instance directory, this also enables PostgreSQL work notifications. |
+| `PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS` | (unset) | Read only when `PAPERCLIP_CROSS_PROCESS_WORK=true`, and then required. Comma-separated `host:port` or `host:port/database` entries naming every database endpoint the server connects to. Each listed endpoint must reach PostgreSQL directly, with no transaction or session pooler. Startup fails when the list is missing or does not name an endpoint in use. On Supabase, list `db.<project-ref>.supabase.co:5432`, never a `*.pooler.supabase.com` host or port 6543. |
+| `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Ignored unless `PAPERCLIP_CROSS_PROCESS_WORK=true`. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. It requires the heartbeat scheduler, the same rule as `PAPERCLIP_SERVER_MAX_RUNNING_RUNS`: a run-owning process with `HEARTBEAT_SCHEDULER_ENABLED=false` refuses to start. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
 | `HOST` | `127.0.0.1` | Legacy host override; prefer `PAPERCLIP_BIND` for new setups |
@@ -30,6 +34,8 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
 | `PAPERCLIP_MANAGED_CONFIG` | (unset) | Trusted deployment configuration for managed features, plugins and environments. See [Managed sandbox reconciliation](#managed-sandbox-reconciliation). |
+| `PAPERCLIP_MODEL_POLICY_FILE` | (unset) | Path to the deployment's pinned model-policy table (JSON: `version`, `sha256`, `rows` with `class`, `v1_roles`, `v2_roles` (agent roles), `v2_points` (`hire`, `task_create`, `task_reassign`) and the allowed `{provider_family, model, thinking}`, `floors` (required, not empty) as model pattern to minimum level, and `exceptions` with `seat_or_role`, `model`, `thinking`, `until` and an http(s) `link`). When set, every new native Pi agent (hire, create, approval) and every agent's task create or reassign to one must name a model and reasoning level that the row for its role allows at that point, or that an unexpired recorded exception for that role or class names, at or above the floors; otherwise `422 model_policy_required`. A role on no row is refused. Set together with `PAPERCLIP_MODEL_POLICY_SHA256`. |
+| `PAPERCLIP_MODEL_POLICY_SHA256` | (unset) | Expected digest: the table's own `sha256` field and the SHA-256 of its canonical `{version, rows, exceptions, floors}` (sorted keys, compact separators, UTF-8) must both equal it. A missing, unreadable, malformed or mismatched file refuses every new agent and assignment (`503 model_policy_unavailable`). With neither variable set there is no policy; with only one set, the server refuses as above. |
 
 Daytona connectivity for `paperclip_runner` uses authenticated provider
 WebSocket ingress and follows the instance experimental setting
@@ -39,6 +45,82 @@ runs retain their recovery path. The deprecated `enableRunnerPreviewIngress`
 key remains accepted in stored and managed configuration for version-skew
 compatibility, but it has no runtime effect. The setting has no effect on
 legacy adapters or callback bridges.
+
+### Split server processes
+
+For a split server on one machine, use a persistent instance directory (not
+volume-free mode). Point both roles at the same PostgreSQL `DATABASE_URL` and
+instance directory, set `PAPERCLIP_CROSS_PROCESS_WORK=true` and
+`PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS` on both, and give
+each its own `PORT`. Send public HTTP and WebSocket traffic
+to the `api` process. Keep the `controller` port private (for example, bind it
+with `PAPERCLIP_BIND=loopback`); the controller still serves local Runner
+callbacks on that port. Keep the heartbeat scheduler enabled on controllers. A
+controller does not defer a queued run to a warm peer until its dispatch worker
+can wake it again at the end of the preference window.
+The role does not override bind settings or Cloud HTTP and WebSocket admission.
+Without `PAPERCLIP_CROSS_PROCESS_WORK=true`, the role setting is ignored.
+
+API writes wake registered controller queues after commit, including claim
+lease expiry and managed pool changes. A manual plugin trigger returns the ID
+of a pending run. Once a controller claims it, loss of that controller marks
+the run failed with an interrupted-outcome message. It does not replay the
+invocation. A new manual request or a future scheduled occurrence can run.
+
+Import applies execute on the process that accepted the apply request. Restarting a
+peer does not release a live claim. After proven owner loss, verify whether
+the import had effects before retrying. In the owner's PID namespace, import
+and plugin recovery check the recorded OS process identity. Elsewhere, for
+example after a host reboot or a container replacement, they check the owner's
+controller instance lease: an owner that stopped, or that another process
+fenced after its lease lapsed, is gone, and a fenced owner can no longer write.
+A newer process fences an older one. To prove a claim of an `api` process
+gone, a ready controller also fences that process when it is newer, while the
+claim still exists.
+So an `api` process also keeps the controller instance lease while it holds an
+import, and like a controller it exits if it cannot renew the lease for 60
+seconds while it holds one. A claim commits with its process's instance row,
+and a fenced or stopped process cannot claim. An execution whose claim is unprovable is not
+taken over automatically.
+
+An import still applying, or a plugin job still queued or running, without a
+claim was started by a server without cross-process work, which records none.
+A process with cross-process work fails such work as interrupted, without
+replaying it, if the work was last written before that process started:
+imports at startup and when their status is read, plugin jobs when the job is
+next dispatched or triggered. Mixing servers with and without cross-process
+work on one database is unsupported for this reason: such a server's
+in-flight work can be marked interrupted while it still runs. Drain in-flight
+work before upgrading from a release without claim ownership, or switching
+cross-process work on or off.
+
+With cross-process work enabled, the API can send Stop, queued-comment steer,
+answers, and approvals to the controller that owns the native run. Stop and
+steer report success only after the owner records its acknowledgement. If the
+wait expires, the API reports that the command is pending. The command remains
+on the run for the owner or its replacement. This does not enable the
+volume-free deployment handoff.
+
+When cross-process work is enabled, a controller renews its 20-second dispatch
+readiness lease every five seconds, even if it is the only controller. Draining
+clears readiness without ending ownership of active runs. Queued follow-ups for
+warm native sessions prefer the previous owner briefly. After this window,
+another controller with capacity can claim the run.
+
+Size PostgreSQL for the sum of the process budgets, migrations, and other
+clients. For this configuration, budget the following connections per process:
+
+| Source | `api` | `controller` |
+|--------|-------|--------------|
+| Main pool | `DATABASE_POOL_MAX` (default 10) | `DATABASE_POOL_MAX` (default 10) |
+| Private pools (conservative allowance, including file storage) | 9 | 9 |
+| Dedicated locks (including nested and idle connections) | `2 × DATABASE_DEDICATED_CONNECTION_MAX + 4` | `2 × DATABASE_DEDICATED_CONNECTION_MAX + 4` |
+| Notification listeners | 1 shared listener; no durable resource-callback listener | 1 shared listener and up to 1 durable resource-callback listener |
+| Total budget with defaults | 72 | 73 |
+
+These are planning numbers, not hard caps. See
+[Connection pool settings](/deploy/database#connection-pool-settings) for
+admission exceptions and additional connection owners.
 
 ### Webhook-only chat ingress
 

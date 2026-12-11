@@ -7,6 +7,8 @@ import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { forbidden, HttpError } from "../../errors.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
+import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
+import { withoutLeftNativeReviewers } from "./native-review-round.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
@@ -98,7 +100,7 @@ import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironment
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
-import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 
 export class NativeStatusRaceError extends Error {
@@ -1789,6 +1791,11 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
+/** A person's Stop or a manual agent pause ended the turn: it ends the turn, never the task. */
+export function nativeRunTurnStopRequested(resultJson: Record<string, unknown> | null | undefined): boolean {
+  return record(resultJson?.personStop).requestedAt !== undefined || record(resultJson?.pauseTurnStop).requestedAt !== undefined;
+}
+
 export async function commitNativeStatusDecision(input: {
   db: Db;
   companyId: string;
@@ -1819,11 +1826,14 @@ export async function commitNativeStatusDecision(input: {
   requireProviderFailureOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null };
   requireBoardResponseWaitSource?: NativeBoardResponseWaitSource;
   requireBoardResponseWaitOrigin?: NativeBoardResponseWaitOrigin;
+  /** Several servers: the finalizer token that decides, and the run's Stop the decision was built on. */
+  requireFinalizer?: { leaseOwner: string; stopRequested: boolean; turnStopRequested: boolean };
   reviewResponsePresentation?: {
     agentId: string;
     resultId: string;
     gateId: string;
   };
+  externalChatResponseTurn?: boolean;
 }) {
   if (input.decision.reasonCode === null) {
     throw new Error("native_status_reason_code_required");
@@ -1985,6 +1995,18 @@ export async function commitNativeStatusDecision(input: {
         return { decision: existingDecision, issue, replayed: true };
       }
     }
+    if (input.requireFinalizer) {
+      // The finalizer still holds its token by the database clock, and the run (locked after the
+      // coordinator and the issue) still carries the Stop the decision was built on.
+      const expected = input.requireFinalizer;
+      const [run] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("share");
+      const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
+      if (!run || coordinator.leaseOwner !== expected.leaseOwner || !coordinator.leaseExpiresAt
+        || coordinator.leaseExpiresAt <= new Date(clock.now)
+        || nativeRunHasStopRequest(run.resultJson) !== expected.stopRequested
+        || nativeRunTurnStopRequested(run.resultJson) !== expected.turnStopRequested) throw new NativeStatusRaceError();
+    }
     if (
       issue.status !== input.priorStatus ||
       Number(issue.statusVersion) !== input.priorStatusVersion ||
@@ -2101,7 +2123,7 @@ export async function commitNativeStatusDecision(input: {
         issue.checkoutRunId !== input.runId && await readNativeMonitorDelivery(tx as unknown as Db, input)) {
       throw new NativeStatusRaceError();
     }
-    if (reasonCode === "scheduled_monitor_superseded") {
+    if (reasonCode === "scheduled_monitor_superseded" || input.requireSupersededMonitorWait) {
       const expected = input.requireSupersededMonitorWait;
       let actual: Awaited<ReturnType<typeof readNativeSupersededMonitorWait>> = null;
       try {
@@ -2293,6 +2315,21 @@ export async function commitNativeStatusDecision(input: {
         throw new NativeStatusRaceError();
       }
     }
+    // A later worker decision that names its own pending agent review card as the gate: kept as it is when nothing new
+    // was submitted, renewed on the new decision when something was (the renewal core of #21044).
+    let renewedReview: Awaited<ReturnType<typeof prepareNativeReviewRenewal>> = null;
+    if (!input.reviewResponsePresentation && !input.externalChatResponseTurn && !isConversation(issue) && input.decision.statusAction === "in_review" &&
+        input.decision.effects.some(effect => effect.kind === "create_interaction" && effect.gate?.kind === "interaction")) {
+      renewedReview = await prepareNativeReviewRenewal(tx as unknown as Db, {
+        companyId: input.companyId, issueId: input.issueId, runId: input.runId,
+        agentId: originRun?.agentId ?? null, assessmentId: input.assessmentId, issueStatus: issue.status,
+        issueStatusVersion: Number(issue.statusVersion), issueLastStatusDecisionId: issue.lastStatusDecisionId,
+        assigneeAgentId: issue.assigneeAgentId, decision: input.decision,
+      });
+    }
+    if (renewedReview) input = { ...input, decision: renewedReview.decision };
+    // A reviewer that left a review round of this task (a person's dismissal, or a withdrawal) is never asked again here.
+    if (input.decision.statusAction === "in_review") input = { ...input, decision: await withoutLeftNativeReviewers(tx as unknown as Db, input) };
     let externalChatReviewPresentation = null;
     if (
       reasonCode === "governed_response_waiting" &&
@@ -2497,6 +2534,11 @@ export async function commitNativeStatusDecision(input: {
       await supersedeExternalReviewRequestsInTransaction(tx as unknown as Db, binding, candidates, publications);
     }
 
+    if (renewedReview) await retireRenewedNativeReviews(tx as unknown as Db, {
+      companyId: input.companyId, issueId: input.issueId, runId: input.runId, interactions: renewedReview.interactions,
+    }, publications);
+    if (input.decision.statusAction === "in_review" && input.decision.effects.some(effect => effect.kind === "bind_reviewer")) await pinNativeReviewSubmission(
+      tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, decisionId: decisionRow.id, agentId: originRun?.agentId ?? null });
     const materialized: NativeMaterializedStatusEffect[] = [];
     const preMaterializedEffects = new Map(
       (input.preMaterializedEffects ?? []).map((effect) => [
@@ -2546,7 +2588,9 @@ export async function commitNativeStatusDecision(input: {
         input.issueId,
         {
           ...(reviewStage?.kind === "starts" ? reviewStage.patch : {}),
+          forwardExecutionStageVersion: reviewStage?.kind === "starts" && reviewStage.forwardExecutionStage ? issue.statusVersion : undefined,
           status: input.decision.toStatus,
+          nativeFinalizingRunId: input.decision.toStatus === "done" ? input.runId : undefined,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
           unblockDescriptor: input.decision.unblockDescriptor,

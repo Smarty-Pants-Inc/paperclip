@@ -6,6 +6,9 @@ import { persistActivity, publishActivity } from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
+import { readNativeStartupCleanup, type NativeStartupCleanup } from "./native-startup-cleanup-marker.js";
+
+export { readNativeStartupCleanup, type NativeStartupCleanup };
 
 export const NATIVE_STARTUP_CLEANUP_PENDING = "native_startup_cleanup_pending";
 
@@ -18,24 +21,6 @@ export class NativeStartupCleanupPendingError extends Error {
 }
 
 type Run = typeof heartbeatRuns.$inferSelect;
-export interface NativeStartupCleanup {
-  schema: "paperclip.native-startup-cleanup.v1";
-  companyId: string; agentId: string; runId: string;
-  contextId: string; deadlineAtMs: number; leaseOwner: string;
-  controllerGeneration: number; attempt: number; leaseId: string; taskId: string;
-  requiresPreparationStop: boolean; state: "pending" | "complete"; auditId: string;
-  beforeProviderWork?: boolean;
-}
-
-export function readNativeStartupCleanup(run: Pick<Run, "id" | "companyId" | "agentId" | "resultJson">): NativeStartupCleanup | null {
-  const marker = run.resultJson?.nativeStartupCleanup as NativeStartupCleanup | undefined;
-  return marker?.schema === "paperclip.native-startup-cleanup.v1" && marker.companyId === run.companyId &&
-    marker.runId === run.id && marker.agentId === run.agentId && ["contextId", "leaseOwner", "leaseId", "taskId", "auditId"].every(key =>
-      typeof marker[key as keyof NativeStartupCleanup] === "string" && String(marker[key as keyof NativeStartupCleanup]).length > 0) &&
-    Number.isSafeInteger(marker.deadlineAtMs) && Number.isSafeInteger(marker.controllerGeneration) && marker.controllerGeneration > 0 &&
-    Number.isSafeInteger(marker.attempt) && marker.attempt > 0 && typeof marker.requiresPreparationStop === "boolean" &&
-    ["pending", "complete"].includes(marker.state) ? marker : null;
-}
 
 export function readNativeStartupContext(run: Run,
   owner: { leaseOwner: string | null; controllerGeneration: number; attempt: number; resultId: string | null }) {

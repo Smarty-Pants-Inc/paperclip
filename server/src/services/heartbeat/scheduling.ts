@@ -1397,10 +1397,11 @@ export function createHeartbeatScheduling(
     return eligible;
   }
 
-  async function nextAgentTimerAt(now = new Date()): Promise<number | null> {
-    if ((await getSchedulingSuppression(true)).suppressed) return null;
+  async function nextAgentTimerAt(now = new Date(), canContinue?: () => boolean): Promise<number | null> {
+    if (canContinue?.() === false || (await getSchedulingSuppression(true)).suppressed || canContinue?.() === false) return null;
     let next: number | null = null;
     for (const { agent } of await eligibleTimerAgents()) {
+      if (canContinue?.() === false) return null;
       const deadline = await nextTimerHeartbeatAt(agent, now);
       if (deadline !== null) next = next === null ? deadline : Math.min(next, deadline);
     }

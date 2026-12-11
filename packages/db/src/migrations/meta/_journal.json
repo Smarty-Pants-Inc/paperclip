@@ -3648,6 +3648,48 @@
       "when": 1796755018683,
       "tag": "0522_shallow_luke_cage",
       "breakpoints": true
+    },
+    {
+      "idx": 523,
+      "version": "7",
+      "when": 1796727351540,
+      "tag": "0523_slimy_chameleon",
+      "breakpoints": true
+    },
+    {
+      "idx": 524,
+      "version": "7",
+      "when": 1796730148092,
+      "tag": "0524_even_roxanne_simpson",
+      "breakpoints": true
+    },
+    {
+      "idx": 525,
+      "version": "7",
+      "when": 1796652821710,
+      "tag": "0525_useful_justice",
+      "breakpoints": true
+    },
+    {
+      "idx": 526,
+      "version": "7",
+      "when": 1796690060636,
+      "tag": "0526_repair_fork_run_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 527,
+      "version": "7",
+      "when": 1796892068234,
+      "tag": "0527_moaning_wolf_cub",
+      "breakpoints": true
+    },
+    {
+      "idx": 528,
+      "version": "7",
+      "when": 1796955094692,
+      "tag": "0528_mysterious_taskmaster",
+      "breakpoints": true
     }
   ]
 }

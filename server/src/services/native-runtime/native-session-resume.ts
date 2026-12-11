@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
-import { readNativeStartupCleanup } from "./native-startup-cleanup.js";
+import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
@@ -62,7 +62,7 @@ export function nativeToolContractFingerprintForTarget(
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: "paperclip.native-tool-contract.v19",
+        schema: "paperclip.native-tool-contract.v20",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -616,11 +616,51 @@ export function isUnusedLegacyNativeRetryReplacement(input: {
   );
 }
 
-export function nativeSessionProvidersMatch(
-  previous: NativeExecutionInput["provider"],
-  current: NativeExecutionInput["provider"],
+type SessionProvider = NativeExecutionInput["provider"];
+type PiSessionProvider = Extract<SessionProvider, { kind: "pi_rpc" }>;
+export const PI_SESSION_THINKING_LEVELS: readonly NonNullable<PiSessionProvider["piRpcThinkingLevel"]>[] = [
+  "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+function hasCompatiblePiLevel(provider: SessionProvider): provider is PiSessionProvider {
+  return provider.kind === "pi_rpc" &&
+    (provider.piRpcThinkingLevel === undefined || PI_SESSION_THINKING_LEVELS.includes(provider.piRpcThinkingLevel));
+}
+
+function withoutPiThinkingLevel({ piRpcThinkingLevel: _level, ...provider }: PiSessionProvider) {
+  return provider;
+}
+
+function hasCompatiblePiSelection(provider: SessionProvider): provider is PiSessionProvider {
+  // Match Pi's admitted provider/model form, not a catalog of possible models.
+  return hasCompatiblePiLevel(provider) && typeof provider.model === "string" &&
+    /^[^/\s]+\/\S+$/.test(provider.model) && !/[\x00-\x1f\x7f]/.test(provider.model);
+}
+
+/** Pi applies these selections on process launch. Use only for saved state across distinct runs. */
+export function nativeSessionProvidersMatchAcrossPiSelections(previous: SessionProvider, current: SessionProvider): boolean {
+  if (!hasCompatiblePiSelection(previous) || !hasCompatiblePiSelection(current)) return false;
+  const { model: previousModel, ...previousProvider } = withoutPiThinkingLevel(previous);
+  const { model: currentModel, ...currentProvider } = withoutPiThinkingLevel(current);
+  return (previousModel !== currentModel || previous.piRpcThinkingLevel !== current.piRpcThinkingLevel) &&
+    isDeepStrictEqual(previousProvider, currentProvider);
+}
+
+export function nativeSessionProvidersMatch(previous: SessionProvider, current: SessionProvider, acrossRuns = false): boolean {
+  return JSON.stringify(previous) === JSON.stringify(current) ||
+    (acrossRuns && nativeSessionProvidersMatchAcrossPiSelections(previous, current));
+}
+
+/** After an exact digest miss, try the other legal Pi levels using the saved artifact's own digest. */
+export function matchesNativeSessionProviderLevelVariant(
+  provider: SessionProvider,
+  matches: (variant: SessionProvider) => boolean,
 ): boolean {
-  return JSON.stringify(previous) === JSON.stringify(current);
+  if (!hasCompatiblePiLevel(provider)) return false;
+  const withoutLevel = withoutPiThinkingLevel(provider);
+  // Some digest encoders distinguish an absent key from an own key set to undefined.
+  return (Object.hasOwn(provider, "piRpcThinkingLevel") && matches(withoutLevel)) ||
+    PI_SESSION_THINKING_LEVELS.some(level => level !== provider.piRpcThinkingLevel && matches({ ...withoutLevel, piRpcThinkingLevel: level }));
 }
 
 function nativeCheckpointWorkspaceScope(
@@ -672,6 +712,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
     Parameters<typeof rebindNativeSessionCheckpoint>[0]["previousRun"] | null;
   normalizedSessionId: string;
   executionTargetKind?: NativeToolExecutionTargetKind;
+  /** The Runner's own working directory for this run; absent when the caller cannot name it. */
+  assignedRemoteRoot?: string | null;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
   buildExecution: (options: {
@@ -699,6 +741,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
         executionTargetKind: input.executionTargetKind,
+        assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
       });
@@ -710,6 +753,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         previousRun: input.previousRun,
         currentExecution: execution,
         executionTargetKind: input.executionTargetKind,
+        assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
       })
@@ -763,6 +807,8 @@ export function rebindNativeSessionCheckpoint(input: {
   };
   currentExecution: NativeExecutionInput;
   executionTargetKind?: NativeToolExecutionTargetKind;
+  /** The Runner's own working directory for this run; absent when the caller cannot name it. */
+  assignedRemoteRoot?: string | null;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
 }): PersistedNativeSession | null {
@@ -854,6 +900,8 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("execution_parse", "parseable", "invalid"); } catch { /* measuring only */ }
     return null;
   }
+  const providerMatches = nativeSessionProvidersMatch(previousExecution.provider, current.provider,
+    input.previousRun.id !== current.binding.runId);
   if (
     previousExecution.binding.runId !== input.previousRun.id ||
     previousExecution.binding.companyId !== current.binding.companyId ||
@@ -867,7 +915,7 @@ export function rebindNativeSessionCheckpoint(input: {
       ? previousExecution.executionMode
       : "default") !==
       ("executionMode" in current ? current.executionMode : "default") ||
-    !nativeSessionProvidersMatch(previousExecution.provider, current.provider) ||
+    !providerMatches ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
     ("runtimeContext" in previousExecution && "runtimeContext" in current &&
@@ -888,7 +936,7 @@ export function rebindNativeSessionCheckpoint(input: {
       else if (("executionMode" in previousExecution ? previousExecution.executionMode : "default") !== ("executionMode" in current ? current.executionMode : "default")) {
         warnRefusal("execution_mode", "executionMode" in current ? current.executionMode : "default", "executionMode" in previousExecution ? previousExecution.executionMode : "default");
       }
-      else if (!nativeSessionProvidersMatch(previousExecution.provider, current.provider)) warnRefusal("provider_configuration", current.provider, previousExecution.provider);
+      else if (!providerMatches) warnRefusal("provider_configuration", current.provider, previousExecution.provider);
       else if (previousExecution.schema !== current.schema) warnRefusal("execution_schema", current.schema, previousExecution.schema);
       else if (("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated")) {
         warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
@@ -908,6 +956,29 @@ export function rebindNativeSessionCheckpoint(input: {
     rawGoal !== null &&
     rawGoal !== undefined &&
     record(rawGoal).status !== "complete";
+  // A managed workspace keeps its row when the server restores it into another
+  // remote root (an abandoned preparation epoch is never reused). The saved
+  // session's state stays under the old root, so the Runner can only refuse to
+  // resume it in the assigned one. The server already knows the root moved:
+  // start a fresh session now instead of failing a resume that cannot succeed.
+  // Both sides are the Runner's own paths: the checkpoint records the directory
+  // the provider ran in, and the caller names the one this run's Runner gets.
+  // The execution's workspace cwd is not compared: for a synced or migrated
+  // workspace it is the controller's path and differs while the root stays.
+  // Without two absolute Runner paths (a Runner task resolves its workspace
+  // itself and its target carries only ".") the selection is unchanged. An
+  // unfinished goal still requires its own session and keeps the Runner's
+  // named refusal.
+  const savedRoot = rawCheckpoint.workingDirectory;
+  const assignedRoot = input.assignedRemoteRoot;
+  if (input.executionTargetKind === "remote" && !hasUnfinishedGoal &&
+    typeof savedRoot === "string" && savedRoot.startsWith("/") &&
+    typeof assignedRoot === "string" && assignedRoot.startsWith("/") &&
+    savedRoot !== assignedRoot) {
+    // TEST build only (smarty-dev#4605): names the check, never a path.
+    try { warnRefusal("remote_workspace_root", "assigned", "moved"); } catch { /* measuring only */ }
+    return null;
+  }
   const providerRecoveryPolicy = hasUnfinishedGoal
     ? ("same_session_only" as const)
     : !input.refreshTools && priorSemanticResult.reportedWorkDisposition === "yielded" &&

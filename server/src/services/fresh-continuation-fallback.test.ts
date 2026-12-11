@@ -37,7 +37,7 @@ import { terminalizeLegacyExecution } from "./legacy-execution-recovery.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { taskAutomaticAttempts } from "./recovery/task-automatic-attempts.js";
 import { interruptionEligibility } from "./fresh-continuation-eligibility.js";
-import { isPersonOwnWake, isPersonOwnWakeSql } from "./person-own-wake.js";
+import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -382,7 +382,6 @@ suite("fresh-continuation fallback", () => {
       const f = await laterRunHandback(hold);
       const before = JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck);
       const laterBefore = f.laterHoldId ? JSON.stringify((await evidenceOf(f.laterHoldId)).evidence.freshContinuationCheck) : null;
-      const ownTs = isPersonOwnWake(f.wake);
       const [ownSql] = await db.select({ own: isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
         companyId: sql`${agentWakeupRequests.companyId}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
         payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }) })
@@ -396,9 +395,8 @@ suite("fresh-continuation fallback", () => {
         sql`(${heartbeatRuns.issueId} = ${f.issueId} or ${heartbeatRuns.nativeIssueId} = ${f.issueId})`,
         sql`${heartbeatRuns.id} not in (${f.runId}::uuid, ${f.later.id}::uuid)`));
       process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "later_run_handback_not_person", hold, issueId: f.issueId,
-        sourceRunId: f.runId, laterRunId: f.later.id, wakeId: f.wake.id, ownTs, ownSql: ownSql.own, personAsked: asked,
+        sourceRunId: f.runId, laterRunId: f.later.id, wakeId: f.wake.id, ownSql: ownSql.own, personAsked: asked,
         notifications: notifications.length, before, after, laterBefore, laterAfter, listed, successors: next.length })}\n`);
-      expect.soft(ownTs).toBe(false);
       expect.soft(ownSql.own).toBe(false);
       expect.soft(asked).toBe(false);
       expect.soft(notifications).toEqual([]);
@@ -407,51 +405,6 @@ suite("fresh-continuation fallback", () => {
       expect.soft(listed).toBe(false);
       expect(next).toHaveLength(0);
     } finally { unsubscribe(); await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
-  }, 60_000);
-
-  it("later_run_handback_then_real_person_comment lists the latest hold when its check is due and continues once", async () => {
-    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
-    await occupySlot();
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
-    try {
-      const f = await laterRunHandback("settled");
-      expect(await personAskedFor(f.issueId, f.runId)).toBe(false);
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
-        authorUserId: userId, body: "A REAL NEW PERSON ACT AFTER W1" }).returning();
-      await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: userId, payload: { issueId: f.issueId, commentId: comment.id },
-        contextSnapshot: { issueId: f.issueId, wakeCommentId: comment.id } });
-      const [personWake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-        sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}`));
-      expect(personWake).toBeDefined();
-      expect(isPersonOwnWake(personWake)).toBe(true);
-      expect(await personAskedFor(f.issueId, f.runId)).toBe(true);
-      // Exercise the existing due-check path, not an immediate re-arm from the comment.
-      await db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
-        '{freshContinuationCheck,nextCheckAt}', to_jsonb(${Date.now()}::bigint))` }).where(eq(issueRecoveryActions.id, f.laterHoldId!));
-      const listed = await heldExecutionsAwaitingFreshContinuation(db, new Date(), 100);
-      // The old source remains superseded; the existing latest-source guard is unchanged.
-      expect(listed).toContainEqual(expect.objectContaining({ runId: f.later.id }));
-      expect(listed).not.toContainEqual(expect.objectContaining({ runId: f.runId }));
-      const passes = [];
-      for (let pass = 0; pass < 2; pass++) {
-        passes.push(await continueHeldExecutions(db)); await deliver(); await heartbeatService(db).resumeQueuedRuns();
-      }
-      const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, f.issueId),
-        sql`${heartbeatRuns.id} not in (${f.runId}::uuid, ${f.later.id}::uuid)`));
-      process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "real_person_control_observed", issueId: f.issueId,
-        oldSourceRunId: f.runId, laterRunId: f.later.id, handbackWakeId: f.wake.id, personWakeId: personWake.id,
-        personAskedOldHold: await personAskedFor(f.issueId, f.runId), listedRunIds: listed.map(row => row.runId), passes,
-        blocker: await getExecutionBlocker(db, companyId, f.issueId), oldHold: await evidenceOf(f.actionId!),
-        latestHold: await evidenceOf(f.laterHoldId!), successors: next.length })}\n`);
-      expect(next).toHaveLength(1);
-      expect(next[0].contextSnapshot?.wakeCommentIds).toContain(comment.id);
-      expect(next[0].contextSnapshot?.wakeCommentIds).toContain(f.commentId);
-      process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "later_run_handback_then_real_person_comment", issueId: f.issueId,
-        oldSourceRunId: f.runId, listedSourceRunId: f.later.id, handbackWakeId: f.wake.id, personWakeId: personWake.id,
-        commentId: comment.id, handbackCommentId: f.commentId, personAskedOldHold: true, latestHoldListed: true,
-        successorRunId: next[0].id, successors: next.length, commentIds: next[0].contextSnapshot?.wakeCommentIds })}\n`);
-    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
   }, 60_000);
 
   it("old_hold_unrelated_stays unlisted even when its existing check is due", async () => {
@@ -510,11 +463,10 @@ suite("fresh-continuation fallback", () => {
         payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }) })
         .from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, ids));
       for (const row of rows) {
-        const expected = row.wake.id === ids[0], ownTs = isPersonOwnWake(row.wake);
-        expect.soft(ownTs).toBe(expected);
+        const expected = row.wake.id === ids[0];
         expect.soft(row.own).toBe(expected);
-        process.stdout.write(`WAKEEDGE-FIX3 ${JSON.stringify({ cell: "ts_sql_agree", kind: labels[ids.indexOf(row.wake.id)],
-          wakeId: row.wake.id, ts: ownTs, sql: row.own })}\n`);
+        process.stdout.write(`WAKEEDGE-FIX3 ${JSON.stringify({ cell: "sql_person_own", kind: labels[ids.indexOf(row.wake.id)],
+          wakeId: row.wake.id, sql: row.own })}\n`);
       }
     } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
   }, 60_000);
@@ -1145,19 +1097,15 @@ suite("fresh-continuation fallback", () => {
     expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
   }, 60_000);
 
-  it("does not present the hourly-cap backoff check as a scheduled retry", async () => {
+  it("shows a task at the hourly continuation cap as scheduled, not as continuing", async () => {
     const f = await setupFailedAfterWork("complete");
     const nextCheckAt = Date.now() + 30 * 60_000;
     await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
       freshContinuationCheck: { kind: "backoff", checks: 1, checkedAt: Date.now(), nextCheckAt } })}::jsonb` })
       .where(eq(issueRecoveryActions.id, f.actionId!));
     expect(await runsAwaitingSystemContinuation(db, companyId, [f.issueId], [f.runId])).toEqual(new Set());
-    // 63821e053b698c2775f8b52b4b75e7ad28d01712: a backoff check is not a retry.
-    expect(await nextFreshContinuationCheckAt(db)).toBe(nextCheckAt);
-    // This fixture still has an unverified restore hold; backoff does not lift its Retry fence.
-    expect((await getExecutionBlocker(db, companyId, f.issueId))?.canRetry).toBe(false);
-    expect(await taskInterruptionPresentation(db, await issue(f.issueId))).toMatchObject({ state: "failed", canRetry: false,
-      nextRetryAt: null });
+    expect(await taskInterruptionPresentation(db, await issue(f.issueId))).toMatchObject({ state: "retry_scheduled", canRetry: false,
+      nextRetryAt: new Date(nextCheckAt).toISOString() });
   }, 60_000);
 
   it("leaves a setup failure for a person once its saved-work recovery is exhausted", async () => {
@@ -1510,6 +1458,57 @@ suite("fresh-continuation fallback", () => {
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
       .toMatchObject({ kind: "already_continued" });
     expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)).toHaveLength(0);
+  }, 60_000);
+
+  it("counts a continuation once when its own run carries the restored-files retry tag", async () => {
+    // A continuation of a run whose files were put back first is created with
+    // scheduledRetryReason "transient_failure" (it keeps the run's retry budget).
+    // Its fresh-continuation record already counts it against the hourly cap.
+    async function continuedEarlier(issueId: string, count: number) {
+      const firstAt = Date.now() - 50 * 60_000;
+      for (let index = 0; index < count; index++) {
+        const at = new Date(firstAt + index * 5 * 60_000);
+        const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId,
+          runtimeMode: "legacy", status: "succeeded", startedAt: at, finishedAt: at, createdAt: new Date(at.getTime() + 200),
+          scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure",
+          contextSnapshot: { issueId, wakeReason: "issue_recovery_action_restored" } }).returning();
+        await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved",
+          outcome: "restored", ownerType: "system", cause: "fresh_continuation", fingerprint: `fresh-continuation:${randomUUID()}`,
+          nextAction: "continued", evidence: { runId: randomUUID(), continuationDelivery: "delivered", continuationRunId: run!.id,
+            freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: randomUUID(), recordedAt: at.toISOString() } } });
+      }
+      return new Date(firstAt);
+    }
+    // Three earlier continuations count three, and a scheduler retry no continuation names still counts.
+    const fourth = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    await continuedEarlier(fourth.issueId, 3);
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: fourth.issueId, runtimeMode: "legacy",
+      status: "failed", errorCode: "adapter_failed", startedAt: new Date(Date.now() - 20 * 60_000), finishedAt: new Date(Date.now() - 20 * 60_000),
+      createdAt: new Date(Date.now() - 20 * 60_000), scheduledRetryReason: "transient_failure",
+      contextSnapshot: { issueId: fourth.issueId, wakeReason: "transient_failure_retry" } });
+    expect(await sharedContinuationAttempts(db, companyId, fourth.issueId, new Date())).toHaveLength(4);
+    expect((await taskAutomaticAttempts(db, companyId, fourth.issueId, new Date())).started).toHaveLength(4);
+    // So the fourth failure inside the hour continues.
+    expect(await ensureFreshContinuation(db, { companyId, runId: fourth.runId, trigger: "recovery_refused" })).toMatchObject({ kind: "continued" });
+    // A continuation whose record has left the window still counts once while its later-delivered run is in it.
+    const late = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    const [lateRun] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: late.issueId,
+      runtimeMode: "legacy", status: "succeeded", startedAt: new Date(Date.now() - 50 * 60_000), finishedAt: new Date(Date.now() - 50 * 60_000),
+      createdAt: new Date(Date.now() - 50 * 60_000), scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure",
+      contextSnapshot: { issueId: late.issueId, wakeReason: "issue_recovery_action_restored" } }).returning();
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: late.issueId, kind: "active_run_watchdog", status: "resolved",
+      outcome: "restored", ownerType: "system", cause: "fresh_continuation", fingerprint: `fresh-continuation:${randomUUID()}`,
+      nextAction: "continued", evidence: { runId: randomUUID(), continuationDelivery: "delivered", continuationRunId: lateRun!.id,
+        freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: randomUUID(), recordedAt: new Date(Date.now() - 61 * 60_000).toISOString() } } });
+    expect(await sharedContinuationAttempts(db, companyId, late.issueId, new Date())).toHaveLength(1);
+    expect((await taskAutomaticAttempts(db, companyId, late.issueId, new Date())).started).toHaveLength(1);
+    // Six earlier continuations reach the cap: the seventh waits until the first is an hour old.
+    const seventh = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    const firstAt = await continuedEarlier(seventh.issueId, 6);
+    expect(await sharedContinuationAttempts(db, companyId, seventh.issueId, new Date())).toHaveLength(FRESH_CONTINUATIONS_PER_HOUR);
+    const result = await ensureFreshContinuation(db, { companyId, runId: seventh.runId, trigger: "recovery_refused" });
+    expect(result).toMatchObject({ kind: "backoff" });
+    expect((result as { retryAt: Date }).retryAt.getTime()).toBe(firstAt.getTime() + FRESH_CONTINUATION_WINDOW_MS);
   }, 60_000);
 
   async function heldByOlderRun(options: { endedAgoMs?: number; recovery?: "exhausted" | "running"; humanGate?: boolean } = {}) {

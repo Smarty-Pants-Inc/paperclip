@@ -1,5 +1,6 @@
 import { classifyNativeWorkspaceFailure } from "./native-workspace-failure.js";
-import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
+import { committedRemoteWorkspaceFinalSave, readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
 import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { inspectPluginWorkspaceForFinalization } from "./native-plugin-workspace-finalization.js";
@@ -9,7 +10,7 @@ import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizat
 import { settleSupersededNativeWorkspaceFinalizations } from "./native-workspace-finalization-supersession.js";
 import { logger } from "../../middleware/logger.js";
 import fs from "node:fs/promises";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { pluginWorkspaceParamsSchema } from "@paperclipai/plugin-sdk";
 import {
@@ -19,7 +20,7 @@ import {
   nativeRunFinalizations,
   workspaceOperations,
 } from "@paperclipai/db";
-import { workspaceOperationService } from "../workspace-operations.js";
+import { workspaceOperationService, WorkspaceOperationRefused } from "../workspace-operations.js";
 import { inspectManagedGitWorktreeBranch } from "../workspace-runtime.js";
 import { environmentService } from "../environments.js";
 import type { EnvironmentRuntimeService } from "../environment-runtime.js";
@@ -93,7 +94,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
     try {
       await ownership.assertHeld();
       await settleSupersededNativeWorkspaceFinalizations(input.db, {
-        companyId: bound.companyId, runId: input.runId, issueId: bound.issueId, superseding,
+        companyId: bound.companyId, runId: input.runId, issueId: bound.issueId, superseding, ownerToken: ownership.token,
       });
     } catch (error) {
       // Settlement is bookkeeping; it must not change the finalization outcome.
@@ -101,7 +102,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
     }
   };
   const owned = await withNativeWorkspaceFinalizationOwnership({
-    db: input.db, companyId: bound.companyId, runId: input.runId,
+    db: input.db, companyId: bound.companyId, runId: input.runId, recoverAcceptedRemoteSnapshot: true,
   }, async (ownership) => {
   // A sweep can be admitted before the live owner publishes a permanent
   // failure or retry delay, then acquire ownership after that owner releases.
@@ -183,7 +184,28 @@ export async function attemptNativeWorkspaceFinalization(input: {
     executionWorkspaceId: workspace?.id ?? null,
     issueId: bound.issueId,
   });
-  const operation = await recorder.recordOperation({
+  // Several servers: the database confirms this attempt where it starts and where it ends, in the
+  // operation's own transaction and before its write, with the coordinator, the issue and then the
+  // run locked (the path's lock order), by its clock.
+  const guard = crossProcessWorkEnabled() ? async (tx: Db, step: "start" | "finish") => {
+    const [coordinator] = await tx.select({ resultId: nativeRunFinalizations.resultId, phase: nativeRunFinalizations.phase,
+      nextAttemptAt: nativeRunFinalizations.nextAttemptAt }).from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.runId, input.runId), eq(nativeRunFinalizations.companyId, bound.companyId),
+      eq(nativeRunFinalizations.issueId, bound.issueId))).for("share");
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, bound.issueId), eq(issues.companyId, bound.companyId)))
+      .for("key share");
+    const [run] = await tx.select({ owner: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceFinalizationOwner'->>'token'` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, bound.companyId))).for("share");
+    const [clock] = step === "start" ? await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`) : [];
+    const refused = !coordinator || coordinator.resultId !== bound.resultId ? "result_changed"
+      : run?.owner !== ownership.token ? "owner_replaced" : !clock ? null
+      : coordinator.phase === "terminal_failure" ? "terminal_failure"
+      : coordinator.nextAttemptAt && coordinator.nextAttemptAt > new Date(clock.now) ? "retry_not_due" : null;
+    if (refused) throw new WorkspaceOperationRefused(`${step}:${refused}`);
+  } : undefined;
+  let operation: Awaited<ReturnType<typeof recorder.recordOperation>>;
+  try { operation = await recorder.recordOperation({
+    guard,
     phase: "workspace_finalize",
     cwd,
     metadata: {
@@ -198,8 +220,18 @@ export async function attemptNativeWorkspaceFinalization(input: {
       await ownership.assertHeld();
       const remoteAuthority = readRemoteWorkspaceAuthority(workspace?.metadata);
       if (remoteAuthority && workspace) {
+        // A controller can stop after its final save committed and before this receipt, and cleanup
+        // can then destroy the sandbox. That committed save needs no live allocation.
+        const unrecoverable = async () => {
+          const saved = crossProcessWorkEnabled() ? await committedRemoteWorkspaceFinalSave(input.db,
+            { companyId: bound.companyId, workspaceId: workspace.id, runId: input.runId }) : null;
+          if (saved) await ownership.assertHeld();
+          return saved ? { status: "succeeded" as const, exitCode: 0,
+            system: "Native workspace files were already saved to durable storage.\n", metadata: { remoteWorkspace: saved } }
+            : workspaceSyncFailure("workspace_sync_out_unrecoverable");
+        };
         if (!input.environmentRuntime || !remoteAuthority.location) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable");
+          return unrecoverable();
         }
         const location = remoteAuthority.location;
         const environmentsSvc = environmentService(input.db);
@@ -209,14 +241,14 @@ export async function attemptNativeWorkspaceFinalization(input: {
           || lease.heartbeatRunId !== input.runId || lease.executionWorkspaceId !== workspace.id
           || lease.providerLeaseId !== location.providerLeaseId || environment.id !== location.environmentId
           || ["expired", "failed", "pending_cleanup"].includes(lease.status)) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable");
+          return unrecoverable();
         }
         const target = await resolveEnvironmentExecutionTarget({
           db: input.db, companyId: bound.companyId, adapterType: "paperclip_runner",
           environment, leaseId: lease.id, leaseMetadata: lease.metadata, lease,
           environmentRuntime: input.environmentRuntime,
         });
-        if (!target) return workspaceSyncFailure("workspace_sync_out_unrecoverable");
+        if (!target) return unrecoverable();
         try {
           const saved = await saveRemoteWorkspace({
             db: input.db, workspace, runId: input.runId, lease, target,
@@ -383,7 +415,11 @@ export async function attemptNativeWorkspaceFinalization(input: {
         metadata: { observedWorkspacePath: cwd },
       };
     },
-  });
+  }); } catch (error) {
+    // This attempt lost its admission or its owner: it writes nothing more.
+    if (error instanceof WorkspaceOperationRefused) return { kind: "inactive" } as const;
+    throw error;
+  }
   await settleSuperseded(ownership, operation);
   return { kind: "completed", operation } as const;
   });

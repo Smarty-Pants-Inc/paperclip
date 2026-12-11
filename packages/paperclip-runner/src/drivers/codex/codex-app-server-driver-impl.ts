@@ -21,7 +21,16 @@ import type {
   PersistedHarnessTurnTerminal,
 } from "../../contracts/harness-driver.js";
 import { NativeSessionProtocolIntegrityError, isNativeProviderRecoveryDeadlineError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
-import { HarnessReconciliationError, isRunnerResumeStateUnavailable, PROVIDER_PROCESS_CRASHED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, providerStartFailure, runnerRecoveryFailureClass } from "../../contracts/harness-driver.js";
+import {
+  HarnessReconciliationError,
+  isRunnerResumeStateUnavailable,
+  PROVIDER_PROCESS_CRASHED,
+  PROVIDER_SIDE_EFFECT_PENDING,
+  PROVIDER_STATE_INCOMPATIBLE,
+  providerStartFailure,
+  runnerRecoveryFailureClass,
+  withRecoveryCause,
+} from "../../contracts/harness-driver.js";
 import {
   CODEX_CODEX_PROTOCOL_VERSION,
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -73,6 +82,34 @@ import {
 } from "./codex-driver-values.js";
 
 const DRIVER_KIND = "codex_app_server";
+
+/**
+ * The checkpoint as of the transcript's highest event: the result or a
+ * terminal this driver emitted above it is dropped (its turn is active
+ * again) and numbering resumes after it, so a late row of a lost controller
+ * collides on the unique source sequence. One the driver did not number
+ * itself is kept, and so is one whose turn the provider history no longer
+ * shows: nothing would make it again (a terminal settled from a held result
+ * for a turn the history lost).
+ */
+function snapshotAtTranscript(snapshot: PersistedHarnessSession, highWater: number,
+  historyTurnIds: ReadonlySet<string>): PersistedHarnessSession {
+  const rebuilt = (sourceSeq: number | undefined, turnId: string) =>
+    sourceSeq !== undefined && sourceSeq > highWater && historyTurnIds.has(turnId);
+  const dropResult = snapshot.semanticResult != null && rebuilt(snapshot.semanticResult.sourceSeq, snapshot.semanticResult.turnId);
+  const terminalTurns = snapshot.terminalTurns ?? [];
+  const dropped = terminalTurns.filter(terminal => rebuilt(terminal.sourceSeq, terminal.turnId));
+  return {
+    ...snapshot,
+    lastSourceSequence: highWater,
+    ...(dropResult ? { semanticResult: null } : {}),
+    ...(dropped.length === 0 ? {} : {
+      terminalTurns: terminalTurns.filter(terminal => !dropped.includes(terminal)),
+      activeTurnId: snapshot.activeTurnId ?? dropped.at(-1)!.turnId,
+      awaitingProviderTurn: false,
+    }),
+  };
+}
 const DRIVER_VERSION = "codex-v2";
 
 interface BootstrapCancellation {
@@ -231,9 +268,9 @@ export class CodexAppServerDriver implements HarnessDriver {
           text(tool.name) === "read_chat_attachment",
       );
     }
-    return [...supplied, ...codexSemanticToolSpecs().map(tool => this.#options.conversationReply
-      ? { ...tool, description: "Optional for this conversation: an ordinary reply needs only a final message. " + tool.description }
-      : tool)];
+    // The same specs a warm run attachment authorizes (runnerd-codex-transport), so a
+    // retained provider sees an unchanged tool set on the conversation's next run.
+    return [...supplied, ...codexSemanticToolSpecs()];
   }
 
   #baseInstructions(): string {
@@ -496,6 +533,13 @@ export class CodexAppServerDriver implements HarnessDriver {
       await cancellation.wait(this.#persistProcessOwnership(transport));
       const existingThread = record(existing.thread);
       existingThread.turns = await cancellation.wait(readCodexTurnMetadata(transport, snapshot.driverSessionId));
+      // The transport has now decided how it resumes. Only when it delivers
+      // the acknowledged Runner events again does the driver restore itself
+      // to the transcript: those events then write what was never written.
+      const restored = snapshot.transcriptSourceSequence !== undefined && transport.redeliversAcknowledgedEvents?.() === true
+        ? snapshotAtTranscript(snapshot, snapshot.transcriptSourceSequence, new Set(
+          (Array.isArray(existingThread.turns) ? existingThread.turns : []).map(turn => text(record(turn).id))))
+        : snapshot;
       if (text(existingThread.id) !== snapshot.driverSessionId) {
         await cancellation.wait(cancellation.close());
         return {
@@ -564,13 +608,13 @@ export class CodexAppServerDriver implements HarnessDriver {
           reason: "provider resumed with a different tagged session identity",
         };
       }
-      const checkpointedActiveTurnId = snapshot.activeTurnId ?? null;
+      const checkpointedActiveTurnId = restored.activeTurnId ?? null;
       // A terminal fingerprint is the durable provider fact. A crash can
       // persist it before the following active-turn clear reaches the same
       // checkpoint, so never resurrect that already-terminal turn as active.
       const checkpointedActiveTurnIsTerminal =
         checkpointedActiveTurnId !== null &&
-        (snapshot.terminalTurns ?? []).some(
+        (restored.terminalTurns ?? []).some(
           (terminal) => terminal.turnId === checkpointedActiveTurnId,
         );
       let recoveredActiveTurnId = checkpointedActiveTurnIsTerminal
@@ -600,27 +644,27 @@ export class CodexAppServerDriver implements HarnessDriver {
         const active = turns?.filter((turn) => text(turn.status) === "inProgress");
         if (!active || active.length > 1 || (active.length === 1 && (
           !text(active[0]?.id)
-          || (snapshot.terminalTurns ?? []).some((turn) => turn.turnId === text(active[0]?.id))
+          || (restored.terminalTurns ?? []).some((turn) => turn.turnId === text(active[0]?.id))
         ))) {
           await cancellation.wait(cancellation.close());
           return { recovered: false, reason: "provider exposed ambiguous autonomous goal turn history" };
         }
         recoveredActiveTurnId = active.length === 1 ? text(active[0]?.id) : recoveredActiveTurnId;
       }
-      const awaitingProviderTurn = snapshot.awaitingProviderTurn === true && snapshot.semanticResult == null
-        && recoveredActiveTurnId === null && (snapshot.terminalTurns?.length ?? 0) > 0;
+      const awaitingProviderTurn = restored.awaitingProviderTurn === true && restored.semanticResult == null
+        && recoveredActiveTurnId === null && (restored.terminalTurns?.length ?? 0) > 0;
       if (
         !recoveringAutonomousGoal &&
         !this.#direct() &&
-        snapshot.semanticResult == null &&
+        restored.semanticResult == null &&
         recoveredActiveTurnId === null &&
-        (snapshot.terminalTurns?.length ?? 0) > 0
+        (restored.terminalTurns?.length ?? 0) > 0
       ) {
         const providerHistory = existingThread.turns;
         const providerHistoryIsArray = Array.isArray(providerHistory);
         const turns = providerHistoryIsArray ? providerHistory.map(record) : [];
         const terminalIds = new Set(
-          (snapshot.terminalTurns ?? []).map((turn) => turn.turnId),
+          (restored.terminalTurns ?? []).map((turn) => turn.turnId),
         );
         let lastKnownTerminalIndex = -1;
         turns.forEach((turn, index) => {
@@ -693,7 +737,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         providerTurnIds !== null &&
         (dispositionOnlyRecoveryTurnId === null ||
           (!providerTurnIds.has(dispositionOnlyRecoveryTurnId) &&
-            !(snapshot.terminalTurns ?? []).some(
+            !(restored.terminalTurns ?? []).some(
               (terminal) => terminal.turnId === dispositionOnlyRecoveryTurnId,
             )))
       ) {
@@ -724,7 +768,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         !awaitingProviderTurn &&
         recoveredActiveTurnId === null &&
         !reconcileUncheckpointedDispositionTurn &&
-        snapshot.semanticResult == null
+        restored.semanticResult == null
       ) {
         const turns = Array.isArray(existingThread.turns)
           ? existingThread.turns.map(record)
@@ -744,7 +788,7 @@ export class CodexAppServerDriver implements HarnessDriver {
           acceptedTurnId.length > 0 &&
           turns.some((turn) => text(turn.id) === acceptedTurnId) &&
           active.every((turn) => text(turn.id) === acceptedTurnId) &&
-          !(snapshot.terminalTurns ?? []).some((turn) => turn.turnId === acceptedTurnId)
+          !(restored.terminalTurns ?? []).some((turn) => turn.turnId === acceptedTurnId)
         ) {
           recoveredActiveTurnId = acceptedTurnId;
           adoptedAcceptedTurnId = acceptedTurnId;
@@ -753,7 +797,7 @@ export class CodexAppServerDriver implements HarnessDriver {
           completedTurnId !== acceptedTurnId &&
           !active.some((turn) => text(turn.id) === completedTurnId) &&
           // A checkpointed terminal turn keeps the existing history behavior.
-          !(snapshot.terminalTurns ?? []).some((turn) => turn.turnId === completedTurnId)
+          !(restored.terminalTurns ?? []).some((turn) => turn.turnId === completedTurnId)
         ) {
           lostAcceptedTurnId = completedTurnId;
         }
@@ -771,18 +815,18 @@ export class CodexAppServerDriver implements HarnessDriver {
         goalReason: this.#goalReason,
         resumed: true,
         activeTurnId: recoveredActiveTurnId,
-        semanticResult: snapshot.semanticResult ?? null,
+        semanticResult: restored.semanticResult ?? null,
         normalizeReplayPayload: options.normalizeReplayPayload,
-        terminalTurns: snapshot.terminalTurns ?? [],
+        terminalTurns: restored.terminalTurns ?? [],
         codexUsageBaseline: snapshot.codexUsageBaseline,
         dispositionOnlyRecoveryConsumed,
         dispositionOnlyRecoveryTurnId,
-        awaitingProviderTurn: snapshot.awaitingProviderTurn,
+        awaitingProviderTurn: restored.awaitingProviderTurn,
         adoptedAcceptedTurnId,
         lostAcceptedTurnId,
         stalePendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
         lineage: snapshot.lineage,
-        sourceSequence: snapshot.lastSourceSequence ?? 0,
+        sourceSequence: restored.lastSourceSequence ?? 0,
       });
       // A provider may settle the checkpointed turn while this controller is
       // disconnected (including during timeout cleanup). Reopening a thread
@@ -824,7 +868,7 @@ export class CodexAppServerDriver implements HarnessDriver {
       const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE
         : startFailure ? PROVIDER_PROCESS_CRASHED : undefined);
       const providerFailedStage = (providerFailure ? providerStartupFailedStage(error) : null) ?? startFailure?.failedStage ?? null;
-      return {
+      return withRecoveryCause({
         recovered: false,
         reason: redactCodexDiagnostic(String(error)),
         ...(providerFailure ? { providerFailure } : {}),
@@ -834,7 +878,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         ...(startFailure?.signal && !providerFailure ? { providerStartFailureSignal: startFailure.signal } : {}),
         ...(resumeStateUnavailable ? { resumeStateUnavailable: true as const } : {}),
         ...(transport.runnerExitConfirmed?.() === true ? { runnerExitConfirmed: true as const } : {}),
-      };
+      }, error);
     } finally {
       cancellation.detach();
     }

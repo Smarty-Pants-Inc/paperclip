@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
@@ -421,6 +422,8 @@ async function runCoalescedChannelPostsBatch(
           };
         }),
       );
+      // A hiring manager's retirement of an assignee cannot interleave (see the helper).
+      await assertAssigneesNotRetired(tx, companyId, preparedIssues.map((pi) => pi.assigneeAgentId));
 
       await touchChannelsLastActivity(
         tx,
