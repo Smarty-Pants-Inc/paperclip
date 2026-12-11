@@ -50,6 +50,7 @@ export function TaskPinnedBody({ title, description, phone, expandedClassName, c
   const editing = subjectEditing || bodyEditing;
   // Composer focus temporarily folds the phone brief without changing the user's disclosure choice.
   const showExpanded = expanded && (!phone || !composerFocused || editing);
+  const foldedForComposer = expanded && !showExpanded;
 
   useLayoutEffect(() => {
     const viewport = ref.current?.closest<HTMLElement>(".task-chat-scroll-viewport");
@@ -157,7 +158,15 @@ export function TaskPinnedBody({ title, description, phone, expandedClassName, c
               <button
                 type="button"
                 className={cn("block w-full cursor-pointer truncate bg-transparent text-left pointer-coarse:min-h-0!", briefInsetFocusClass)}
-                onClick={() => edit("subject")}
+                onPointerDown={(event) => {
+                  // A blur before click would unfold the brief and remove this button.
+                  if (foldedForComposer && event.button === 0) event.preventDefault();
+                }}
+                onClick={(event) => {
+                  // Now release composer focus so InlineEditor can focus its textarea outside inert content.
+                  if (foldedForComposer) event.currentTarget.focus({ preventScroll: true });
+                  edit("subject");
+                }}
               >
                 {title}
               </button>
