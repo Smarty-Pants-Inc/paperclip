@@ -811,6 +811,7 @@ export type {
   IssueReviewRequest,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentChatDeliveryIntent,
   IssueRecentComments,
   IssueChatBootstrap,
   IssueChatBootstrapItem,

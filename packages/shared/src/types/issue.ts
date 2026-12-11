@@ -1160,8 +1160,16 @@ export type IssueCommentDerivedAuthorSource =
   | "run_id"
   | "run_log_comment_post";
 
+export type IssueCommentChatDeliveryIntent = {
+  mode: "queue" | "interrupt";
+  runId: string | null;
+  revision: string;
+  state: "pending" | "withdrawn";
+};
+
 export interface IssueComment {
   clientRequestId?: string | null;
+  chatDeliveryIntent?: IssueCommentChatDeliveryIntent | null;
   conversationSessionGeneration?: number | null;
   id: string;
   companyId: string;
