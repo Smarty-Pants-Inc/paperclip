@@ -30,7 +30,6 @@ it("starts the command from the helper process, not from this process", async ()
   const second = await execFileInHelper("sh", ["-c", "echo $PPID"]);
   expect(Number(direct.stdout)).toBe(process.pid);
   expect(Number(first.stdout)).not.toBe(process.pid);
-  // One long-lived helper serves every command.
   expect(second.stdout).toBe(first.stdout);
   const helperParent = await execFile("ps", ["-o", "ppid=", "-p", first.stdout.trim()]);
   expect(Number(helperParent.stdout)).toBe(process.pid);
@@ -55,7 +54,6 @@ it.each([
 type GitOptions = { timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv };
 type GitCase = { directory: string; args: string[]; options?: GitOptions };
 const routedGitShapes = {
-  // packages/adapter-utils/src/git-workspace-sync.ts, runLocalGit
   runLocalGit: {
     routed: (input: GitCase) => runLocalGit(input.directory, input.args, input.options),
     before: (input: GitCase) => new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
@@ -69,12 +67,10 @@ const routedGitShapes = {
       });
     }),
   },
-  // server/src/services/execution-workspaces.ts, runGit: working directory only, default limits.
   runGit: {
     routed: (input: GitCase) => execFileInHelper("git", ["-C", input.directory, ...input.args], { cwd: input.directory }),
     before: (input: GitCase) => execFile("git", ["-C", input.directory, ...input.args], { cwd: input.directory }),
   },
-  // packages/adapter-utils/src/sandbox-managed-runtime.ts, `git check-ref-format`: no options at all.
   checkRefFormat: {
     routed: (input: GitCase) => execFileInHelper("git", input.args),
     before: (input: GitCase) => execFile("git", input.args),
@@ -171,7 +167,6 @@ it("starts the workspace tar from the helper and builds the same archive", async
   await writeFile(path.join(source, "nested", "b.txt"), "b\n");
   await writeFile(path.join(source, "._skipped"), "resource fork\n");
   const archivePath = path.join(root, "archive.tar");
-  // A tar on PATH that records which process started it, then runs the real one.
   const realTar = (await execFile("sh", ["-c", "command -v tar"])).stdout.trim();
   const shims = path.join(root, "shims"), startedBy = path.join(root, "started-by");
   await execFile("mkdir", [shims]);
@@ -212,7 +207,6 @@ it("fails the commands in flight when the helper dies, and does not run them aga
   while (!(await readFile(marker, "utf8").catch(() => ""))) await new Promise((resolve) => setTimeout(resolve, 20));
   process.kill(helperPid, "SIGKILL");
   expect(await settled).toMatch(/^Child process helper stopped before the command finished/);
-  // The next command gets a new helper; the failed one was started once only.
   const nextHelperPid = Number((await execFileInHelper("sh", ["-c", "echo $PPID"])).stdout);
   expect(nextHelperPid).not.toBe(helperPid);
   expect(nextHelperPid).not.toBe(process.pid);
@@ -247,7 +241,6 @@ it("leaves nothing running of a command when the helper is killed, before the co
   expect(await settled).toBe("Child process helper stopped before the command finished (disconnected)");
   expect(aliveAtFailure).toEqual([false, false]);
   expect(alive(helperPid)).toBe(false);
-  // The next command gets a new helper, and that one is not touched.
   expect((await execFileInHelper("sh", ["-c", "printf ok"])).stdout).toBe("ok");
 }, 30_000);
 
