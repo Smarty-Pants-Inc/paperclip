@@ -3095,7 +3095,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { saved?(): void; onCompanyPaused?(): void }) {
+    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void }) {
     const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -3780,6 +3780,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const invokability = await getAgentInvokability(isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
     if (!invokability.invokable) {
       if (caseRequest) return null;
+      if (invokability.reason === "paused" && admission?.onAgentPaused) { admission.onAgentPaused(); return null; }
       // Only a pause defers through the release drain (wake-queue policy); a
       // pending approval still fails a promoted wake, so it is not saved here.
       if (invokability.reason === "paused" && (await canSaveDeferredMessage()))
@@ -6252,7 +6253,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             nativeStatusWakeIntentId: candidate.id,
           },
         }, undefined, candidate.payload?.interactionOrigin, nativeReviewRepair
-          ? { onCompanyPaused: () => { heldForCompanyPause = true; } }
+          ? { onCompanyPaused: () => { heldForCompanyPause = true; }, onAgentPaused: () => { heldForCompanyPause = true; } }
           : undefined);
 
         if (heldForCompanyPause) {
