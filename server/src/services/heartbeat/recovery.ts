@@ -115,6 +115,8 @@ import { buildProcessLossDiagnostic } from "../process-loss-diagnostics.js";
 import { logActivity, persistActivity } from "../activity-log.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { RunEventOwnerLostError } from "../heartbeat-run-events.js";
+import { runAsRunAttemptOwner } from "../run-attempt-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { releaseRuntimeServicesForRun } from "../workspace-runtime.js";
 import { isProcessGroupAlive } from "../local-service-supervisor.js";
@@ -1223,7 +1225,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   async function suspendNativeRunForShutdown(run: typeof heartbeatRuns.$inferSelect, signal: "SIGINT" | "SIGTERM",
     now: Date, controllerBootId: string, timing?: { detachMs: number; transactionMs: number }) {
-    const [owner] = await db.select({ bootId: nativeRunFinalizations.controllerBootId })
+    const [owner] = await db.select({ bootId: nativeRunFinalizations.controllerBootId,
+      generation: nativeRunFinalizations.controllerGeneration })
       .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
     if (owner?.bootId && owner.bootId !== controllerBootId) return false;
     // A graceful shutdown relinquishes controller authority just like a
@@ -1284,7 +1287,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     if (timing) timing.transactionMs = Math.round(performance.now() - transactionStartedAt);
     const resultAccepted = Boolean(released[0]?.resultId);
     const finalizerHeld = resultAccepted && Boolean(released[0]?.leaseOwner?.startsWith("native-finalizer:"));
-    await appendRunEvent(run, {
+    const suspension = () => appendRunEvent(run, {
       eventType: "native.recovery.transition",
       stream: "system",
       level: "info",
@@ -1304,6 +1307,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         retryRunCreated: false,
       },
     });
+    // The released lease lets another controller claim the run before this event commits. With cross-process
+    // work the event commits only while the coordinator still names the boot and generation read above;
+    // otherwise the run is another controller's, and this boot writes nothing more to it.
+    if (!crossProcessWorkEnabled() || !owner?.bootId) await suspension();
+    else {
+      try {
+        await runAsRunAttemptOwner({ authorityRunId: run.id, bootId: owner.bootId, generation: owner.generation }, suspension);
+      } catch (error) {
+        if (error instanceof RunEventOwnerLostError) return false;
+        throw error;
+      }
+    }
     return true;
   }
 
