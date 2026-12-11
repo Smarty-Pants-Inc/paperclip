@@ -54,8 +54,9 @@ export async function resolveApprovedHireRunner(db: Db, companyId: string, paylo
     role = (await db.select({ role: agents.role }).from(agents)
       .where(and(eq(agents.companyId, companyId), eq(agents.id, pendingId))))[0]?.role ?? null;
   }
-  // A new agent saved with no role gets the schema's default role.
-  assertPiHireModelPolicy(role ?? "general", normalized);
+  // A new agent saved with no role gets the schema's default role. The pending agent's id is passed, so a row
+  // that names it in v2_agents applies.
+  assertPiHireModelPolicy(role ?? "general", normalized, pendingId);
 }
 
 /**

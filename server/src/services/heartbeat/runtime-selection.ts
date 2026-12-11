@@ -16,6 +16,7 @@ import {
   type createHeartbeatRunPreparation,
 } from "./run-preparation.js";
 import { dotRunnerBroker } from "../dot-runner-broker.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { isConversation } from "../agent-conversations.js";
 import { renewLegacyControllerLease } from "../legacy-controller-lease.js";
@@ -1194,6 +1195,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             (previousNativeRun?.nativeSessionId === nativeSessionId
               ? previousNativeRun.processStartedAt
               : null),
+          ...(crossProcessWorkEnabled() && lockedRun.processPid == null && lockedRun.processGroupId == null
+            && lockedRun.processStartedAt == null && previousNativeRun?.nativeSessionId === nativeSessionId
+            ? { processHostHash: sql<string | null>`(select predecessor.process_host_hash from ${heartbeatRuns} predecessor
+              where predecessor.id = ${previousNativeRun.id})` } : {}),
           nativeIssueId: lockedRun.nativeIssueId ?? issueRef.id,
           driverKind:
             lockedRun.driverKind ??

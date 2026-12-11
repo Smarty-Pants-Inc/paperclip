@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, personStopReceipts, type Db } from "@paperclipai/db";
 import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { lockQueuedStopWakes, returnQueuedStopInput, settleStartupStop } from "../person-stop-before-turn.js";
+import { lockQueuedStopWakes, recordRetirementRetryStop, returnQueuedStopInput, settleStartupStop } from "../person-stop-before-turn.js";
 import { logActivity } from "../activity-log.js";
 import type { heartbeatService } from "../heartbeat.js";
 import { logger } from "../../middleware/logger.js";
@@ -28,7 +28,8 @@ type Owned = NativeCommandOwnerTarget & { issueId: string; agentId: string };
 /** The run cancellation a single server's Stop falls back to when its interrupt fails. */
 export type PersonStopRunCancellation = Pick<ReturnType<typeof heartbeatService>, "cancelRun">;
 export type PersonStopAdmission = { kind: "turn"; pressId: string; attemptId: string; turnId: string; state: Attempt["state"] }
-  | { kind: "hold"; pressId: string } | { kind: "no_op" } | { kind: "startup"; run: Run } | { kind: "finalization"; pressId: string };
+  | { kind: "hold"; pressId: string } | { kind: "no_op" } | { kind: "startup"; run: Run }
+  | { kind: "retirement_retry_stopped"; run: Run } | { kind: "finalization"; pressId: string };
 const topic = DELIVERY_QUEUES.nativeCancellation;
 const endedTurn = ["turn.completed", "turn.failed", "turn.cancelled"];
 const scope = (companyId: string, runId: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId));
@@ -126,12 +127,15 @@ export async function settleOvertakenPersonStop(tx: Tx, companyId: string, runId
 export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt: string; userId: string | null; requestId: string | null }) {
   const issueId = existing.nativeIssueId ?? existing.issueId ?? object(existing.contextSnapshot).issueId;
   return db.transaction(async (tx): Promise<PersonStopAdmission> => {
-    if (typeof issueId === "string") await tx.select({ id: issues.id }).from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update");
+    const [task] = typeof issueId === "string" ? await tx.select({ id: issues.id, executionRunId: issues.executionRunId, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update") : [];
     // Issue, then its queued wakes, then the run: a hand-back below never waits for a wake while it holds the run.
     const lockedWakeIds = typeof issueId === "string" ? await lockQueuedStopWakes(tx, { companyId: existing.companyId, agentId: existing.agentId, issueId }) : [];
     const [run] = await tx.select().from(heartbeatRuns).where(scope(existing.companyId, existing.id)).for("no key update");
-    if (!run || run.status !== "running") return { kind: "no_op" };
+    if (!run || run.status !== "running") {
+      const stoppedRetry = run && !input.requestId ? await recordRetirementRetryStop(tx, task, run, input) : null;
+      return stoppedRetry ? { kind: "retirement_retry_stopped", run: stoppedRetry } : { kind: "no_op" };
+    }
     const records = readRecords(run.resultJson, run.id), presses = records.presses;
     let attempts = records.attempts;
     const missed = await overtaken(tx, run, attempts);

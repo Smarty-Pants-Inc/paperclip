@@ -71,6 +71,7 @@ export function aiProviderForAdapter(
       codex_local: "openai",
       opencode_local: "openrouter",
       pi_local: "openrouter",
+      pi_rpc: "openrouter",
       grok_local: "xai",
       copilot_runtime: "github",
       antigravity_runtime: "google",
@@ -84,6 +85,7 @@ export function AiConnectionField({
   agentId,
   agentName,
   adapterType,
+  harnessType = adapterType,
   model,
   value,
   onChange,
@@ -98,6 +100,7 @@ export function AiConnectionField({
   agentId?: string;
   agentName: string;
   adapterType: string;
+  harnessType?: string; // connection compatibility, when the run harness differs from the provider brand
   model?: string;
   value?: AiRuntimeConnectionBinding;
   onChange: (binding: AiRuntimeConnectionBinding) => void;
@@ -191,7 +194,7 @@ export function AiConnectionField({
     );
   return (
     <div className="space-y-4">
-      {value && value.mode !== "router" && !isAiConnectionCompatibleForSelection(value, adapterType, model) && (
+      {value && value.mode !== "router" && !isAiConnectionCompatibleForSelection(value, harnessType, model) && (
         <p role="alert" className="text-sm text-destructive">
           This connection does not support the current harness and model. Choose
           a compatible connection before saving.
@@ -210,7 +213,7 @@ export function AiConnectionField({
         {value?.mode === "router" && <span className="text-muted-foreground">New tasks rotate. Existing tasks keep their account.</span>}
       </label>}
       {value?.mode !== "router" && <AiConnectionSelect
-        adapterType={adapterType}
+        adapterType={harnessType}
         model={model}
         onUseHarnessAuth={onUseHarnessAuth}
         requirement={{ companyId, provider }}

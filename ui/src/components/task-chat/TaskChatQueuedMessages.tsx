@@ -217,7 +217,7 @@ export interface TaskChatQueuedMessagesProps {
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
   onSteer: (commentId: string, revision: string) => Promise<void>;
-  onInterrupt?: () => Promise<IssueQueuedCommentQueue | void>;
+  onInterrupt?: (commentId: string) => Promise<IssueQueuedCommentQueue | void>;
   onDiscard: (commentId: string, revision: string) => Promise<void>;
   /** The queued message open in the editor; its automatic send waits for the save. */
   editingCommentId?: string | null;
@@ -693,7 +693,7 @@ function TaskChatQueuedMessageQueue({
     try {
       if (action === "steer") await onSteer(commentId, actionQueue.revision);
       else if (action === "interrupt") {
-        const updatedQueue = await onInterrupt?.();
+        const updatedQueue = await onInterrupt?.(commentId);
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           for (const entry of updatedQueue.entries) optimisticDeliveryIds.current.delete(entry.comment.id);
           setEntries(updatedQueue.entries.filter(entry => !optimisticDeliveryIds.current.has(entry.comment.id) && !hiddenCommentIds?.has(entry.comment.id)));
@@ -733,6 +733,10 @@ function TaskChatQueuedMessageQueue({
         ));
       }
       setAnnouncement("");
+      if (action === "steer" && queueActionErrorCode(error) === "queued_comment_order_mismatch") {
+        setVisibleError("An earlier message is waiting. Send or discard it first. Your message is still queued.");
+        return;
+      }
       if (hiddenCommentIds?.has(commentId) && attemptKey) {
         // Keep the bubble and this revision's explicit retry. A late rejection
         // must not attach itself to a newer revision or resurrect a delivered row.

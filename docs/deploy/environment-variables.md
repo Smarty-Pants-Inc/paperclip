@@ -23,7 +23,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_DEPLOYMENT_MODE` | `local_trusted` | Runtime mode override |
 | `PAPERCLIP_DEPLOYMENT_EXPOSURE` | `private` | Exposure policy when deployment mode is `authenticated` |
 | `PAPERCLIP_API_URL` | (auto-derived) | Paperclip API base URL. When set externally (e.g., via Kubernetes ConfigMap, load balancer, or reverse proxy), the server preserves the value instead of deriving it from the listen host and port. Useful for deployments where the public-facing URL differs from the local bind address. |
-| `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL` | (board public origin) | Optional HTTPS origin for native chat provider webhooks when ingress and the board use different hosts. Must have no credentials, path, query, or fragment; invalid configuration refuses startup. Used only for provider callback URLs, not board links, authentication, trusted hosts, or identity confirmation. In `authenticated` mode with `private` exposure, also add the ingress hostname to `PAPERCLIP_ALLOWED_HOSTNAMES`. Otherwise the private-hostname guard rejects provider callbacks with 403 before they reach the webhook route. The guard reads `X-Forwarded-Host` before `Host`, so a reverse proxy that rewrites `Host` but forwards the original `X-Forwarded-Host` still gets 403. |
+| `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL` | (Paperclip public origin) | Optional HTTPS origin for native chat provider webhooks when ingress and Paperclip use different hosts. Must have no credentials, path, query, or fragment; invalid configuration refuses startup. Used only for provider callback URLs, not app links, authentication, trusted hosts, or identity confirmation. In `authenticated` mode with `private` exposure, also add the ingress hostname to `PAPERCLIP_ALLOWED_HOSTNAMES`. Otherwise the private-hostname guard rejects provider callbacks with 403 before they reach the webhook route. The guard reads `X-Forwarded-Host` before `Host`, so a reverse proxy that rewrites `Host` but forwards the original `X-Forwarded-Host` still gets 403. |
 | `PAPERCLIP_RUNNER_PUBLIC_URL` | (unset) | Explicit `wss://` base URL used only when a remote `paperclip_runner` target dials Paperclip directly. Paperclip appends `/api/runner/v1/connect/<runId>`; the reverse proxy must forward WebSocket upgrades for that route. This value is never inferred from request headers. Daytona ignores it and uses provider ingress. |
 | `PAPERCLIP_RUNNER_CA_BUNDLE_PATH` | (unset) | Optional PEM CA bundle for direct runner WSS. Platform roots remain enabled. There is no insecure TLS bypass. |
 | `PAPERCLIP_RUNNER_REMOTE_BINARY_PATH` | (host build) | Host-local path to a `paperclip-runnerd` artifact built for the remote target OS and architecture. Required when Paperclip and the remote sandbox do not share a compatible platform; build metadata and the required transport mode are verified before launch. When the sandbox image already has a `paperclip-runnerd` with the same SHA-256, Paperclip uses that copy and does not upload this file. |
@@ -34,7 +34,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
 | `PAPERCLIP_MANAGED_CONFIG` | (unset) | Trusted deployment configuration for managed features, plugins and environments. See [Managed sandbox reconciliation](#managed-sandbox-reconciliation). |
-| `PAPERCLIP_MODEL_POLICY_FILE` | (unset) | Path to the deployment's pinned model-policy table (JSON: `version`, `sha256`, `rows` with `class`, `v1_roles`, `v2_roles` (agent roles), `v2_points` (`hire`, `task_create`, `task_reassign`) and the allowed `{provider_family, model, thinking}`, `floors` (required, not empty) as model pattern to minimum level, and `exceptions` with `seat_or_role`, `model`, `thinking`, `until` and an http(s) `link`). When set, every new native Pi agent (hire, create, approval) and every agent's task create or reassign to one must name a model and reasoning level that the row for its role allows at that point, or that an unexpired recorded exception for that role or class names, at or above the floors; otherwise `422 model_policy_required`. A role on no row is refused. Set together with `PAPERCLIP_MODEL_POLICY_SHA256`. |
+| `PAPERCLIP_MODEL_POLICY_FILE` | (unset) | Path to the deployment's pinned model-policy table (JSON: `version`, `sha256`, `rows` with `class`, `v1_roles`, `v2_roles` (agent roles), optional `v2_agents` (agent ids), `v2_points` (`hire`, `task_create`, `task_reassign`) and the allowed `{provider_family, model, thinking}`, `floors` (required, not empty) as model pattern to minimum level, and `exceptions` with `seat_or_role`, `model`, `thinking`, `until` and an http(s) `link`). When set, every new native Pi agent (hire, create, approval) and every agent's task create or reassign to one must name a model and reasoning level that its row allows, or that an unexpired recorded exception for that agent, role or class names, at or above the floors; otherwise `422 model_policy_required`. Its row is the one whose `v2_agents` lists the agent (at every point; an agent on two rows is refused), else the one whose `v2_roles` holds its role and whose `v2_points` holds the point. An agent and role on no row are refused. Set together with `PAPERCLIP_MODEL_POLICY_SHA256`. |
 | `PAPERCLIP_MODEL_POLICY_SHA256` | (unset) | Expected digest: the table's own `sha256` field and the SHA-256 of its canonical `{version, rows, exceptions, floors}` (sorted keys, compact separators, UTF-8) must both equal it. A missing, unreadable, malformed or mismatched file refuses every new agent and assignment (`503 model_policy_unavailable`). With neither variable set there is no policy; with only one set, the server refuses as above. |
 
 Daytona connectivity for `paperclip_runner` uses authenticated provider
@@ -125,23 +125,23 @@ admission exceptions and additional connection owners.
 ### Webhook-only chat ingress
 
 Keep `PAPERCLIP_PUBLIC_URL` (or the explicit authentication public URL) pointed
-at the actual board. If the board is private, set
+at the Paperclip instance. If the instance is private, set
 `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL=https://chat-ingress.example.com` and forward
 only `POST /api/chat-webhooks/*` from that host. Provider signatures still gate
 ingress; this variable does not expose routes or grant provider access.
-Never forward the private `local_trusted` board through a public tunnel.
+Never forward the private `local_trusted` instance through a public tunnel.
 
 In Paperclip Cloud, chat callback URLs and account-linking URLs follow the
 instance's signed canonical origin after a warm instance is claimed, without
 requiring a restart. An explicit `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL` still takes
-precedence for provider callbacks only; board links follow the claimed origin.
+precedence for provider callbacks only; Paperclip links follow the claimed origin.
 Existing provider-side callback settings must be updated if they were created
 with an old URL.
 
-Task links in external messages require an externally safe HTTPS board URL.
-Local/private board URLs are omitted with instructions to open the task in
-Paperclip; the public webhook host is never substituted for the board. Identity
-confirmation stays on the board and requires the user to be able to reach it.
+Task links in external messages require an externally safe HTTPS Paperclip URL.
+Local/private Paperclip URLs are omitted with instructions to open the task in
+Paperclip; the public webhook host is never substituted for a user. Identity
+confirmation takes place in Paperclip and requires the user to be able to reach it.
 
 ### Preinstalled remote runner images
 

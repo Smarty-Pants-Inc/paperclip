@@ -405,6 +405,8 @@ export async function resolveManagedGitHubIdentitySelection(
     explicitGrantId?: string;
     repository?: string;
   },
+  // Separate from run context: only the gateway supplies this after matching an operator binding.
+  gatewayIssueReadConnectionId?: string,
 ): Promise<{
   configured: boolean;
   identitySource?: "personal" | "dedicated";
@@ -414,6 +416,7 @@ export async function resolveManagedGitHubIdentitySelection(
 }> {
   const connections = await db.select().from(toolConnections).where(and(
     eq(toolConnections.companyId, companyId),
+    gatewayIssueReadConnectionId ? eq(toolConnections.id, gatewayIssueReadConnectionId) : undefined,
     or(
       sql`${toolConnections.config}->'sourceTemplateKey' = '"github"'::jsonb`,
       sql`${toolConnections.transportConfig}->'sourceTemplateKey' = '"github"'::jsonb`,
@@ -500,7 +503,32 @@ export async function resolveManagedGitHubIdentitySelection(
   const shared = appSharedGrants.filter(grant => (!context.responsibleUserId || members.length > 0) &&
     (!audience.some(member => member.grantId === grant.id) || audience.some(member =>
       member.grantId === grant.id && member.subjectType === "user" && member.subjectId === context.responsibleUserId)));
-  let candidates = dedicated.length > 0 ? dedicated : disabledDedicated ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
+  if (gatewayIssueReadConnectionId) {
+    const eligible = shared.filter(grant => grant.status === "active");
+    if (eligible.length === 1) {
+      const grant = eligible[0]!;
+      return { configured: true, identitySource: "dedicated", grant, connection: connectionsById.get(grant.connectionId)! };
+    }
+    return { configured: true, error: "The GitHub issue read requires one active shared App grant" };
+  }
+  // An agent's own App grant answers first for the repositories saved on its
+  // connection, the ones its token is minted for (no GitHub call here). For
+  // another repository a shared App that serves it answers, and if none does,
+  // the own grant still does. Only the App method saves such a list; another
+  // own grant answers for any repository. Never a person's grant.
+  const requested = context.repository?.trim().toLowerCase();
+  const servingDedicated = requested ? dedicated.filter(grant => {
+    const connection = connectionsById.get(grant.connectionId)!;
+    if (!isGitHubAppConnection(connection)) return true;
+    const config = connection.config.methodConfig as Record<string, unknown> | undefined;
+    const saved = typeof config?.repositories === "string"
+      ? config.repositories.split(/[,\n]/).map(repo => repo.trim().toLowerCase()).filter(Boolean)
+      : [];
+    return saved.length === 0 || saved.includes(requested)
+      || (!requested.includes("/") && saved.some(repo => repo.split("/")[0] === requested));
+  }) : dedicated;
+  let candidates = servingDedicated.length > 0 ? servingDedicated : dedicated.length > 0 && shared.length === 0 ? dedicated
+    : disabledDedicated || dedicated.length > 0 ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
   const identitySource = dedicated.length > 0 || (shared.length > 0 && candidates === shared) ? "dedicated" as const : "personal" as const;
   // Shared App installations authorize repositories, not GitHub user identities.
   // Restrict this exception to one grant per connection; personal, dedicated and
@@ -524,9 +552,9 @@ export async function resolveManagedGitHubIdentitySelection(
       const hasSavedMatch = eligible.some(match => match.listed);
       matching = eligible.filter(match => !hasSavedMatch || match.listed).map(match => match.grant);
     }
-    if (repository && matching.length === 0) return { configured: true, identitySource,
+    if (repository && matching.length === 0 && dedicated.length === 0) return { configured: true, identitySource,
       error: `No managed GitHub identity is available for this run for repository ${repository}` };
-    candidates = matching.filter(grant => grant.id !== context.excludeGrantId).sort((a, b) => {
+    candidates = matching.length === 0 ? dedicated : matching.filter(grant => grant.id !== context.excludeGrantId).sort((a, b) => {
       const left = connectionsById.get(a.connectionId)!;
       const right = connectionsById.get(b.connectionId)!;
       return left.createdAt.getTime() - right.createdAt.getTime() || left.id.localeCompare(right.id);

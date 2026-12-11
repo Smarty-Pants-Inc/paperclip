@@ -2,6 +2,7 @@ import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
+import { WORKSPACE_PROVIDER_FAILED_CODE } from "./workspace-provider-failure.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -45,6 +46,8 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  "binding_not_allowed",
+  WORKSPACE_PROVIDER_FAILED_CODE,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 

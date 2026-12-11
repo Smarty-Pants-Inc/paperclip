@@ -50,6 +50,7 @@ import {
   type GitHubAccessSnapshot,
 } from "./tool-access/github-access-errors.js";
 import { githubDefaultOwnerApplies, githubDefaultOwnerArguments } from "./tool-access/github-default-owner.js";
+import { githubIssueReadBindingsFromEnv, githubIssueReadRepository } from "./tool-access/github-issue-read.js";
 import { toolSourceTemplateKeySql } from "./tool-access/source-template-key.js";
 import { usesClientCredentials } from "./tool-access/oauth/client-credentials.js";
 import { boundedMcpToolName, mayBeBoundedMcpToolName } from "./mcp-tool-names.js";
@@ -1760,6 +1761,11 @@ export function createToolGatewayService(
       headers: Record<string, string>;
     }
   >();
+  const githubIssueReadBindings = githubIssueReadBindingsFromEnv(process.env.PAPERCLIP_GITHUB_ISSUE_READ_BINDINGS);
+  const githubIssueReadGrants = new WeakMap<ToolGatewaySession, {
+    grant: typeof connectionGrants.$inferSelect;
+    repository: string;
+  }>();
   const connectorWasProvided = options.paperclipCloudConnector !== undefined;
   let cachedCloudConnector = options.paperclipCloudConnector ?? null;
   const currentCloudConnector = (): PaperclipCloudConnector | null => {
@@ -3258,7 +3264,7 @@ export function createToolGatewayService(
           requestedByAgentId: input.session.originatingAgentId ?? input.session.agentId,
           payload: {
             title: `Approve high-risk tool action: ${input.tool.name}`,
-            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal board approval before execution.`,
+            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal approval before execution.`,
             recommendedAction:
               "Approve only if the reviewed arguments match the intended operation.",
             risks: [
@@ -3625,6 +3631,24 @@ export function createToolGatewayService(
         connection?.config.sourceTemplateKey === "github" ||
         connection?.transportConfig?.sourceTemplateKey === "github"
       ) {
+        const issueReadRepository = tool.providerType === "mcp_remote_http"
+          ? githubIssueReadRepository(tool.upstreamToolName, parameters) : undefined;
+        if (issueReadRepository && githubIssueReadBindings.some(binding =>
+          binding.companyId === session.companyId && binding.agentId === session.agentId
+            && binding.connectionId === connection.id && binding.repository === issueReadRepository,
+        )) {
+          const selected = await resolveManagedGitHubIdentitySelection(db, session.companyId, {
+            agentId: session.agentId,
+            responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
+            allowStandingDelegation: false,
+          }, connection.id);
+          if (!selected.grant) throw new ToolGatewayHttpError(409,
+            selected.error ?? "No GitHub App grant for this issue read", "github_identity_unavailable");
+          // Keep the requested descriptor: all normal policy gates still apply.
+          // The scoped token is only minted after those gates allow dispatch.
+          githubIssueReadGrants.set(session, { grant: selected.grant, repository: issueReadRepository });
+          return tool;
+        }
         let selected = await resolveManagedGitHubIdentitySelection(
           db,
           session.companyId,
@@ -4795,6 +4819,18 @@ export function createToolGatewayService(
     grant: typeof connectionGrants.$inferSelect,
     resolveOptions: { forceRefresh?: boolean } = {},
   ): Promise<Record<string, string>> {
+    const issueRead = githubIssueReadGrants.get(session);
+    if (issueRead) {
+      if (!isGitHubAppConnection(connection) || connection.id !== issueRead.grant.connectionId || grant.id !== issueRead.grant.id) {
+        throw new ToolGatewayHttpError(409, "GitHub issue read authorization changed", "github_identity_unavailable");
+      }
+      // Force-refresh uses the same scope; never consult the regular grant's cached headers.
+      const credential = await resolveGitHubAppCredential(db, connection, grant, {
+        ...resolveOptions,
+        issueReadRepository: issueRead.repository,
+      });
+      return { Authorization: `Bearer ${credential.token}` };
+    }
     const tracked =
       session.identityContextId &&
       (connection.config.sourceTemplateKey === "github" ||
@@ -5428,6 +5464,13 @@ export function createToolGatewayService(
         "This connector is not available. Its plugin is disabled or no longer provides it.",
         "connector_unavailable",
       );
+    }
+    const issueRead = githubIssueReadGrants.get(session);
+    if (issueRead) {
+      if (!isGitHubAppConnection(connection) || connection.id !== issueRead.grant.connectionId) {
+        throw new ToolGatewayHttpError(409, "GitHub issue read authorization changed", "github_identity_unavailable");
+      }
+      return issueRead.grant;
     }
     const [run] =
       session.runId && !session.identityContextId
@@ -8416,6 +8459,10 @@ export function createToolGatewayService(
       tool,
     );
     await assertApplicationFeatureAvailable(tool.applicationKey);
+    const issueRead = githubIssueReadGrants.get(session);
+    if (issueRead && githubIssueReadRepository(entry.toolName, parameters) !== issueRead.repository) {
+      throw new ToolGatewayHttpError(403, "The dispatched tool does not match the GitHub issue read binding", "github_issue_read_scope_mismatch");
+    }
     // Recheck immediately before dispatch, including previously approved calls
     // and connections whose stored grant/catalog predates scope reduction.
     assertGoogleChatToolArgumentsSupported(connection, entry.toolName, parameters);
@@ -13248,7 +13295,7 @@ export function createToolGatewayService(
         if (!formalApproval || formalApproval.status !== "approved") {
           throw new ToolGatewayHttpError(
             409,
-            "Tool action request requires formal board approval before execution",
+            "Tool action request requires formal approval before execution",
             "formal_approval_required",
             { approvalId: actionRequest.approvalId },
           );
@@ -13931,7 +13978,7 @@ export function createToolGatewayService(
           if (!formalApproval || formalApproval.status !== "approved") {
             throw new ToolGatewayHttpError(
               409,
-              "Tool action request requires formal board approval before execution",
+              "Tool action request requires formal approval before execution",
               "formal_approval_required",
               { approvalId: actionRequest.approvalId },
             );
@@ -14432,6 +14479,7 @@ export function createToolGatewayService(
             });
           }
         }
+        const issueRead = githubIssueReadGrants.get(session);
         await writeToolCallEvent({
           invocationId,
           actionRequestId: input.approvedActionRequestId ?? null,
@@ -14454,6 +14502,7 @@ export function createToolGatewayService(
             ...(connectedMcpExecution
               ? { execution: connectedMcpExecution.execution }
               : {}),
+            ...(issueRead ? { githubIssueRead: { grantId: issueRead.grant.id, repository: issueRead.repository, permission: "issues:read" } } : {}),
           },
           tool,
         });
