@@ -137,8 +137,6 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
   }) {
     if (hasInstructionFilesystem && !task) {
       try {
-        // Missing contract fields on a restored session mean the deployed
-        // legacy format. New sessions opt into whole-directory persistence.
         const priorFileRun = taskSession?.lastRunId
           ? await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
               eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
@@ -146,6 +144,9 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         const savedFileInput = parseObject(parseObject(readRun().runnerProfileJson).nativeExecutionInput);
         const priorFileInput = Object.keys(savedFileInput).length ? savedFileInput : parseObject(parseObject(priorFileRun?.profile).nativeExecutionInput);
         const priorWorkingCopy = parseObject(parseObject(parseObject(priorFileInput.runtimeContext).instructions).workingCopy);
+        const hasLegacyWorkingCopy = priorWorkingCopy.kind === undefined
+          && readNonEmptyString(priorWorkingCopy.rootPath) !== null
+          && readNonEmptyString(priorWorkingCopy.entryPath) !== null;
         const warmFiles = nativeRuntimeResolution.kind === "native" && (supportsNativeWarmFiles({ ...nativeRuntimeResolution.profile, acpxAgent: parseObject(agent.adapterConfig).acpxAgent }) ||
           (nativeRuntimeResolution.profile.backend === "acpx_runtime" && parseObject(agent.adapterConfig).acpxAgent === "cursor")) &&
           nativeLifecyclePolicy?.mode === "warm";
@@ -175,7 +176,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         const prepareInstructions = (reuseRunId?: string) => instructionCopies.prepare({
           companyId: agent.companyId, agentId: agent.id, runId: readRun().id,
           target: executionTarget, cwd: executionWorkspace.cwd,
-          legacy: Object.keys(priorFileInput).length > 0 && priorWorkingCopy.kind !== "agent_files",
+          legacy: hasLegacyWorkingCopy,
           warm: warmFiles, reuseRunId,
           onWarmHandoff: copy => {
             instructionCopy = copy;
