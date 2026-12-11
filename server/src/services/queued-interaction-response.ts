@@ -156,12 +156,13 @@ async function hasSucceededQuestionSteer(db: Pick<Db, "select">, interaction: In
     [payload.commentId, payload.wakeCommentId, context.sourceCommentId, context.commentId, context.wakeCommentId]
       .some(value => value != null && value !== source.commentId))) return false;
   const revision = updatedAt.toISOString();
-  const body = queuedInteractionSteeringBody(interaction);
-  const digest = createHash("sha256").update(body).digest("hex");
+  const digest = createHash("sha256").update(queuedInteractionSteeringBody(interaction)).digest("hex");
 
   const reservation = sql`${agentWakeupRequests.payload}->'queuedSteeringReservations'->${id}::text`;
   const turn = sql`(${reservation})->>'expectedTurnId'`;
   const event = sql`${heartbeatRunEvents.payload}->'prpEvent'`;
+  // Compare exact UTF-8 bytes via the verified reservation digest, never bind the answer text.
+  const text = sql`${event}->'payload'->>'text'`;
   const [receipt] = await db.select({ id: heartbeatRunEvents.id }).from(agentWakeupRequests)
     .innerJoin(issues, and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId)))
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
@@ -174,7 +175,8 @@ async function hasSucceededQuestionSteer(db: Pick<Db, "select">, interaction: In
         and ${event}->>'sourceKind' = 'runner' and ${event}->>'runId' = ${heartbeatRuns.id}::text
         and ${event}->>'normalizedSessionId' = ${heartbeatRuns.nativeSessionId}::text
         and ${event}->'payload'->>'kind' = 'userMessage'
-        and coalesce(${event}->'payload'->>'text', '') collate "C" in ('', ${body})
+        and (coalesce(${text}, '') collate "C" = ''
+          or encode(sha256(convert_to(${text}, 'UTF8')), 'hex') collate "C" = (${reservation})->>'messageDigest')
         and ${event}->>'turnId' = ${turn} and ${event}->>'itemId' = (${turn}) || ':input:' || ${id}::text
         and ${heartbeatRunEvents.createdAt} >= ${heartbeatRuns.startedAt}
         and ${heartbeatRunEvents.createdAt} >= date_trunc('milliseconds', ${revision}::timestamptz)

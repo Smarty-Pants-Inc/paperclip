@@ -595,7 +595,7 @@ export function questionResponseDeliveryService(
         // Either claimant can commit; the typed head is not eligible until then.
         void import("../modules/wake-queue/index.js")
           .then(({ reconsiderQueuedCommentSteering }) => reconsiderQueuedCommentSteering(db, { companyId, issueId, agentId }))
-          .catch(err => logger.warn({ err, issueId, interactionId }, "question response steering left the answer queued"));
+          .catch(() => logger.warn({ issueId, interactionId }, "question response steering could not start; answer remains queued"));
       }
       getTelemetryClient()?.trackDynamic("question_response.delivery", {
         adapter: input.adapter,

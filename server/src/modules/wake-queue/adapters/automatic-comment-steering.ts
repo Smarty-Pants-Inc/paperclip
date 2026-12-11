@@ -1,6 +1,7 @@
 import { and, eq, isNull } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
+import { logger } from "../../../middleware/logger.js";
 import { isConversationReset } from "../../../services/agent-conversations.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { logActivity } from "../../../services/activity-log.js";
@@ -17,6 +18,13 @@ const drains = new Map<string, SteeringDrain>();
 
 function steeringScopeKey(scope: SteeringScope): string {
   return `${scope.companyId}:${scope.issueId}:${scope.agentId}`;
+}
+
+function steeringSqlState(error: unknown): string | undefined {
+  for (let cause = error, depth = 0; cause instanceof Error && depth < 4; cause = cause.cause, depth++) {
+    const code = databaseClientErrorCode(cause);
+    if (code && /^[0-9A-Z]{5}$/.test(code)) return code;
+  }
 }
 
 export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): Promise<void> {
@@ -36,10 +44,11 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
         if (!accepted) break;
       }
     } while (state.requested);
-  })();
-  void state.promise.catch(error => {
-    console.warn("automatic queued-comment steering left input pending", { issueId: scope.issueId, error });
-  }).finally(() => {
+  })().catch(error => {
+    // Drizzle exceptions can contain private input in SQL parameters or in the driver cause.
+    logger.warn({ issueId: scope.issueId, sqlState: steeringSqlState(error) }, "automatic queued-comment steering left input pending");
+  });
+  void state.promise.finally(() => {
     if (drains.get(key) !== state) return;
     drains.delete(key);
     if (state.requested) void reconsiderQueuedCommentSteering(db, scope);

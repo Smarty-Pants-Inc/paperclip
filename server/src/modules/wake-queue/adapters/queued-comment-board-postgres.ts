@@ -301,10 +301,13 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
 
   const runEvents = and(eq(heartbeatRunEvents.companyId, issue.companyId), eq(heartbeatRunEvents.agentId, wake.agentId),
     eq(heartbeatRunEvents.runId, run.id));
-  const [read] = await executor.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(runEvents,
-    eq(heartbeatRunEvents.eventType, INTERACTION_RESPONSE_READ_EVENT),
-    eq(heartbeatRunEvents.payload, { issueId: issue.id, interactionId: id, status: "answered",
-      resolvedAt: answer.resolvedAt, result: saved.interaction.result }))).limit(1);
+  const [read] = await executor.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+    .innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.id, id),
+      eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+      sql`date_trunc('milliseconds', ${issueThreadInteractions.updatedAt}) = ${response.comment.updatedAt.toISOString()}::timestamptz`))
+    .where(and(runEvents, eq(heartbeatRunEvents.eventType, INTERACTION_RESPONSE_READ_EVENT),
+      sql`${heartbeatRunEvents.payload} = jsonb_build_object('issueId', ${issue.id}::text, 'interactionId', ${id}::text,
+        'status', 'answered', 'resolvedAt', ${answer.resolvedAt}::text, 'result', ${issueThreadInteractions.result})`)).limit(1);
   if (read) return null;
 
   const [opening, earlier] = await executor.select({ at: heartbeatRunEvents.createdAt,
