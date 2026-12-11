@@ -91,8 +91,9 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         const message = lifecycleFailureMessage(failureContext, error);
         const retryRequired = lifecycleVerificationNeedsRetry(failureContext, error);
         const failureReason = lifecycleFailureReason(error);
-        if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason
-          ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(retryRequired && failureCode ? { failureCode } : {}), ...(failureReason ? { failureReason } : {}), ...(verificationFailures !== undefined ? { verificationFailures } : {}) })
+        const environmentUnavailable = failureCode === "test_environment_unavailable";
+        if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason || environmentUnavailable
+          ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(retryRequired && failureCode ? { failureCode } : {}), ...(failureReason ? { failureReason } : {}), ...(verificationFailures !== undefined ? { verificationFailures } : {}), ...(environmentUnavailable ? { environmentUnavailable } : {}) })
           : store.defer(agent, owner, message, new Date()))) continue;
         return;
       } finally {
