@@ -237,6 +237,7 @@ function SortableQueuedMessage({
   sender,
   busy,
   queueMutationDisabled,
+  hasReorderPeer,
   action,
   autoSteerSecondsLeft,
   onEdit,
@@ -252,6 +253,7 @@ function SortableQueuedMessage({
   sender: QueuedMessageSender | null;
   busy: boolean;
   queueMutationDisabled: boolean;
+  hasReorderPeer: boolean;
   action: QueueAction;
   /** Seconds until this message is steered automatically, or null when it waits in the queue. */
   autoSteerSecondsLeft: number | null;
@@ -267,10 +269,8 @@ function SortableQueuedMessage({
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
   const preview = stripStandaloneImageEmbeds(body).replace(/\s+/g, " ").trim();
   const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
-  const sortable = useSortable({
-    id: entry.comment.id,
-    disabled: queueMutationDisabled || immutableResponse,
-  });
+  const reorderDisabled = queueMutationDisabled || immutableResponse || !hasReorderPeer;
+  const sortable = useSortable({ id: entry.comment.id, disabled: reorderDisabled });
   const style = {
     transform: CSS.Transform.toString(sortable.transform),
     transition: sortable.transition,
@@ -300,7 +300,7 @@ function SortableQueuedMessage({
         ref={sortable.setActivatorNodeRef}
         {...sortable.attributes}
         {...sortable.listeners}
-        disabled={queueMutationDisabled || immutableResponse}
+        disabled={reorderDisabled}
         aria-label={`Reorder queued message: ${label || "Images"}`}
         className="flex h-7 w-7 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
       >
@@ -827,6 +827,7 @@ function TaskChatQueuedMessageQueue({
                 sender={sender}
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
+                hasReorderPeer={ids.length > 1}
                 action={action}
                 autoSteerSecondsLeft={(() => {
                   const deadline = autoSteerDeadlines.get(entry.comment.id);
