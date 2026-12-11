@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
   activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
-  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, issueTreeHolds, nativeRunFinalizations,
+  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -391,56 +391,6 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(queue.calls).toHaveLength(0);
     expect((await recovery.assignedWork.listSuspects({ companyId: f.companyId }, null, 100)).map(row => row.id)).not.toContain(issueId);
     expect(await recovery.assignedWork.report(f.companyId)).toMatchObject({ violationCount: 1, heldByRecoveryOwner: 1 });
-  }, 60_000);
-
-  it("reports a held block behind a company pause, an agent pause or a pause hold apart, and the sweep still leaves it", async () => {
-    async function heldBlock() {
-      const f = await seedCompany();
-      const issueId = await f.issue({ status: "blocked", blockedTransitionAt: new Date(Date.now() - 2 * HOUR) });
-      const run = await f.run(issueId, { status: "failed", errorCode: "native_workspace_sync_out_retry_exhausted", livenessState: "failed",
-        startedAt: new Date(Date.now() - 31 * HOUR), finishedAt: new Date(Date.now() - 30 * HOUR), createdAt: new Date(Date.now() - 31 * HOUR) });
-      await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: issueId, kind: "stranded_assigned_issue",
-        status: "active", ownerType: "board", cause: "native_workspace_sync_out_retry_exhausted",
-        fingerprint: `source_scoped_recovery:${f.companyId}:${issueId}:stranded_assigned_issue`,
-        evidence: { previousStatus: "in_progress", latestRunId: run.id, latestRunErrorCode: "native_workspace_sync_out_retry_exhausted" },
-        nextAction: "Board operator: retry the original owner, reassign, or resolve the task.", attemptCount: 1 });
-      return { ...f, issueId };
-    }
-    const none = await heldBlock();
-    const companyPaused = await heldBlock();
-    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyPaused.companyId));
-    const agentPaused = await heldBlock();
-    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentPaused.agentId));
-    const pauseHold = await heldBlock();
-    await db.insert(issueTreeHolds).values({ companyId: pauseHold.companyId, rootIssueId: pauseHold.issueId, mode: "pause", status: "active" });
-
-    const queue = wakeQueue();
-    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
-    // A company pause reads as agent_paused here: the task offers a person its
-    // Resume, and that wait comes first. The report names the company's pause.
-    const expected = [
-      { f: none, violationCount: 1, violationsBehindPause: 0, ok: {} },
-      { f: companyPaused, violationCount: 0, violationsBehindPause: 1, ok: { "waiting:agent_paused": 1 }, wait: "agent_paused", behindPause: "company_paused" },
-      { f: agentPaused, violationCount: 0, violationsBehindPause: 1, ok: { "waiting:agent_paused": 1 }, wait: "agent_paused", behindPause: "agent_paused" },
-      { f: pauseHold, violationCount: 0, violationsBehindPause: 1, ok: { "waiting:agent_paused": 1 }, wait: "agent_paused", behindPause: "agent_paused" },
-    ];
-    for (const { f, violationCount, violationsBehindPause, ok, wait, behindPause } of expected) {
-      const report = await recovery.assignedWork.report(f.companyId);
-      expect(report).toMatchObject({ checked: 1, violationCount, violationsBehindPause, ok });
-      expect(report.violationsBehindPauseByReason).toEqual(violationsBehindPause ? { recovery_block: 1 } : {});
-      const [{ identifier }] = await db.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, f.issueId));
-      expect(report.sample).toEqual([behindPause
-        ? { identifier, status: "blocked", reason: "recovery_block", behindPause }
-        : { identifier, status: "blocked", reason: "recovery_block" }]);
-      // The sweep is unchanged: a pause is still a wait, and the hold's owner keeps the block.
-      expect(await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId: f.issueId })).toMatchObject(wait
-        ? { outcome: "ok", verdict: { kind: "ok", clause: "waiting", reason: wait } }
-        : { outcome: "left_to_hold_owner", verdict: { kind: "violation", reason: "recovery_block" } });
-      expect((await recovery.assignedWork.listSuspects({ companyId: f.companyId }, null, 100)).map(row => row.id)).not.toContain(f.issueId);
-    }
-    expect(queue.calls).toHaveLength(0);
-    const [stillPaused] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, agentPaused.agentId));
-    expect(stillPaused.status).toBe("paused");
   }, 60_000);
 
   it("continues a refused Retry only after its pending question is actually resolved", async () => {

@@ -1149,8 +1149,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const summary = { checked: rows.length, openTasks: Number(total?.count ?? rows.length), truncated,
       violationCountIsLowerBound: truncated, ok: {} as Record<string, number>,
       violations: {} as Record<string, number>, violationCount: 0, heldByRecoveryOwner: 0, staleBlocked: 0, settling: 0,
+      sample: [] as Array<{ identifier: string | null; status: string; reason: string }>,
       violationsBehindPause: 0, violationsBehindPauseByReason: {} as Record<string, number>,
-      sample: [] as Array<{ identifier: string | null; status: string; reason: string; behindPause?: PauseWait }> };
+      violationsBehindPauseSample: [] as Array<{ identifier: string | null; status: string; reason: string; behindPause: PauseWait }> };
     for (let index = 0; index < rows.length; index += 200) {
       const batch = rows.slice(index, index + 200);
       const facts = await loadFacts(companyId, batch);
@@ -1173,7 +1174,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             summary.violationsBehindPause += 1;
             const reason = behind.verdict.reason;
             summary.violationsBehindPauseByReason[reason] = (summary.violationsBehindPauseByReason[reason] ?? 0) + 1;
-            if (summary.sample.length < 20) summary.sample.push({ identifier: issue.identifier, status: issue.status, reason, behindPause: behind.pause });
+            if (summary.violationsBehindPauseSample.length < 20) {
+              summary.violationsBehindPauseSample.push({ identifier: issue.identifier, status: issue.status, reason, behindPause: behind.pause });
+            }
           }
         } else if (verdict.kind === "settling") summary.settling += 1;
         else if (verdict.kind === "violation") {
