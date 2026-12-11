@@ -58,7 +58,6 @@ function makeCompany(id: string): Company {
     defaultDecisionOwnerUserId: null,
     budgetOwnerUserId: null,
     requireBoardApprovalForNewAgents: false,
-    instructionsPrefix: null,
     interactionResolverGovernance: {},
     feedbackDataSharingEnabled: false,
     feedbackDataSharingConsentAt: null,

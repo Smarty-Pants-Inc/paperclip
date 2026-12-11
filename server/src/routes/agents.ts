@@ -140,7 +140,7 @@ import { inheritNativeRunnerAdapterConfig, nativeRunnerHireProvider } from "../s
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
-import { instructionPath } from "../services/agent-instruction-files.js";
+import { instructionBytes, instructionPath } from "../services/agent-instruction-files.js";
 import { agentInstructionsBundleMode, deriveBundleState } from "../services/agent-instructions.js";
 import {
   agentService,
@@ -2723,6 +2723,29 @@ export function agentRoutes(
     return path.resolve(cwd, trimmed);
   }
 
+  function hasExplicitInstructionsBundle(adapterConfig: Record<string, unknown>): boolean {
+    return Boolean(asNonEmptyString(adapterConfig.instructionsBundleMode))
+      || Boolean(asNonEmptyString(adapterConfig.instructionsRootPath))
+      || Boolean(asNonEmptyString(adapterConfig.instructionsEntryFile))
+      || Boolean(asNonEmptyString(adapterConfig.instructionsFilePath))
+      || Boolean(asNonEmptyString(adapterConfig.agentsMdPath));
+  }
+
+  // The company instructions prefix makes a new agent's entry file longer. The composed entry is checked against
+  // the instructions size limit before the agent row is created, so an over-limit result creates nothing.
+  async function assertNewAgentEntryFitsCompanyPrefix(
+    company: { instructionsPrefix?: string | null },
+    agent: { role: string; adapterType: string; adapterConfig?: unknown },
+    input?: { files: Record<string, string>; entryFile?: string },
+  ): Promise<void> {
+    if (!company.instructionsPrefix?.trim() || !adapterSupportsInstructionsBundle(agent.adapterType)) return;
+    if (hasExplicitInstructionsBundle(asRecord(agent.adapterConfig) ?? {})) return;
+    const entryFile = input?.entryFile ?? "AGENTS.md";
+    const files = input?.files
+      ?? await loadDefaultAgentInstructionsBundle(resolveDefaultAgentInstructionsBundleRole(agent.role));
+    instructionBytes(withCompanyInstructionsPrefix(files[entryFile] ?? "", company.instructionsPrefix));
+  }
+
   async function materializeDefaultInstructionsBundleForNewAgent<T extends {
     id: string;
     companyId: string;
@@ -2739,13 +2762,7 @@ export function agentRoutes(
     }
 
     const adapterConfig = asRecord(agent.adapterConfig) ?? {};
-    const hasExplicitInstructionsBundle =
-      Boolean(asNonEmptyString(adapterConfig.instructionsBundleMode))
-      || Boolean(asNonEmptyString(adapterConfig.instructionsRootPath))
-      || Boolean(asNonEmptyString(adapterConfig.instructionsEntryFile))
-      || Boolean(asNonEmptyString(adapterConfig.instructionsFilePath))
-      || Boolean(asNonEmptyString(adapterConfig.agentsMdPath));
-    if (hasExplicitInstructionsBundle) {
+    if (hasExplicitInstructionsBundle(adapterConfig)) {
       const nextAdapterConfig = { ...adapterConfig };
       const hadLegacyPrompt =
         Object.prototype.hasOwnProperty.call(nextAdapterConfig, "promptTemplate")
@@ -5069,6 +5086,8 @@ export function agentRoutes(
           return agent;
         }
         : svcLifecycle.requestHire;
+      await assertNewAgentEntryFitsCompanyPrefix(company, { role: normalizedHireInput.role ?? "general",
+        adapterType: normalizedHireInput.adapterType ?? "process", adapterConfig: normalizedHireInput.adapterConfig }, instructionsBundle);
       const createdAgent = await requestHire(
         companyId,
         {
@@ -5381,6 +5400,8 @@ export function agentRoutes(
 
     const managedBinding = normalizedRuntimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedRuntimeConfig.aiConnection) : undefined;
     const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true) : undefined;
+    await assertNewAgentEntryFitsCompanyPrefix(company, { role: createInput.role ?? "general", adapterType: createInput.adapterType ?? "process",
+      adapterConfig: normalizedAdapterConfig }, instructionsBundle);
     const createdAgent = await svcLifecycle.requestHire(
       companyId,
       {

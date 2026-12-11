@@ -431,9 +431,9 @@ export function CompanySettings() {
           >
             {instructionsPrefixMutation.isPending ? "Saving..." : "Save prefix"}
           </Button>
-          {instructionsPrefixMutation.isError && (
+          {instructionsPrefixMutation.error ? (
             <span className="text-xs text-destructive">{describeError(instructionsPrefixMutation.error).body}</span>
-          )}
+          ) : null}
         </div>
       </div>
 

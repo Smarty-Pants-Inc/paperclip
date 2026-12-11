@@ -50,7 +50,7 @@ export interface Company {
    * is unchanged; a leading older copy, marked by this text's own first and
    * last lines, is replaced rather than repeated.
    */
-  instructionsPrefix: string | null;
+  instructionsPrefix?: string | null;
   interactionResolverGovernance: InteractionResolverGovernance;
   feedbackDataSharingEnabled: boolean;
   feedbackDataSharingConsentAt: Date | null;
