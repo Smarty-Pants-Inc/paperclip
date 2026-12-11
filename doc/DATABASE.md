@@ -216,9 +216,12 @@ still apply, including `prepare: false` and simple-protocol execution. With the
 setting unset, ORM queries keep their existing unprepared behavior and tagged
 SQL uses the driver default. With `false`, preparation stays disabled.
 
-With `true`, a database client and its private pools prepare at most 1,000
-distinct SQL texts, and never a text longer than 8 KB; other texts run
-unprepared. A transaction-mode pooler
+With `true`, a database client and its private pools admit up to 1,000 distinct
+SQL texts for preparation. The usual limit is 8,192 characters per text. One
+slot can hold a SELECT explicitly marked by the application, up to 22,528
+characters. The slot is shared by the pools and is not freed if the statement
+is demoted. The assigned-work sweep uses it for a company-and-issue lookup,
+not for a page of issues. Other long texts run unprepared. A transaction-mode pooler
 (PgBouncer 1.22 or later, Neon `-pooler` hosts) shares prepared statements by
 SQL text across clients, so after a migration changes a column type, the
 pooler's statement for an affected text keeps failing with `cached plan must

@@ -15,6 +15,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Link, useNavigate } from "@/lib/router";
 import { agentRouteRef, cn, relativeTime } from "@/lib/utils";
+import { agentDisplayStatus } from "@/lib/agent-status-presentation";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
 
 export interface AgentConversationSidebarProps {
@@ -209,6 +210,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
                   <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
                     <span className="truncate text-sm font-medium">{agent.name}</span>
                     {agent.status === "terminated" && <span className="shrink-0 text-xs text-muted-foreground">Terminated</span>}
+                    {agentDisplayStatus(agent) === "verifying" && <span className="shrink-0 text-xs text-muted-foreground">Verifying</span>}
                     {activity && <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">{relativeTime(activity.at)}</span>}
                   </span>
                   <span className={cn("text-xs text-muted-foreground", activity ? "line-clamp-2 h-8 leading-4 wrap-anywhere" : "truncate")}>{previews[agent.id] || (agent.title ?? agent.role)}</span>

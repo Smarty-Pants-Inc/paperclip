@@ -15,6 +15,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
+  LONG_PREPARED_SELECT_HINT,
   nativeRunFinalizations,
   statusDecisions,
   type Db,
@@ -642,7 +643,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
           and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz)
         and not ${queuedRunStalledSql(aliasedRun("r"), at)})`;
-    return db.select({ id: issues.id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
+    // Reserve the long-plan slot for the measured point lookup, not the paged or variable-shape scans.
+    const id = scope.companyId && scope.issueId && !scope.issueIds && !scope.createdAfter && !scope.changed && !cursor
+      ? sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`
+      : issues.id;
+    return db.select({ id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
       scope.companyId ? eq(issues.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issues.id, scope.issueId) : undefined,
       scope.issueIds ? inArray(issues.id, scope.issueIds) : undefined,
