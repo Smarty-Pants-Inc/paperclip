@@ -12,7 +12,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-wo
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
-import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
+import { hasAcknowledgedNativeLifecycleStopIntent, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
@@ -973,6 +973,11 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   }
   if (!existing.length) {
     await notifyQueuedRunDispatch(tx, { companyId: issue.companyId });
+    // A terminate, lifecycle stop or archive that the live session acknowledged is settled by that
+    // executor itself, after its close saves the session under its claim (native-session-executor).
+    // Taking a live claim here makes that save fail as a lost owner. Settle only a row nobody holds:
+    // the exact negation of the checkpoint fence's active-owner test.
+    const executorSettles = run.status === "cancelled" && hasAcknowledgedNativeLifecycleStopIntent(run);
     await tx
       .update(nativeRunFinalizations)
       .set({
@@ -989,6 +994,9 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
           eq(nativeRunFinalizations.companyId, issue.companyId),
           eq(nativeRunFinalizations.runId, run.id),
           isNull(nativeRunFinalizations.resultId),
+          executorSettles ? sql`(${nativeRunFinalizations.leaseOwner} is null
+            or ${nativeRunFinalizations.leaseExpiresAt} is null
+            or ${nativeRunFinalizations.leaseExpiresAt} <= clock_timestamp())` : undefined,
         ),
       );
     await issueRecoveryActionService(tx).upsertSourceScoped({

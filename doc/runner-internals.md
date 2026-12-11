@@ -624,6 +624,11 @@ or cancelled result must retire that session and collect its managed files befor
 heartbeat stops the reusable sandbox. A later retry can resume the same sandbox
 without inheriting the stopped provider transport.
 
+A terminate, lifecycle stop or company archive that the live session acknowledged
+still blocks the task and opens its incident at once, but the issue release leaves
+the run's coordinator claim to the executor while that claim is live. The executor's
+close then saves the session under its own claim and settles the row itself.
+
 A stopped run has no accepted result, so `publishStoppedNativeSession` moves the
 task's session link to it after its environment lease is released. It does so
 only for an acknowledged Stop whose turn the provider accepted and then ended
