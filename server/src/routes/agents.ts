@@ -4893,7 +4893,6 @@ export function agentRoutes(
         throw unprocessable("The caller must use the paperclip_runner adapter");
       }
       if (nativeRunnerHireProvider(caller.adapterConfig) === "pi_rpc") throw piHireChoiceError(["model", "piRpcThinkingLevel"]);
-      if (agentHarnessType(caller.adapterType, caller.adapterConfig) === "codex_local") throw nativeCodexHireChoiceError(["model", "modelReasoningEffort"]);
       if (Object.keys(requestedHireConfig).length || Object.keys(hireInput.runtimeConfig ?? {}).length || hireInput.defaultEnvironmentId !== undefined) {
         throw unprocessable("inheritRuntimeFrom=caller cannot be combined with adapterConfig, runtimeConfig, or defaultEnvironmentId");
       }
@@ -4911,6 +4910,7 @@ export function agentRoutes(
         hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role);
       }
     }
+    const inheritedHireConfig = inheritRuntimeFrom === "caller" ? hireInput.adapterConfig : undefined;
     Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner, pluginWorkers: options.pluginWorkerManager,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     if (inheritRuntimeFrom !== "caller") {
@@ -4918,6 +4918,9 @@ export function agentRoutes(
         hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
       }
       hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig, false, hireInput.role, submittedNativeHire);
+    } else if (inheritedHireConfig && hireInput.adapterType === "paperclip_runner" && agentHarnessType(hireInput.adapterType, hireInput.adapterConfig) === "codex_local") {
+      // Validate only stored picks, without applying defaults or rewriting inherited settings.
+      applyReasoningCreateDefaults(hireInput.adapterType, inheritedHireConfig, inheritedHireConfig, false, hireInput.role, true);
     }
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;

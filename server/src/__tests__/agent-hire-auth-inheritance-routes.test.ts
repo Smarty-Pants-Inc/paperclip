@@ -825,10 +825,18 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Inherited Codex Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
     });
+    if (model === undefined) {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.details).toMatchObject({ code: "agent_runner_config_incompatible", fields: ["model"] });
+      expect(res.body.error).toContain("hiring-models");
+      const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+      expect(companyAgents).toEqual([{ id: parent.id }]);
+      return;
+    }
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
     expect(child!.adapterConfig.modelReasoningEffort).toBe("high");
-    expect(child!.adapterConfig.model).toBe(model ?? "gpt-6.1-sol");
+    expect(child!.adapterConfig.model).toBe(model);
     expect(child!.defaultEnvironmentId).toBe(environmentId);
   });
 
