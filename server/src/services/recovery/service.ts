@@ -7150,6 +7150,7 @@ export function recoveryService(
                     inArray(nativeRunFinalizations.phase, [
                       "observed", "workspace_finalizing", "ready_for_assessment",
                       "arbitrating", "retryable_failure",
+                      ...(crossProcessWorkEnabled() ? ["committed"] : []),
                     ]),
                   ),
                   and(
