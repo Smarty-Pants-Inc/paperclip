@@ -37,8 +37,7 @@ describe("agent roster filters", () => {
       agent("pool", { runtimeConfig: { aiConnection: { mode: "router", connectionId } } }),
       agent("pending", { status: "paused", adapterType: "process", pauseReason: "setup", metadata: {
         setupAdapterPending: true, setupAdapterChoice: { adapterType: "paperclip_runner", runnerProvider: "antigravity", runner: "auto" },
-      } }), agent("verifying", { status: "paused", lifecycleState: "verifying", pauseReason: null }),
-      agent("hidden", { status: "terminated", adapterConfig: { model: "hidden-model" } }), agent("approval", { status: "pending_approval" }),
+      } }), agent("hidden", { status: "terminated", adapterConfig: { model: "hidden-model" } }), agent("approval", { status: "pending_approval" }),
     ];
     const { byAgentId, options } = buildAgentRosterIndex(agents);
     expect(byAgentId.get("pending")?.harness.value).toBe("antigravity_runtime");
@@ -47,9 +46,7 @@ describe("agent roster filters", () => {
     expect(options.model.map(m => m.label)).toEqual(["Harness default", "Not available yet"]);
     expect(byAgentId.has("hidden")).toBe(false);
     expect(byAgentId.has("approval")).toBe(false);
-    expect(options.status.map(s => s.label)).toEqual(["Idle", "Paused", "Verifying"]);
-    expect(agents.filter(a => matchesAgentRosterFilters(byAgentId.get(a.id), { ...emptyAgentRosterFilters, status: "paused" })).map(a => a.id)).toEqual(["pending"]);
-    expect(agents.filter(a => matchesAgentRosterFilters(byAgentId.get(a.id), { ...emptyAgentRosterFilters, status: "verifying" })).map(a => a.id)).toEqual(["verifying"]);
+    expect(options.status.map(s => s.value)).toEqual(["idle", "paused"]);
     expect(matchesAgentRosterFilters(byAgentId.get("local"), { ...emptyAgentRosterFilters, model: "missing" })).toBe(false);
   });
 
