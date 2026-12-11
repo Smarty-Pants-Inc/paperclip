@@ -5,12 +5,16 @@ const nativeEffortKeys = ["modelReasoningEffort", "reasoningEffort", "effort"];
 
 function effortKeys(adapterType: string, config: Record<string, unknown>): readonly string[] {
   switch (adapterType) {
-    case "paperclip_runner":
-      if (config.provider === undefined || config.provider === "codex") return nativeEffortKeys;
-      if (config.provider !== "acpx") return [];
-      if (config.acpxAgent === "pi") return ["piThinkingLevel"];
-      if (config.acpxAgent === undefined || config.acpxAgent === "claude" || config.acpxAgent === "grok") return nativeEffortKeys;
+    case "paperclip_runner": {
+      // Match the provider profile's nullish defaults, including an explicit null in an approval payload.
+      const provider = config.provider ?? "codex";
+      if (provider === "codex") return nativeEffortKeys;
+      if (provider !== "acpx") return [];
+      const agent = config.acpxAgent ?? "claude";
+      if (agent === "pi") return ["piThinkingLevel"];
+      if (agent === "claude" || agent === "grok") return nativeEffortKeys;
       return [];
+    }
     case "codex_local": return ["modelReasoningEffort", "reasoningEffort"];
     case "claude_local":
     case "kimi_local": return ["effort"];
