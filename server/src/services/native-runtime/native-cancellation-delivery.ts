@@ -68,7 +68,10 @@ async function fenceUnregisteredClaimOwner(db: Db, runId: string, bootId: string
 
 /** The accepting HTTP server waits for the real owner's audited ACK. Subscribe
  * before reading so a commit between admission and subscription cannot be lost.
- * The existing intent remains recoverable after timeout or process replacement. */
+ * The existing intent remains recoverable after timeout or process replacement.
+ * An owner that stopped its startup before any provider turn acknowledges
+ * without dispatch and records that proof; that ACK completes the Stop too.
+ * Any other no-op ACK does not: the remote execution may still be alive. */
 export function waitForNativeCancellation(db: Db, input: { companyId: string; runId: string; intentId: string }, timeoutMs = 20_000) {
   return waitForNativeCommandAck(db, DELIVERY_QUEUES.nativeCancellation, input.runId, timeoutMs,
     () => new Error("native_cancellation_pending_recovery"), async () => {
@@ -76,8 +79,9 @@ export function waitForNativeCancellation(db: Db, input: { companyId: string; ru
         .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
       const intent = object(run?.result?.nativeCancellation);
       if (intent.intentId !== input.intentId) throw new Error("native_cancellation_intent_conflict");
-      if (intent.dispatchState === "acknowledged" && intent.dispatched === true && typeof intent.acknowledgementAuditId === "string") {
-        return { dispatched: true as const, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
+      if (intent.dispatchState === "acknowledged" && (intent.dispatched === true || intent.beforeProviderTurn === true)
+        && typeof intent.acknowledgementAuditId === "string") {
+        return { dispatched: intent.dispatched === true, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
           auditId: intent.acknowledgementAuditId };
       }
     });
