@@ -212,7 +212,8 @@ The response contains:
 - `heldByRecoveryOwner`: violations that are blocked under an active recovery hold, which the hold's owner continues.
 - `staleBlocked`: tasks blocked by recovery more than 7 days ago. They are reported, not continued.
 - `settling`: tasks whose last run ended moments ago and are checked again shortly.
-- `sample`: up to 20 violations with the task identifier, status and reason.
+- `violationsBehindPause` and `violationsBehindPauseByReason`: tasks that wait on a pause (counted in `ok` as `waiting:company_paused` or `waiting:agent_paused`) and would be violations if the pause were lifted, with counts by violation reason. Only the pause itself is lifted: the company's pause, a pause hold on the task's tree, or the agent's `paused` status. A task whose agent is missing, terminated, awaiting setup or held still counts as a wait. These tasks are not in `violationCount`, and Paperclip does not continue them, so a pause never wakes an agent. While a company or agent is paused, `violationCount` can drop to 0 while tasks are still stuck; add `violationsBehindPause` to count them. Blocks older than 7 days are left out, as in `staleBlocked`.
+- `sample`: up to 20 violations with the task identifier, status and reason. A violation behind a pause also has `behindPause` (`company_paused` or `agent_paused`).
 
 ## Org Chart
 

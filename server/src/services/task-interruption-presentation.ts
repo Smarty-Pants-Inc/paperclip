@@ -647,6 +647,15 @@ async function loadInterruptionWave2(params: {
   };
 }
 
+/** The pause inputs of one projection; `lift` projects them as not paused. A
+ * budget stop keeps its pause reason, so it still waits on a person. */
+function pauseInputs(agent: ProjectionState["agent"], company: ProjectionState["company"], paused: boolean, lift: boolean):
+  Pick<ProjectionState, "agent" | "company" | "paused"> {
+  if (!lift) return { agent, company, paused };
+  return { agent: agent?.status === "paused" ? { ...agent, status: "idle" } : agent,
+    company: company?.status === "paused" ? { ...company, status: "active" } : company, paused: false };
+}
+
 /** A scheduled retry has no outcome yet, so its provider failure is read from
  * the predecessor it retries: the countdown keeps its reason.
  * Batch list reads rather than doing seven queries per row. Keep run logs and
@@ -657,6 +666,10 @@ export async function taskInterruptionPresentations(
   input: ProjectionIssue[],
   options?: {
     observePhase?: ObservedSubphaseRunner<IssueListInterruptionSubphase>;
+    /** Project each task as if its company, its agent and its task tree were
+     * not paused (a paused project and a budget stop still count). Only for
+     * read-only reports of what a pause hides: it reports no failure. */
+    liftPause?: boolean;
   },
 ) {
   const selected = input.filter(issue => issue.companyId === companyId);
@@ -948,8 +961,8 @@ export async function taskInterruptionPresentations(
       projectAccessAllowed: denied?.length === 0,
       projectAccessProjectId: denied?.includes(issue.projectId ?? "") ? issue.projectId : null,
       workspaceSelectionAvailable: required?.available ?? false,
-      agent: agentMap.get(issue.assigneeAgentId ?? ""), project: projectMap.get(issue.projectId ?? ""),
-      company: companyRows[0], paused: pauses.has(issue.id), approval: approvalsSet.has(issue.id), question: questions.has(issue.id),
+      ...pauseInputs(agentMap.get(issue.assigneeAgentId ?? ""), companyRows[0], pauses.has(issue.id), options?.liftPause === true),
+      project: projectMap.get(issue.projectId ?? ""), approval: approvalsSet.has(issue.id), question: questions.has(issue.id),
       ownerStopRequired: ownerStopRequired.has(`${issue.id}:${facts.run?.id}`),
       unidentifiedLaunchConfirmable: confirmableLaunches.has(issue.id),
       admissionWait: admissionWaitMap.get(issue.id),
@@ -964,7 +977,7 @@ export async function taskInterruptionPresentations(
     if (run && presentation?.observedRunId === run.id && run.resultJson?.personStopped === true) presentation.observedRunPersonStopped = true;
     result.set(issue.id, presentation);
     const changedAt = taskInterruptionChangedAt(facts);
-    if (presentation?.responsibility === "system" && presentation.state === "failed" && run && runStatus
+    if (!options?.liftPause && presentation?.responsibility === "system" && presentation.state === "failed" && run && runStatus
         && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
       captureTaskInterruptionFailure({ companyId, taskId: issue.id, agentId: run.agentId,
         runId: run.id, runStatus, intentId: presentation.intentId, runErrorCode: run.errorCode ?? null,

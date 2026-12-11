@@ -183,7 +183,11 @@ export type AssignedWorkFacts = {
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
   workspaceWriterRefused?: boolean;
-  agent: { status: string; invokable: boolean; updatedAt?: Date; configDigest?: string } | null;
+  agent: { status: string; invokable: boolean; updatedAt?: Date; configDigest?: string;
+    /** For a `paused` agent: whether it could take work with its pause
+     * lifted (not awaiting setup, no lifecycle hold, a valid reporting
+     * chain). Read only by `violationBehindPause`; absent means yes. */
+    invokableUnpaused?: boolean } | null;
   companyPaused: boolean;
   pauseHold: boolean;
   budgetStop: boolean;
@@ -285,6 +289,44 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
     return { kind: "violation", reason: "retry_offered", stale: false };
   }
   return { kind: "violation", reason: "no_pending_path", stale: false };
+}
+
+/** The waits that name a pause. */
+export type PauseWait = Extract<WaitingReason, "company_paused" | "agent_paused">;
+
+/**
+ * What a task that waits on a pause would be with the pause lifted. A pause
+ * is a wait in the invariant, so the sweep never wakes a paused agent; but a
+ * task that is stuck for another reason (a recovery block, no pending path)
+ * stays stuck behind the pause. The report counts it apart from
+ * `violationCount`. Only pause facts are lifted: the company's pause, a pause
+ * hold on the task's tree, and an agent whose `paused` status is its only
+ * reason not to take work. A missing, terminated or held agent still waits.
+ * A pause also shows on the task as a Resume for a person; `unpausedInterruption`
+ * is the task's interruption projected without the pause, when the caller
+ * has it (omitted: the facts' own). Read-only: nothing acts on this verdict.
+ */
+export function violationBehindPause(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, now: Date = new Date(),
+  unpausedInterruption?: AssignedWorkFacts["interruption"]):
+  { pause: PauseWait; verdict: Extract<AssignedWorkVerdict, { kind: "violation" }> } | null {
+  const pause = liftablePause(facts, verdict);
+  if (!pause) return null;
+  const agentPaused = facts.agent?.status === "paused";
+  const agent = facts.agent && agentPaused ? { ...facts.agent, invokable: facts.agent.invokableUnpaused ?? true } : facts.agent;
+  const interruption = unpausedInterruption === undefined ? facts.interruption : unpausedInterruption;
+  const lifted = evaluateAssignedWork({ ...facts, companyPaused: false, pauseHold: false, agent, interruption }, now);
+  if (lifted.kind !== "violation" || lifted.stale) return null;
+  return { pause, verdict: lifted };
+}
+
+/** For a pause wait, the pause that holds the task: the company's pause, or
+ * else a pause hold or the agent's `paused` status. A company pause can show
+ * as `agent_paused` too, through the Resume the task offers a person. */
+export function liftablePause(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): PauseWait | null {
+  if (verdict.kind !== "ok" || verdict.clause !== "waiting") return null;
+  if (verdict.reason !== "company_paused" && verdict.reason !== "agent_paused") return null;
+  if (facts.companyPaused) return "company_paused";
+  return facts.pauseHold || facts.agent?.status === "paused" ? "agent_paused" : null;
 }
 
 function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = false): PendingIntent | null {
