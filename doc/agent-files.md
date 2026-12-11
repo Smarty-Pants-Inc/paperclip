@@ -254,11 +254,16 @@ and can still submit their previously recorded revision IDs, which are checked
 against the corresponding bytes before a write.
 
 Working-copy receipts and native runtime inputs record the new file contract.
-A restored native session with no contract field keeps the old instruction-only
-copy shape, prompt digest, paths, and collector. Its writes use the compatibility
-bridge into current files, with the original baseline fence. Existing pending
-legacy candidates remain resolvable. Neither old task workspaces nor arbitrary
-external instruction roots are imported as agent directories.
+When there is no working copy registered for the current run, a restored
+native session selects the legacy instruction-only format only if its saved
+`workingCopy` descriptor has no `kind` and has both a non-empty `rootPath`
+and a non-empty `entryPath`. These fields identify the format; they do not
+supply paths or grant access. Registered copies keep their existing lifecycle.
+Legacy copies keep their prompt digest and collector. Their writes use the
+compatibility bridge into current files, with the original baseline fence.
+Existing pending legacy candidates remain resolvable. Neither old task
+workspaces nor arbitrary external instruction roots are imported as agent
+directories.
 
 Stock-agent and plugin resets update their declared files while retaining unrelated
 personal files and formerly configured entries. Automatic stock upgrades first
