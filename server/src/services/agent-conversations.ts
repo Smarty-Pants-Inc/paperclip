@@ -759,8 +759,11 @@ export async function deliverConversationComments(
     });
     if (delivered !== "retry") {
       if (delivered === "delivered") {
-        const { closeConversationResetHold } = await import("../modules/wake-queue/index.js");
+        const { closeConversationResetHold, reconsiderQueuedCommentSteering } = await import("../modules/wake-queue/index.js");
         await closeConversationResetHold(db, { companyId: issue.companyId, issueId: issue.id });
+        reconsiderQueuedCommentSteering(db, {
+          companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId!,
+        });
       }
       return delivered;
     }

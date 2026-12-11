@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, personStopReceipts, type Db } from "@paperclipai/db";
 import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { lockQueuedStopWakes, returnQueuedStopInput, settleStartupStop } from "../person-stop-before-turn.js";
@@ -181,6 +181,8 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
       return { kind: "hold", pressId: press.pressId };
     }
     await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark: records.mark, attempts, presses: [...presses, { ...press, target: "no_op", attemptId: null }] });
+    await tx.insert(personStopReceipts).values({ runId: run.id })
+      .onConflictDoNothing({ target: personStopReceipts.runId });
     return { kind: "no_op" };
   });
 }

@@ -1,3 +1,4 @@
+import { piTaskChoices } from "./hire-agent.js";
 /** Canonical definition and documentation for `create_task`. */
 export const createTaskAction = {
   "id": "create_task",
@@ -122,6 +123,7 @@ export const createTaskAction = {
             "description": "Existing company agent ID from list_agents. Set the requested teammate here during creation. Omit or use null to assign the current agent; a todo task can start that agent before a later reassignment. Mutually exclusive with assigneeUserId.",
             "maxLength": 20000
           },
+          ...piTaskChoices,
           "status": {
             "enum": ["backlog", "todo"],
             "description": "Initial status. Use backlog to save work without executing it. Defaults to todo (blocked when dependencies are unresolved)."
@@ -353,6 +355,7 @@ export const createTaskAction = {
           "assigneeActorId": {
             "type": "string"
           },
+          ...piTaskChoices,
           "status": {
             "enum": ["backlog", "todo"],
             "description": "Initial status. Use backlog to save work without executing it. Defaults to todo (blocked when dependencies are unresolved)."

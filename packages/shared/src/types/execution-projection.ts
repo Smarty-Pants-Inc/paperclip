@@ -1,3 +1,6 @@
+export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
+  "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
+
 export interface ExecutionBlocker {
   /** Null when live execution authority itself blocks continuation. */
   recoveryActionId: string | null;
@@ -169,6 +172,7 @@ export interface TaskInterruptionPresentation {
   responsibility: "system" | "user";
   state: "working" | "retry_scheduled" | "failed" | "waiting_for_user" | "resolved";
   nextRetryAt: string | null;
+  retryScheduledReason?: "hourly_backoff";
   canRetry: boolean;
   retryAction?: "move_forward";
   userAction: "approval" | "question" | "reconnect" | "provider_billing" | "assign_agent" | "choose_model" | "resume" | "budget" | "project_access"

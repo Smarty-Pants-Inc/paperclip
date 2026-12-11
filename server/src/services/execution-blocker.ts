@@ -11,7 +11,7 @@ import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
-import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
+import { EXECUTION_BLOCKER_PERSON_RETRY_ACTION, readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -75,8 +75,7 @@ const blockerRunFields = {
 };
 
 /** Appended when the person can retry the stopped run on this task. */
-export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
-  "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
+export { EXECUTION_BLOCKER_PERSON_RETRY_ACTION };
 
 /**
  * Batched cleanup-pending check for a set of predecessor runs in one company.

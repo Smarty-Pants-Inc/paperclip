@@ -84,7 +84,7 @@ import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
-import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issues as issuesTable, nativeRunFinalizations, projects as projectsTable } from "@paperclipai/db";
+import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry } from "../services/person-stop-before-turn.js";
 import { cancelCaseHandoffsForIssue } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
@@ -7796,7 +7796,7 @@ export function agentRoutes(
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
           sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
-      const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release") => { const publications: ActivityPublication[] = [], left = sql`(${pendingOf} - ${claimId}::text)`;
+      const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const publications: ActivityPublication[] = [], left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
@@ -7809,6 +7809,8 @@ export function agentRoutes(
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
           if (owed?.deferred && released) replay = released;
+          if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
+            .onConflictDoNothing({ target: personStopReceipts.runId });
           // The run outlives this Stop, so apply cancelRun's own pending-intent fence here: a hand-over bound to it is cancelled, not released.
           if (settlement === "confirmed" && typeof stopIssueId === "string") await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: existing.companyId, issueId: stopIssueId, sourceRunId: runId, reason: "Cancelled by a board operator", publications });
         });
@@ -7874,7 +7876,7 @@ export function agentRoutes(
         return;
       }
       if (landed || outcome === "no_turn") {
-        if (!landed) await settle(finishing?.resultId ? "accepted_result" : "missed");
+        if (!landed) await settle(finishing?.resultId ? "accepted_result" : "missed", !finishing?.resultId);
         const stopped = (await heartbeat.getRun(runId)) ?? existing;
         res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, withoutRunLogBookkeeping(stopped), getActorInfo(req).actorId));
         return;

@@ -4064,8 +4064,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const statusRetryIntentId = statusRetryDispatch.startsWith("native-status-wake-dispatch:")
               ? statusRetryDispatch.slice("native-status-wake-dispatch:".length) : null;
             if (!executionWaitRequestId && statusRetryIntentId && isUuidLike(statusRetryIntentId) &&
-                await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryTakenOver(
-                  tx as unknown as Db, { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId })) {
+                (await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryTakenOver(
+                  tx as unknown as Db, { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId })
+                || await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryStopped(tx as unknown as Db,
+                  { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId, idempotencyKey: opts.idempotencyKey ?? null }))) {
               await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason,
                 payload, status: "cancelled", error: "native_status_retry_superseded", requestedByActorType: "system",
                 requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
@@ -5701,13 +5703,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // one post-commit door. admitIssueWake awaits its transaction before
             // executing these effects; comment creation has already committed.
             // Never steer under admission's issue lock: this use case owns it.
-            if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot)) {
+            if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot) &&
+                !opts.idempotencyKey?.startsWith(CONVERSATION_COMMENT_KEY_PREFIX)) {
               try {
-                const { steerCommittedQueuedComment } = await import("../../modules/wake-queue/index.js");
-                await steerCommittedQueuedComment(db, { companyId: agent.companyId, issueId: issueId!, agentId, commentId: wakeCommentId });
+                const { reconsiderQueuedCommentSteering } = await import("../../modules/wake-queue/index.js");
+                await reconsiderQueuedCommentSteering(db, { companyId: agent.companyId, issueId: issueId!, agentId });
               } catch (err) {
-                // Closing/Stop/configuration and delivery races retain the exact
-                // durable wake, just as a failed page steer does.
                 logger.warn({ err, issueId, commentId: wakeCommentId }, "automatic comment steering left message queued");
               }
             }

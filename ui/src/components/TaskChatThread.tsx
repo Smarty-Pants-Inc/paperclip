@@ -67,6 +67,7 @@ import {
   type RunTranscriptSource,
 } from "@/components/transcript/useLiveRunTranscripts";
 import { useNativeRunTranscripts } from "@/components/transcript/useNativeRunTranscripts";
+import type { NativeRunTranscriptSource } from "@/components/transcript/useNativeRunTranscripts";
 import { readTranscriptRequest } from "@/components/transcript/read-transcript-request";
 import { TaskChatLiveTail } from "@/components/task-chat/TaskChatLiveTail";
 import { TaskChatMarker } from "@/components/task-chat/TaskChatMarker";
@@ -687,6 +688,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   creationActivity?: ActivityEvent[];
   createdTasks?: Issue[];
   compactHistory?: boolean;
+  earlierNativeFailedRunId?: string;
   scrollingHistory?: ScrollingHistory;
   historyControl?: ReactNode;
   onExpandHistory?: () => void;
@@ -1684,6 +1686,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     })),
     [transcriptRuns, compactNativeRunIds],
   );
+  const predecessorSources = useMemo<readonly NativeRunTranscriptSource[]>(() => {
+    const id = props.earlierNativeFailedRunId;
+    return id && !nativeRuns.some(run => run.id === id)
+      ? [{ id, status: "failed", runtimeMode: "native", conversationOnly: true }]
+      : [];
+  }, [nativeRuns, props.earlierNativeFailedRunId]);
+  const { transcriptByRun: predecessorTranscriptByRun } = useNativeRunTranscripts(predecessorSources, { companyId });
   const {
     transcriptByRun: nativeTranscriptByRun,
     activityLabelByRun: nativeActivityLabelByRun,
@@ -1695,6 +1704,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     terminalFullRunIds,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
+  const providerRefusalByRun = useMemo(() => {
+    const refusals = new Map<string, TranscriptEntry>();
+    for (const transcripts of [predecessorTranscriptByRun, nativeTranscriptByRun]) {
+      for (const [runId, entries] of transcripts) {
+        const refusal = entries.find(entry => entry.providerPolicyRefusal);
+        if (refusal) refusals.set(runId, refusal);
+      }
+    }
+    return refusals;
+  }, [predecessorTranscriptByRun, nativeTranscriptByRun]);
   const logRuns = useMemo(() => transcriptRuns.filter(run => {
     const nativeRun = nativeRuns.find(candidate => candidate.id === run.id);
     const nativeHistoryEmpty = hydratedNativeRunIds?.has(run.id) && (nativeTranscriptByRun.get(run.id)?.length ?? 0) === 0;
@@ -2972,6 +2991,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (runId) sourceRunByItemId.set(item.id, runId);
     }
     const entriesWithFailures = [...orderedEntries];
+    for (const [runId, refusal] of providerRefusalByRun) {
+      const id = `${runId}:provider-policy-refusal`;
+      sourceRunByItemId.set(id, runId);
+      entriesWithFailures.push({ id, ms: toMs(refusal.ts), order: 3, item: {
+        id, kind: "marker", variant: "interrupted", tone: "neutral", runId,
+        label: "Provider refused the request", retryable: false, createdAtIso: refusal.ts,
+      } });
+    }
     for (const question of pendingQuestions.questions) {
       const id = `pending-question:${question.subject.id}`;
       entriesWithFailures.push({ id, ms: toMs(question.createdAt), order: 4, item: { id, kind: "pending_question", question } });
@@ -3257,7 +3284,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const finishedAt =
           meta?.finishedAt ?? meta?.startedAt ?? meta?.createdAt;
         const diskFullBesideInterruption = Boolean(props.interruption) && code === "sandbox_disk_full" && source.status === "failed";
-        if (source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
+        const duplicateHistoricalRefusal = historical && source.status === "failed" && !credentialAccess && !failure &&
+          (code === "native_run_failed" || !meta?.errorCode) && providerRefusalByRun.has(source.id);
+        if (!duplicateHistoricalRefusal && source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
             (keepFailure && !(props.interruption.state === "failed" && props.interruption.observedRunId === source.id)) ||
             (props.interruption.responsibility === "user" &&
               ["native_provider_model_rejected", "native_provider_approval_required"].includes(code)))) entriesWithFailures.push({
@@ -4066,6 +4095,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     compactNativeRunIds,
     compactReasoningByRun,
     visibleAgentCommentIdsByRun,
+    providerRefusalByRun,
     inspectedRunIds,
     inspectRun,
     nativeTranscriptErrorsByRun,
