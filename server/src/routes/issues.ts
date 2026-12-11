@@ -19253,11 +19253,11 @@ export function issueRoutes(
       }
       const actor = getActorInfo(req);
       const crossProcess = crossProcessWorkEnabled();
-      const { queue, turnId, duplicate } = await runQueuedCommentMutation(() =>
+      const { queue, turnId, duplicate, pending } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({
           issue, actor, commentId, queueId: req.body.queueId, revision: req.body.revision, targetRunId: req.body.targetRunId,
           ...(!crossProcess && req.body.automatic === true ? { automatic: true as const } : {}),
-        }, crossProcess ? { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId } : undefined),
+        }, { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId }),
       );
       if (!crossProcess) await logActivity(db, {
         companyId: issue.companyId,
@@ -19266,7 +19266,7 @@ export function issueRoutes(
         agentId: actor.agentId,
         runId: actor.runId,
         agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.queued_comment_steered",
+        action: pending ? "issue.queued_comment_steer_requested" : "issue.queued_comment_steered",
         entityType: "issue",
         entityId: issue.id,
         details: {
@@ -19276,9 +19276,9 @@ export function issueRoutes(
           duplicate,
         },
       });
-      res.json(
-        await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
-      );
+      res.status(pending ? 202 : 200).json(await runRedactions.redactForIssue(issue.companyId, issue.id,
+        pending ? { ...queue, steerPendingCommentId: commentId } : queue,
+      ));
     },
   );
 

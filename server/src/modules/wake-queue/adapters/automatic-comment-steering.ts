@@ -7,7 +7,7 @@ import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
 import { notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../services/native-runtime/native-steering-delivery.js";
 import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
-import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
+import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
 
@@ -57,6 +57,10 @@ export async function steerCommittedQueuedComment(
     .where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId), eq(issues.assigneeAgentId, scope.agentId)));
   if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop) return;
   const split = crossProcessWorkEnabled();
+  if (!split) {
+    const manual = await resumePendingManualSteer(db, row.issue, row.run);
+    if (manual) return manual;
+  }
   const head = await findAutomaticSteeringHead(db, row.issue, row.run, !split);
   if (!head) return;
   if (split && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id })) {

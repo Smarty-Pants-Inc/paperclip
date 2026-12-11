@@ -216,7 +216,7 @@ export interface TaskChatQueuedMessagesProps {
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
-  onSteer: (commentId: string, revision: string, automatic?: boolean) => Promise<void>;
+  onSteer: (commentId: string, revision: string, automatic?: boolean) => Promise<void | "pending">;
   onInterrupt?: (commentId: string) => Promise<IssueQueuedCommentQueue | void>;
   onDiscard: (commentId: string, revision: string) => Promise<void>;
   /** The queued message open in the editor; its automatic send waits for the save. */
@@ -353,6 +353,8 @@ function SortableQueuedMessage({
 
       {stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Sends when the agent starts" : "Queued"}</span>
+      ) : entry.steeringPending ? (
+        <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
       ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
@@ -689,8 +691,13 @@ function TaskChatQueuedMessageQueue({
     );
     try {
       if (action === "steer") {
-        if (automatic) await onSteer(commentId, actionQueue.revision, true);
-        else await onSteer(commentId, actionQueue.revision);
+        const result = automatic
+          ? await onSteer(commentId, actionQueue.revision, true)
+          : await onSteer(commentId, actionQueue.revision);
+        if (result === "pending") {
+          setAnnouncement("Steer recorded. The message is still queued.");
+          return;
+        }
       } else if (action === "interrupt") {
         const updatedQueue = await onInterrupt?.(commentId);
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {

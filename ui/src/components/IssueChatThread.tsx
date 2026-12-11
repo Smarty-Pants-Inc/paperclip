@@ -727,7 +727,7 @@ interface IssueChatThreadProps {
     orderedCommentIds: string[],
     revision: string,
   ) => Promise<void>;
-  onSteerQueuedComment?: (commentId: string, revision: string, automatic?: boolean) => Promise<void>;
+  onSteerQueuedComment?: (commentId: string, revision: string, automatic?: boolean) => Promise<void | "pending">;
   /** Delay before an eligible queued message is steered automatically; null keeps every message queued. */
   queuedMessageAutoSteerDelayMs?: number | null;
   onDiscardQueuedComment?: (

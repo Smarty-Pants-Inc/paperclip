@@ -2636,8 +2636,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             ...(automatic === true ? { automatic: true } : {}),
           },
         );
-        setConsumedQueuedCommentIds((current) => new Set(current).add(commentId));
         storeQueuedCommentQueue(nextQueue);
+        if (nextQueue.steerPendingCommentId === commentId) {
+          setLocalSteeringPlacements((current) => {
+            const next = new Map(current);
+            next.delete(commentId);
+            return next;
+          });
+          return "pending" as const;
+        }
+        setConsumedQueuedCommentIds((current) => new Set(current).add(commentId));
         void Promise.all([
           invalidateCommentInputFacts(queryClient, issueQueryRef, commentId),
           queryClient.invalidateQueries({
