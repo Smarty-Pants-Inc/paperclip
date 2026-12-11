@@ -456,6 +456,15 @@ export function TaskChatComposer({
   // Keep upload receipts durable while the optimistic message owns the preview.
   // A rejected or uncertain send returns these same attachments to the draft.
   const [sendingAttachmentIds, setSendingAttachmentIds] = useState<ReadonlySet<string> | null>(null);
+  type HeldSend = {
+    draftKey: typeof draftKey;
+    owner: string | undefined;
+    body: string;
+    attachments: ComposerAttachment[];
+    sendingIds: ReadonlySet<string> | null;
+  };
+  const heldSendRef = useRef<HeldSend | null>(null);
+  const [heldSend, setHeldSend] = useState<HeldSend | null>(null);
   function setAttachments(
     update:
       | ComposerAttachment[]
@@ -463,6 +472,15 @@ export function TaskChatComposer({
   ) {
     const next =
       typeof update === "function" ? update(attachmentsRef.current) : update;
+    const held = heldSendRef.current;
+    if (held) {
+      // Completing the previous send only removes its own files. Any change
+      // to the next draft's files, including a new upload, needs another Enter.
+      const draft = next.filter(item => !held.sendingIds?.has(item.id));
+      if (draft.length !== held.attachments.length || draft.some((item, i) => item !== held.attachments[i])) {
+        heldSendRef.current = null;
+      }
+    }
     attachmentsRef.current = next;
     setAttachmentState(next);
     const pending = pendingDraftRef.current;
@@ -474,15 +492,6 @@ export function TaskChatComposer({
   }
   const submittingRef = useRef(submitting);
   submittingRef.current = submitting;
-  // Enter while the previous message is still sending is held, not dropped
-  // (#24515). It sends once that message is saved, if the draft is unchanged.
-  const heldSendRef = useRef<{ draftKey: typeof draftKey; body: string } | null>(null);
-  const [heldSend, setHeldSend] = useState<{ draftKey: typeof draftKey; body: string } | null>(null);
-  useEffect(() => {
-    if (!heldSend) return;
-    setHeldSend(null);
-    if (heldSend.draftKey === draftKey && !submittingRef.current && bodyRef.current === heldSend.body) void submit();
-  }, [heldSend]);
   const pendingAssigneeRef = useRef(pendingAssignee);
   pendingAssigneeRef.current = pendingAssignee;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -492,6 +501,14 @@ export function TaskChatComposer({
   // Only the account that made a request may replay it.
   const draftOwner = useDraftOwner();
   const isCurrentAccount = useCurrentAccountGuard();
+  useEffect(() => {
+    if (!heldSend) return;
+    setHeldSend(null);
+    if (heldSendRef.current !== heldSend) return;
+    heldSendRef.current = null;
+    if (heldSend.draftKey === draftKey && heldSend.owner === draftOwner && !queuedEdit &&
+        !submittingRef.current && bodyRef.current === heldSend.body) void submit();
+  }, [heldSend]);
   const pendingDraftRef = useRef<{
     draftKey: string;
     attemptId: string;
@@ -504,6 +521,7 @@ export function TaskChatComposer({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
   function changeBody(value: string) {
+    if (heldSendRef.current && value !== heldSendRef.current.body) heldSendRef.current = null;
     bodyRef.current = value;
     if (creation) {
       creation.onChange(value);
@@ -1105,7 +1123,14 @@ export function TaskChatComposer({
     )
       return;
     if (submittingRef.current) {
-      if (!queuedEdit) heldSendRef.current = { draftKey, body: submittedBody };
+      if (!queuedEdit) {
+        // Only hold what was in the next draft at this Enter, not files still
+        // displayed optimistically on the previous message.
+        const files = submittedAttachments.filter(item => !sendingAttachmentIds?.has(item.id));
+        if (trimmed || files.some(item => item.status === "attached" && item.contentPath && !item.inline)) {
+          heldSendRef.current = { draftKey, owner: draftOwner, body: submittedBody, attachments: files, sendingIds: sendingAttachmentIds };
+        }
+      }
       return;
     }
 
@@ -1296,8 +1321,8 @@ export function TaskChatComposer({
       submittingRef.current = false;
       setSubmitting(false);
       const held = heldSendRef.current;
-      heldSendRef.current = null;
       if (held && saved && held.draftKey === draftKey && mountedTaskKey.current === draftKey) setHeldSend(held);
+      else heldSendRef.current = null;
     }
   }
 
