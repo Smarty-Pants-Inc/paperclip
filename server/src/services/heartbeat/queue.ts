@@ -2,7 +2,8 @@ import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
-import { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringWake } from "../../modules/wake-queue/index.js";
+import { QUEUED_MESSAGES_DELIVERED_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeringWake,
+  wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
@@ -2424,7 +2425,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
         sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
         cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
-      .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(50);
+      .orderBy(...wakeDispatchOrder).limit(50);
     const resolvedPersonQueues = new Set<string>();
     for (const { wake: hinted, action } of resolvedWaits) {
       const issueId = action.sourceIssueId;
@@ -2438,7 +2439,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
-        .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+        .orderBy(...wakeDispatchOrder);
       const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, hinted.companyId, issueId,
         hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
       const wake = saved.find(receipt => !queuedCommentIdsFromWakePayload(receipt.payload).length ||
@@ -3110,6 +3111,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.queuedCommentInterrupt;
       delete payload.manualUserWake;
       delete payload.taskRetry;
+      delete payload[WAKE_DISPATCH_SLOT];
     }
     if (opts.manualUserWake) {
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
@@ -4363,7 +4365,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   ne(agentWakeupRequests.status, "skipped"),
                 ),
               )
-              .orderBy(asc(agentWakeupRequests.requestedAt))
+              .orderBy(...wakeDispatchOrder)
               .limit(1);
             if (existingWake) {
               if (
@@ -5577,18 +5579,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Chats only: an ordinary task's new comment takes the saved ones
           // with it on the normal path, so holding it there answers twice.
           if (opts.requestedByActorType === "user" && wakeCommentId && isConversation(issue)) {
+            const incomingReceiptId = executionWaitRequestId ?? receiptRequest?.id;
             const older = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
               eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
               eq(agentWakeupRequests.requestedByActorType, "user"),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-              lt(agentWakeupRequests.requestedAt, incomingRequestedAt),
+              incomingReceiptId ? wakeDispatchesBefore(incomingReceiptId, issue.companyId)
+                : wakeDispatchesBeforeNewReceipt(incomingRequestedAt),
               // Input-only handbacks join this run's first turn; they do not
               // block a new person's request behind an exhausted retry budget.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
               executionWaitRequestId ? ne(agentWakeupRequests.id, executionWaitRequestId) : undefined,
               receiptRequest ? ne(agentWakeupRequests.id, receiptRequest.id) : undefined,
-            )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+            )).orderBy(...wakeDispatchOrder);
             const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx as unknown as Db,
               issue.companyId, issue.id, agentId, older.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
             oldestPersonWake = older.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
@@ -6046,7 +6050,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           nativeStatusWakeNotHeldByCompanyPauseSql,
         ),
       )
-      .orderBy(asc(agentWakeupRequests.requestedAt))
+      .orderBy(...wakeDispatchOrder)
       .limit(Math.max(1, Math.min(input.limit ?? 100, 500)));
 
     let dispatched = 0;
