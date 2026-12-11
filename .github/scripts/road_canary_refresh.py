@@ -93,6 +93,11 @@ def _refresh_one(api, number, branch, tip, message):
             break
     if seen != new_sha or _read_ref(api, branch) != new_sha:
         raise RuntimeError("fixture head readback did not match")
+    # A fixture whose change has landed on fix-line leaves an empty diff, and the
+    # road then skips its journeys by path scope instead of giving a verdict.
+    compare = api("GET", f"compare/{tip}...{new_sha}")
+    if compare["merge_base_commit"]["sha"] != tip or not compare["files"]:
+        raise RuntimeError("fixture has no change left against fix-line")
     return number, new_sha
 
 
