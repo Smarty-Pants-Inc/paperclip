@@ -7883,8 +7883,10 @@ export function agentRoutes(
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
       const landed = typeof outcome === "object" && outcome !== null;
       if (landed) { await returnQueued().catch(error => logger.warn({ error, runId }, "person Stop could not return queued messages")); await settle("confirmed"); }
-      const hasTurn = async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, ["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]))).limit(1)).length > 0;
-      if (outcome === "no_turn" && !finishing?.resultId && !await hasTurn()) {
+      const terminalTurnEvents = ["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"];
+      const hasTurnEvent = async (eventTypes: string[]) => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, eventTypes))).limit(1)).length > 0;
+      // Governed waits can hide a turn from interrupt before its terminal event or accepted result is stored.
+      if (outcome === "no_turn" && !finishing?.resultId && !await hasTurnEvent(["turn.started", ...terminalTurnEvents])) {
         // Before the first provider turn, Stop returns the prompt instead of delivering it.
         const stoppedBeforeTurn = await settleStartupStop();
         if (stoppedBeforeTurn) {
@@ -7916,7 +7918,7 @@ export function agentRoutes(
               const sent = await interruptNativeTurn({ runId, reason: "person_stop", timeoutMs: 10_000 }).catch(() => null);
               if (sent && sent !== "no_turn") { await returnQueued().catch(() => undefined); return; }
             }
-            if (await hasTurn()) return;
+            if (await hasTurnEvent(terminalTurnEvents)) return;
             await new Promise(resolve => setTimeout(resolve, Date.now() >= stopDeadline ? 1_000 : 250));
         } })().catch(error => logger.warn({ error, runId }, "person Stop turn wait failed")).finally(() => { personStopHolds.delete(runId); logger.info({ runId, why }, "person Stop hold ended"); });
         return;
