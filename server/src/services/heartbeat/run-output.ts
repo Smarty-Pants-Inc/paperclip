@@ -398,14 +398,16 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       const redacted = identityRedactor.chunk(stream, chunk);
       const recorded = appendIdentityRedactedLog(stream, redacted, !external);
       return external ? recorded.catch(async (err: unknown) => {
-        // A retained runner can close after the opening run's object log was sealed.
-        // Keep its close diagnostics on that run without reopening its log or masking other write failures.
+        // A retained runner's provider-ingress transport keeps reporting its state after the
+        // opening run's object log was sealed: it reconnects and authenticates when the next run
+        // attaches, and it closes when it is released. Keep every such transport line, and the
+        // remote checkpoint line, on that run without reopening its log or masking other write failures.
         if (!(err instanceof Error && err.message === "Object run log writer is closed" && stream === "stderr" &&
-          /^\[paperclip-runner\] (?:transport mode=provider_ingress state=closed\b|remote checkpoint\b)/.test(redacted))) {
+          /^\[paperclip-runner\] (?:transport mode=provider_ingress state=[a-z_]+\b|remote checkpoint\b)/.test(redacted))) {
           return reportRecordingFailure(err);
         }
         const message = compactRunLogChunk(redactCurrentUserText(redacted, currentUserRedactionOptions)).trimEnd();
-        logger.info({ runId, diagnostic: message }, "Retained runner close diagnostic");
+        logger.info({ runId, diagnostic: message }, "Retained runner transport diagnostic");
         await appendRunEvent(currentRun, { eventType: "lifecycle", stream: "system", level: "info", message })
           .catch(reportRecordingFailure);
       }) : recorded;
