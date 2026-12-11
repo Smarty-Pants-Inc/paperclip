@@ -2,6 +2,7 @@ import { notifyGitHubReviewProjection, repairSupersededGitHubReviews } from "./c
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { notifyGitHubReviewChecks, registerGitHubReviewCheckWork } from "./chat-channels/github/review-check-work.js";
 import { githubReviewCheckState } from "./chat-channels/github/review-check-state.js";
+import { githubPublicationRetry } from "./chat-channels/github/retry.js";
 import {
   GitHubPublicationLeaseLost,
   withGitHubPublicationLease,
@@ -22,8 +23,9 @@ import {
 } from "./chat-github-client.js";
 import {
   githubReviewAllowsBoardMetadata,
+  githubReviewCheckCandidates,
+  githubReviewCheckReceipt,
   githubReviewCheckTarget,
-  type GitHubReviewCheckRun,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
 
@@ -109,13 +111,14 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           .where(eq(chatActions.id, id));
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
+        let checkReceipt = typeof fresh.result?.checkReceipt === "string" ? fresh.result.checkReceipt : null;
         try {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
             await lease.commit(async tx => {
               await tx.update(chatActions).set({
                 status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
-                result: { code: currentState.disposition,
+                result: { code: currentState.disposition, checkReceipt,
                   ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),
               }).where(eq(chatActions.id, id));
@@ -172,25 +175,25 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 .update(chatActions)
                 .set({
                   status: "cancelled",
-                  result: { code: "stale_head" },
+                  result: { code: "stale_head", checkReceipt },
                   updatedAt: new Date(),
                 })
                 .where(eq(chatActions.id, id));
             });
             return;
           }
+          let posted: { id: number; html_url: string } | undefined;
           if (fresh.result?.state !== state) {
-            const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
-              `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
-            );
+            const head = { repositoryId: event.repositoryId, endpointId: action.endpointId,
+              number: event.pullNumber, headSha: event.headSha };
+            checkReceipt = checkReceipt ?? review?.checkId ?? await githubReviewCheckReceipt(db, {
+              ...head, companyId: action.companyId, runtimeGeneration: Number(fresh.payload.runtimeGeneration),
+            });
+            const candidates = await githubReviewCheckCandidates(request, head.headSha, checkReceipt);
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
-              repositoryId: event.repositoryId,
-              endpointId: action.endpointId,
-              number: event.pullNumber,
-              headSha: event.headSha,
-              appId: source.endpoint.botExternalId,
-            }, allowBoardMetadata, checks.check_runs);
+              ...head, appId: source.endpoint.botExternalId,
+            }, allowBoardMetadata, candidates, checkReceipt);
             let detailsUrl: string | null = nonPrivateDetailsUrl;
             if (allowBoardMetadata) {
               const origin = runtimePublicOrigin();
@@ -207,7 +210,9 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             const updateCheck =
               check &&
               !(check.status === "completed" && status !== "completed");
-            const posted = await request<{ id: number; html_url: string }>(
+            // Do not reopen a confirmed terminal check or create a replacement.
+            // The next assessment can update its conclusion on the same ID.
+            if (updateCheck || checkReceipt === null) posted = await request<{ id: number; html_url: string }>(
               updateCheck ? `/check-runs/${check.id}` : "/check-runs",
               {
                 method: updateCheck ? "PATCH" : "POST",
@@ -227,40 +232,27 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
               },
             );
-            if (review)
-              await lease.commit(async (tx) => {
-                await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
-                await tx
-                  .update(chatGitHubReviews)
-                  .set({
-                    state,
-                    runId: run?.id ?? review.runId,
-                    checkId: String(posted.id),
-                    checkUrl: posted.html_url,
-                    ...(terminal
-                      ? { conclusion }
-                      : {}),
-                    updatedAt: new Date(),
-                  })
-                  .where(
-                    and(
-                      eq(chatGitHubReviews.id, review.id),
-                      isNull(chatGitHubReviews.assessment),
-                    ),
-                  );
-              });
+            if (posted) checkReceipt = String(posted.id);
           }
           const savedPolls = Number(fresh.result?.unchangedPolls);
           const unchangedPolls = fresh.status === "received" && fresh.result?.state === state
             ? Math.min(UNCHANGED_HEAD_POLL_LIMIT, (Number.isSafeInteger(savedPolls) && savedPolls > 0 ? savedPolls : 0) + 1)
             : 0;
           await lease.commit(async (tx) => {
+            if (review && posted) {
+              await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
+              await tx.update(chatGitHubReviews).set({
+                state, runId: run?.id ?? review.runId, checkId: checkReceipt, checkUrl: posted.html_url,
+                ...(terminal ? { conclusion } : {}), updatedAt: new Date(),
+              }).where(and(eq(chatGitHubReviews.id, review.id), isNull(chatGitHubReviews.assessment)));
+            }
             await tx
               .update(chatActions)
               .set({
                 status: status === "completed" ? "processed" : "received",
                 result: {
                   state,
+                  checkReceipt,
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
@@ -273,6 +265,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
         } catch (error) {
           if (error instanceof GitHubPublicationLeaseLost || !canContinue()) return;
           attempts++;
+          const { providerStatus } = githubPublicationRetry(error, attempts);
           await lease.commit(async (tx) => {
             await tx
               .update(chatActions)
@@ -280,7 +273,9 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 status: "failed",
                 result: {
                   attempts,
-                  retryable: attempts < 8,
+                  checkReceipt,
+                  ...(providerStatus ? { providerStatus } : {}),
+                  retryable: attempts < 8 && !(checkReceipt !== null && providerStatus === 404),
                   retryAt: new Date(
                     Date.now() + Math.min(300000, 1000 * 2 ** attempts),
                   ).toISOString(),
