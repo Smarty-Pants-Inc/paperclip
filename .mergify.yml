@@ -44,6 +44,9 @@ queue_rules:
     max_checks_retries: 1
     batch_size: 1
     merge_method: merge
+    # If the draft's Boat checks never report, it leaves the queue (checks-timeout) instead of holding
+    # it. 'auto' would apply no timeout to a queue this quiet. Draft runs took 25-150 min (Dec 7-10).
+    checks_timeout: 3 hours
     queue_conditions:
       - base = fix-line
       - -draft
@@ -60,7 +63,8 @@ queue_rules:
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
       - check-success = review
-    # The draft PR must pass both Boat checks before merging.
+    # The draft PR must pass both Boat checks before merging. The road's fix-line qualifier posts them
+    # on the draft head: it seats each Mergify draft whose merge conditions list both checks.
     merge_conditions:
       - check-success = boat-image
       - check-success = boat-real-run
