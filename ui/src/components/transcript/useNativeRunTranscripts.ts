@@ -98,6 +98,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const [catchingUpRunIds, setCatchingUpRunIds] = useState<ReadonlySet<string>>(new Set());
   const historyReadsRef = useRef(new Map<string, AbortSignal>());
   const interruptedReadsRef = useRef(new Set<string>());
+  // Runs whose terminal status the socket delivered before the run list caught up.
+  const endedRunsRef = useRef(new Set<string>());
   const refreshByRunRef = useRef(new Map<string, (force?: boolean) => void>());
   const previousCompanyRef = useRef(options.companyId);
   const refreshContextRef = useRef<readonly unknown[]>([]);
@@ -114,14 +116,16 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     setEventsByRun(new Map()); setErrorsByRun(new Map()); setHydratedRunIds(new Set()); setHydratedStatusByRun(new Map());
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
     persistedEventsByRunRef.current.clear(); pendingEventsByRunRef.current.clear();
-    sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear();
+    sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear(); endedRunsRef.current.clear();
   }, [options.companyId]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
     const runId = event.payload.runId;
     if (typeof runId !== "string" || !runId) return;
     const run = nativeRuns.find(run => run.id === runId);
     if (!run) return;
+    if (event.type === "heartbeat.run.status" && typeof event.payload.status === "string" && isLive(event.payload.status)) endedRunsRef.current.delete(runId);
     if (event.type === "heartbeat.run.status" && typeof event.payload.status === "string" && !isLive(event.payload.status)) {
+      endedRunsRef.current.add(runId);
       refreshByRunRef.current.get(runId)?.(true); return;
     }
     const row = liveRunEvent(event);
@@ -205,6 +209,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     }
     const retainedIds = new Set(nativeRuns.map((run) => run.id));
     for (const id of interruptedReadsRef.current) if (!retainedIds.has(id)) interruptedReadsRef.current.delete(id);
+    for (const id of endedRunsRef.current) if (!retainedIds.has(id)) endedRunsRef.current.delete(id);
     const retainMap = <T,>(previous: Map<string, T>) => {
       const next = new Map([...previous].filter(([id]) => retainedIds.has(id)));
       return next.size === previous.size ? previous : next;
@@ -280,12 +285,12 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             incoming.push(...page.filter((event) => event.seq > afterSeq));
             if (held && limit < EVENT_PAGE_SIZE && page.length === limit && nextCursor > cursor) {
               // The gap is filled: skip the held rows after it and fill the next gap at once.
-              // A finished run also reads on past its last held row, since no socket row
-              // will follow; a live run stops there and the socket delivers the rest.
+              // A finished run (or one whose terminal status the socket already sent) also
+              // reads on past its last held row; a live run stops there for the socket.
               cursor = nextCursor;
               covered = cursor;
               while (held.has(covered + 1)) covered += 1;
-              if (!isLive(run.status) || [...held.keys()].some(seq => seq > covered)) continue;
+              if (!isLive(run.status) || endedRunsRef.current.has(run.id) || [...held.keys()].some(seq => seq > covered)) continue;
               break;
             }
             if (page.length < limit || nextCursor === cursor || limit < EVENT_PAGE_SIZE) {
