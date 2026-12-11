@@ -34,6 +34,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
+import { createPluginEventBus } from "../services/plugin-event-bus.js";
+import { modelPolicyDigest } from "../services/model-policy.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 
@@ -333,6 +335,113 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
 
     expect(issue.originKind).toBe("plugin:paperclip.missions:operation");
     expect(issue.originId).toBe("mission-alpha:operation-1");
+  });
+
+  it("enforces the pinned model policy on plugin task selections for native Pi assignees", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const root = await makeLocalRoot();
+    const model = "openai/gpt-policy-fixture";
+    await db.update(agents).set({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model, piRpcThinkingLevel: "high", cwd: root },
+    }).where(eq(agents.id, agentId));
+
+    const policy = {
+      version: 1,
+      rows: [{
+        class: "native-pi-engineer",
+        v1_roles: [],
+        v2_roles: ["engineer"],
+        v2_points: ["task_create", "task_reassign"],
+        allowed: [{ model, thinking: "high", provider_family: "openai" }],
+        reviewer_provider_differs_from_writer: false,
+        workload: { id: "task", text: "Task assignment" },
+      }],
+      floors: { "openai/*": "low" },
+      exceptions: [],
+    };
+    const sha256 = modelPolicyDigest(policy);
+    const policyFile = path.join(root, "model-policy.json");
+    await fs.writeFile(policyFile, `${JSON.stringify({ ...policy, sha256 }, null, 2)}\n`);
+    vi.stubEnv("PAPERCLIP_MODEL_POLICY_FILE", policyFile);
+    vi.stubEnv("PAPERCLIP_MODEL_POLICY_SHA256", sha256);
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.model-policy", createPluginEventBus());
+    const persistedState = async () => ({
+      issues: (await db.select().from(issues).where(eq(issues.companyId, companyId))).sort((a, b) => a.id.localeCompare(b.id)),
+      activities: (await db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).sort((a, b) => a.id.localeCompare(b.id)),
+    });
+
+    const noSelection = await services.issues.create({
+      companyId, title: "Use the assignee default", assigneeAgentId: agentId,
+    });
+    expect(noSelection.assigneeAdapterOverrides).toBeNull();
+
+    const selected = await services.issues.create({
+      companyId,
+      title: "Pinned allowed selection",
+      assigneeAgentId: agentId,
+      assigneeAdapterOverrides: { adapterConfig: { model, piRpcThinkingLevel: "high" } },
+    });
+    expect(selected.assigneeAdapterOverrides).toEqual({ adapterConfig: { model, piRpcThinkingLevel: "high" } });
+
+    const beforeRejectedCreate = await persistedState();
+    await expect(services.issues.create({
+      companyId,
+      title: "Rejected off-table model",
+      assigneeAgentId: agentId,
+      assigneeAdapterOverrides: { adapterConfig: { model: "openai/not-in-policy", piRpcThinkingLevel: "high" } },
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({ code: "model_policy_required", point: "task_create", role: "engineer" }),
+    });
+    expect(await persistedState()).toEqual(beforeRejectedCreate);
+
+    const beforeRejectedUpdate = await persistedState();
+    await expect(services.issues.update({
+      issueId: selected.id,
+      companyId,
+      // No assigneeAgentId: this edits the existing assignee's override.
+      patch: { assigneeAdapterOverrides: { adapterConfig: { model, effort: "xhigh" } } },
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({ code: "model_policy_required", point: "task_reassign", role: "engineer" }),
+    });
+    expect(await persistedState()).toEqual(beforeRejectedUpdate);
+
+    await expect(services.issues.update({
+      issueId: selected.id,
+      companyId,
+      patch: { assigneeAdapterOverrides: null },
+    })).resolves.toMatchObject({ assigneeAgentId: agentId, assigneeAdapterOverrides: null });
+
+    vi.stubEnv("PAPERCLIP_MODEL_POLICY_FILE", undefined);
+    vi.stubEnv("PAPERCLIP_MODEL_POLICY_SHA256", undefined);
+    const unpinned = await services.issues.create({
+      companyId,
+      title: "Unpinned selection remains unchanged",
+      assigneeAgentId: agentId,
+      assigneeAdapterOverrides: { adapterConfig: { model: "openai/not-in-policy", piRpcThinkingLevel: "high" } },
+    });
+    expect(unpinned.assigneeAdapterOverrides).toEqual({
+      adapterConfig: { model: "openai/not-in-policy", piRpcThinkingLevel: "high" },
+    });
+
+    vi.stubEnv("PAPERCLIP_MODEL_POLICY_FILE", policyFile);
+    vi.stubEnv("PAPERCLIP_MODEL_POLICY_SHA256", sha256);
+    const [nextAgent] = await db.insert(agents).values({
+      companyId, name: "Next assignee", role: "engineer", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model, piRpcThinkingLevel: "high" },
+    }).returning({ id: agents.id });
+    // Unrelated edits still work on an existing task. A new assignee must not inherit a disallowed selection.
+    await services.issues.update({ issueId: unpinned.id, companyId, patch: { title: "Keep this existing task editable" } });
+    const beforeReassignment = await persistedState();
+    await expect(services.issues.update({ issueId: unpinned.id, companyId, patch: { assigneeAgentId: nextAgent!.id } }))
+      .rejects.toMatchObject({ details: expect.objectContaining({ code: "model_policy_required", point: "task_reassign" }) });
+    expect(await persistedState()).toEqual(beforeReassignment);
+    await expect(services.issues.update({
+      issueId: unpinned.id, companyId, patch: { assigneeAgentId: nextAgent!.id, assigneeAdapterOverrides: null },
+    })).resolves.toMatchObject({ assigneeAgentId: nextAgent!.id, assigneeAdapterOverrides: null });
   });
 
   it("lets bootstrap-style actions initialize required local folders from an empty root", async () => {

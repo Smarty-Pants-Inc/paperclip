@@ -94,6 +94,18 @@ export function nativeToolAssigneeOverrides(
   return overrides;
 }
 
+function readPiTaskModelChoice(overrides: unknown) {
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  const thinking = PI_TASK_LEVEL_KEYS.map(key => config[key]).find(value => !isUnchosenPiTaskLevel(value));
+  return { model: config.model, thinking };
+}
+
+/** Whether the task override chooses a Pi model or level, rather than inheriting both. */
+export function hasPiTaskModelChoice(overrides: unknown): boolean {
+  const { model, thinking } = readPiTaskModelChoice(overrides);
+  return (typeof model === "string" && model.trim() !== "") || thinking !== undefined;
+}
+
 /** A new assignment of a native Pi agent by another agent: under a model policy the submitted override itself
  * names both the provider/model and the level (nothing is inherited from the assignee), checked against the
  * assignee's role. Other assignees and servers without a policy keep stock behavior. */
@@ -105,9 +117,7 @@ export function assertAgentTaskModelPolicy(
   if (!isNativePiAgent(assignee)) return;
   const policy = loadModelPolicy();
   if (!policy) return;
-  const config = parseObject(parseObject(overrides).adapterConfig);
-  const thinking = PI_TASK_LEVEL_KEYS.map(key => config[key]).find(value => !isUnchosenPiTaskLevel(value));
-  assertModelPolicy(policy, { point, role: assignee?.role ?? null, model: config.model, thinking });
+  assertModelPolicy(policy, { point, role: assignee?.role ?? null, ...readPiTaskModelChoice(overrides) });
 }
 
 /** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761): an incomplete request

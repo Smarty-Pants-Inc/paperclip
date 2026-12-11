@@ -85,12 +85,17 @@ function validate(raw: Record<string, unknown>): ModelPolicy {
       v2_roles: (row.v2_roles ?? []) as string[], v2_points: row.v2_points as string[], allowed: row.allowed as Pick[] })) };
 }
 
+/** A partial pin still configures a policy; loading it will fail closed. */
+export function isModelPolicyConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return named(env.PAPERCLIP_MODEL_POLICY_FILE) || named(env.PAPERCLIP_MODEL_POLICY_SHA256);
+}
+
 /** The pinned policy copy, or null when this server configures none. Read and validated on each check, so a
  * replaced file is seen at once; a copy that does not carry and hash to the expected digest is never used. */
 export function loadModelPolicy(env: NodeJS.ProcessEnv = process.env): ModelPolicy | null {
-  const file = named(env.PAPERCLIP_MODEL_POLICY_FILE) ? env.PAPERCLIP_MODEL_POLICY_FILE.trim() : "";
-  const expected = named(env.PAPERCLIP_MODEL_POLICY_SHA256) ? env.PAPERCLIP_MODEL_POLICY_SHA256.trim().toLowerCase() : "";
-  if (!file && !expected) return null;
+  if (!isModelPolicyConfigured(env)) return null;
+  const file = env.PAPERCLIP_MODEL_POLICY_FILE?.trim() ?? "";
+  const expected = env.PAPERCLIP_MODEL_POLICY_SHA256?.trim().toLowerCase() ?? "";
   const refuse = (why: string) => new HttpError(503,
     `model_policy_unavailable: ${why}. No new agent or assignment is admitted until this server's pinned model policy copy is fixed.`,
     { code: "model_policy_unavailable" });

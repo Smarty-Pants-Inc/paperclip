@@ -37,6 +37,12 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_MODEL_POLICY_FILE` | (unset) | Path to the deployment's pinned model-policy table (JSON: `version`, `sha256`, `rows` with `class`, `v1_roles`, `v2_roles` (agent roles), `v2_points` (`hire`, `task_create`, `task_reassign`) and the allowed `{provider_family, model, thinking}`, `floors` (required, not empty) as model pattern to minimum level, and `exceptions` with `seat_or_role`, `model`, `thinking`, `until` and an http(s) `link`). When set, every new native Pi agent (hire, create, approval) and every agent's task create or reassign to one must name a model and reasoning level that the row for its role allows at that point, or that an unexpired recorded exception for that role or class names, at or above the floors; otherwise `422 model_policy_required`. A role on no row is refused. Set together with `PAPERCLIP_MODEL_POLICY_SHA256`. |
 | `PAPERCLIP_MODEL_POLICY_SHA256` | (unset) | Expected digest: the table's own `sha256` field and the SHA-256 of its canonical `{version, rows, exceptions, floors}` (sorted keys, compact separators, UTF-8) must both equal it. A missing, unreadable, malformed or mismatched file refuses every new agent and assignment (`503 model_policy_unavailable`). With neither variable set there is no policy; with only one set, the server refuses as above. |
 
+With a model policy pin, plug-in task creation and updates check an explicit
+native Pi model or reasoning override against the assignee's policy row before
+saving. A disallowed override returns `model_policy_required` to the plug-in.
+Tasks without a model or reasoning override and instances without a pin keep
+their existing behavior.
+
 Daytona connectivity for `paperclip_runner` uses authenticated provider
 WebSocket ingress and follows the instance experimental setting
 `enableNativeRunner` (default `false`). There is no separate ingress opt-in.
