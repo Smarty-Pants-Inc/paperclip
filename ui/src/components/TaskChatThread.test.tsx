@@ -1591,6 +1591,164 @@ function renderThread(props: ComponentProps<typeof TaskChatThread>) {
   render(<TaskChatThread {...props} />);
 }
 
+describe("saved native response-wake comment links", () => {
+  const runId = "native-saved-link-response";
+  const commentId = "saved-link-response";
+  const final = "The decisive final is visible.";
+  const questionText = "What should I verify next?";
+  const absoluteLink = "https://paperclip.invalid/PAP/issues/PAP-17";
+  const relativeLink = "/PAP/issues/PAP-17";
+  const rows = [
+    {
+      scenario: "plain",
+      storedBody: `${final}\n\n${questionText}`,
+      expectedHref: null,
+    },
+    {
+      scenario: "unchanged link",
+      storedBody: `${final}\n\n${questionText} See [PAP-17](${absoluteLink}).`,
+      expectedHref: absoluteLink,
+    },
+    {
+      scenario: "rewritten link",
+      storedBody: `${final}\n\n${questionText} See [PAP-17](${relativeLink}).`,
+      expectedHref: relativeLink,
+    },
+    {
+      scenario: "different link destination",
+      storedBody: `${final}\n\n${questionText} See [PAP-17](/PAP/issues/PAP-18).`,
+      expectedHref: "/PAP/issues/PAP-18",
+    },
+  ] as const;
+
+  it.each(rows)("places the saved comment with the correct final for $scenario", ({ scenario, storedBody, expectedHref }) => {
+    const result = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "yielded",
+      summary: expectedHref
+        ? `${questionText} See [PAP-17](${absoluteLink}).`
+        : questionText,
+      completionClaim: { objectiveSatisfied: true, remainingWork: [] },
+      continuation: { kind: "response_wake", idempotencyKey: "wait-for-answer" },
+      attentionRequests: [],
+      evidence: [],
+      verification: [],
+      artifacts: [],
+    };
+    const event = (seq: number, eventType: string, payload: Record<string, unknown>) => ({
+      id: seq,
+      companyId: "company-1",
+      agentId: "agent-1",
+      stream: "system",
+      level: "info",
+      color: null,
+      message: null,
+      runId,
+      seq,
+      eventType,
+      createdAt: new Date(`2026-08-25T18:00:0${seq}Z`),
+      payload: {
+        prpEvent: {
+          schema: "paperclip.prp.event.v1",
+          schemaVersion: 1,
+          runId,
+          eventType,
+          sourceEventId: `saved-link-${seq}`,
+          sourceKind: ["run.result.accepted", "run.terminal"].includes(eventType)
+            ? "control_plane"
+            : "runner",
+          sourceInstanceId: "runner-1",
+          sourceSeq: seq,
+          normalizedSessionId: "session-1",
+          emittedAt: `2026-08-25T18:00:0${seq}Z`,
+          payload,
+        },
+      },
+    }) satisfies HeartbeatRunEvent;
+    const projectedRows = nativeRunEventsToTranscript([
+      event(1, "item.completed", {
+        kind: "agentMessage",
+        channel: "final",
+        item: { id: "saved-link-provider-final", type: "agentMessage", channel: "final", text: final },
+      }),
+      event(2, "run.result.proposed", result),
+      event(3, "run.result.accepted", { result }),
+      event(4, "run.terminal", {
+        schema: "paperclip.prp.terminal.v1",
+        turnTerminalState: "completed",
+        runTerminalState: "succeeded",
+        reportedWorkDisposition: "yielded",
+      }),
+    ]);
+    expect(projectedRows.filter(row => row.kind === "assistant").map(row => row.text)).toEqual([final]);
+    nativeTranscriptState.transcriptByRun.set(runId, projectedRows);
+
+    const actor = { id: "agent-1", name: "Runner", adapterType: "paperclip_runner" } as Agent;
+    const saved = {
+      id: commentId,
+      companyId: "company-1",
+      issueId: "issue-1",
+      authorType: "agent" as const,
+      authorAgentId: actor.id,
+      authorUserId: null,
+      body: storedBody,
+      presentation: null,
+      metadata: null,
+      runId,
+      createdByRunId: runId,
+      createdAt: new Date("2026-08-25T18:00:05Z"),
+      updatedAt: new Date("2026-08-25T18:00:05Z"),
+    };
+    render(
+      <TaskChatScrollNavigation.Provider value={{ key: `saved-link-${expectedHref ?? "plain"}`, restore: false, hash: `#comment-${commentId}` }}>
+        <TaskChatThread
+          issueId="issue-1"
+          issueStatus="in_progress"
+          conversationMode={false}
+          compactHistory
+          onExpandHistory={() => {}}
+          comments={[saved]}
+          onAdd={async () => {}}
+          agentMap={new Map([[actor.id, actor]])}
+          issueAssigneeAgentId={actor.id}
+          linkedRuns={[{
+            runId,
+            runtimeMode: "native",
+            status: "succeeded",
+            agentId: actor.id,
+            agentName: actor.name,
+            adapterType: actor.adapterType,
+            createdAt: "2026-08-25T18:00:00Z",
+            startedAt: "2026-08-25T18:00:00Z",
+            finishedAt: "2026-08-25T18:00:06Z",
+            resultJson: { nativeResult: result },
+          }]}
+        />
+      </TaskChatScrollNavigation.Provider>,
+    );
+
+    const text = container.textContent ?? "";
+    const finalResponses = container.querySelectorAll('[data-testid="task-chat-final-response"]');
+    const commentAnchors = container.querySelectorAll(`#comment-${commentId}`);
+    const joined = scenario !== "different link destination";
+    expect(finalResponses).toHaveLength(1);
+    expect(text.split(final)).toHaveLength(joined ? 2 : 3);
+    expect(text.split(questionText)).toHaveLength(2);
+    expect(commentAnchors).toHaveLength(1);
+    expect(commentAnchors[0]?.closest('[data-testid="task-chat-final-response"]')).toBe(joined ? finalResponses[0] : null);
+    expect(commentAnchors[0]?.textContent).toContain("The decisive final");
+    expect(commentAnchors[0]?.textContent).toContain(questionText);
+
+    const savedLinks = commentAnchors[0]?.querySelectorAll<HTMLAnchorElement>("p a") ?? [];
+    if (expectedHref) {
+      expect(savedLinks).toHaveLength(1);
+      expect(savedLinks[0]?.getAttribute("href")).toBe(expectedHref);
+    } else {
+      expect(savedLinks).toHaveLength(0);
+    }
+  });
+});
+
 describe("TaskChatThread draft pass-through", () => {
   it.each(["original", "changed"])("groups PAP-2525 native image uploads with %s receipt wording", async (wording) => {
     const comment = (id: string, body: string, runId?: string) => ({

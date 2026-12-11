@@ -17,6 +17,7 @@ import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskC
 import { taskChatAnswerClock } from "@/components/task-chat/answer-clock";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
+import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
@@ -26,6 +27,7 @@ import {
   recordIssueDetailReadiness,
 } from "@/lib/issue-detail-performance";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
@@ -931,6 +933,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onOpenSkill,
     onRestoreStoppedMessages,
   } = props;
+  const companyPrefix = useOptionalCompany()?.companies.find(company => company.id === companyId)?.issuePrefix ?? null;
   const queryClient = useQueryClient();
   const { userId: reasoningViewerId } = useResolvedViewerId();
   // The draft key is stable even before the chat has its backing issue.
@@ -3708,11 +3711,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // The writer does not append a summary already present in the final.
           if (!normalizedMessageText(final.text).includes(normalizedMessageText(summary))) {
             const body = `${final.text.trim()}\n\n${summary}`;
-            const matches = sourceReplies.filter(comment => comment.createdByRunId === source.id &&
+            const candidates = sourceReplies.filter(comment => comment.createdByRunId === source.id &&
               comment.authorAgentId === meta.agentId && !comment.presentation && !comment.clientRequestId &&
               !progressCommentIds.has(comment.id) &&
               !replyPlacementByCommentId.has(comment.id) &&
-              (decidedCommentId === undefined || decidedCommentId === comment.id) && comment.body === body);
+              (decidedCommentId === undefined || decidedCommentId === comment.id));
+            let matches = candidates.filter(comment => comment.body === body);
+            // Saving can turn made-up-host links into app routes. Keep the
+            // original match first; otherwise require the exact rewritten body.
+            if (matches.length === 0 && candidates.length > 0) {
+              const rewritten = relativizeInventedHostLinks(body, { companyPrefix, ownOrigin: null });
+              if (rewritten !== body) matches = candidates.filter(comment => comment.body === rewritten);
+            }
             const comment = matches.length === 1 ? matches[0] : undefined;
             const saved = comment && messageItemsById.get(comment.id);
             if (comment && saved) {
@@ -4105,6 +4115,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     hydratedLogRunIds,
     coordinatorEnabled,
     conversationMode,
+    companyPrefix,
     conversationWindowStart,
     decisionReceipts.receipts,
     pendingQuestions.questions,
