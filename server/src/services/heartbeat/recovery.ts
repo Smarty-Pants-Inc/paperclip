@@ -2054,7 +2054,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             environment,
             lease,
           });
-          const released = hasStopOnlyCleanup(lease)
+          const stopOnly = hasStopOnlyCleanup(lease);
+          const released = stopOnly
             ? await settleStopOnlyCleanup(db, lease, { attemptId: claimed, receipt })
             : await environmentsSvc.releaseLease(lease.id, "expired", {
             expectedPendingCleanupAttemptId: claimed,
@@ -2062,7 +2063,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             failureReason: "pending_cleanup_retry",
             remoteExecutionTermination: remoteTerminationReceipt(lease, receipt),
           });
-          if (released) {
+          // A destroy the unsaved-session guard turned into a stop kept the sandbox and
+          // its files: count and report a removal for it only on a destroyed receipt.
+          const guardStop = stopOnly && (lease.metadata?.sandboxStopAndRetain as { warmSessionBackupOwed?: unknown } | undefined)
+            ?.warmSessionBackupOwed === true;
+          const terminationState = (released?.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state;
+          if (released && (!guardStop || terminationState === "destroyed")) {
             destroyed += 1;
             await recordAbandonedWorkspaceFilesRemoved(db, row);
           }
@@ -2071,6 +2077,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             environment,
             lease,
             failureReason: "pending_cleanup_retry",
+            ownedCleanupAttemptId: claimed,
+            // Only the consented environment-delete retry discards an unsaved sandbox.
+            operatorDiscard: Boolean(opts?.environmentRetry),
           });
           if (result && result.status !== "pending_cleanup") {
             destroyed += 1;
