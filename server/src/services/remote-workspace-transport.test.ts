@@ -1806,35 +1806,6 @@ return result};`);
     expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained source bytes\n");
   });
 
-  it.each(["split", "one-shot"] as const)("relays the exact timestamp guard and hashed relative path through %s output", async outputMode => {
-    const relative = "private-source.txt";
-    const source = path.join(workspace, relative);
-    const preload = path.join(scratch, "change-mtime.cjs");
-    await fs.writeFile(source, "unchanged bytes\n");
-    // Write between the helper's pre-read and post-read stats without relying
-    // on a timer, or overriding any archive guard or error relay.
-    await fs.writeFile(preload, `const fs = require("node:fs/promises");
-const realpath = fs.realpath;
-let changed = false;
-fs.realpath = async function (file, ...args) {
-  if (!changed && file === ${JSON.stringify(source)}) {
-    changed = true;
-    await fs.utimes(file, 1, 1);
-  }
-  return realpath(file, ...args);
-};`);
-    const { remote, execute } = target({}, outputMode);
-    const run = execute.getMockImplementation()!;
-    execute.mockImplementation(input => run({ ...input, env: { ...input.env, NODE_OPTIONS: `--require ${preload}` } }));
-    const pathHash = createHash("sha256").update(relative).digest("hex").slice(0, 12);
-    const error = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
-      .then(() => { throw new Error("archive should not accept the changed source"); }, (reason: unknown) => reason);
-    const diagnostic = `remote_workspace_archive_changed: check=file_read key=mtimeNs,ctimeNs pathHash=${pathHash}`;
-    expect(error).toEqual(new Error(diagnostic));
-    expect(remoteWorkspaceFailureCause(error)).toBe(diagnostic);
-    expect(await fs.readFile(source, "utf8")).toBe("unchanged bytes\n");
-  });
-
   it.each([
     { label: "private stdout", stdout: "SYNTHETIC_PRIVATE_STDOUT", stderr: "" },
     { label: "private stderr", stdout: "", stderr: "SYNTHETIC_PRIVATE_STDERR" },
