@@ -196,6 +196,11 @@ function isWaitingCopy(text: string) {
     && !/\bfailed\b|\brefused\b|\bdenied\b|couldn[’']t|could not|can[’']t/i.test(text);
 }
 
+function formatRetryIn(nextRetryAt: string | null | undefined) {
+  const seconds = Math.ceil((Date.parse(nextRetryAt ?? "") - Date.now()) / 1000);
+  return seconds > 0 ? `Trying again in ${seconds > 60 ? `${Math.ceil(seconds / 60)}m` : `${seconds}s`}…` : "Trying again…";
+}
+
 const retryAlternative = "Or press Retry to try again now.";
 const sandboxStopUnconfirmedText = "This reply failed. Paperclip can’t confirm that the agent’s sandbox stopped, so it has not continued the work. It keeps checking.";
 const hasRetryInstruction = (text: string) => /\bretry\s+to\b|\b(?:press|click|choose|select)\s+retry\b/i.test(text);
@@ -381,7 +386,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const retryRequired = recoveryRetryAllowed && (!recovering || decisive);
     const personActionRequired = !recovering;
     const retryTime = !optimistic ? formatTaskChatTimestamp(presentation.nextRetryAt) : undefined;
-    const calmText = retryTime ? `Trying again at ${retryTime}` : "Preparing your reply…";
+    const hourlyBackoff = presentation.state === "retry_scheduled" && presentation.retryScheduledReason === "hourly_backoff";
+    const calmText = retryTime
+      ? hourlyBackoff ? formatRetryIn(presentation.nextRetryAt) : `Trying again at ${retryTime}`
+      : "Preparing your reply…";
     if (recovering && !decisive && heldVisible && !retryTime) return null;
     const retryEnabled = retryRequired && !(optimistic && !takingLonger) && !observedRunPending && !retryWaiting;
     const failureText = retryInstructionText(typeof recoveryFailure === "string" ? recoveryFailure
@@ -439,8 +447,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   );
   const step = !optimistic && presentation?.responsibility === "system" && presentation.recoveryStep
     && ["working", "retry_scheduled"].includes(presentation.state) ? recoveryStepText[presentation.recoveryStep] : null;
-  const seconds = Math.ceil((Date.parse(presentation?.nextRetryAt ?? "") - Date.now()) / 1000);
-  const retryIn = seconds > 0 ? `Trying again in ${seconds > 60 ? `${Math.ceil(seconds / 60)}m` : `${seconds}s`}…` : "Trying again…";
+  const retryIn = formatRetryIn(presentation?.nextRetryAt);
   if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") return null;
   if (!optimistic && !presentation?.retryWait && presentation?.providerFailure && ["failed", "retry_scheduled", "waiting_for_user"].includes(presentation.state)) {
     // Saved-work recovery is what the task waits for, so name it over the

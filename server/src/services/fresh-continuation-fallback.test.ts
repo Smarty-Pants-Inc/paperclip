@@ -1097,19 +1097,21 @@ suite("fresh-continuation fallback", () => {
     expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
   }, 60_000);
 
-  it("does not present the hourly-cap backoff check as a scheduled retry", async () => {
+  it("presents the hourly-cap backoff check as a scheduled retry for the observed run", async () => {
     const f = await setupFailedAfterWork("complete");
     const nextCheckAt = Date.now() + 30 * 60_000;
     await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
       freshContinuationCheck: { kind: "backoff", checks: 1, checkedAt: Date.now(), nextCheckAt } })}::jsonb` })
       .where(eq(issueRecoveryActions.id, f.actionId!));
     expect(await runsAwaitingSystemContinuation(db, companyId, [f.issueId], [f.runId])).toEqual(new Set());
-    // 63821e053b698c2775f8b52b4b75e7ad28d01712: a backoff check is not a retry.
     expect(await nextFreshContinuationCheckAt(db)).toBe(nextCheckAt);
     // This fixture still has an unverified restore hold; backoff does not lift its Retry fence.
     expect((await getExecutionBlocker(db, companyId, f.issueId))?.canRetry).toBe(false);
-    expect(await taskInterruptionPresentation(db, await issue(f.issueId))).toMatchObject({ state: "failed", canRetry: false,
-      nextRetryAt: null });
+    expect(await taskInterruptionPresentation(db, await issue(f.issueId))).toMatchObject({
+      responsibility: "system", state: "retry_scheduled", canRetry: false,
+      nextRetryAt: new Date(nextCheckAt).toISOString(), retryScheduledReason: "hourly_backoff",
+      observedRunId: f.runId, observedRunStatus: "failed", sourceRunIds: [f.runId],
+    });
   }, 60_000);
 
   it("leaves a setup failure for a person once its saved-work recovery is exhausted", async () => {
