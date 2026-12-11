@@ -99,6 +99,10 @@ def main(stage):
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
         print(summary, file=stream)
     print(summary)
+    # Annotations show on the run page and in `gh run view` without the full log.
+    for role in ROLES:
+        if role not in verdicts or role in failures:
+            print(f"::error title=Road gate canary {role}::{failures.get(role, 'no verified verdict')}")
     return int(bool(failures) or set(verdicts) != set(ROLES))
 
 
