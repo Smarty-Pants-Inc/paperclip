@@ -4463,7 +4463,7 @@ export function heartbeatService(
       let cleanupCompleted = false;
       let retirementCleanupFailed = false;
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
-      let latestRun: Awaited<ReturnType<typeof getRun>> = null;
+      let latestRun: Awaited<ReturnType<typeof getRun>> | null = null;
       try {
         await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => {
           retirementCleanupFailed = true;
