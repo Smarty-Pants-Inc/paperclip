@@ -252,7 +252,9 @@ lost-response receipt recovery.
 
 For confirmed private repositories, **Details** on pending and completed checks
 opens the Paperclip task, or the connector's Reviews page when no task exists.
-Otherwise, **Details** opens the GitHub PR.
+If no Paperclip public origin is available, Paperclip does not set a custom
+**Details** URL for those repositories. For all other repositories, **Details**
+opens the [GitHub Review Bot setup guide](https://docs.paperclip.ing/connectors/github-review-bot-setup/).
 
 Formal **APPROVE** and **REQUEST_CHANGES** are separate governed tools, each off
 by default. Enabling either does not automatically perform it. A score of 5/5
