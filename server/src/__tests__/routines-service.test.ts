@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   activityLog,
   agents,
+  agentWakeupRequests,
   companies,
   companyMemberships,
   companySecretBindings,
@@ -39,6 +40,8 @@ import { issueService } from "../services/issues.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import * as providerRegistry from "../secrets/provider-registry.ts";
 import { routineService } from "../services/routines.ts";
+import { heartbeatService } from "../services/heartbeat.ts";
+import { conflict } from "../errors.js";
 import { secretService } from "../services/secrets.ts";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { readTaskCreationProvenance } from "../services/task-creation-provenance.js";
@@ -99,6 +102,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await db.delete(documentRevisions);
     await db.delete(companySecretVersions);
     await db.delete(companySecrets);
+    await db.delete(agentWakeupRequests);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(executionWorkspaces);
@@ -631,6 +635,44 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       await expect(svc.getDetail(input)).resolves.toMatchObject({ id, companyId });
       await expect(svc.getTrigger(input)).resolves.toMatchObject({ id, companyId, routineId: id });
     }
+  });
+
+  it("keeps a webhook's task for a paused assignee so its resume can start it", async () => {
+    const heartbeat = heartbeatService(db);
+    const f = await seedFixture({ wakeup: (agentId, wakeupOpts) => heartbeat.wakeup(agentId, wakeupOpts) });
+    const { trigger, secretMaterial } = await f.svc.createTrigger(f.routine.id,
+      { kind: "webhook", enabled: true, signingMode: "bearer", replayWindowSec: 300 }, {});
+    await db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() })
+      .where(eq(agents.id, f.agentId));
+
+    const run = dispatchedRun(await f.svc.firePublicTrigger(trigger.publicId!, {
+      authorizationHeader: `Bearer ${secretMaterial!.webhookSecret}`, payload: { notice: "capacity" },
+    }));
+
+    expect(run).toMatchObject({ status: "issue_created", failureReason: null, linkedIssueId: expect.any(String) });
+    const [kept] = await db.select().from(issues).where(eq(issues.id, run.linkedIssueId!));
+    expect(kept).toMatchObject({ status: "todo", assigneeAgentId: f.agentId, originKind: "routine_execution" });
+    const waits = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId));
+    expect(waits).toEqual([expect.objectContaining({
+      status: "skipped", reason: "agent.not_invokable", payload: expect.objectContaining({ issueId: kept!.id }),
+    })]);
+  });
+
+  it("still fails a webhook's run and removes its task when the wake is refused for another reason", async () => {
+    // Dispatch refuses a terminated assignee before it creates a task; one
+    // terminated after that check reaches the wake and is refused there.
+    const f = await seedFixture({ wakeup: async () => {
+      throw conflict("Agent is not invokable in its current state", { status: "terminated", reason: "terminated" });
+    } });
+    const { trigger, secretMaterial } = await f.svc.createTrigger(f.routine.id,
+      { kind: "webhook", enabled: true, signingMode: "bearer", replayWindowSec: 300 }, {});
+
+    const run = dispatchedRun(await f.svc.firePublicTrigger(trigger.publicId!, {
+      authorizationHeader: `Bearer ${secretMaterial!.webhookSecret}`, payload: { notice: "capacity" },
+    }));
+
+    expect(run).toMatchObject({ status: "failed", failureReason: "Agent is not invokable in its current state", linkedIssueId: null });
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toEqual([]);
   });
 
   it("clears transient routine run failures when execution issues resume", async () => {

@@ -691,6 +691,13 @@ function isRoutineUuidInput(id: string): boolean {
   return /^(?:[0-9a-f]{4}-?){7}[0-9a-f]{4}$/i.test(value);
 }
 
+// A paused assignee only delays the work: the wake layer saved the refused
+// wake as a wait on the task, and resuming the agent starts the task.
+function isPausedAssigneeRefusal(error: unknown) {
+  return error instanceof HttpError && error.status === 409
+    && (error.details as { reason?: unknown } | null | undefined)?.reason === "paused";
+}
+
 export function routineService(
   db: Db,
   deps: {
@@ -2068,18 +2075,23 @@ export function routineService(
         }
 
         // Keep the dispatch lock until the issue is linked to a queued heartbeat run.
-        await queueIssueAssignmentWakeup({
-          heartbeat,
-          issue: createdIssue,
-          reason: "issue_assigned",
-          mutation: "create",
-          contextSource: "routine.dispatch",
-          responsibleUserId,
-          requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
-          requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
-          requestedByActorCompanyId: interactionActorCompanyId,
-          rethrowOnError: true,
-        });
+        try {
+          await queueIssueAssignmentWakeup({
+            heartbeat,
+            issue: createdIssue,
+            reason: "issue_assigned",
+            mutation: "create",
+            contextSource: "routine.dispatch",
+            responsibleUserId,
+            requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
+            requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
+            requestedByActorCompanyId: interactionActorCompanyId,
+            rethrowOnError: true,
+          });
+        } catch (error) {
+          // Keep the task for a paused assignee; any other refusal removes it below.
+          if (!isPausedAssigneeRefusal(error)) throw error;
+        }
         const updated = await finalizeRun(createdRun.id, {
           status: "issue_created",
           linkedIssueId: createdIssue.id,
