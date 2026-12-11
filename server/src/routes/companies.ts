@@ -1358,7 +1358,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         action: "company.updated",
         entityType: "company",
         entityId: companyId,
-        details: body,
+        details: companyUpdateActivityDetails(body, existingCompany.instructionsPrefix),
       });
     }
     res.json(company);
@@ -1666,4 +1666,22 @@ function cleanupTerminalImportJobs(importJobs: Map<string, ImportJobRecord>, ter
 
 function errorMessage(error: unknown) {
   return error instanceof Error && error.message.trim() ? error.message : String(error);
+}
+
+/** The company.updated activity details: the request as sent, except the instructions prefix. Its text is never
+ * recorded, only whether it was set, changed, cleared or left as it was, with its byte length and a short sha256. */
+function companyUpdateActivityDetails(body: Record<string, unknown>, previousPrefix: string | null | undefined): Record<string, unknown> {
+  if (!Object.prototype.hasOwnProperty.call(body, "instructionsPrefix")) return body;
+  const { instructionsPrefix, ...rest } = body;
+  const next = typeof instructionsPrefix === "string" && instructionsPrefix.trim() ? instructionsPrefix : null;
+  const before = previousPrefix?.trim() ? previousPrefix : null;
+  const change = next === null ? (before === null ? "unchanged" : "cleared") : before === null ? "set" : before === next ? "unchanged" : "changed";
+  return {
+    ...rest,
+    instructionsPrefix: change,
+    ...(next === null ? {} : {
+      instructionsPrefixBytes: Buffer.byteLength(next, "utf8"),
+      instructionsPrefixSha256: createHash("sha256").update(next, "utf8").digest("hex").slice(0, 12),
+    }),
+  };
 }
