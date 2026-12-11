@@ -182,6 +182,11 @@ async function assertOnlyChatExists(page: Page, companyName: string) {
   expect(await agentsRes.json()).toEqual([
     expect.objectContaining({ id: chats[0].conversationAgentId, name: fixtureAgentName }),
   ]);
+  const showChatList = page.getByRole("button", { name: "Show chat list", exact: true });
+  const hideChatList = page.getByRole("button", { name: "Hide chat list", exact: true });
+  await expect(showChatList.or(hideChatList)).toBeVisible();
+  // Some scenarios call this helper again after the choice has been saved.
+  if (await showChatList.isVisible()) await showChatList.click();
   const contacts = page.getByRole("navigation", { name: "Agent conversations" });
   const chatLinks = contacts.getByRole("link", { name: /^Open chat with / });
   await expect(chatLinks).toHaveCount(1);

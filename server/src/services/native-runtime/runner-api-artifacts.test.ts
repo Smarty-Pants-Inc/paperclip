@@ -100,13 +100,20 @@ describe("busy response capture receipts", () => {
     expect(fetcher).toHaveBeenCalledOnce();
   });
 
-  it("returns a busy mutation receipt without wait or retry guidance", async () => {
+  it("preserves a successful mutation status when response capture is busy", async () => {
     const fetcher = vi.fn(async () => new Response("x".repeat(32 * 1024), { status: 201 }));
     const reserveResponseCapture = vi.fn(async () => { throw new RunnerApiResponseLimitError(RUNNER_API_CAPTURE_BUSY, "fixture busy"); });
     const result = await executeRunnerApi({ operationId: createProject, body: { name: "Once" } }, context, {
       ...io(fetcher), reserveResponseCapture,
     });
-    expect(result).toMatchObject({ ok: false, error: RUNNER_API_CAPTURE_BUSY, outcome: "unknown" });
+    expect(result).toMatchObject({
+      ok: true,
+      status: 201,
+      operationId: createProject,
+      responseCaptureError: RUNNER_API_CAPTURE_BUSY,
+      guidance: expect.stringContaining("Do not repeat the mutation"),
+    });
+    expect(result).not.toHaveProperty("outcome");
     expect(result).not.toHaveProperty("retryAfter");
     expect(reserveResponseCapture).toHaveBeenCalledExactlyOnceWith(undefined);
     expect(fetcher).toHaveBeenCalledOnce();

@@ -94,13 +94,13 @@ describe("issue filters", () => {
     expect(countActiveIssueFilters({ ...defaultIssueFilterState, showAgentCreatedTasks: false }, true)).toBe(1);
   });
 
-  it("keeps agent-created board handoffs visible by default when scope is set", () => {
+  it("shows agent-created tasks by default and keeps board handoffs visible when filtering them out", () => {
     const handoff = makeIssue({ id: "handoff", scope: "board", createdByAgentId: "agent" });
     const agentTask = makeIssue({ id: "agent-scoped", scope: "agent", createdByAgentId: "agent" });
     const channelPost = makeIssue({ id: "channel", scope: "channel", createdByUserId: "person" });
     const issues = [handoff, agentTask, channelPost];
-    expect(applyIssueFilters(issues, defaultIssueFilterState, null, true).map((issue) => issue.id)).toEqual(["handoff"]);
-    expect(applyIssueFilters(issues, { ...defaultIssueFilterState, showAgentCreatedTasks: true }, null, true).map((issue) => issue.id)).toEqual(["handoff", "agent-scoped", "channel"]);
+    expect(applyIssueFilters(issues, defaultIssueFilterState, null, true).map((issue) => issue.id)).toEqual(["handoff", "agent-scoped", "channel"]);
+    expect(applyIssueFilters(issues, { ...defaultIssueFilterState, showAgentCreatedTasks: false }, null, true).map((issue) => issue.id)).toEqual(["handoff"]);
   });
 
   it("selects only routine executions even when automatic tasks are hidden", () => {

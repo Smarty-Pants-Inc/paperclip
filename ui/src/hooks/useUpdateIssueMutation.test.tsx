@@ -285,7 +285,7 @@ describe("useUpdateIssueMutation", () => {
     expect(dialog.querySelectorAll("li")).toHaveLength(5);
     expect(dialog.querySelectorAll("a")).toHaveLength(0);
     expect(Array.from(dialog.querySelectorAll('li [role="img"]'), icon => icon.getAttribute("aria-label")))
-      .toEqual(["Backlog", "Todo", "In Progress", "In Review", "Blocked"]);
+      .toEqual(["Backlog", "Todo", "In Progress", "In Review", "Blocked · waiting"]);
     for (const task of children) {
       expect(dialog.textContent).toContain(task.title);
       expect(dialog.textContent).not.toContain(task.identifier);
@@ -312,7 +312,7 @@ describe("useUpdateIssueMutation", () => {
     await act(async () => current.mutate({ id: "PAP-1", data: { status: "cancelled" } }));
     const dialog = document.querySelector('[role="dialog"]')!;
     expect(Array.from(dialog.querySelectorAll('li [role="img"]'), icon => icon.getAttribute("aria-label")))
-      .toEqual(["Idle", "Monitoring", "Blocked · waiting on 1 active sub-task"]);
+      .toEqual(["Idle", "Monitoring", "Blocked · waiting on sub-tasks"]);
     expect(dialog.querySelector('li:last-child svg')?.getAttribute("style")).toContain("--status-task-icon-in_queue");
     expect(dialog.querySelectorAll("li button, li a")).toHaveLength(0);
     expect(dialog.textContent).not.toContain("TEST-");
@@ -331,13 +331,13 @@ describe("useUpdateIssueMutation", () => {
 
   it.each([
     { name: "active child", reason: "active_child", state: "covered", stalledIdentifier: null,
-      label: "Blocked · waiting on 1 active sub-task", glyph: "in_queue" },
+      label: "Blocked · waiting on sub-tasks", glyph: "in_queue" },
     { name: "active dependency", reason: "active_dependency", state: "covered", stalledIdentifier: null,
-      label: "Blocked · covered by 1 active dependency", glyph: "in_queue" },
+      label: "Blocked · waiting on dependencies", glyph: "in_queue" },
     { name: "stalled review", reason: "stalled_review", state: "stalled", stalledIdentifier: "TEST-998",
-      label: "Blocked · review stalled with no clear next step", glyph: "blocked" },
+      label: "Blocked · waiting on review", glyph: "in_queue" },
     { name: "stalled review with fallback", reason: "stalled_review", state: "stalled", stalledIdentifier: null,
-      label: "Blocked · review stalled with no clear next step", glyph: "blocked" },
+      label: "Blocked · waiting on review", glyph: "in_queue" },
   ] as const)("omits blocker task IDs from $name icon labels and hover titles", async ({ reason, state, stalledIdentifier, label, glyph }) => {
     const blockerAttention = Object.freeze({
       reason, state, unresolvedBlockerCount: 1, coveredBlockerCount: state === "covered" ? 1 : 0,

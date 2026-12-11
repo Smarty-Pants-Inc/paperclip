@@ -119,7 +119,10 @@ test("Coordinator agent switching preserves drafts and opens one conversation on
       await contact.click();
       await expect(contact).toHaveAttribute("aria-current", "page");
     };
-    await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "All chats", exact: true })).toBeVisible();
+    await expect(contacts).toHaveCount(0);
+    await page.getByRole("button", { name: "Show chat list", exact: true }).click();
+    await expect(contacts).toBeVisible();
     await expect(contacts.getByRole("button", { name: "Add chat", exact: true })).toHaveCount(0);
     await editor.fill("Unsent Coordinator draft for Alpha");
     await switchTo("Beta");
@@ -173,19 +176,24 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     const chatNames = ["Alpha", "Beta", "Delta", "Epsilon", "Gamma", "Zeta"];
     const alphaLink = nav.getByRole("link", { name: "Open chat with Alpha", exact: true });
     const betaLink = nav.getByRole("link", { name: "Open chat with Beta", exact: true });
-    await expect(alphaLink).toHaveAttribute("aria-current", "page");
+    await expect(page).toHaveURL(/\/chats$/);
+    await expect(alphaLink).not.toHaveAttribute("aria-current", "page");
     expect(await json(await request.get(f.chatPath))).toBeNull();
     expect(await json(await request.get(`/api/companies/${f.company.id}/heartbeat-runs`))).toHaveLength(0);
     await expect(chatLinks).toHaveCount(chatNames.length);
     for (const [index, name] of chatNames.entries()) {
       await expect(chatLinks.nth(index)).toHaveAccessibleName(`Open chat with ${name}`);
     }
-    const landingBounds = await sidebar.boundingBox();
+    await alphaLink.click();
+    await expect(sidebar).toHaveCount(0);
+    await page.getByRole("button", { name: "Show chat list", exact: true }).click();
+    await expect(alphaLink).toHaveAttribute("aria-current", "page");
+    const openChatBounds = await sidebar.boundingBox();
     const chatListPath = `/api/companies/${f.company.id}/chats`;
     const betaPath = `${chatListPath}/${f.agents[1].id}`;
     await nav.getByText("Beta", { exact: true }).click({ force: true });
     await expect(betaLink).toHaveAttribute("aria-current", "page");
-    expect(await sidebar.boundingBox()).toEqual(landingBounds);
+    expect(await sidebar.boundingBox()).toEqual(openChatBounds);
     expect(await json(await request.get(betaPath))).toBeNull();
     expect(await json(await request.get(chatListPath))).toHaveLength(0);
     expect(await json(await request.get(`/api/companies/${f.company.id}/heartbeat-runs`))).toHaveLength(0);
@@ -224,9 +232,11 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     await expect(chatLinks).toHaveCount(chatNames.length);
 
     await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
+    await expect(page).toHaveURL(/\/chats$/);
+    await alphaLink.click();
     await expect(alphaLink).toHaveAttribute("aria-current", "page");
     await expect(editor).toContainText("Unsent draft for Alpha");
-    expect(await sidebar.boundingBox()).toEqual(landingBounds);
+    expect(await sidebar.boundingBox()).toEqual(openChatBounds);
     await page.goto(`/${f.company.issuePrefix}/dashboard`);
     await expect(page).toHaveURL(/\/dashboard$/);
     await json(await request.post(`/api/issues/${beta.id}/comments`, {
@@ -237,7 +247,7 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     }));
     await idle(request, betaPath);
     await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
-    await expect(alphaLink).toHaveAttribute("aria-current", "page");
+    await expect(page).toHaveURL(/\/chats$/);
     await betaLink.click();
     await expect(betaLink).toHaveAttribute("aria-current", "page");
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
@@ -266,6 +276,7 @@ test("chat list row kebab menu sits left of the pin and opens the agent configur
   const f = await setup(request, { agentCount: 2 });
   try {
     await page.goto(f.route);
+    await page.getByRole("button", { name: "Show chat list", exact: true }).click();
     const contacts = page.getByRole("complementary", { name: "Chat contacts", exact: true });
     const nav = contacts.getByRole("navigation", { name: "Agent conversations" });
     const betaLink = nav.getByRole("link", { name: "Open chat with Beta", exact: true });

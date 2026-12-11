@@ -362,7 +362,7 @@ describe("MarkdownBody", () => {
     expect(html).toContain('href="/issues/BRA-1"');
     expect(html).toContain("var(--status-task-icon-in_queue)");
     expect(html).not.toContain("var(--status-task-icon-blocked)");
-    expect(html).toContain('aria-label="Blocked · waiting on 4 active sub-tasks"');
+    expect(html).toContain('aria-label="Blocked · waiting on sub-tasks"');
   });
 
   it("holds the quicklook preview until an issue mention is confirmed readable (PAP-16070)", () => {
@@ -425,7 +425,7 @@ describe("MarkdownBody", () => {
     expect(html).toContain('href="/PAP/issues/PAP-1180"');
     expect(html).toContain(">/issues/PAP-1179<");
     expect(html).toContain(">/PAP/issues/pap-1180<");
-    expect(html).toContain("var(--status-task-icon-blocked)");
+    expect(html).toContain("var(--status-task-icon-in_queue)");
     expect(html).toContain("var(--status-task-icon-done)");
   });
 
@@ -449,7 +449,7 @@ describe("MarkdownBody", () => {
     expect(html).toContain(">issue://PAP-1310<");
     expect(html).toContain(">issue://:PAP-1311<");
     expect(html).toContain("var(--status-task-icon-done)");
-    expect(html).toContain("var(--status-task-icon-blocked)");
+    expect(html).toContain("var(--status-task-icon-in_queue)");
   });
 
   it("linkifies issue identifiers inside inline code spans", () => {
