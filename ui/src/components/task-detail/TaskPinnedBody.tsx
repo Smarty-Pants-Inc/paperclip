@@ -12,6 +12,13 @@ export interface TaskBriefEditor {
 }
 
 type EditField = "subject" | "body";
+type MenuPhase = "closed" | "open" | "closing";
+
+function compactControl(row: HTMLElement, target: EventTarget | null) {
+  const control = target instanceof Element && target.closest<HTMLElement>("button:not(:disabled), a[href], [role='button'][tabindex]");
+  // React events from the portaled menu also bubble through the compact row.
+  return control && row.contains(control) ? control : null;
+}
 
 const briefControlClass = "text-muted-foreground hover:text-foreground focus-visible:ring-foreground focus-visible:[--ring:var(--foreground)]";
 const briefIconControlClass = cn(briefControlClass, "focus-visible:ring-inset max-md:size-(--sz-44px)");
@@ -40,6 +47,7 @@ export function TaskPinnedBody({ title, description, phone, expandedClassName, c
   const menuEdit = useRef<EditField | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
+  const [menuPhase, setMenuPhase] = useState<MenuPhase>("closed");
   const [threadHeight, setThreadHeight] = useState<number | null>(null);
   const [subjectEditSignal, setSubjectEditSignal] = useState(0);
   const [bodyEditSignal, setBodyEditSignal] = useState(0);
@@ -49,8 +57,9 @@ export function TaskPinnedBody({ title, description, phone, expandedClassName, c
   const preview = useMemo(() => markdownToPlainText(description), [description]);
   const editing = subjectEditing || bodyEditing;
   // Composer focus temporarily folds the phone brief without changing the user's disclosure choice.
-  const showExpanded = expanded && (!phone || !composerFocused || editing);
-  const foldedForComposer = expanded && !showExpanded;
+  const foldedForComposer = expanded && phone && composerFocused && !editing;
+  // The menu keeps its compact anchor through autofocus and focus return.
+  const showExpanded = expanded && (!phone || editing || (!composerFocused && menuPhase === "closed"));
 
   useLayoutEffect(() => {
     const viewport = ref.current?.closest<HTMLElement>(".task-chat-scroll-viewport");
@@ -151,22 +160,34 @@ export function TaskPinnedBody({ title, description, phone, expandedClassName, c
   return (
     <div ref={ref}>
       {!showExpanded ? (
-        <div className="flex min-w-0 items-center gap-1">
+        <div
+          className="flex min-w-0 items-center gap-1"
+          onPointerDownCapture={(event) => {
+            // Keep composer focus until activation, including for Radix's pointerdown trigger.
+            // Canceled presses never reach click and need no focus or disclosure cleanup.
+            if (foldedForComposer && event.button === 0 && compactControl(event.currentTarget, event.target)) {
+              event.preventDefault();
+            }
+          }}
+          onClick={(event) => {
+            if (foldedForComposer && !event.defaultPrevented) {
+              compactControl(event.currentTarget, event.target)?.focus({ preventScroll: true });
+            }
+          }}
+          onFocus={(event) => {
+            // If Radix returns focus to the disappearing trigger, hand it to the expanded disclosure.
+            if (menuPhase === "closing" && phone && expanded && !composerFocused && compactControl(event.currentTarget, event.target)) {
+              focusDisclosure.current = true;
+            }
+          }}
+        >
           <div className={cn("min-w-0 flex-1", ANALYTICS_MASK_CLASS)}>
             <h2 className="truncate text-base font-semibold leading-5 text-foreground">
               {/* Opt this single-line title out of the global touch button height floor. */}
               <button
                 type="button"
                 className={cn("block w-full cursor-pointer truncate bg-transparent text-left pointer-coarse:min-h-0!", briefInsetFocusClass)}
-                onPointerDown={(event) => {
-                  // A blur before click would unfold the brief and remove this button.
-                  if (foldedForComposer && event.button === 0) event.preventDefault();
-                }}
-                onClick={(event) => {
-                  // Now release composer focus so InlineEditor can focus its textarea outside inert content.
-                  if (foldedForComposer) event.currentTarget.focus({ preventScroll: true });
-                  edit("subject");
-                }}
+                onClick={() => edit("subject")}
               >
                 {title}
               </button>
@@ -182,8 +203,17 @@ export function TaskPinnedBody({ title, description, phone, expandedClassName, c
               Add body
             </Button>
           ) : null}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
+          <DropdownMenu
+            open={menuPhase === "open"}
+            onOpenChange={(open) => setMenuPhase(open ? "open" : "closing")}
+          >
+            <DropdownMenuTrigger
+              asChild
+              onClick={(event) => {
+                // The row deferred this press; all other presses and keys still use Radix.
+                if (foldedForComposer && !event.ctrlKey) setMenuPhase("open");
+              }}
+            >
               <Button type="button" variant="ghost" size="icon-sm" className={briefIconControlClass} aria-label="Edit task brief">
                 <Pencil aria-hidden="true" />
               </Button>
@@ -194,6 +224,7 @@ export function TaskPinnedBody({ title, description, phone, expandedClassName, c
               className="shadow-none [--shadow-flyout:none]"
               // Open the editor after Radix releases menu focus; don't restore the trigger on selection.
               onCloseAutoFocus={(event) => {
+                setMenuPhase("closed");
                 const field = menuEdit.current;
                 if (!field) return;
                 event.preventDefault();
