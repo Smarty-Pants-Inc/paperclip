@@ -390,20 +390,19 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
 
   it("recovers an approval acknowledged before the steering transaction failed without redelivery", async () => {
     const seeded = await seedResponseQueue(true);
-    await seedDispatchIdentity(seeded, "approval-turn");
+    await seedDispatchIdentity(seeded);
     // Reconstruct the durable state after acknowledgement and HTTP rollback.
     const [pending] = await db.insert(runIdentityContexts).values({
       companyId: seeded.companyId, runId: seeded.runId, revision: 2,
       cause: "steering", correlationId: `interaction:${seeded.interactionId}`,
       messageId: seeded.interactionId, responsibleUserId: "queue-owner", status: "pending",
     }).returning();
-    const ackEvent = await appendHeartbeatRunEvent(db, {
+    await db.insert(heartbeatRunEvents).values({
       companyId: seeded.companyId, runId: seeded.runId, agentId: seeded.agentId,
-      eventType: "item.completed",
-      payload: { prpEvent: { turnId: "approval-turn", itemId: `approval-ack:steer:${seeded.interactionId}`,
+      seq: 1, eventType: "item.completed", sourceEventId: randomUUID(),
+      payload: { prpEvent: { turnId: "approval-ack", itemId: `approval-ack:steer:${seeded.interactionId}`,
         payload: { kind: "steering_acknowledgement" } } },
     });
-    await db.update(heartbeatRunEvents).set({ sourceEventId: randomUUID() }).where(eq(heartbeatRunEvents.seq, ackEvent.row.seq));
     const client = app(seeded.companyId);
     const queue = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);
     const body = { queueId: seeded.wakeId, targetRunId: seeded.runId, revision: queue.body.revision };
@@ -467,7 +466,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
 
   it("steers a saved approval only on click and acknowledges retries once", async () => {
     const seeded = await seedResponseQueue(true);
-    await seedDispatchIdentity(seeded, "approval-turn");
+    await seedDispatchIdentity(seeded);
     steerNativeSessionMock.mockResolvedValueOnce({ turnId: "approval-turn" });
     const client = app(seeded.companyId);
     const queue = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);

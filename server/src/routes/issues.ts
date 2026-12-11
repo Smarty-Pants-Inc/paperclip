@@ -19037,9 +19037,6 @@ export function issueRoutes(
         res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, queue));
         return;
       }
-      if (issue.conversationAgentId) {
-        throw conflict("An exact message target is required to interrupt a chat", { code: "queued_comment_stale_target" });
-      }
       const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{ firstTurnRunId: string } | { runToInterrupt: string | null }> => {
         const locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
@@ -19053,7 +19050,11 @@ export function issueRoutes(
         if (locked.activeRun?.status === "running" && locked.activeRun.id !== req.body.targetRunId) {
           throw conflict("The queued message targets a stale run", { code: "queued_comment_stale_target" });
         }
-        if (locked.activeRun && issue.executionRunId === locked.activeRun.id &&
+        const priorInterruptTarget = readObject(readObject(locked.wake.payload).queuedCommentInterrupt).target;
+        if (priorInterruptTarget) {
+          throw conflict("A targeted interrupt is already in progress", { code: "queued_comment_already_dispatching" });
+        }
+        if (locked.activeRun && !issue.conversationAgentId && issue.executionRunId === locked.activeRun.id &&
             deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
             await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
               responsibleUserId: locked.activeRun.responsibleUserId,

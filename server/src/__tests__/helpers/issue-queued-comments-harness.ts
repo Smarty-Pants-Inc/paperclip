@@ -20,7 +20,6 @@ import {
 import { runningProcesses } from "../../adapters/index.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
-import { appendHeartbeatRunEvent } from "../../services/heartbeat-run-events.js";
 import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
 
 export type QueuedCommentsDb = ReturnType<typeof createDb>;
@@ -249,7 +248,7 @@ export function createIssueQueuedCommentsHarness(prefix = "paperclip-queued-comm
     return queueRunId;
   }
 
-  async function seedDispatchIdentity(seeded: Awaited<ReturnType<typeof seedQueue>>, turnId = "test-turn") {
+  async function seedDispatchIdentity(seeded: Awaited<ReturnType<typeof seedQueue>>) {
     const [identity] = await db.insert(runIdentityContexts).values({
       companyId: seeded.companyId,
       runId: seeded.runId,
@@ -262,8 +261,6 @@ export function createIssueQueuedCommentsHarness(prefix = "paperclip-queued-comm
     await db.update(heartbeatRuns)
       .set({ activeIdentityContextId: identity!.id })
       .where(eq(heartbeatRuns.id, seeded.runId));
-    await appendHeartbeatRunEvent(db, { companyId: seeded.companyId, runId: seeded.runId, agentId: seeded.agentId,
-      eventType: "turn.started", payload: { prpEvent: { turnId } } });
     return identity!;
   }
 

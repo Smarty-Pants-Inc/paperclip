@@ -55,7 +55,8 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
     const comment = revisions.get(row.id), sent = reservations.get(row.id);
     if (!comment || !sent || sent.commentUpdatedAt !== comment.updatedAt.toISOString() ||
         sent.messageDigest !== createHash("sha256").update(comment.body).digest("hex") ||
-        sent.expectedTurnId !== row.turnId) continue;
+        typeof sent.expectedTurnId !== "string" || !sent.expectedTurnId ||
+        typeof row.turnId !== "string" || !row.turnId || sent.expectedTurnId !== row.turnId) continue;
     owners.set(row.id, row.runId);
   }
   const now = new Date();

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { isConversationReset } from "../../../services/agent-conversations.js";
+import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { loadConfig } from "../../../config.js";
 import { HttpError } from "../../../errors.js";
@@ -198,13 +199,15 @@ export async function findAutomaticSteeringHead(
   const claimed = firstTurnClaimedCommentIds(activeRun as IssueQueueRun);
   for (const wake of wakes) {
     const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id));
-    if (!ids.length || !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) continue;
+    if (!ids.length) continue;
     const comments = await executor.select().from(issueComments).where(and(
       eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
       inArray(issueComments.id, ids), isNull(issueComments.deletedAt),
     ));
     const byId = new Map(comments.map(comment => [comment.id, comment]));
     const ordered = ids.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
+    if (ordered.some(comment => isConversationReset(comment.body))) return null;
+    if (!isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) continue;
     if (ordered.some(comment => comment.chatDeliveryIntent?.state === "pending" &&
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
     if (wake.payload?.queuedCommentInterrupt) return null;
@@ -772,19 +775,44 @@ async function clearLocalSteeringReservation(db: Db, input: SteerQueuedCommentIn
     const reservations = { ...parseObject(payload.queuedSteeringReservations) };
     const current = parseObject(reservations[input.commentId]);
     if (current.queueId !== reservation.queueId || current.messageDigest !== reservation.messageDigest ||
-        current.commentUpdatedAt !== reservation.commentUpdatedAt || current.expectedTurnId !== reservation.expectedTurnId) return;
+        current.commentUpdatedAt !== reservation.commentUpdatedAt || current.expectedTurnId !== reservation.expectedTurnId ||
+        current.targetRunId !== reservation.targetRunId) return;
     delete reservations[input.commentId];
     await tx.update(agentWakeupRequests).set({ payload: { ...payload, queuedSteeringReservations: reservations }, updatedAt: new Date() })
       .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId)));
   });
 }
 
-export function createBoardQueuedCommentSteering(db: Db, options: { requireQueueHead?: boolean } = {}) {
+export function createBoardQueuedCommentSteering(db: Db, options: { requireQueueHead?: boolean; allowLegacyAgentTurn?: boolean } = {}) {
   const local = async (input: SteerQueuedCommentInput) => {
-    const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: options.requireQueueHead });
-    const settlementAdapter = createQueuedCommentSteeringAdapter(db);
+    const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: options.requireQueueHead, noSessionRead: true });
+    const settlementAdapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
     const identity = await adapter.reserveIdentity(input);
     const identityScope = identity ?? { companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId };
+    const allowPageNoTurn = options.allowLegacyAgentTurn === undefined && !crossProcessWorkEnabled() && input.actor.actorType === "user";
+    const [preflightWake] = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId),
+    ));
+    const preflightReservation = parseObject(parseObject(preflightWake?.payload).queuedSteeringReservations)[input.commentId];
+    const hasPreflightReservation = Boolean(parseObject(preflightReservation).queueId);
+    const preflightAck = await storedSteeringAcknowledgement(db, identityScope);
+    const attachedTurnId = !crossProcessWorkEnabled() && options.allowLegacyAgentTurn !== false &&
+      !hasPreflightReservation && !preflightAck
+      ? await getNativeSessionSteeringState(input.targetRunId).then(state =>
+        state.disposition === "available" && state.activeTurnId ? state.activeTurnId : null).catch(() => null)
+      : null;
+    const refreshQueue = async (result: SteerQueuedCommentResult): Promise<SteerQueuedCommentResult> => {
+      const [issue] = await db.select().from(issues).where(and(
+        eq(issues.id, input.issue.id), eq(issues.companyId, input.issue.companyId),
+      ));
+      if (!issue) return result;
+      const [run] = issue.executionRunId ? await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, issue.executionRunId), eq(heartbeatRuns.companyId, issue.companyId),
+        eq(heartbeatRuns.status, "running"),
+      )) : [];
+      return { ...result, queue: await readBoardQueuedComments({ executor: db, issue,
+        activeRun: run && runTargetsIssue(run, issue.id) ? run : null, actor: input.actor }) };
+    };
     let attempted = false;
     let alreadyDispatching = false;
     let reservation: Record<string, unknown> | null = null;
@@ -808,6 +836,20 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
         if (!run || !runTargetsIssue(run, input.issue.id)) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
         }
+        const [currentIssue] = await tx.select({ assigneeAgentId: issues.assigneeAgentId,
+          conversationAgentId: issues.conversationAgentId }).from(issues).where(and(
+          eq(issues.id, input.issue.id), eq(issues.companyId, input.issue.companyId),
+        ));
+        const legacyAgentTurn = options.allowLegacyAgentTurn === true && !crossProcessWorkEnabled() &&
+          !agentRunWritesRevoked(run) && !parseObject(run.resultJson).personStop && run.runtimeMode === "native" &&
+          input.actor.actorType === "agent" && Boolean(input.actor.agentId) && entry.comment.authorType === "agent" &&
+          entry.comment.authorAgentId === input.actor.agentId && input.actor.agentId !== currentIssue?.assigneeAgentId &&
+          (!currentIssue?.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "true") &&
+          isAutomaticSteeringComment(entry.comment, currentIssue?.assigneeAgentId ?? "") &&
+          isAutomaticSteeringWake(wake?.reason, parseObject(wake?.payload?._paperclipWakeContext), wake?.source) &&
+          wake?.payload?.preDispatchInputOnly !== true &&
+          !entry.comment.chatDeliveryIntent?.mode && entry.comment.chatDeliveryIntent?.state !== "withdrawn" &&
+          !isConversationReset(entry.comment.body) && Object.keys(parseObject(wake?.payload?.executionWait)).length === 0;
         const reservations = { ...parseObject(wake?.payload?.queuedSteeringReservations) };
         const existing = parseObject(reservations[input.commentId]);
         const savedAck = await storedSteeringAcknowledgement(tx as unknown as Db, identityScope);
@@ -815,11 +857,12 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
           alreadyDispatching = true;
           throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
         }
-        const expectedTurnId = typeof existing.expectedTurnId === "string" ? existing.expectedTurnId
-          : await readActiveNativeTurn(tx as unknown as Db, input.issue.companyId, input.targetRunId);
-        if (!expectedTurnId) throw new QueuedCommentMutationError("steering_temporarily_unavailable", "The runner has not announced an active turn yet");
-        if (savedAck) {
-          if (savedAck.turnId !== expectedTurnId) {
+        if (savedAck && !existing.queueId) {
+          if (entry.source?.kind !== "interaction" || queuedInteractionId(wake?.payload) !== input.commentId) {
+            throw new QueuedCommentMutationError("queued_comment_stale_target", "The saved receipt does not match this message revision");
+          }
+          const announcedTurnId = await readActiveNativeTurn(tx as unknown as Db, input.issue.companyId, input.targetRunId);
+          if (!savedAck.turnId || (announcedTurnId && savedAck.turnId !== announcedTurnId)) {
             throw new QueuedCommentMutationError("queued_comment_stale_target", "The saved receipt belongs to a different turn");
           }
           const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
@@ -827,20 +870,50 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
           if (!recoveredQueue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
           return { queue: recoveredQueue, turnId: savedAck.turnId, duplicate: true as const };
         }
-        reservation = { queueId: input.queueId, messageDigest, commentUpdatedAt, expectedTurnId, ownerId: localSteeringOwnerId };
+        let expectedTurnId: string | null | undefined;
+        if (existing.queueId) {
+          if (existing.queueId !== input.queueId || existing.messageDigest !== messageDigest ||
+              existing.commentUpdatedAt !== commentUpdatedAt) {
+            throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering reservation no longer matches this message");
+          }
+          if (typeof existing.expectedTurnId === "string") expectedTurnId = existing.expectedTurnId;
+          else if (existing.expectedTurnId === null && existing.targetRunId === input.targetRunId) expectedTurnId = null;
+          else if (existing.expectedTurnId === undefined && existing.targetRunId === input.targetRunId &&
+              allowPageNoTurn) expectedTurnId = undefined;
+          else throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering reservation has no usable turn binding");
+        } else {
+          expectedTurnId = await readActiveNativeTurn(tx as unknown as Db, input.issue.companyId, input.targetRunId) ?? attachedTurnId ?? undefined;
+          if (!expectedTurnId && legacyAgentTurn) expectedTurnId = null;
+          else if (!expectedTurnId && allowPageNoTurn) expectedTurnId = undefined;
+          else if (!expectedTurnId) {
+            throw new QueuedCommentMutationError("steering_temporarily_unavailable", "The runner has not announced an active turn yet");
+          }
+        }
+        if (savedAck) {
+          if (!savedAck.turnId || (typeof expectedTurnId === "string" && savedAck.turnId !== expectedTurnId) ||
+              ((expectedTurnId === null || expectedTurnId === undefined) && existing.targetRunId !== input.targetRunId)) {
+            throw new QueuedCommentMutationError("queued_comment_stale_target", "The saved receipt does not match this steering reservation");
+          }
+          const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
+          const recoveredQueue = await locked.acceptAcknowledgement({ identity, turnId: savedAck.turnId, remainingIds });
+          if (!recoveredQueue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
+          return { queue: recoveredQueue, turnId: savedAck.turnId, duplicate: true as const };
+        }
+        reservation = { queueId: input.queueId, messageDigest, commentUpdatedAt,
+          ...(expectedTurnId !== undefined ? { expectedTurnId } : {}), targetRunId: input.targetRunId, ownerId: localSteeringOwnerId };
         reservations[input.commentId] = reservation;
         await tx.update(agentWakeupRequests).set({
           payload: { ...parseObject(wake?.payload), queuedSteeringReservations: reservations }, updatedAt: new Date(),
         }).where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId)));
         return { queue, message, turnId: expectedTurnId, messageDigest, commentUpdatedAt, duplicate: false as const };
       });
-      if (prepared.duplicate) return { queue: prepared.queue, turnId: prepared.turnId, duplicate: true };
+      if (prepared.duplicate) return refreshQueue({ queue: prepared.queue, turnId: prepared.turnId, duplicate: true });
       attempted = true;
       const acknowledgement = await deliverSteeredMessage(db, {
         companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId,
         message: prepared.message, identity, expectedTurnId: prepared.turnId ?? undefined,
       });
-      if (!prepared.turnId || acknowledgement.turnId !== prepared.turnId) {
+      if (!acknowledgement.turnId || (prepared.turnId && acknowledgement.turnId !== prepared.turnId)) {
         throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering receipt targets a different turn");
       }
       const queue = await settlementAdapter.withLockedTarget(input, async (locked, tx, wake) => {
@@ -856,7 +929,8 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
         const reservations = parseObject(wake?.payload?.queuedSteeringReservations);
         const saved = parseObject(reservations[input.commentId]);
         if (!wake || saved.queueId !== prepared.queue.queueId || saved.messageDigest !== prepared.messageDigest ||
-            saved.commentUpdatedAt !== prepared.commentUpdatedAt || saved.expectedTurnId !== prepared.turnId) {
+            saved.commentUpdatedAt !== prepared.commentUpdatedAt || saved.expectedTurnId !== prepared.turnId ||
+            saved.targetRunId !== input.targetRunId) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering reservation is no longer current");
         }
         const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
@@ -864,7 +938,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: { requireQueue
         if (!updated) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
         return updated;
       });
-      return { queue, turnId: acknowledgement.turnId, duplicate: false };
+      return refreshQueue({ queue, turnId: acknowledgement.turnId, duplicate: false });
     } catch (error) {
       if (reservation && !steeringDeliveryIsUncertain(error, attempted)) await clearLocalSteeringReservation(db, input, reservation);
       if (identity && !alreadyDispatching && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
