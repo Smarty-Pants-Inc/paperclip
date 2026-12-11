@@ -3,6 +3,7 @@ import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { continueFreshInTransaction, type FreshContinuationResult } from "../fresh-continuation-fallback.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { isOrdinaryCompanyPauseStop } from "../governance-pause-stop.js";
 import { continuationActivityMessage, type AssignedWorkFacts, type ViolationReason } from "./assigned-work-invariant.js";
 
 type SweepTask = { companyId: string; issueId: string; latestRun: AssignedWorkFacts["latestRun"] };
@@ -10,7 +11,8 @@ type SweepClaim = { activityId: string; reason: ViolationReason };
 
 function continueAndSettleClaim(db: Db, task: SweepTask, runId: string, at: Date, claim?: SweepClaim) {
   return db.transaction(async tx => {
-    const result = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId, trigger: "assigned_work", now: at });
+    const result = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId, trigger: "assigned_work", now: at,
+      ...(claim ? { assignedWorkClaim: true as const } : {}) });
     if (result.kind === "continued" && claim) {
       const update = { outcome: "queued", message: continuationActivityMessage(claim.reason), continuedFromSavedWork: "true" };
       await tx.update(activityLog).set({ details: sql`coalesce(${activityLog.details}, '{}'::jsonb) || ${JSON.stringify(update)}::jsonb` })
@@ -40,9 +42,10 @@ export async function continueSweepTaskFromSavedWork(db: Db, task: SweepTask, at
   }
   const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
     retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-    contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    resultJson: heartbeatRuns.resultJson, runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.id, source.id)));
-  if (!run || !canContinueRecoveryRunAutomatically(run)) return null;
+  if (!run || !(canContinueRecoveryRunAutomatically(run) || (claim && run.runtimeMode === "native" && isOrdinaryCompanyPauseStop(run)))) return null;
   return continueAndSettleClaim(db, task, source.id, at, claim)
     .catch(error => {
       logger.warn({ err: error, companyId: task.companyId, issueId: task.issueId }, "assigned-work continuation from saved work deferred");
