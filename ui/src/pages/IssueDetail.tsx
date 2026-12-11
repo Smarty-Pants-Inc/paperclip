@@ -123,6 +123,7 @@ import {
 } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { accessApi } from "../api/access";
+import type { CaseDetail } from "../api/cases";
 import {
   canBoardManageRuntime,
   canBoardConfirmOwnerStop,
@@ -5038,6 +5039,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const issueRefs = new Set<string>([issueId!, nextIssue.id]);
       if (nextIssue.identifier) issueRefs.add(nextIssue.identifier);
       mergeIssueResponseIntoCaches(issueRefs, nextIssue);
+      if (data.expectedExecutionStageId !== undefined && data.status === "done" && nextIssue.status === "done") {
+        // The case may be offscreen. Read its saved state instead of inferring it from the task.
+        void queryClient.invalidateQueries({
+          queryKey: ["cases", "detail"],
+          refetchType: "all",
+          predicate: (query) => {
+            const cached = query.state.data as CaseDetail | undefined;
+            return cached?.companyId === nextIssue.companyId && cached.workIssueId === nextIssue.id;
+          },
+        });
+      }
       recordLocalTaskActivity(nextIssue);
       if (comment) {
         retainComment(comment);
