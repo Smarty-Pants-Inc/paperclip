@@ -445,7 +445,15 @@ export function agentRecordQueries(db: Db) {
       readAgentReportingChain(db, row),
       hydrateAgentSpend([row]).then((rows) => rows[0]!),
     ]);
-    return normalizeAgentRow(hydrated, chainRows);
+    // Publish only the worker's environment retry deadline, not its private operation.
+    const operation = row.lifecycleOperation;
+    const lifecycleEnvironmentRetryAt = row.lifecycleState === "verifying" && !row.pauseReason && row.lifecycleError
+      && operation && "unavailablePasses" in operation && typeof operation.unavailablePasses === "number" && operation.unavailablePasses > 0
+      ? operation.retryAt : undefined;
+    return {
+      ...normalizeAgentRow(hydrated, chainRows),
+      ...(lifecycleEnvironmentRetryAt ? { lifecycleEnvironmentRetryAt } : {}),
+    };
   }
 
   async function getIdentityById(id: string) {

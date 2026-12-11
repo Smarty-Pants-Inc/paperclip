@@ -104,6 +104,8 @@ export interface Agent {
   lifecycleState?: AgentLifecycleState;
   lifecycleVersion?: number;
   lifecycleError?: string | null;
+  /** Agent detail: ISO timestamp for the next attempt after an environment provisioning failure. */
+  lifecycleEnvironmentRetryAt?: string;
   reportsTo: string | null;
   capabilities: string | null;
   adapterType: AgentAdapterType;

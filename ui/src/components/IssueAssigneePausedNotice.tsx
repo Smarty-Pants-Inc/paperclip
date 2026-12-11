@@ -2,6 +2,7 @@ import type { Agent } from "@paperclipai/shared";
 import { PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { agentUrl } from "@/lib/utils";
+import { agentDisplayStatus } from "@/lib/agent-status-presentation";
 import { InlineBanner } from "./InlineBanner";
 import { Button } from "@/components/ui/button";
 
@@ -22,9 +23,14 @@ export function IssueAssigneePausedNotice({
 }) {
   if (!agent || agent.status !== "paused" || isTerminalIssueDisposition(issueStatus)) return null;
 
-  // Lifecycle setup is shown by the queued turn and its inline connection card.
-  // Resume changes operator holds; it cannot complete verification.
-  if (!agent.pauseReason && ["preparing", "verifying", "resuming"].includes(agent.lifecycleState ?? "")) return null;
+  if (agentDisplayStatus(agent) === "verifying") {
+    return <InlineBanner tone="info" compact title={<><Link className="underline" to={agentUrl(agent)}>{agent.name}</Link> is verifying.</>}>
+      Work stays queued until verification finishes.
+    </InlineBanner>;
+  }
+
+  // The queued turn and its inline connection card show other lifecycle steps.
+  if (!agent.pauseReason && ["preparing", "resuming"].includes(agent.lifecycleState ?? "")) return null;
 
   // A freshly created agent is stored as paused with pauseReason "setup" until
   // its setup finishes. That is not an operator pause, so say what is actually
