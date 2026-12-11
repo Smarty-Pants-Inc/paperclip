@@ -5889,11 +5889,7 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     expect(interrupt!.textContent).toBe(targetRunId ? "Interrupt" : "Send");
     expect(onInterruptQueued).not.toHaveBeenCalled();
     flushSync(() => interrupt!.click());
-    expect(onInterruptQueued).toHaveBeenCalledWith(targetRunId, {
-      queueId: queue.queueId,
-      revision: queue.revision,
-      target: { commentId: queuedComment.id, revision: queuedComment.updatedAt.toISOString(), targetRunId },
-    });
+    expect(onInterruptQueued).toHaveBeenCalledWith(targetRunId);
   });
 
   it("cancels an optimistic queued row locally before server acknowledgement", async () => {

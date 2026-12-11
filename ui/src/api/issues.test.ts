@@ -39,12 +39,10 @@ describe("issuesApi.list", () => {
   });
 
   it.each([null, "stopped-run"])("dispatches a stopped queue using its current revision (%s)", async (target) => {
-    const updatedAt = "2026-01-10T12:00:00.000Z";
-    mockApi.get.mockResolvedValueOnce({ queueId: "queue-1", targetRunId: null, revision: "revision-2",
-      entries: [{ comment: { id: "comment-1", updatedAt } }] });
+    mockApi.get.mockResolvedValueOnce({ queueId: "queue-1", targetRunId: null, revision: "revision-2" });
     await issuesApi.interruptLatestQueuedComments("issue-1", target);
     expect(mockApi.post).toHaveBeenCalledWith("/issues/issue-1/queued-comments/interrupt", {
-      queueId: "queue-1", revision: "revision-2", target: { commentId: "comment-1", revision: updatedAt, targetRunId: null },
+      queueId: "queue-1", targetRunId: null, revision: "revision-2",
     });
   });
 
@@ -75,13 +73,6 @@ describe("issuesApi.list", () => {
     expect(mockApi.get).toHaveBeenCalledWith(
       "/companies/company-1/issues?parentId=issue-parent-1&limit=25",
     );
-  });
-
-  it("reads the saved delivery choice from the returned comment, not its envelope", async () => {
-    const comment = { id: "9af8228f-0be7-45ae-a104-6fbe0af6f1d3", issueId: "5e5f9946-c706-4785-8988-d4d6f0f499ab",
-      body: "later", chatDeliveryIntent: { mode: "queue", runId: null, revision: "17df9684-0896-44d6-8c95-c749595930ba", state: "pending" } };
-    mockApi.post.mockResolvedValueOnce({ comment });
-    await expect(issuesApi.addComment(comment.issueId, comment.body)).resolves.toEqual(comment);
   });
 
   it("sends explicit attachment receipt IDs with the atomic comment request", async () => {

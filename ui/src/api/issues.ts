@@ -67,8 +67,11 @@ export function queuedInterruptWitness(queue: IssueQueuedCommentQueue, commentId
   const intent = comment.chatDeliveryIntent;
   return {
     queueId: queue.queueId, revision: queue.revision,
-    target: { commentId, revision: intent?.revision ?? new Date(comment.updatedAt).toISOString(),
-      targetRunId: intent?.mode === "interrupt" ? intent.runId : queue.targetRunId },
+    target: {
+      commentId,
+      revision: intent?.revision ?? new Date(comment.updatedAt).toISOString(),
+      targetRunId: queue.targetRunId,
+    },
   };
 }
 
@@ -616,16 +619,22 @@ export const issuesApi = {
     ),
   interruptQueuedComments: (
     id: string,
-    data: QueuedInterruptWitness,
-  ) => api.post<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments/interrupt`, data),
+    data: QueuedInterruptWitness | { queueId: string; targetRunId: string | null; revision: string },
+  ) => {
+    // Sending a stopped queue uses the displayed queue revision, not a saved Interrupt intent.
+    const body = "target" in data && data.target.targetRunId === null
+      ? { queueId: data.queueId, revision: data.revision, targetRunId: null }
+      : data;
+    return api.post<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments/interrupt`, body);
+  },
   interruptLatestQueuedComments: async (id: string, expectedTargetRunId: string | null): Promise<IssueQueuedCommentQueue> => {
     const queue = await issuesApi.getQueuedComments(id);
     if (!queue.queueId || (queue.targetRunId && queue.targetRunId !== expectedTargetRunId)) {
       throw new Error("The queued messages changed. Refresh and try again.");
     }
-    const first = queue.entries[0];
-    if (!first) throw new Error("The queued messages changed. Refresh and try again.");
-    return issuesApi.interruptQueuedComments(id, queuedInterruptWitness(queue, first.comment.id));
+    return issuesApi.interruptQueuedComments(id, {
+      queueId: queue.queueId, revision: queue.revision, targetRunId: queue.targetRunId,
+    });
   },
   steerQueuedComment: (
     id: string,

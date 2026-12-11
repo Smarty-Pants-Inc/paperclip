@@ -5180,13 +5180,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   const renderQueuedAction = useCallback(
     (item: TaskChatMessageItem) => {
-      const runId = item.queueTargetRunId;
+      const runId = conversationMode ? queuedMessageQueue?.targetRunId : item.queueTargetRunId;
       if (steeringAnchorByCommentId.has(item.id) || stopPending || stoppingReply || composerPause || item.optimistic !== "queued" || !runId || !onInterruptQueued)
         return null;
       // Agent Chat: Interrupt while the agent starts cancels the start; the tray says it sends when the agent starts.
       if (conversationMode && queuedMessageQueue?.steeringDisposition === "temporarily_unavailable") return null;
 
-      const witnessedQueue = queuedMessageQueue?.queueId && queuedMessageQueue.targetRunId === runId &&
+      const witnessedQueue = conversationMode && queuedMessageQueue?.queueId &&
         queuedMessageQueue.entries.some(({ comment }) => comment.id === item.id) ? queuedMessageQueue : null;
       if (conversationMode && !witnessedQueue) return null;
       const isInterrupting = interruptingQueuedRunId === runId;
@@ -5944,8 +5944,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           }}
                           onInterrupt={
                             onInterruptQueued && queuedMessageQueue?.queueId
-                              ? async (commentId) => onInterruptQueued(queuedMessageQueue.targetRunId,
-                                  queuedInterruptWitness(queuedMessageQueue, commentId))
+                              ? async (commentId) => {
+                                  if (!conversationMode) return onInterruptQueued(queuedMessageQueue.targetRunId);
+                                  const witness = queuedInterruptWitness(queuedMessageQueue, commentId);
+                                  return onInterruptQueued(witness.target.targetRunId, witness);
+                                }
                               : undefined
                           }
                           onDiscard={async (commentId, revision) => {
