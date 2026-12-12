@@ -190,6 +190,10 @@ export function pendingReattachRunIds(): string[] {
   return reattachPhase ? [...reattachPhase.pending] : [];
 }
 
+export function releasedElsewhereReattachRunCount(): number {
+  return releasedElsewhereRuns.size;
+}
+
 export function markReattachAuthenticated(runId: string, now = Date.now()): void {
   const phase = reattachPhase;
   if (!phase || !phase.pending.has(runId) || phase.authenticatedAt.has(runId)) return;

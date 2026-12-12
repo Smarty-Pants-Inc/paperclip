@@ -16,6 +16,7 @@ import {
   onReattachPhaseEnd,
   pendingReattachRunIds,
   refineReattachClaimable,
+  releasedElsewhereReattachRunCount,
   reportNothingToReattach,
   settleReattachRun,
   type ClaimableReattachRun,
@@ -172,7 +173,12 @@ async function reconcileReattachWatch(current: ReattachWatch): Promise<void> {
     if (watch !== current) return;
     await claimJoinedRuns(current, observeLeases(current, rows));
   }
-  if (pendingReattachRunIds().length > 0) await settleFinishedReattachRuns(current.db, current.bootId);
+  if (pendingReattachRunIds().length === 0) return;
+  const releasedBefore = releasedElsewhereReattachRunCount();
+  await settleFinishedReattachRuns(current.db, current.bootId);
+  if (releasedElsewhereReattachRunCount() > releasedBefore && watch === current) {
+    await claimJoinedRuns(current, observeLeases(current, await listPreviousControllerRunLeases(current.db, current.bootId)));
+  }
 }
 
 export function noteReattachRunsClaimed(runIds: readonly string[], now = Date.now()): void {
