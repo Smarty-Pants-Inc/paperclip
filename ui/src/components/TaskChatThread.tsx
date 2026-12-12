@@ -6078,7 +6078,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             const target = queuedMessageQueue?.state === "deferred" && queuedMessageQueue.queueId
                               ? queuedMessageQueue.targetRunId : null;
                             const requestId = queuedMessageQueue?.entries.find(entry => entry.comment.id === commentId)?.comment.clientRequestId;
-                            if (conversationMode && target && requestId && !liveRun) {
+                            if (target && requestId && !liveRun) {
                               setStatusSend(current => current?.clientRequestId === requestId
                                 ? { ...current, deferredRunId: target } : current);
                             }
