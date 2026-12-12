@@ -349,6 +349,12 @@ type DeliveryRow = typeof chatDeliveries.$inferSelect;
 
 export interface ChatChannelServiceOptions {
   /**
+   * Fork: before a person's message on a pull request wakes the agent, GitHub
+   * must confirm that the head is in the base repository (no fork code reaches
+   * the agent's box). The server turns this on in app.ts.
+   */
+  githubPullHeadCheck?: boolean;
+  /**
    * Provider webhooks await only the durable ingress write, then finish task
    * processing outside the provider response budget. Tests may leave this off
    * when they need direct callback assertions.
@@ -943,7 +949,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { publicationFiles } = createOutboundAttachments(db, { get storage() { return options.storage; } });
   const { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, authorizeFastResponse } = createInboundWakeAuthority(db, { runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization });
   const { ingestAttachments, attachmentOmissionDetail } = createInboundAttachments(db, { authorizeInboundWakeup, lifecycleRuntimeFence, sanitizeFilename, issuesSvc, isExternalActionAuthorizationChange, redactError, resolveCredentials, fetchImpl, get storage() { return options.storage; } });
-  const { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner } = createInboundWakeups(db, { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl, get heartbeat() { return options.heartbeat; }, assertGitHubPullHead: (context) => assertGitHubWakePullHead(db, fetchImpl, context) });
+  const { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner } = createInboundWakeups(db, { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl, get heartbeat() { return options.heartbeat; }, assertGitHubPullHead: options.githubPullHeadCheck ? (context) => assertGitHubWakePullHead(db, fetchImpl, context) : undefined });
   const { settleTelegramAttachmentOnlyFailure } = createTelegramAttachmentFailure(db, {
     attachmentOmissionDetail, runtimeContextForRecord, endpointRecord, stageProviderEffect, scheduleProviderEffect,
   });

@@ -197,10 +197,6 @@ export function createGitHubHarness(h: ChatChannelHarness) {
       const url = String(input);
       const supplemental = await supplementalProviderFetch?.(input, init);
       if (supplemental) return supplemental;
-      // A pull request's own read: its head is in the same repository unless a test says otherwise.
-      const pull = /\/repos\/([^/]+\/[^/]+)\/pulls\/[1-9][0-9]*$/.exec(url);
-      if (pull && (!init?.method || init.method === "GET"))
-        return Response.json({ head: { repo: { full_name: pull[1] } }, base: { repo: { full_name: pull[1] } } });
       const list = /\/repos\/paperclipai\/paperclip\/(issues|pulls)\/([1-9][0-9]*)\/comments(?:\?.*)?$/.exec(url);
       const reply = /\/repos\/paperclipai\/paperclip\/pulls\/([1-9][0-9]*)\/comments\/[1-9][0-9]*\/replies$/.exec(url);
       const item = /\/repos\/paperclipai\/paperclip\/(issues|pulls)\/comments\/([1-9][0-9]*)$/.exec(url);

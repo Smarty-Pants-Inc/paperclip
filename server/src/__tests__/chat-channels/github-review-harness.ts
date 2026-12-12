@@ -186,8 +186,8 @@ export function createGitHubReviewHarness(h: ChatChannelHarness, gh: GitHubHarne
           number: 418,
           state: "open",
           draft: false,
-          head: { sha: head, repo: { full_name: "paperclipai/paperclip" } },
-          base: { sha: "a".repeat(40), ref: "master", repo: { full_name: "paperclipai/paperclip" } },
+          head: { sha: head },
+          base: { sha: "a".repeat(40), ref: "master" },
           user: { id: 42, login: "octocat", type: "User" },
           labels: [],
         });
@@ -299,7 +299,7 @@ export function createGitHubReviewHarness(h: ChatChannelHarness, gh: GitHubHarne
       const url = String(input);
       if (url.endsWith("/pulls/418")) {
         requests.push(url);
-        return Response.json({ head: { sha: remoteHead, repo: { full_name: "paperclipai/paperclip" } }, base: { repo: { full_name: "paperclipai/paperclip" } } });
+        return Response.json({ head: { sha: remoteHead } });
       }
       if (url.includes("/check-runs?")) {
         requests.push(url);
