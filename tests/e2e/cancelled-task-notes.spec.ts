@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { expect, test, type APIResponse } from "@playwright/test";
+import { expect, test, type APIResponse, type Response } from "@playwright/test";
 
-async function json<T>(response: APIResponse): Promise<T> {
+async function json<T>(response: APIResponse | Response): Promise<T> {
   expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
   return response.json();
 }
