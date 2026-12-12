@@ -584,7 +584,14 @@ export function environmentRunOrchestrator(
           lease.executionWorkspaceId !== (input.persistedExecutionWorkspace?.id ?? null) ||
           lease.metadata?.agentId !== input.agentId ? "lease_scope"
         : lease.status !== "active" || lease.releasedAt !== null || lease.cleanupStatus !== null ? "lease_status"
-        : lease.expiresAt !== null && new Date(lease.expiresAt).getTime() <= Date.now() ? "lease_expired"
+        // A sandbox lease's stored expiry is the provider's deadline when the box
+        // was acquired. The provider renews the live box while its run holds it
+        // and does not write that back, so a long turn outlives the stored value.
+        // The exact resume below proves the allocation instead; its confirmed
+        // absence is still the named `lease_expired`. A plugin-task lease's
+        // expiry is the deadline the server requested, so it still decides.
+        : expected.kind === "plugin_task" && lease.expiresAt !== null
+          && new Date(lease.expiresAt).getTime() <= Date.now() ? "lease_expired"
         : expected.kind === "plugin_task"
           ? environment.driver !== "plugin" ? "environment_driver"
             : input.adapterType !== "paperclip_runner" ? "adapter_type"
