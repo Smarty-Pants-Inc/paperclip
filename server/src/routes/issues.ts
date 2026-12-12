@@ -10542,7 +10542,7 @@ export function issueRoutes(
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
       executionBlocker,
       interruption,
-      messageSavedForNextTurn,
+      ...(messageSavedForNextTurn ? { messageSavedForNextTurn: true } : {}),
       scheduledRetry,
       activeRecoveryAction: revalidatedActiveRecoveryAction,
       // Always present, so a cleared stall replaces the cached list.

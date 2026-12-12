@@ -10322,6 +10322,40 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/environment-leases/{leaseId}/replacement",
+  tags: ["environments"],
+  summary: "Inspect worker replacement eligibility for an idle conversation's source lease",
+  description: "Instance-admin board session only. Off unless the boot settings name this lease. Reports database eligibility, generation and the configured pack digest, not launch readiness.",
+  request: { params: z.object({ leaseId: z.string().uuid() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/environment-leases/{leaseId}/replacement",
+  tags: ["environments"],
+  summary: "Request a worker replacement for an idle conversation",
+  description: "Instance-admin board session only. Body {issueId, expectedGeneration, expectedPackDigest, requestId}. Records a conditional request that never wakes the agent; the requester's next ordinary message claims it. An identical replay returns the original acceptance.",
+  request: {
+    params: z.object({ leaseId: z.string().uuid() }),
+    body: jsonBody(z.object({ issueId: z.string().uuid(), requestId: z.string().uuid(),
+      expectedGeneration: z.string(), expectedPackDigest: z.string() }).strict()),
+  },
+  responses: { 200: r.ok(), 202: { description: "Request accepted" }, 400: r.badRequest, 401: r.unauthorized,
+    403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/environment-leases/{leaseId}/replacement/{requestId}/cancel",
+  tags: ["environments"],
+  summary: "Cancel an unclaimed worker replacement request",
+  request: { params: z.object({ leaseId: z.string().uuid(), requestId: z.string().uuid() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/environment-leases/{leaseId}",
   tags: ["environments"],
   summary: "Get an environment lease",
