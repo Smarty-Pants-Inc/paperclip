@@ -51,6 +51,9 @@ const holdsStatusNotice = (body: string | undefined) => !!body?.includes("<!-- p
  * `statusNotice` existed are decided from the provider comment. */
 const mayHoldStatusNotice = (result: Record<string, unknown> | null | undefined) =>
   result?.final === true && result.statusNotice !== false;
+/** Failed revisits of one status-settled request before it stops revisiting. */
+const GITHUB_STATUS_REVISIT_MAX_ATTEMPTS = 3;
+
 /** A 404 when reading the request's own posted comment: it was deleted on GitHub. */
 const responseCommentDeleted = (error: unknown) => {
   const details = error instanceof HttpError ? error.details as { code?: string; providerStatus?: number } | undefined : undefined;
@@ -485,8 +488,10 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
         sql`exists (select 1 from ${heartbeatRuns} r where r.company_id = ${chatActions.companyId}
           and (coalesce(${chatActions.result}->>'final', 'false') <> 'true' or (
-            -- A status notice settled the request before this run of it started.
+            -- A status notice settled the request before this run of it started,
+            -- and no failed revisit asked to wait.
             coalesce(${chatActions.result}->>'statusNotice', 'true') <> 'false'
+            and coalesce((${chatActions.result}->>'revisitAfter')::timestamptz, '-infinity'::timestamptz) <= now()
             and r.created_at > (${chatActions.result}->>'versionAt')::timestamptz
             and exists (select 1 from ${chatMessageLinks} sl where sl.company_id = ${chatActions.companyId}
               and sl.endpoint_id = ${chatActions.endpointId} and sl.delivery_id = ${chatActions.deliveryId}
@@ -515,9 +520,29 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
     catch (error) {
       if (error === stoppedAcknowledgement || !canContinue()) return;
       const [row] = await db.select().from(chatActions).where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.deliveryId, deliveryId)));
-      if (!row || row.result?.final === true) return;
-      const attempts = Number(row.result?.attempts ?? 0) + 1;
+      if (!row) return;
       const denied = error instanceof Error && "status" in error && error.status === 403;
+      if (row.result?.final === true) {
+        // A revisit of a status-settled request that could not write settles
+        // here, so it never loops: a deleted comment or a refusal ends the
+        // revisit; other failures retry with backoff, at most 3 times.
+        if (!mayHoldStatusNotice(row.result)) return;
+        const gone = Boolean(row.result.id) && responseCommentDeleted(error);
+        const revisitAttempts = Number(row.result.revisitAttempts ?? 0) + 1;
+        const stop = gone || denied || revisitAttempts >= GITHUB_STATUS_REVISIT_MAX_ATTEMPTS;
+        await db.transaction(async tx => {
+          await notifyChatResponseAvailability(tx, { companyId: row.companyId, deliveryId });
+          await tx.update(chatActions).set({ status: gone || denied ? "cancelled" : row.status, result: {
+            ...row.result, revisitAttempts,
+            ...(stop
+              ? { statusNotice: false, code: gone ? "response_deleted" : denied ? "authorization_changed" : "revisit_unconfirmed" }
+              : { revisitAfter: new Date(Date.now() + 60_000 * 2 ** revisitAttempts).toISOString() }),
+          }, updatedAt: new Date() }).where(and(eq(chatActions.id, row.id), eq(chatActions.status, row.status),
+            sql`${chatActions.result}->>'final' = 'true'`));
+        });
+        return;
+      }
+      const attempts = Number(row.result?.attempts ?? 0) + 1;
       const details = error instanceof HttpError ? error.details as { code?: string; retryable?: boolean } | undefined : undefined;
       if (row.result?.id && responseCommentDeleted(error)) {
         // Someone deleted the posted comment. Settle the request without

@@ -80,8 +80,10 @@ export function registerGitHubTerminalResponseWork(
       .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
         isNotNull(chatActions.deliveryId), isNotNull(chatEndpoints.assignedAgentId),
         sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true' or (
-          -- A status notice settled the request before its latest run of it started.
+          -- A status notice settled the request before its latest run of it started,
+          -- and no failed revisit asked to wait.
           coalesce(${chatActions.result}->>'statusNotice', 'true') <> 'false'
+          and coalesce((${chatActions.result}->>'revisitAfter')::timestamptz, '-infinity'::timestamptz) <= now()
           and ${latestIssueRun.createdAt} > (${chatActions.result}->>'versionAt')::timestamptz
           and exists (select 1 from ${chatMessageLinks} sl join ${heartbeatRuns} q on q.id = ${latestIssueRun.id}
               and q.company_id = ${chatActions.companyId}
