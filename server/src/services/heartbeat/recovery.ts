@@ -1422,16 +1422,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (await suspendNativeRunForShutdown(run, signal, now, nativeController.bootId)) restartSuspendedRunIds.push(run.id);
         return;
       }
-      // A setup that has not reached provider work (still legacy and preparing, as
-      // a person's just-claimed message is) is handed to the next controller, not
-      // interrupted: interrupting cancels its wake, and no later sweep replays it
-      // for every task status. A portable task keeps its preparation lease and
-      // is reclaimed; any other setup is revoked by the next controller's
-      // recovery and continues in the server-restart lane, as after a crash.
+      // A portable task's setup keeps its preparation lease and is reclaimed by
+      // the next controller. With cross-process work (a separate controller takes
+      // over), any other setup that has not reached provider work (still legacy
+      // and preparing, as a person's just-claimed message is) is handed over too,
+      // not interrupted: there the interrupted setup's continuation is left to
+      // this draining process. The next controller's recovery revokes it and
+      // continues it in the server-restart lane, as after a crash.
       if (agent.adapterType === "paperclip_runner" && run.runtimeMode === "legacy" && run.scopeKind === "issue" &&
           run.issueId && run.executionStage === "preparing" && run.controllerBootId === legacyControllerBootId &&
-          await handoffLegacyControllerPreparation(db, run,
-            sql`coalesce((${portableTaskPreparationLeaseId(db, run)})::text, 'setup_before_provider_work')`,
+          await handoffLegacyControllerPreparation(db, run, crossProcessWorkEnabled()
+            ? sql<string>`coalesce((${portableTaskPreparationLeaseId(db, run)})::text, 'setup_before_provider_work')`
+            : portableTaskPreparationLeaseId(db, run),
             () => markHandedOffByThisController(run.id))) {
         restartSuspendedRunIds.push(run.id);
         return;
