@@ -314,11 +314,20 @@ const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(roo
 const ensureCaptureCacheDir=async root=>{let p=root;for(const s of ['.paperclip-runtime','workspace-capture-cache']){p=path.join(p,s);
   await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe_capture_cache');}return p;};
 const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
-  const top=await fs.lstat(root,{bigint:true});hash.update(['.',top.mode,top.dev,top.ino].join('\0')+'\n');
+  const top=await fs.lstat(root,{bigint:true});hash.update(['.',top.mode,top.dev,top.ino].join('\0')+'\n');const rootReal=await fs.realpath(root);
+  const inside=async p=>{const real=await fs.realpath(p).catch(()=>null);return real!==null&&(real===rootReal||real.startsWith(rootReal+path.sep));};
+  // Git state the capture reads but this walk cannot see (a linked worktree's admin directory, a shared common
+  // directory or alternate objects elsewhere, a link inside Git storage) makes the tree uncoverable: no record, no reuse.
+  const gitCovered=async(dir,name,s,abs)=>{if(s.isSymbolicLink())return false;
+    if(name==='.git'&&s.isFile()){const m=/^gitdir:[ \t]*(.+?)[ \t]*$/m.exec(await fs.readFile(abs,'utf8'));return Boolean(m)&&await inside(path.resolve(dir,m[1]));}
+    if(name==='commondir'&&s.isFile())return await inside(path.resolve(dir,(await fs.readFile(abs,'utf8')).trim()));
+    if(name==='alternates'&&s.isFile()&&path.basename(dir)==='info'&&path.basename(path.dirname(dir))==='objects')return s.size===0n;
+    return true;};
   const walk=async rel=>{const dir=rel?path.join(root,rel):root;for(const name of (await fs.readdir(dir)).sort()){
     if(Date.now()>until)return false;if(!rel&&name==='.paperclip-runtime')continue;const r=rel?rel+'/'+name:name,abs=path.join(root,r);
     const s=await fs.lstat(abs,{bigint:true});entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
     hash.update([r,s.mode,s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink,s.isSymbolicLink()?await fs.readlink(abs):''].join('\0')+'\n');
+    if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
   if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');await fs.writeFile(mark,'');
   const now=(await fs.lstat(mark,{bigint:true})).ctimeNs;return {digest:hash.digest('hex'),entries,settled:newest<now-2000000000n};};
@@ -898,15 +907,19 @@ async function captureSandboxWorkspaceArchive(input: {
   // A tree whose metadata still matches the last full capture's record reuses that capture's receipt
   // without reading its files, but only when the caller proves those bytes are the saved parent.
   if (input.reusesSavedArchive) {
+    // The manifest is fetched and verified first: the caller's reuse decision is asked for last, only for a
+    // receipt this call then returns, so a failed transfer never leaves a decision for a different archive.
     const recorded = await readUnchangedWorkspaceCapture(input.target, input.remoteCwd).catch(() => null);
-    if (recorded && await input.reusesSavedArchive(recorded.receipt)) {
-      const manifest = await downloadVerifiedManifest(input.target, input.operationId, recorded.manifestPath,
-        recorded.manifestBytes, recorded.receipt.manifestDigest).catch(() => null);
-      if (manifest) {
+    const manifest = recorded ? await downloadVerifiedManifest(input.target, input.operationId, recorded.manifestPath,
+      recorded.manifestBytes, recorded.receipt.manifestDigest).catch(() => null) : null;
+    if (recorded && manifest) {
+      if (await input.reusesSavedArchive(recorded.receipt)) {
         timing.captureMs = elapsedSince(captureStarted); timing.byteSize = recorded.receipt.byteSize;
         timing.entries = recorded.receipt.entries; timing.unchangedTree = true;
-        return { ...recorded.receipt, ...manifest, archiveBodySkipped: true as const, usedReadOnlyFallback: false as const };
+        return { ...recorded.receipt, ...manifest, archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
+          ...(recorded.availableBytes !== undefined ? { sandboxAvailableBytes: recorded.availableBytes } : {}) };
       }
+      await manifest.cleanup();
     }
   }
   const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, { measureTree: true });
@@ -1012,16 +1025,20 @@ async function readUnchangedWorkspaceCapture(target: RemoteWorkspaceTarget, remo
    const [root]=process.argv.slice(1);const miss=()=>process.stdout.write('{"hit":false}');
    const cache=await readCaptureCache(root);if(!cache)return miss();
    const now=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS});if(!now||now.digest!==cache.fingerprint)return miss();
-   process.stdout.write(JSON.stringify({hit:true,receipt:cache.receipt,manifestBytes:cache.manifestBytes}));
+   const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
+   const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
+   process.stdout.write(JSON.stringify({hit:true,receipt:cache.receipt,manifestBytes:cache.manifestBytes,availableBytes}));
   })().catch(()=>process.stdout.write('{"hit":false}'));`;
   const value = JSON.parse(await command(target, "capture", ["-e", script, remoteCwd], undefined,
-    CAPTURE_FINGERPRINT_BOUND_MS + 30_000)) as { hit: boolean; receipt?: CapturedWorkspaceReceipt; manifestBytes?: number };
+    CAPTURE_FINGERPRINT_BOUND_MS + 30_000)) as { hit: boolean; receipt?: CapturedWorkspaceReceipt; manifestBytes?: number; availableBytes?: number };
   const receipt = value.receipt;
   if (value.hit !== true || !receipt || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) || !/^[a-f0-9]{64}$/.test(receipt.sha256)
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0 || !Number.isSafeInteger(receipt.entries) || receipt.entries < 0
     || !Number.isSafeInteger(value.manifestBytes)) return null;
   return { receipt: { manifestDigest: receipt.manifestDigest, sha256: receipt.sha256, byteSize: receipt.byteSize, entries: receipt.entries },
     manifestBytes: value.manifestBytes!,
+    ...(typeof value.availableBytes === "number" && Number.isSafeInteger(value.availableBytes) && value.availableBytes >= 0
+      ? { availableBytes: value.availableBytes } : {}),
     manifestPath: path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-capture-cache", "manifest.pcws") };
 }
 

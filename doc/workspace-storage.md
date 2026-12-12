@@ -230,8 +230,10 @@ changed in the 2 seconds before the capture. The next save fingerprints the tree
 again. On an exact match it offers the kept receipt, and the server accepts it
 only when it names the committed parent snapshot exactly: same manifest digest,
 archive hash and size. That save then reuses the parent snapshot without a
-capture, transfer or upload. Any other case, including a new sandbox restored
-from a snapshot, runs the full capture.
+capture, transfer or upload. Any other case runs the full capture. That
+includes a new sandbox restored from a snapshot, and a tree whose Git storage
+the fingerprint cannot cover: a linked worktree, a common directory or alternate
+objects outside the workspace, or a link inside Git storage.
 
 Loading an encrypted saved snapshot cancels its storage request after five
 minutes without incoming bytes, including a wait for response headers. Incoming
