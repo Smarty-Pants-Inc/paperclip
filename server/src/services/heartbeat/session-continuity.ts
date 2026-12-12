@@ -8,7 +8,10 @@ import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import { logger } from "../../middleware/logger.js";
 
-export type FreshSessionReason =
+export const WORKSPACE_SELECTION_RESET_REASON = "the task workspace selection changed";
+export const DELETED_RUN_CONTENT_RESET_REASON = "the previous run's content was deleted";
+
+type FreshSessionReason =
   | "task_row_missing"
   | "task_session_empty"
   | "last_run_missing"
@@ -22,7 +25,7 @@ export type FreshSessionReason =
 
 export interface FreshSessionContinuity {
   freshWithPriorConversation: true;
-  reason: FreshSessionReason;
+  reason: string;
   previousProviderSessionId: string | null;
   previousNativeSessionId: string | null;
   /** Filled by either writer under the shared confirmed-start marker lock. */
@@ -47,10 +50,19 @@ export async function describeFreshSessionSelection(db: Db, input: {
   const { run } = input;
   const profile = parseObject(run.runnerProfileJson);
   const result = parseObject(run.resultJson);
-  const resetRecorded = [input.configFreshness, result.configFreshness].some(value => {
-    const session = parseObject(parseObject(value).session);
-    return session.reset === true || session.credentialIdentityResetRunId === run.id;
-  });
+  const admission = parseObject(input.configFreshness?.session);
+  // Only use this admission's server-prepared reasons. Keep credential resets and
+  // existing fingerprint reasons on their original path. Without a task pointer,
+  // the receipt can only contain explicit workspace or wake reasons.
+  const reasons: unknown = admission.resetReasons;
+  const reportedResetReason = !input.persistedInput && admission.reset === true && Array.isArray(reasons)
+    ? reasons.find((reason): reason is string => typeof reason === "string" && (
+        reason === WORKSPACE_SELECTION_RESET_REASON || reason === DELETED_RUN_CONTENT_RESET_REASON ||
+        admission.taskSessionAvailable === false
+      ))
+    : undefined;
+  const resetRecorded = [admission, parseObject(parseObject(result.configFreshness).session)].some(session =>
+    session.credentialIdentityResetRunId === run.id || (session.reset === true && !reportedResetReason));
   if (input.hasCheckpoint || profile.sessionContinuity || result.sessionContinuity ||
       profile.continuityBreak || result.continuityBreak || resetRecorded) return null;
   // Bootstrap/harness-ready evidence used by the selector is not proof that
@@ -147,7 +159,7 @@ export async function describeFreshSessionSelection(db: Db, input: {
   } else if (!input.previousNativeRunFound) reason = "resume_source_unavailable";
   else reason = "checkpoint_rejected";
 
-  return { freshWithPriorConversation: true, reason, previousProviderSessionId: prior?.providerId ?? null,
+  return { freshWithPriorConversation: true, reason: reportedResetReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 

@@ -55,7 +55,7 @@ import {
   queuedMessageAutoSteerEligible,
   queuedMessageAutoSteerKey,
 } from "./queued-message-auto-steer";
-import { isQueuedInterruptHandoff, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
+import { isQueuedInterruptHandoff, queuedInterruptUnavailableReason, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -237,6 +237,7 @@ function SortableQueuedMessage({
   sender,
   busy,
   queueMutationDisabled,
+  hasReorderPeer,
   action,
   autoSteerSecondsLeft,
   onEdit,
@@ -252,6 +253,7 @@ function SortableQueuedMessage({
   sender: QueuedMessageSender | null;
   busy: boolean;
   queueMutationDisabled: boolean;
+  hasReorderPeer: boolean;
   action: QueueAction;
   /** Seconds until this message is steered automatically, or null when it waits in the queue. */
   autoSteerSecondsLeft: number | null;
@@ -262,15 +264,19 @@ function SortableQueuedMessage({
   onCancelAutoSteer: () => void;
 }) {
   const immutableResponse = entry.source?.kind === "interaction";
+  const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
+  const showHandoff = !queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
+    (queue.steeringDisposition !== "available" && onInterrupt);
+  const interruptUnavailableReason = queue.targetRunId && showHandoff
+    ? queuedInterruptUnavailableReason(entry.comment.chatDeliveryIntent)
+    : null;
   const body = queuedMessageLabel(entry);
   const images = extractImageRefs(body).filter(image =>
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
   const preview = stripStandaloneImageEmbeds(body).replace(/\s+/g, " ").trim();
   const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
-  const sortable = useSortable({
-    id: entry.comment.id,
-    disabled: queueMutationDisabled || immutableResponse,
-  });
+  const reorderDisabled = queueMutationDisabled || immutableResponse || !hasReorderPeer;
+  const sortable = useSortable({ id: entry.comment.id, disabled: reorderDisabled });
   const style = {
     transform: CSS.Transform.toString(sortable.transform),
     transition: sortable.transition,
@@ -300,7 +306,7 @@ function SortableQueuedMessage({
         ref={sortable.setActivatorNodeRef}
         {...sortable.attributes}
         {...sortable.listeners}
-        disabled={queueMutationDisabled || immutableResponse}
+        disabled={reorderDisabled}
         aria-label={`Reorder queued message: ${label || "Images"}`}
         className="flex h-7 w-7 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
       >
@@ -381,8 +387,9 @@ function SortableQueuedMessage({
             Cancel
           </button>
         </span>
-      ) : (queue.targetRunId || queue.state === "deferred") && (!queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
-        (queue.steeringDisposition !== "available" && onInterrupt) ? (
+      ) : showDeliveryAction && (interruptUnavailableReason ? (
+        <span className="px-1 text-xs text-muted-foreground">{interruptUnavailableReason}</span>
+      ) : showHandoff ? (
         <button
           type="button"
           onClick={onInterrupt}
@@ -827,6 +834,7 @@ function TaskChatQueuedMessageQueue({
                 sender={sender}
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
+                hasReorderPeer={ids.length > 1}
                 action={action}
                 autoSteerSecondsLeft={(() => {
                   const deadline = autoSteerDeadlines.get(entry.comment.id);

@@ -101,6 +101,8 @@ export interface CreateAgentOptions {
   setupOnly?: boolean;
   setupAgentId?: string;
   runnerResolved?: boolean;
+  /** A server provisioning path supplied stock defaults, not a submitted model or reasoning choice. */
+  systemModelDefaults?: boolean;
   responsibleUserId?: string | null;
   createdByUserId?: string | null;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
@@ -445,7 +447,21 @@ export function agentRecordQueries(db: Db) {
       readAgentReportingChain(db, row),
       hydrateAgentSpend([row]).then((rows) => rows[0]!),
     ]);
-    return normalizeAgentRow(hydrated, chainRows);
+    const detail = normalizeAgentRow(hydrated, chainRows);
+    const operation = row.lifecycleOperation;
+    if (row.lifecycleState !== "verifying" || row.pauseReason || !row.lifecycleError || !operation?.retryAt
+      || !("unavailablePasses" in operation) || typeof operation.unavailablePasses !== "number" || operation.unavailablePasses <= 0) {
+      return detail;
+    }
+    // A claim keeps the old retryAt. Expose its presentation state, not the lease or private operation.
+    const now = Date.now();
+    if (operation.leaseUntil && Date.parse(operation.leaseUntil) > now) {
+      return { ...detail, lifecycleEnvironmentRetryStatus: "checking" as const };
+    }
+    if (Date.parse(operation.retryAt) <= now) {
+      return { ...detail, lifecycleEnvironmentRetryStatus: "due" as const };
+    }
+    return { ...detail, lifecycleEnvironmentRetryAt: operation.retryAt };
   }
 
   async function getIdentityById(id: string) {

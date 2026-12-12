@@ -6,12 +6,15 @@ import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./defe
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
+import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
+import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
+import { processMayOwnRuns } from "./server-process-role.js";
 
 // The lifecycle worker revisits a nonterminal run. End this grace period before
 // the finalizer's first retry.
 const ACCEPTED_RESULT_FINISH_MS = 30_000;
+const PAUSE_TURN_INTERRUPT_MS = 10_000;
 
-/** True defers cancellation while a recently accepted result finishes finalization. */
 export async function deferManualPauseForAcceptedResult(db: Db, runId: string, reason: string): Promise<boolean> {
   if (reason !== AGENT_PAUSE_STOP_REASON && reason !== AGENT_LIFECYCLE_STOP_REASON) return false;
   const [row] = await db.select({ run: heartbeatRuns, agent: agents }).from(heartbeatRuns)
@@ -30,15 +33,42 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
   const accepted = sql`coalesce(${nativeRunResults.createdAt}, (select min(${heartbeatRunEvents.createdAt})
     from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
     and ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.eventType} = 'run.result.accepted'))`;
-  const [current] = await db.select({ status: heartbeatRuns.status, resultId: nativeRunFinalizations.resultId,
-    phase: nativeRunFinalizations.phase,
-    ageMs: sql<number | null>`(extract(epoch from (now() - ${accepted})) * 1000)::float8` }).from(heartbeatRuns)
-    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
-    .leftJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
-      eq(nativeRunResults.companyId, heartbeatRuns.companyId))).where(scope);
-  return current?.status === "running" && !!current.resultId && current.phase !== "committed" &&
-    current.phase !== "terminal_failure" && current.ageMs !== null && current.ageMs < ACCEPTED_RESULT_FINISH_MS;
+  const finishing = async () => {
+    const [current] = await db.select({ status: heartbeatRuns.status, resultId: nativeRunFinalizations.resultId,
+      phase: nativeRunFinalizations.phase,
+      ageMs: sql<number | null>`(extract(epoch from (now() - ${accepted})) * 1000)::float8` }).from(heartbeatRuns)
+      .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+      .leftJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+        eq(nativeRunResults.companyId, heartbeatRuns.companyId))).where(scope);
+    return current?.status === "running" && !!current.resultId && current.phase !== "committed" &&
+      current.phase !== "terminal_failure" && current.ageMs !== null && current.ageMs < ACCEPTED_RESULT_FINISH_MS;
+  };
+  const mark = sql`${heartbeatRuns.resultJson}->'pauseTurnStop'`;
+  const clearMark = (saved: unknown, onlyAfterGrace: boolean) => db.update(heartbeatRuns).set({
+    resultJson: sql`${heartbeatRuns.resultJson} - 'pauseTurnStop'`,
+  }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${mark} = ${JSON.stringify(saved)}::jsonb`, onlyAfterGrace
+    ? sql`now() - (${mark}->>'requestedAt')::timestamptz >= ${`${PAUSE_TURN_INTERRUPT_MS} milliseconds`}::interval` : undefined))
+    .returning({ id: heartbeatRuns.id });
+  if (await finishing()) return true;
+  const saved = row.run.resultJson?.pauseTurnStop;
+  if (saved) return (await clearMark(saved, true)).length === 0;
+  if (!processMayOwnRuns()) return Boolean(await readActiveNativeTurn(db, row.run.companyId, runId));
+  const [claimed] = await db.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+      jsonb_build_object('pauseTurnStop', jsonb_build_object('requestedAt', now()))`,
+  }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${mark} is null`,
+    sql`not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+      and ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.resultId} is not null)`))
+    .returning({ mark: sql<unknown>`${heartbeatRuns.resultJson}->'pauseTurnStop'` });
+  if (!claimed) {
+    const [current] = await db.select({ marked: sql<boolean>`${mark} is not null` }).from(heartbeatRuns).where(scope);
+    return current?.marked === true;
+  }
+  const outcome = await interruptNativeTurn({ runId, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
+  if (outcome && outcome !== "no_turn") return true;
+  if ((await clearMark(claimed.mark, false)).length === 0) return true;
+  return finishing();
 }
 
 /**

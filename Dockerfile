@@ -318,7 +318,7 @@ COPY --link --from=runner-artifacts-build /out-transport/ /
 
 FROM base AS build
 WORKDIR /app
-COPY --from=deps /app /app
+COPY --link --from=deps /app /app
 COPY --exclude=docker/remote-runtimes . .
 COPY --from=runner-artifacts /runner-package/dist /app/packages/paperclip-runner/dist
 COPY --from=runner-artifacts /runner-package/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
@@ -399,22 +399,16 @@ RUN gosu node tailscale version && gosu node tailscaled --version
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Installed dependencies are ~2.9 GB of /app and change only with the lockfile.
-# Copied from the deps stage as their own linked layer so a commit that leaves
-# the lockfile alone neither re-copies 2.9 GB onto the parent layer nor pushes
-# or pulls them again. The build stage writes nothing under the root
-# node_modules, so the rest of /app is copied without it.
-COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
-COPY --chown=node:node --exclude=node_modules --from=build /app /app
-
-# Large provider binaries first, linked so the layer does not depend on the
-# per-commit /app layer above; then the small per-commit remainder of the pack.
+# Large provider binaries first as a linked layer; then the small
+# per-commit remainder of the pack.
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
 COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
 COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
 ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
 RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
+    --mount=type=bind,source=scripts/macos-runner-runtime.mjs,target=/app/scripts/macos-runner-runtime.mjs \
+    --mount=type=bind,source=packages/paperclip-runner/src/live/runner-binary.ts,target=/app/packages/paperclip-runner/src/live/runner-binary.ts \
   mkdir -p /opt/paperclip-runner/remote-runtimes \
   && node scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
   && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
@@ -427,6 +421,11 @@ RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote
 RUN if [ -f /opt/paperclip-runner/provider-pack/provider-pack.json ]; then \
     gosu 65534:65534 node -e 'const fs = require("node:fs"); const path = require("node:path"); const root = "/opt/paperclip-runner/provider-pack"; const manifest = JSON.parse(fs.readFileSync(path.join(root, "provider-pack.json"), "utf8")); for (const artifact of Object.values(manifest.payload.artifacts)) fs.readFileSync(path.join(root, artifact.path)); fs.accessSync(path.join(root, manifest.payload.artifacts.nodeCommand.path), fs.constants.X_OK);'; \
   fi
+
+# Prepare and check the provider pack without waiting for the app build or
+# unpacking the app dependencies into the production stage first.
+COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
+COPY --chown=node:node --exclude=node_modules --from=build /app /app
 ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack
 
 # Declare per-build metadata after the stable RUN layers. Docker includes

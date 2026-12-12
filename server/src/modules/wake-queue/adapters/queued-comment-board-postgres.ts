@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { isConversationReset } from "../../../services/agent-conversations.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
@@ -15,10 +15,11 @@ import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeS
   registerNativeSteeringDelivery, reserveNativeSteering, settleAutomaticSteeringSends, steeringMessageDigest, waitForNativeSteering,
   automaticSteeringSends, type AutomaticSteeringSend, type NativeSteeringCommand,
   type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
-import { readActiveNativeTurn, type NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
+import { nativeCommandOwnerLiveCondition, readActiveNativeTurn, type NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
-import { acceptSteeredIdentity, PendingSteeredIdentityError, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
+import { acceptSteeredIdentity, PendingSteeredIdentityError, rejectSteeredIdentity, reserveSteeredIdentity,
+  reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
   buildQueuedCommentQueueSnapshot,
   decideQueuedCommentQueueSteering,
@@ -41,6 +42,8 @@ import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMuta
   type SteerQueuedCommentResult } from "../application/queued-comment-use-cases.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
+import { wakeDispatchOrder } from "../dispatch-order.js";
+import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, type ChatDispatchIssue } from "./chat-dispatch-group.js";
 
 type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 type IssueQueueTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -129,7 +132,7 @@ async function findQueuedCommentWake(
         ]),
       ),
     )
-    .orderBy(asc(agentWakeupRequests.requestedAt));
+    .orderBy(...wakeDispatchOrder);
 
   // A saved card response (an approval, an answer, a declined connection)
   // is a read-only receipt. It must never hide the user's own later
@@ -337,7 +340,7 @@ export async function findAutomaticSteeringHead(
     eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-  )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+  )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
   const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
@@ -413,7 +416,7 @@ export async function closeConversationResetHold(executor: Db, scope: { companyI
     eq(agentWakeupRequests.agentId, current.issue.conversationAgentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->'issueId' = to_jsonb(${scope.issueId}::text)`,
-  )).orderBy(asc(agentWakeupRequests.requestedAt));
+  )).orderBy(...wakeDispatchOrder);
   for (const wake of wakes) {
     if (queuedInteractionId(wake.payload)) return closeHeldNativeTurn(current.runId);
     const comments = await queueCommentsForWake(executor, scope.issueId, wake, null);
@@ -429,8 +432,9 @@ export async function closeConversationResetHold(executor: Db, scope: { companyI
 
 export async function readBoardQueuedComments(input: {
   executor: IssueQueueDb;
-  issue: { id: string; companyId: string; assigneeAgentId: string | null; conversationAgentId?: string | null };
-  activeRun: Pick<IssueQueueRun, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot"> | null;
+  issue: ChatDispatchIssue;
+  activeRun: (Pick<IssueQueueRun, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">
+    & Partial<Pick<IssueQueueRun, "resultJson">>) | null;
   actor: QueuedCommentActor;
   queueState?: IssueQueueState | null;
   steeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
@@ -448,12 +452,12 @@ export async function readBoardQueuedComments(input: {
     : null;
   // Messages the active run took into its first turn are no longer queued.
   const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(input.activeRun) : new Set<string>();
-  const comments = (await queueCommentsForWake(
-    input.executor,
-    input.issue.id,
-    wake,
-    response,
-  )).filter((comment) => !claimedByFirstTurn.has(comment.id));
+  const candidateGroup = input.queueState === undefined && queueState?.state === "deferred"
+    ? await readChatDispatchGroup(input.executor, input.issue) : null;
+  const group = candidateGroup?.queueId === wake?.id ? candidateGroup : null;
+  const comments: IssueComment[] = group ? group.members.map(({ comment }) => ({ ...comment, authorType: "user" }))
+    : (await queueCommentsForWake(input.executor, input.issue.id, wake, response))
+      .filter((comment) => !claimedByFirstTurn.has(comment.id));
   const assignedAgent = input.issue.assigneeAgentId
     ? await input.executor
         .select({ adapterType: agents.adapterType })
@@ -503,6 +507,7 @@ export async function readBoardQueuedComments(input: {
     actorType: input.actor.actorType,
     actorId: input.actor.actorId,
   });
+  if (group) queue.revision = group.revision;
   if (wake && queuedInteractionId(wake.payload)) {
     if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
     const entry = response && comments.some(comment => comment.id === response.comment.id) ? queuedInteractionEntry(response, input.actor) : null;
@@ -528,14 +533,18 @@ type BoardQueueTarget = Pick<SteerQueuedCommentInput, "actor" | "issue" | "queue
   tx: IssueQueueTx;
   targetRunId?: string;
   allowStoppedTarget?: boolean;
+  revision?: string;
+  commentId?: string;
 };
 
 export async function lockBoardQueuedComments(input: BoardQueueTarget) {
-  const { issue, wake } = await lockBoardQueueRows(input);
-  return readLockedBoardQueue({ ...input, issue }, wake);
+  const { issue, wake, group } = await lockBoardQueueRows(input);
+  const locked = await readLockedBoardQueue({ ...input, issue }, wake);
+  if (group) Object.assign(locked.queue, { queueId: group.queueId, revision: group.revision });
+  return locked;
 }
 
-async function lockBoardQueueRows(input: Pick<BoardQueueTarget, "tx" | "issue" | "queueId">) {
+async function lockBoardQueueRows(input: BoardQueueTarget) {
   const [currentIssue] = await input.tx
     .select()
     .from(issues)
@@ -547,6 +556,14 @@ async function lockBoardQueueRows(input: Pick<BoardQueueTarget, "tx" | "issue" |
     )
     .for("no key update");
   if (!currentIssue) throw new QueuedCommentMutationError("queued_comment_issue_not_found", "Issue not found");
+  if (input.revision && isChatDispatchRevision(input.revision)) {
+    const group = await lockChatDispatchGroup(input.tx, currentIssue, { ...input, revision: input.revision });
+    const member = input.commentId === undefined
+      ? group.members[0]
+      : group.members.find(({ comment }) => comment.id === input.commentId);
+    if (!member) throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
+    return { issue: currentIssue, wake: member.wake, group };
+  }
   const wake = await input.tx
     .select()
     .from(agentWakeupRequests)
@@ -673,7 +690,41 @@ async function assertSteeringAccess(tx: IssueQueueTx, issue: IssueRow, authority
 }
 
 type SteeringQueueOptions = { requireQueueHead?: boolean; includeAnswersInQueueHead?: true; automaticAnswer?: true;
-  resumeManual?: PendingManualSteer };
+  resumeManual?: PendingManualSteer; validateChatGroup?: true };
+
+function findSteeringWake(db: Db, { issue, queueId }: SteerQueuedCommentInput) {
+  return db.select({ agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload })
+    .from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.id, queueId), eq(agentWakeupRequests.companyId, issue.companyId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    )).then(([wake]) => wake);
+}
+
+async function steeringIdentityInput(db: IssueQueueDb, { issue, commentId, targetRunId }: SteerQueuedCommentInput,
+  wake: Pick<IssueQueueWake, "payload"> | null | undefined): Promise<Parameters<typeof reserveSteeredIdentity>[1]> {
+  const response = wake ? await readQueuedInteractionResponse(db as Db, issue.companyId, issue.id, wake.payload) : null;
+  return { companyId: issue.companyId, issueId: issue.id, runId: targetRunId, messageId: commentId,
+    source: response?.comment.id === commentId ? "interaction" : "comment" };
+}
+
+function recheckSteeringDelivery(db: Db, { issue, commentId, queueId }: SteerQueuedCommentInput,
+  wake: Pick<IssueQueueWake, "agentId"> | undefined) {
+  if (wake) return recheckQueuedCommentInteractionDelivery(db, {
+    companyId: issue.companyId, issueId: issue.id, agentId: wake.agentId, commentId, queueId,
+  });
+}
+
+function automaticSendPending(send: AutomaticSteeringSend) {
+  return sql`${heartbeatRuns.resultJson}->'automaticSteeringSends' @> ${JSON.stringify([{
+    attemptId: send.attemptId, queueId: send.queueId, commentId: send.commentId, state: "pending",
+  }])}::jsonb`;
+}
+
+function automaticOwnerScope(input: SteerQueuedCommentInput, owner: NativeCommandOwner, send?: AutomaticSteeringSend) {
+  return and(eq(heartbeatRuns.status, "running"),
+    nativeCommandOwnerLiveCondition({ companyId: input.issue.companyId, runId: input.targetRunId, owner }),
+    send ? automaticSendPending(send) : undefined);
+}
 
 export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueueOptions & { command?: NativeSteeringCommand;
   owner?: NativeCommandOwner; noSessionRead?: true; automaticSend?: AutomaticSteeringSend } = {}) {
@@ -681,21 +732,13 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
   // A receipt or replay that holds the task, wake and run never asks the live session (THE RULE (d)).
   const lockedDisposition = command || options.noSessionRead ? "temporarily_unavailable" as const : undefined;
   return {
-    async reserveIdentity({ issue, queueId, commentId, targetRunId, automatic }) {
-      const [wake] = await db.select({ agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload })
-        .from(agentWakeupRequests).where(and(
-          eq(agentWakeupRequests.id, queueId), eq(agentWakeupRequests.companyId, issue.companyId),
-          sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-        ));
-      const response = wake ? await readQueuedInteractionResponse(db, issue.companyId, issue.id, wake.payload) : null;
-      if (wake) await recheckQueuedCommentInteractionDelivery(db, {
-        companyId: issue.companyId, issueId: issue.id, agentId: wake.agentId, commentId, queueId,
-      });
+    async reserveIdentity(input) {
+      const { issue, automatic } = input;
+      const wake = await findSteeringWake(db, input);
+      const identity = await steeringIdentityInput(db, input, wake);
+      await recheckSteeringDelivery(db, input, wake);
       const guardManualPriority = !crossProcessWorkEnabled() && (automatic || options.includeAnswersInQueueHead || automaticAnswer);
-      return reserveSteeredIdentity(db, {
-        companyId: issue.companyId, issueId: issue.id, runId: targetRunId, messageId: commentId,
-        source: response?.comment.id === commentId ? "interaction" : "comment",
-      }, {
+      return reserveSteeredIdentity(db, identity, {
         expectedTurnId: options.resumeManual?.turnId,
         beforeReserve: guardManualPriority ? async (tx, run) => {
           const [ordinary] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issue.id),
@@ -714,7 +757,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
       const result = await db.transaction(async (tx) => {
         // An owner's claim or receipt locks the run's coordinator first (coordinator, issue, run).
         if (owner) await lockNativeSteeringOwner(tx, input, owner);
-        const { issue, wake } = await lockBoardQueueRows({ ...input, tx });
+        const { issue, wake } = await lockBoardQueueRows({ ...input, tx, revision: undefined });
         const { companyId } = issue;
         const { targetRunId, commentId, actor } = input;
         // A spent wake can still identify a durable acknowledgement for a retry.
@@ -732,7 +775,13 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             ...(lockedDisposition ? { steeringDisposition: lockedDisposition } : {}),
           }),
           async readPendingQueue() {
+            const group = options.validateChatGroup && isChatDispatchRevision(input.revision)
+              ? await lockChatDispatchGroup(tx, issue, input) : null;
+            if (group && group.members[0].comment.id !== commentId) {
+              throw new QueuedCommentMutationError("queued_comment_order_mismatch", "Older steerable input must be delivered first");
+            }
             const { queue } = await readLockedBoardQueue({ ...input, tx, issue }, wake, run);
+            if (group) queue.revision = group.revision;
             // Admission also takes this issue lock. Recheck the global FIFO
             // after locking, not just the optimistic snapshot: a concurrent
             // older person wake must not be overtaken by automatic delivery.
@@ -787,7 +836,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             // An automatic receipt is for its own attempt only: still pending, and for the turn it was recorded for.
             if (automaticSend && (turnId !== automaticSend.turnId || !automaticSteeringSends(acknowledgedRun.resultJson).some(send =>
               send.attemptId === automaticSend.attemptId && send.state === "pending"))) return null;
-            if (owner) await assertNativeSteeringOwnerLive(tx, input, owner);
+            if (owner && !automaticSend) await assertNativeSteeringOwnerLive(tx, input, owner);
             const previousResult = parseObject(acknowledgedRun.resultJson);
             const result = settleAutomaticSteeringSends(command ? await acknowledgeNativeSteering(tx, previousResult, command) : previousResult,
               input.queueId, commentId);
@@ -820,7 +869,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
               }).where(wakeScope).returning();
               nextWake = updated ?? wake;
             }
-            await tx.update(heartbeatRuns).set({
+            const receipt = tx.update(heartbeatRuns).set({
               resultJson: {
                 ...result,
                 queuedSteeringAcknowledgements: {
@@ -829,7 +878,11 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
                 },
               },
               updatedAt: now,
-            }).where(runScope);
+            }).where(and(runScope, automaticSend && owner ? automaticOwnerScope(input, owner, automaticSend) : undefined));
+            if (automaticSend && owner) {
+              const [written] = await receipt.returning({ id: heartbeatRuns.id });
+              if (!written) throw new Error("native_steering_owner_changed");
+            } else await receipt;
             if (command) await logActivity(tx as unknown as Db, {
               companyId, actorType: "user", actorId: command.authority.userId,
               action: "issue.queued_comment_steered", entityType: "issue", entityId: issue.id,
@@ -876,13 +929,11 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
     // The run lock, after the coordinator, issue and wake (the order).
     const lockRun = (tx: IssueQueueTx) => tx.select({ result: heartbeatRuns.resultJson, status: heartbeatRuns.status })
       .from(heartbeatRuns).where(runScope).for("no key update").then(rows => rows[0]);
-    const identity = await adapter.reserveIdentity(input);
-    let attempted = false;
-    let otherAttempt = false;
-    let send: AutomaticSteeringSend | undefined;
+    await recheckSteeringDelivery(db, input, await findSteeringWake(db, input));
+    let claimed: { send: AutomaticSteeringSend; identity: RunIdentityContext | null } | undefined;
     try {
       const selected = await adapter.withLockedTarget(input, async (locked, tx, wake): Promise<SteerQueuedCommentResult
-        | { settle: AutomaticSteeringSend } | { send: AutomaticSteeringSend; message: string }> => {
+        | { settle: AutomaticSteeringSend } | { send: AutomaticSteeringSend; message: string; identity: RunIdentityContext | null }> => {
         const duplicate = await replay(locked);
         if (duplicate) return duplicate;
         const message = await readSteeringTarget(locked, input);
@@ -894,7 +945,6 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
         // One reservation for both senders: a routed Steer of this entry is the owner's worker's to send.
         if (pendingRoutedSteering(result, input.queueId, input.commentId)
           || parseObject(parseObject(parseObject(wake?.payload).queuedSteeringReservations)[input.commentId]).queueId) {
-          otherAttempt = true;
           throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
         }
         const pending = pendingAutomaticSteeringSend(result, input.queueId, input.commentId);
@@ -903,49 +953,50 @@ export function createAutomaticQueuedCommentSteering(db: Db) {
           // record of it, for the turn it targeted, settles that attempt in the receipt below.
           const receipt = await storedSteeringAcknowledgement(tx, { companyId, runId: input.targetRunId, messageId: input.commentId });
           if (receipt?.turnId !== pending.turnId) {
-            otherAttempt = true;
             throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
           }
           return { settle: pending };
         }
         const turnId = await readActiveNativeTurn(tx, companyId, input.targetRunId);
         if (!turnId) throw new NativeSessionSteeringError("steering_temporarily_unavailable", "The target turn is not active.");
-        await assertNativeSteeringOwnerLive(tx, input, owner);
+        const identity = await reserveSteeredIdentityWithTaskLock(tx, await steeringIdentityInput(tx, input, wake));
         const recorded: AutomaticSteeringSend = { attemptId: randomUUID(), queueId: input.queueId, commentId: input.commentId,
           ownerBootId: owner.bootId, ownerGeneration: owner.generation, turnId, state: "pending", recordedAt: new Date().toISOString() };
-        await tx.update(heartbeatRuns).set({ resultJson: { ...result,
-          automaticSteeringSends: [...automaticSteeringSends(result), recorded] } }).where(runScope);
-        return { message, send: recorded };
+        const [written] = await tx.update(heartbeatRuns).set({ resultJson: { ...result,
+          automaticSteeringSends: [...automaticSteeringSends(result), recorded] } })
+          .where(and(runScope, automaticOwnerScope(input, owner))).returning({ id: heartbeatRuns.id });
+        if (!written) throw new Error("native_steering_owner_changed");
+        return { message, send: recorded, identity };
       });
       if ("queue" in selected) return selected;
-      attempted = true;
-      send = "settle" in selected ? selected.settle : selected.send;
+      const send = "settle" in selected ? selected.settle : selected.send;
+      if ("send" in selected) claimed = selected;
       const { turnId } = "settle" in selected ? send : await deliverSteeredMessage(db, { companyId, runId: input.targetRunId,
-        messageId: input.commentId, message: selected.message, identity, expectedTurnId: send.turnId });
+        messageId: input.commentId, message: selected.message, identity: selected.identity, expectedTurnId: send.turnId });
       const receipt = createQueuedCommentSteeringAdapter(db, { noSessionRead: true, owner, automaticSend: send });
-      return await receipt.withLockedTarget(input, async (locked, _tx, wake) => {
+      return await receipt.withLockedTarget(input, async (locked, tx, wake) => {
         // Whoever wrote this entry's acknowledgement settled its pending automatic sends in that write.
         const duplicate = await replay(locked);
         if (duplicate) return duplicate;
         const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
+        const identity = "send" in selected ? selected.identity
+          : await reserveSteeredIdentityWithTaskLock(tx, await steeringIdentityInput(tx, input, wake));
         const queue = await locked.acceptAcknowledgement({ identity, turnId, remainingIds });
         if (!queue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
         return { queue, turnId, duplicate: false };
       });
     } catch (error) {
-      const uncertain = adapter.isDeliveryUncertain(error, attempted);
-      // A send that was refused releases its record, under the same owner checks; an uncertain one keeps it.
-      const refused = send;
-      if (refused && !uncertain) await adapter.withLockedTarget(input, async (_locked, tx) => {
+      const refused = claimed;
+      const release = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+      if (refused && !adapter.isDeliveryUncertain(error, true)) await release.withLockedTarget(input, async (_locked, tx) => {
         const run = await lockRun(tx);
         const result = parseObject(run?.result);
-        const sends = automaticSteeringSends(result);
-        if (!sends.some(saved => saved.attemptId === refused.attemptId && saved.state === "pending")) return;
-        await assertNativeSteeringOwnerLive(tx, input, owner);
-        await tx.update(heartbeatRuns).set({ resultJson: { ...result, automaticSteeringSends: sends.map(saved =>
-          saved.attemptId === refused.attemptId ? { ...saved, state: "rejected" as const } : saved) } }).where(runScope);
+        const [written] = await tx.update(heartbeatRuns).set({ resultJson: { ...result,
+          automaticSteeringSends: automaticSteeringSends(result).map(saved =>
+            saved.attemptId === refused.send.attemptId ? { ...saved, state: "rejected" as const } : saved) } })
+          .where(and(runScope, automaticSendPending(refused.send))).returning({ id: heartbeatRuns.id });
+        if (written && refused.identity) await rejectSteeredIdentity(tx, refused.identity);
       }).catch(() => undefined);
-      if (identity && !uncertain && !otherAttempt) await adapter.rejectIdentity(identity);
       throw error;
     }
   };
@@ -1024,7 +1075,7 @@ async function recordPendingManualSteer(adapter: ReturnType<typeof createQueuedC
 export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueOptions & { allowLegacyAgentTurn?: boolean } = {}) {
   const { automaticAnswer, resumeManual } = options;
   const local = async (input: SteerQueuedCommentInput, authority?: SteeringAuthority): Promise<SteerQueuedCommentResult> => {
-    const adapter = createQueuedCommentSteeringAdapter(db, { ...options, noSessionRead: true });
+    const adapter = createQueuedCommentSteeringAdapter(db, { ...options, noSessionRead: true, validateChatGroup: true });
     const settlementAdapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
     const identityScope = { companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId };
     const identity = await adapter.reserveIdentity(input).catch(async error => {
@@ -1210,7 +1261,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
     }
   };
   if (!crossProcessWorkEnabled()) return local;
-  const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: options.requireQueueHead });
+  const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: options.requireQueueHead, validateChatGroup: true });
   return async (input: SteerQueuedCommentInput, authority?: SteeringAuthority) => {
     if (!authority) return local(input);
     const target: SteerQueuedCommentInput = {
@@ -1333,9 +1384,12 @@ export function registerBoardQueuedCommentSteering(db: Db, coordinator: ReturnTy
       throw error;
     }
   }, {
-    async reconsiderLiveRuns(runs) {
+    async reconsiderLiveRuns(runs, signal) {
       const { reconsiderQueuedCommentSteering } = await import("./automatic-comment-steering.js");
-      for (const run of runs) await reconsiderQueuedCommentSteering(db, run).catch(() => undefined);
+      for (const run of runs) {
+        signal.throwIfAborted();
+        await reconsiderQueuedCommentSteering(db, run).catch(() => undefined);
+      }
     },
   });
 }

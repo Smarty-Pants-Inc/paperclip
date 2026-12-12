@@ -16,7 +16,8 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { queryKeys } from "../lib/queryKeys";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
-import { AgentStatusBadge, AgentStatusCapsule } from "../components/StatusBadge";
+import { AgentStatusBadge } from "../components/StatusBadge";
+import { agentDisplayStatus } from "../lib/agent-status-presentation";
 import { EntityRow } from "../components/EntityRow";
 import { BuiltInLifecycleChip } from "../components/BuiltInAgentBadges";
 import { EmptyState } from "../components/EmptyState";
@@ -413,7 +414,7 @@ export function Agents() {
           liveCount={liveRunByAgent.get(agent.id)!.liveCount}
         />
       )}
-      <AgentStatusBadge status={agent.status} />
+      <AgentStatusBadge status={agentDisplayStatus(agent)} />
     </div>
   );
 
@@ -546,6 +547,7 @@ function OrgTreeNode({
   onConfigureBuiltIn: (state: BuiltInAgentState) => void;
 }) {
   const agent = agentMap.get(node.id);
+  const displayStatus = agent ? agentDisplayStatus(agent) : node.status;
   const builtInState = builtInByAgentId.get(node.id);
   const showBuiltInLifecycle = builtInState?.status === "needs_setup" || builtInState?.status === "pending_approval";
   const hasInvalidOrgChain = Boolean(agent && agent.orgChainHealth?.status === "invalid_org_chain");
@@ -599,7 +601,7 @@ function OrgTreeNode({
                 liveCount={liveRunByAgent.get(node.id)!.liveCount}
               />
             ) : (
-              <AgentStatusBadge status={node.status} />
+              <AgentStatusBadge status={displayStatus} />
             )}
           </span>
           <div className="hidden sm:flex items-center gap-3">
@@ -624,7 +626,7 @@ function OrgTreeNode({
               </div>
             )}
             <span className="w-20 flex justify-end">
-              <AgentStatusBadge status={node.status} />
+              <AgentStatusBadge status={displayStatus} />
             </span>
           </div>
         </div>

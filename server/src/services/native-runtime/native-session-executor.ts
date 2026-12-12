@@ -17,7 +17,7 @@ import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, nativeSandbo
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
-import { nativePostResultFailureCategory, type NativePostResultFailureCategory } from "./native-post-result-failure.js";
+import { nativePostResultFailureCategory, nativePostResultFailureEventCodes, type NativePostResultFailureDiagnostic } from "./native-post-result-failure.js";
 import { logger } from "../../middleware/logger.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
@@ -328,6 +328,7 @@ import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
 import {
   assertCurrentWakeCommentsRead,
+  CurrentWakeCommentsFenceError,
   NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ,
   NATIVE_CURRENT_WAKE_COMMENTS_UNREAD,
   resolveCurrentWakeCommentsBinding,
@@ -476,12 +477,25 @@ export class NativeCancellationPendingRecoveryError extends Error {
   }
 }
 
+type PostResultThrowSite = "assertControllerActive" | "persistAccountingUsage" | "completeManagedNativeCredentialTurn"
+  | "readSavedNativeAcceptedOutcome" | "assertCurrentWakeCommentsRead" | "recordNativeResultFinalize";
+
+function nativePostResultFailureEventDetail(error: unknown, site?: PostResultThrowSite) {
+  try {
+    const codes = nativePostResultFailureEventCodes(error);
+    if (error instanceof CurrentWakeCommentsFenceError) {
+      return { ...codes, failureCode: error.failureCode, throwSite: `assertCurrentWakeCommentsRead:${error.branch}` };
+    }
+    if (site) return { ...codes, throwSite: site };
+    if (codes.failureCode || codes.sqlState) return codes;
+  } catch {
+    // The existing event and control flow must survive unavailable diagnostic detail.
+  }
+  return undefined;
+}
+
 class NativePostResultFailureError extends Error {
-  readonly diagnostic: Readonly<{
-    stage: "post_result_execution";
-    category: NativePostResultFailureCategory;
-    resultAlreadyAccepted: true;
-  }>;
+  readonly diagnostic: NativePostResultFailureDiagnostic;
 
   constructor(error: unknown) {
     // Keep the existing control classification. These labels explain why its
@@ -1574,6 +1588,24 @@ export async function closeIdleWarmNativeSessionsForRestart(input: {
     parallelSandboxes: true,
     abort: input.abort,
   });
+}
+
+/** Idle warm owners still registered here: no turn, preparation or close in flight. */
+export function idleWarmNativeSessionOwners() {
+  return [...warmNativeSessions].filter(([sessionId, entry]) => !entry.busy && !entry.preparingRunId
+    && !executingRunnerdSessionScopes.has(sessionId) && !closingWarmNativeSessions.has(sessionId))
+    .map(([, entry]) => ({ companyId: entry.companyId, agentId: entry.agentId, runId: entry.runId, issueId: entry.issueId,
+      normalizedSessionId: entry.normalizedSessionId, environmentId: entry.environmentId,
+      providerLeaseId: entry.providerLeaseId ?? null, released: entry.released === true }));
+}
+
+/** After a shutdown close, names every idle owner it left: a failed close, or an owner that went idle after
+ * the sweep took its list (scheduler work still running). Their conversations exit without a checkpoint. */
+export function warnIdleWarmNativeSessionsLeftAtShutdown(): number {
+  const left = idleWarmNativeSessionOwners();
+  if (left.length > 0) logger.warn({ leftCount: left.length, left },
+    "idle warm native sessions left unclosed at shutdown; their conversations were not checkpointed");
+  return left.length;
 }
 
 export async function prepareIdleWarmNativeSessionsForSleep(input: {
@@ -10242,8 +10274,8 @@ export function nativeStartupFailureSignature(failure: unknown): string | null {
  * On a remote target, a definite startup rejection retries on the same run
  * only when the Runner proved its failed runner exited (so no second runner
  * can own the sandbox) and the previous attempt did not fail with the same
- * startup error. Otherwise it ends at once with Retry. A deterministic
- * rejection never reaches here: it is already NATIVE_PROVIDER_STARTUP_REJECTED.
+ * startup error. Otherwise it ends at once with Retry. A model refusal that
+ * requires action stops before that check: restarting cannot change the model.
  *
  * A rate limit or an allowance with a reported reset can end as a usage-limit
  * hold, which retries the task at the reset like a limit reported on a turn.
@@ -10254,10 +10286,13 @@ export function nativeRemoteStartupRejectionCode<Code extends string>(
   error: unknown,
   remoteTarget: boolean,
   previousStartupSignature?: string | null,
-): Code | typeof NATIVE_PROVIDER_STARTUP_REJECTED | "native_provider_usage_limit" {
+): Code | typeof NATIVE_PROVIDER_STARTUP_REJECTED | "native_provider_usage_limit" | "native_provider_model_rejected" {
   if (!remoteTarget || sourceFailureCode !== "provider_session_open_rejected") return sourceFailureCode;
   const failure = providerFailureFromError(error);
   if (failure?.phase !== "startup") return sourceFailureCode;
+  if (failure.category === "model_unavailable" && failure.retryability === "requires_action") {
+    return "native_provider_model_rejected";
+  }
   if (nativeRunnerExitConfirmed(error) && !nativeRepeatedStartupFailure(error, previousStartupSignature)) return sourceFailureCode;
   return failure.category === "rate_limit" || failure.category === "quota_exhausted"
     ? "native_provider_usage_limit" : NATIVE_PROVIDER_STARTUP_REJECTED;
@@ -13900,6 +13935,7 @@ async function executePaperclipNativeSessionAttempt(
   );
   let native: Awaited<ReturnType<typeof executeNativeSession>>;
   let acceptedOutcome: NativeAcceptedOutcome | null = null;
+  let postResultThrowSite: PostResultThrowSite | undefined;
   let releaseGoalController: (() => void) | null = null;
   let releaseHeldConfigurationObserver: (() => void) | undefined;
   const releaseRegisteredGoalController = () => {
@@ -14985,7 +15021,9 @@ async function executePaperclipNativeSessionAttempt(
     );
     // A detached consumer can resolve successfully after its stream closes.
     // Only the replacement controller may settle the run or certify accounting.
+    postResultThrowSite = "assertControllerActive";
     assertControllerActive();
+    postResultThrowSite = "persistAccountingUsage";
     // Persist provider accounting before any workspace/issue finalization. A
     // detached controller or failed finalizer must not lose a completed turn.
     // session.usage() may be an attachment baseline, a partial report, or a
@@ -15000,6 +15038,7 @@ async function executePaperclipNativeSessionAttempt(
       && observedAccountingTurn !== undefined && observedAccountingTurn === native.turnId;
     native = { ...native, usage: observedAccountingUsage };
     await persistAccountingUsage(native.usage, nativeAccountingComplete);
+    postResultThrowSite = "completeManagedNativeCredentialTurn";
     try {
       await completeManagedNativeCredentialTurn(managedCredentialSession);
     } catch {
@@ -15010,24 +15049,28 @@ async function executePaperclipNativeSessionAttempt(
       }
       await input.onLog?.("stderr", "[paperclip-runner] managed credential refresh failed; provider session retired.\n");
     }
+    postResultThrowSite = "readSavedNativeAcceptedOutcome";
     acceptedOutcome = await readSavedNativeAcceptedOutcome(input.db, input.execution.binding, native.turnId);
     if (native.terminal.runTerminalState === "succeeded" || acceptedOutcome) {
       // A truncated, verified external-chat wake cannot settle from the
       // provider's partial inline prompt. The run-scoped reader records a
       // durable complete-page receipt; this fence revalidates that exact
       // current snapshot before any native finalization can become authoritative.
+      postResultThrowSite = "assertCurrentWakeCommentsRead";
       await assertCurrentWakeCommentsRead(
         input.db,
         input.execution.binding,
         expectedCurrentWakeComments,
       );
     }
+    postResultThrowSite = "recordNativeResultFinalize";
     await trace.record({
       name: "native.result.finalize",
       parentName: "task.settle",
       startedAtMs: turnCompletedAtMs ?? nativeSessionExecuteStartedAtMs,
       endedAtMs: Date.now(),
     });
+    postResultThrowSite = undefined;
     liveQuestions.close();
     activeNativeSessions.delete(input.execution.binding.runId);
     clearSteeringDeliveries(input.execution.binding.runId);
@@ -15040,6 +15083,9 @@ async function executePaperclipNativeSessionAttempt(
     const startupUnsettled = executionContext ? !(await executionContext.drain()) : false;
     if (startupUnsettled) throw new NativeStartupCleanupPendingError(executionContext!.id, executionContext!.deadlineAtMs,
       leaseOwner, executionContext!.pluginSupported, input.runnerExecutionTarget?.kind === "remote" ? input.runnerExecutionTarget.leaseId ?? undefined : undefined);
+    // Redaction can replace an immutable driver error with a plain Error.
+    // Keep only its attested codes and the fixed site, not the original error.
+    const postResultCause = nativePostResultFailureEventDetail(error, postResultThrowSite);
     // Preserve typed failure semantics while removing credentials before any
     // persistence, reporting, logging, or rethrow at this boundary.
     if (error instanceof Error) {
@@ -15943,6 +15989,12 @@ async function executePaperclipNativeSessionAttempt(
             await input.onEvent?.({ eventType: "native.post_result_failure", level: "warn",
               message: "Native execution failed after its result was accepted.",
               payload: { ...failure.diagnostic } });
+            // Keep the upstream payload stable; fork diagnostics use a separate event.
+            if (postResultCause) {
+              await input.onEvent?.({ eventType: "native.post_result_failure_cause", level: "info",
+                message: "Native post-result failure cause",
+                payload: postResultCause });
+            }
           });
         }
         throw failure;
@@ -19933,6 +19985,7 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerRemoteCodexPath: input.runnerRemoteCodexPath, runnerRemoteCodexNpmSpec: input.runnerRemoteCodexNpmSpec,
         model: input.execution.provider.kind === "codex" ? input.execution.provider.model : null,
         reuseRetainedRunner: sandboxLeaseAcquisition?.outcome === "resumed", targetPlatformArtifactVerified: remoteOpenCodeArtifacts !== null || remotePiCompanion !== null || useBundledRemoteImageAssets || targetMatchedCodexArtifact || remoteClaude,
+        tryFixedRunnerArtifact: sandboxLeaseAcquisition?.outcome === "created",
         trace: input.trace, onLog: input.onLog,
         providerPackRoots: requiresRemoteProviderPack && stagedRemoteProviderPackRoot
           ? [stagedRemoteProviderPackRoot, "/opt/paperclip-runner/provider-pack"] : undefined,
@@ -22191,6 +22244,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   runnerRemoteCodexNpmSpec?: string | null;
   model?: string | null;
   reuseRetainedRunner?: boolean;
+  tryFixedRunnerArtifact?: boolean;
   targetPlatformArtifactVerified?: boolean;
   providerPackRoots?: readonly string[];
   trace?: NativeRunTrace;
@@ -22204,6 +22258,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   const remoteCodexNpmSpec = input.runnerRemoteCodexNpmSpec?.trim() || null;
   if (explicitRemoteCodex && remoteCodexNpmSpec) throw new Error("runner_remote_codex_source_conflict");
   let providerPackInventory: ProviderPackInstallation[] = [];
+  const packMetadataArgs = () => (input.providerPackRoots ?? []).flatMap(root => ["--provider-pack-root", root]);
   const verifyRemoteRunner = async (
     requiredMode: "dial_wss" | "listen_ws",
     executable = remoteBinary,
@@ -22212,7 +22267,7 @@ export function createRemoteNativeArtifactPreparation(input: {
     if (!remoteTarget || !remoteCommandRunner || !executable) return;
     let metadataResult = await remoteCommandRunner.execute({
       command: executable,
-      args: ["--build-metadata", ...(inspectProviderPacks ? (input.providerPackRoots ?? []).flatMap(root => ["--provider-pack-root", root]) : [])],
+      args: ["--build-metadata", ...(inspectProviderPacks ? packMetadataArgs() : [])],
       cwd: remoteTarget.remoteCwd,
       bypassSession: true,
       timeoutMs: 30_000,
@@ -22225,9 +22280,16 @@ export function createRemoteNativeArtifactPreparation(input: {
     if (metadataResult.exitCode !== 0 || metadataResult.timedOut) {
       throw new Error("runner_remote_artifact_verification_failed");
     }
+    acceptRunnerMetadata(metadataResult.stdout, requiredMode, inspectProviderPacks);
+  };
+  const acceptRunnerMetadata = (
+    stdout: string,
+    requiredMode: "dial_wss" | "listen_ws",
+    inspectProviderPacks: boolean,
+  ) => {
     let metadata: Record<string, unknown>;
     try {
-      metadata = JSON.parse(metadataResult.stdout) as Record<string, unknown>;
+      metadata = JSON.parse(stdout) as Record<string, unknown>;
     } catch (error) {
       throw new Error("runner_remote_artifact_metadata_invalid", {
         cause: error,
@@ -22240,6 +22302,33 @@ export function createRemoteNativeArtifactPreparation(input: {
             typeof pack?.root === "string" && input.providerPackRoots?.includes(pack.root) === true
             && typeof pack.immutable === "boolean") : [];
     }
+  };
+
+  const verifyFixedRunner = async (requiredMode: "dial_wss" | "listen_ws") => {
+    const digest = (await cachedFileSha256(controllerRunnerBinary)).slice("sha256:".length);
+    // Check the fixed install before running it. The workspace link preserves the
+    // launch path used by existing controllers, including cold relaunch.
+    const result = await remoteCommandRunner.execute({
+      command: "/bin/sh",
+      args: ["-c", [
+        'set -eu; runner=/opt/paperclip-runner/bin/paperclip-runnerd; expected=$1; destination=$2; shift 2',
+        'test -f "$runner" && test -x "$runner" || exit 1',
+        'for path in / /opt /opt/paperclip-runner /opt/paperclip-runner/bin "$runner"; do',
+        '  test ! -L "$path" && test ! -w "$path" || exit 1',
+        '  case "$(/usr/bin/stat -c "%u:%a" -- "$path")" in 0:[0-7][0145][0145]) ;; *) exit 1 ;; esac',
+        'done',
+        'sum=$(/usr/bin/sha256sum -- "$runner"); test "${sum%% *}" = "$expected"',
+        'metadata=$("$runner" --build-metadata "$@")',
+        'umask 077; /usr/bin/mkdir -p -- "${destination%/*}"',
+        '/usr/bin/ln -sfnT -- "$runner" "$destination"',
+        'printf "%s\\n" "$metadata"',
+      ].join("\n"), "paperclip-fixed-runner-artifact", digest, remoteBinary, ...packMetadataArgs()],
+      cwd: remoteTarget.remoteCwd,
+      bypassSession: true,
+      timeoutMs: 10_000,
+    });
+    if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_remote_fixed_artifact_unverified");
+    acceptRunnerMetadata(result.stdout, requiredMode, true);
   };
 
   const reportedCodexVersions = new Set<string | null>();
@@ -22325,6 +22414,17 @@ export function createRemoteNativeArtifactPreparation(input: {
       }
     };
     const prepareRunner = async () => {
+      const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
+      if (input.tryFixedRunnerArtifact && controllerArtifactAvailable) {
+        try {
+          await measureNativeRunnerSpan(input.trace, "runner.artifact.verify_fixed", () => verifyFixedRunner(requiredMode));
+          await input.onLog?.("stderr", "[paperclip-runner] using preinstalled runnerd from the sandbox image\n");
+          return;
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError") throw error;
+          // Unqualified, stale or absent install: keep the usual staging path.
+        }
+      }
       let runnerArtifactPrepared = false;
       if (
         input.reuseRetainedRunner === true &&
@@ -22337,7 +22437,6 @@ export function createRemoteNativeArtifactPreparation(input: {
         );
       }
       const explicitRemoteBinary = input.runnerRemoteBinaryPath?.trim() || null;
-      const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
       if (!runnerArtifactPrepared &&
           mayUsePreinstalledRunnerArtifact(explicitRemoteBinary, controllerArtifactAvailable)) {
         const preinstalledRunner = await measureNativeRunnerSpan(

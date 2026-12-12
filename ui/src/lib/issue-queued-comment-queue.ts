@@ -49,6 +49,13 @@ function record(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** A queued edit can withdraw a saved Interrupt without removing the message. */
+export function queuedInterruptUnavailableReason(intent: unknown): string | null {
+  return record(intent)?.state === "withdrawn"
+    ? "Interrupt was withdrawn when you edited this message."
+    : null;
+}
+
 const STEERING_DISPOSITIONS = new Set<IssueQueuedCommentSteeringDisposition>([
   "available",
   "unsupported",
