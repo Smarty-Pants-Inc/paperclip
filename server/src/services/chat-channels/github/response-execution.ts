@@ -19,13 +19,15 @@ export type GitHubResponseExecutionInput = {
 
 const STATUS_TEXT = {
   handled: "This request has been handled. See the response in this conversation.",
+  /** The review's only GitHub publication is its check (summary and inline output off). */
+  handled_check: "This request has been handled. See the Paperclip Review check for the result.",
   paused: "Work is paused. Your request is saved. See the Paperclip task for details.",
   publish_failed: "This turn's reply could not be published. See the Paperclip task for details.",
   ended: "This turn ended without publishing a final response. See the Paperclip task for details.",
   stopped: "This turn stopped before completing. See the Paperclip task for details.",
 } as const;
 /** The status of a request whose run published its review check (githubRunPublishedReviewCheck). */
-export const GITHUB_HANDLED_STATUS_TEXT = STATUS_TEXT.handled;
+export const GITHUB_HANDLED_CHECK_STATUS_TEXT = STATUS_TEXT.handled_check;
 
 const finished = (status: string | undefined) => (FINISHED_RUN_STATUSES as readonly string[]).includes(status ?? "");
 
@@ -92,7 +94,8 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const outcome: keyof typeof STATUS_TEXT | "link" | "waiting" | null =
     presentationPending ? null
     : !run ? paused ? "paused" : null
-    : reply === "confirmed" || reviewCheck ? "handled"
+    : reply === "confirmed" ? "handled"
+    : reviewCheck ? "handled_check"
     : paused ? "paused"
     : latestResponse ? "link"
     : awaitingContinuation || (run.passiveResponseWait && !isMainPullThread(input.threadId) && !taskFinished) ? "waiting"

@@ -6,7 +6,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { registerGitHubTerminalResponseWork } from "./chat-channels/github/terminal-response-work.js";
-import { awaitsAutomaticContinuation, GITHUB_HANDLED_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
+import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
 import { FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runWokeForComment } from "./chat-channels/github/response-run-state.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { registerGitHubAcknowledgementWork } from "./chat-channels/github/acknowledgement-work.js";
@@ -456,7 +456,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       // A run that published this request's review check has handled it, as githubResponseExecution says.
       const handled = await githubRunPublishedReviewCheck(db, { companyId: input.companyId, endpointId: input.endpointId,
         issueId: input.issueId, runId: run.id, deliveryId: link.deliveryId });
-      receipt = await acknowledge(link.deliveryId, handled ? GITHUB_HANDLED_STATUS_TEXT : notice ?? input.body, assertRun);
+      receipt = await acknowledge(link.deliveryId, handled ? GITHUB_HANDLED_CHECK_STATUS_TEXT : notice ?? input.body, assertRun);
     }
     if (!receipt) throw forbidden("GitHub failure has no request binding");
     return receipt;
