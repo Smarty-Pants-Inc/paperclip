@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { chatActions, type Db } from "@paperclipai/db";
 
 // Omitting non-private Details can default to the App homepage on POST or retain an old URL on PATCH.
 const GITHUB_REVIEW_SETUP_GUIDE_URL = "https://docs.paperclip.ing/connectors/github-review-bot-setup/";
@@ -15,28 +17,67 @@ export function githubReviewAllowsBoardMetadata(pull: GitHubReviewPullHead, repo
     Number.isSafeInteger(repo.id) && String(repo.id) === repositoryId;
 }
 
-export type GitHubReviewCheckRun = {
+type GitHubReviewCheckRun = {
   id: number;
+  name?: string;
+  head_sha?: string;
   status?: string;
   external_id?: string;
   app?: { id?: number };
 };
 
-/** Callers list runs for the exact head in the bound repository. */
-export function githubReviewCheckTarget(
-  binding: { repositoryId: string; endpointId: string; number: number; headSha: string; appId: string | null },
-  allowBoardMetadata: boolean,
-  checks: readonly GitHubReviewCheckRun[],
+type CheckAttempt = { repositoryId: string; endpointId: string; number: number; headSha: string;
+  deliveryId: string; runtimeGeneration: number };
+
+/** Read under the PR publication lease. A queued check can precede its review
+ * row, but another delivery for the same head never lends its receipt. */
+export async function githubReviewCheckReceipt(db: Db, attempt: CheckAttempt & { companyId: string }) {
+  const [action] = await db.select({ result: chatActions.result }).from(chatActions).where(and(
+    eq(chatActions.companyId, attempt.companyId), eq(chatActions.endpointId, attempt.endpointId),
+    eq(chatActions.kind, "github_review_check"),
+    eq(chatActions.providerActionId, `github-check:${attempt.deliveryId}`),
+    sql`${chatActions.payload}->>'runtimeGeneration' = ${String(attempt.runtimeGeneration)}`,
+    sql`${chatActions.payload}->'event'->>'repositoryId' = ${attempt.repositoryId}`,
+    sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(attempt.number)}`,
+    sql`${chatActions.payload}->'event'->>'headSha' = ${attempt.headSha}`,
+  )).limit(1);
+  return typeof action?.result?.checkReceipt === "string" ? action.result.checkReceipt : null;
+}
+
+export async function githubReviewCheckCandidates(
+  request: <T>(path: string) => Promise<T>, headSha: string, confirmedId: string | null,
 ) {
-  const { repositoryId, endpointId, number, headSha, appId } = binding;
-  const legacyId = `${endpointId}:${number}:${headSha}`;
-  const externalId = allowBoardMetadata ? legacyId : createHash("sha256")
-    .update(JSON.stringify(["paperclip.github.review-check.v1", repositoryId, endpointId, number, headSha]))
+  const { check_runs: checks } = await request<{ check_runs: GitHubReviewCheckRun[] }>(
+    `/commits/${headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
+  );
+  if (confirmedId === null) return checks;
+  const listed = checks.find(item => String(item.id) === confirmedId);
+  if (listed) return [listed];
+  // Lists can omit a confirmed check. Propagate a by-ID 404 rather than
+  // treating it as permission to create or selecting a different run.
+  const check = await request<GitHubReviewCheckRun>(`/check-runs/${encodeURIComponent(confirmedId)}`);
+  if (String(check.id) !== confirmedId || check.head_sha !== headSha || check.name !== "Paperclip Review") {
+    throw new Error("GitHub Review check receipt does not match the bound head");
+  }
+  return [check];
+}
+
+export function githubReviewCheckTarget(
+  binding: CheckAttempt & { appId: string | null },
+  checks: readonly GitHubReviewCheckRun[],
+  confirmedId: string | null,
+) {
+  const { repositoryId, endpointId, number, headSha, deliveryId, runtimeGeneration, appId } = binding;
+  const head = [repositoryId, endpointId, number, headSha];
+  const marker = (version: string, ...suffix: unknown[]) => createHash("sha256")
+    .update(JSON.stringify([`paperclip.github.review-check.${version}`, ...head, ...suffix]))
     .digest("hex");
-  const matches = (check: GitHubReviewCheckRun, key: string) =>
-    check.external_id === key && String(check.app?.id) === appId;
-  const check = checks.find(item => matches(item, externalId)) ??
-    (allowBoardMetadata ? undefined : checks.find(item =>
-      (item.status === "queued" || item.status === "in_progress") && matches(item, legacyId)));
+  const externalId = marker("v2", deliveryId, runtimeGeneration);
+  // Head-only markers have no attempt identity. Use them only with a confirmed receipt.
+  const acceptedMarkers = confirmedId === null ? [externalId] : [externalId, marker("v1"), `${endpointId}:${number}:${headSha}`];
+  const check = checks.find(item =>
+    String(item.app?.id) === appId && acceptedMarkers.includes(item.external_id ?? "") &&
+    (confirmedId === null || String(item.id) === confirmedId));
+  if (confirmedId !== null && !check) throw new Error("GitHub Review check receipt does not match the bound App and review");
   return { check, externalId, nonPrivateDetailsUrl: GITHUB_REVIEW_SETUP_GUIDE_URL };
 }
