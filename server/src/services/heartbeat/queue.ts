@@ -7,7 +7,13 @@ import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
-import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
+import {
+  isProcessRunAdmissionClosed,
+  isReattachPhaseActive as isProcessReattachPhaseActive,
+  isReattachPhaseHoldingAgent as isProcessReattachPhaseHoldingAgent,
+  reattachHoldScope as configuredReattachHoldScope,
+  type ReattachHoldScope,
+} from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { savedInputContinuationSource } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
@@ -281,6 +287,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   isRunAdmissionClosed?: () => boolean;
   localDispatch?: ReturnType<typeof processRunDispatch>;
   isReattachPhaseActive?: () => boolean;
+  isReattachPhaseHoldingAgent?: (agentId: string) => boolean;
+  reattachHoldScope?: ReattachHoldScope;
   /** Before a dispatch pass, refresh admission inputs that have gone stale; null when current. */
   refreshRunAdmission?: () => Promise<void> | null;
   canStartNewExternalBotWork: (agent: typeof agents.$inferSelect) => Promise<boolean>;
@@ -521,6 +529,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     isRunAdmissionClosed: isStartAdmissionClosed = isProcessRunAdmissionClosed,
     localDispatch,
     isReattachPhaseActive = isProcessReattachPhaseActive,
+    isReattachPhaseHoldingAgent = isProcessReattachPhaseHoldingAgent,
+    reattachHoldScope = configuredReattachHoldScope(),
     refreshRunAdmission = refreshRunStartYieldIfStale,
     resumeExecutionWaitComments,
     getWorktreeExecutionCutoff,
@@ -547,7 +557,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     filterZombieCoalesceTarget,
   } = dependencies;
 
-  const isRunAdmissionClosed = () => isStartAdmissionClosed() || isReattachPhaseActive()
+  const isReattachHolding = (agentId?: string) => reattachHoldScope === "agent"
+    ? agentId !== undefined && isReattachPhaseHoldingAgent(agentId)
+    : isReattachPhaseActive();
+  const isRunAdmissionClosed = (agentId?: string) => isStartAdmissionClosed() || isReattachHolding(agentId)
     || (localDispatch !== undefined && !isRunControllerReady());
 
   const { parseHeartbeatPolicy, getHeartbeatDailyCapBlock, hasActionableTimerWork, nextTimerHeartbeatAt } = createHeartbeatTimerPolicy(db);
@@ -952,8 +965,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // moves the run to running: throwing rolls the whole claim back, so the run,
   // its wake and the task's execution lock stay exactly as they were, queued
   // for the serving server.
-  function confirmRunAdmissionStillOpen(claimedRun: unknown) {
-    if (claimedRun && isRunAdmissionClosed()) throw new RunAdmissionClosedDuringClaim();
+  function confirmRunAdmissionStillOpen(claimedRun: unknown, agentId: string) {
+    if (claimedRun && isRunAdmissionClosed(agentId)) throw new RunAdmissionClosedDuringClaim();
   }
 
   async function confirmSharedAdmission(tx: Pick<Db, "execute">) {
@@ -1152,7 +1165,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // anything it started now would be cut off by its own exit.
     const refreshing = refreshRunAdmission();
     if (refreshing) await refreshing;
-    if (isRunAdmissionClosed()) return null;
+    if (isRunAdmissionClosed(run.agentId)) return null;
     // A system continuation queued while its task was open has nothing left to
     // do once another run finished or cancelled the task before this one
     // started. A person's message on a done task is not one of these reasons.
@@ -1848,7 +1861,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   .returning();
                 await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
                 if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
-                confirmRunAdmissionStillOpen(claimedRun);
+                confirmRunAdmissionStillOpen(claimedRun, run.agentId);
                 return claimedRun
                   ? { kind: "claimed" as const, run: claimedRun }
                   : { kind: "stale" as const, run: null };
@@ -1959,7 +1972,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 .returning();
               await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
               if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
-              confirmRunAdmissionStillOpen(claimedRun);
+              confirmRunAdmissionStillOpen(claimedRun, run.agentId);
               return claimedRun
                 ? { kind: "claimed" as const, run: claimedRun }
                 : { kind: "stale" as const, run: null };
@@ -2030,7 +2043,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 agentNameKey: normalizeAgentNameKey(agent.name),
               });
               if (localDispatch && reviewClaim) await confirmSharedAdmission(reviewTx);
-              confirmRunAdmissionStillOpen(reviewClaim);
+              confirmRunAdmissionStillOpen(reviewClaim, run.agentId);
               return reviewClaim;
             });
           }
@@ -2054,7 +2067,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             )).returning().then((rows) => rows[0] ?? null);
             await bindClaimedIssueExecution(claimTx as unknown as Db, issueClaim.ownsIssue, claimedRun);
             if (localDispatch && claimedRun) await confirmSharedAdmission(claimTx);
-            confirmRunAdmissionStillOpen(claimedRun);
+            confirmRunAdmissionStillOpen(claimedRun, run.agentId);
             return claimedRun;
           });
         }).catch((error: unknown) => {
@@ -2889,7 +2902,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Null unless this server has not read the run-start hand-over recently.
       const refreshing = refreshRunAdmission();
       if (refreshing) await refreshing;
-      if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return [];
+      if (isRunAdmissionClosed(agentId) || (await getSchedulingSuppression()).suppressed) return [];
       const cutoff = await getWorktreeExecutionCutoff();
       const agent = await getAgent(agentId);
       if (!agent) return [];
@@ -2939,7 +2952,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
-        if (claimedRuns.length >= availableSlots || isRunAdmissionClosed() || signal.aborted) break;
+        if (claimedRuns.length >= availableSlots || isRunAdmissionClosed(agentId) || signal.aborted) break;
         if (ownerChatRunIds && !ownerChatRunIds.has(candidate.id)) continue;
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
@@ -2971,7 +2984,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await start.release();
               continue;
             }
-            const admission = await localDispatch.claim(queuedRun, () => !isRunAdmissionClosed() && !signal.aborted,
+            const admission = await localDispatch.claim(queuedRun, () => !isRunAdmissionClosed(agentId) && !signal.aborted,
               () => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots));
             if (admission.full) {
               await start.release();
