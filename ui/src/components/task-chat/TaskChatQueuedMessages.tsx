@@ -55,7 +55,7 @@ import {
   queuedMessageAutoSteerEligible,
   queuedMessageAutoSteerKey,
 } from "./queued-message-auto-steer";
-import { isQueuedInterruptHandoff, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
+import { isQueuedInterruptHandoff, queuedInterruptUnavailableReason, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -264,6 +264,12 @@ function SortableQueuedMessage({
   onCancelAutoSteer: () => void;
 }) {
   const immutableResponse = entry.source?.kind === "interaction";
+  const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
+  const showHandoff = !queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
+    (queue.steeringDisposition !== "available" && onInterrupt);
+  const interruptUnavailableReason = queue.targetRunId && showHandoff
+    ? queuedInterruptUnavailableReason(entry.comment.chatDeliveryIntent)
+    : null;
   const body = queuedMessageLabel(entry);
   const images = extractImageRefs(body).filter(image =>
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
@@ -381,8 +387,9 @@ function SortableQueuedMessage({
             Cancel
           </button>
         </span>
-      ) : (queue.targetRunId || queue.state === "deferred") && (!queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
-        (queue.steeringDisposition !== "available" && onInterrupt) ? (
+      ) : showDeliveryAction && (interruptUnavailableReason ? (
+        <span className="px-1 text-xs text-muted-foreground">{interruptUnavailableReason}</span>
+      ) : showHandoff ? (
         <button
           type="button"
           onClick={onInterrupt}

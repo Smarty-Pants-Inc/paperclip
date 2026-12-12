@@ -33,6 +33,7 @@ import { timeAgo } from "../lib/timeAgo";
 import { cn, formatDateTime } from "../lib/utils";
 import { restoreSubmittedCommentDraft } from "../lib/comment-submit-draft";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { queuedInterruptUnavailableReason } from "../lib/issue-queued-comment-queue";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
 
@@ -1025,7 +1026,7 @@ export function CommentThread({
             <h4 className="text-xs font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-700 dark:text-amber-300">
               Queued Comments ({queuedComments.length})
             </h4>
-            {onInterruptQueued && queuedComments[0]?.queueTargetRunId ? (
+            {onInterruptQueued && queuedComments[0]?.queueTargetRunId && !queuedInterruptUnavailableReason(queuedComments[0].chatDeliveryIntent) ? (
               <Button
                 size="sm"
                 variant="outline"
