@@ -145,6 +145,10 @@ export async function workspaceArchive(input: {
     const raw = await read("--local", "^(remote\\..*\\.(url|pushurl|fetch|promisor|partialclonefilter)|branch\\..*\\.(remote|merge|rebase)|user\\.(name|email)|extensions\\.partialclone|core\\.(sparsecheckout|sparsecheckoutcone)|index\\.sparse)$")
       + (perWorktree.trim() === "true" ? await read("--worktree", sparsePattern) : "");
     const refuse = (key: string, reason: string) => failGitSetting(repo, key, reason);
+    // Only Git's own verdict refuses a setting. A Git child that was killed, timed
+    // out or did not start keeps its error, which recovery may retry.
+    const gitVerdict = (refusal: () => never) => (error: { code?: unknown; killed?: unknown; signal?: unknown }) =>
+      typeof error?.code === "number" && error.killed !== true && !error.signal ? refusal() : Promise.reject(error);
     const boolean = (key: string, value: string) => /^(true|yes|on|1|)$/iu.test(value) ? "true"
       : /^(false|no|off|0)$/iu.test(value) ? "false" : refuse(key, "value_not_boolean");
     const rows = raw.split("\0").filter(Boolean).map(row => {
@@ -189,14 +193,14 @@ export async function workspaceArchive(input: {
           if (refs.length > 2 || !refs.some(Boolean)) refuse(setting.key, "refspec_invalid");
           for (const ref of refs.filter(Boolean)) {
             if (ref.startsWith("-")) refuse(setting.key, "refspec_invalid");
-            await git(repo, ["check-ref-format", "--allow-onelevel", "--refspec-pattern", ref]).catch(() => refuse(setting.key, "refspec_invalid"));
+            await git(repo, ["check-ref-format", "--allow-onelevel", "--refspec-pattern", ref]).catch(gitVerdict(() => refuse(setting.key, "refspec_invalid")));
           }
         }
       } else if (setting.branch) {
         if (!(branches.get(setting.branch[1]!) ?? remotes.has("origin"))) continue;
         if (setting.branch[2] === "merge") {
           if (setting.value.startsWith("-")) refuse(setting.key, "ref_invalid");
-          await git(repo, ["check-ref-format", "--allow-onelevel", setting.value]).catch(() => refuse(setting.key, "ref_invalid"));
+          await git(repo, ["check-ref-format", "--allow-onelevel", setting.value]).catch(gitVerdict(() => refuse(setting.key, "ref_invalid")));
         }
         if (setting.branch[2] === "rebase" && !["true", "false", "merges", "interactive", "preserve", "yes", "no", "on", "off", "1", "0", ""].includes(setting.value)) refuse(setting.key, "value_not_supported");
       } else if (setting.sparse) setting.value = boolean(setting.key, setting.value);
@@ -862,7 +866,7 @@ archive({...workerData,signal:controller.signal}).then(result=>parentPort.postMe
         let result: Awaited<ReturnType<typeof workspaceArchive>> | undefined, failure: Error | undefined;
         worker.once("message", (message: { result?: typeof result; error?: Record<string, unknown> }) => {
           result = message.result;
-          if (message.error) failure = Object.assign(new Error(String(message.error.message)), message.error);
+          if (message.error) failure = Object.assign(remoteWorkspaceArchiveError(String(message.error.message)), message.error);
         });
         worker.once("error", error => { failure = error; });
         worker.once("exit", code => {
@@ -877,6 +881,34 @@ archive({...workerData,signal:controller.signal}).then(result=>parentPort.postMe
     try { if (workerScratch) await fs.rm(workerScratch, { recursive: true, force: true }); }
     finally { release(); }
   }
+}
+
+export const REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE = "remote_workspace_archive_unsupported_git_setting";
+
+/**
+ * The error for an archive refusal read back from a worker or a sandbox. A
+ * refused Git setting keeps its stable code as the message, as callers compare
+ * it; the text that names the repository and the setting is the error's cause.
+ */
+export function remoteWorkspaceArchiveError(text: string): Error {
+  return text.startsWith(`${REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE}: `) && remoteWorkspaceCaptureFailureMessage({ message: text }) === text
+    ? new Error(REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, { cause: new Error(text) })
+    : new Error(text);
+}
+
+/**
+ * The refusal of a Git setting that an error or a recorded cause carries: the
+ * text that names the repository and the setting when there is one, else the
+ * bare code. Only the archive's allowlisted grammar is returned; otherwise null.
+ */
+export function remoteWorkspaceGitSettingRefusal(value: unknown): string | null {
+  const allowed = (text: unknown) => typeof text === "string"
+    && (text === REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE || text.startsWith(`${REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE}: `))
+    && remoteWorkspaceCaptureFailureMessage({ message: text }) === text ? text : null;
+  if (!(value instanceof Error)) return allowed(typeof value === "string" ? value.trim() : value);
+  const message = allowed(value.message.trim());
+  if (!message) return null;
+  return (value.cause instanceof Error ? allowed(value.cause.message) : null) ?? message;
 }
 
 export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePath: string; manifestPath?: string; exclude?: string[]; requireNoGit?: boolean; gitSourceRoots?: string[]; signal?: AbortSignal; singlePass?: boolean }) {

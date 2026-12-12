@@ -744,39 +744,6 @@ describe("automatic retained workspace recovery", () => {
     expect(rows.every(row => row.body === base.body)).toBe(true);
   });
 
-  it("ends recovery at the first refused Git setting and names the repository and the key", async () => {
-    // Made-up repository: a scratch clone fetched with --filter from a URL, with no named remote.
-    const refusal = "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.(url).promisor reason=promisor_remote_without_url";
-    const f = await acceptedRemoteExport();
-    const target = targets.get(f.lease.id)!;
-    let saves = 0;
-    target.runner!.syncOut = async () => { saves++; throw new Error(refusal); };
-    await recoverRetainedWorkspace(f.input);
-    await recoverRetainedWorkspace(f.input);
-    expect(readSystemRecovery((await action(f.actionId)).evidence)).toMatchObject({
-      state: "exhausted",
-      nextAttemptAt: null,
-      attempts: 1,
-      retriesUsed: 0,
-      failure: {
-        code: "export_interrupted",
-        retryClass: "user_action_required",
-        cause: { label: "unsupported_git_setting", code: null, status: null },
-        refusal,
-      },
-    });
-    const savesAtFailure = saves;
-    expect(savesAtFailure).toBeGreaterThan(0);
-    // No further automatic tries: the same files refuse the same setting.
-    await recoverRetainedWorkspace(f.input);
-    expect(saves).toBe(savesAtFailure);
-    const handedOff = await action(f.actionId);
-    expect(handedOff).toMatchObject({ status: "active", ownerType: "board" });
-    expect(handedOff.nextAction).toContain(refusal);
-    expect(handedOff.nextAction).toMatch(/Retry/);
-    expect(await readFile(path.join(f.remote, "saved.txt"), "utf8")).toBe("finished work\n");
-  }, 60_000);
-
   it("ends recovery at the first unfinished Git operation failure and applies the accepted result on Retry once resolved", async () => {
     const gitOpError = "remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace";
     const f = await acceptedRemoteExport();

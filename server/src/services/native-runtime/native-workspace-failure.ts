@@ -1,6 +1,6 @@
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE } from "../remote-workspace-transport.js";
-import { remoteWorkspaceCaptureFailureMessage } from "../remote-workspace-snapshot-archive.js";
+import { REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, remoteWorkspaceGitSettingRefusal } from "../remote-workspace-snapshot-archive.js";
 
 export type NativeWorkspaceFailureCode =
   | "workspace_sync_out_failed"
@@ -14,8 +14,7 @@ export type WorkspaceSaveRestCause =
 
 export const REMOTE_WORKSPACE_GIT_OPERATION_IN_PROGRESS_CODE =
   "remote_workspace_archive_git_operation_in_progress";
-export const REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE =
-  "remote_workspace_archive_unsupported_git_setting";
+export { REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE };
 
 function readFailureText(value: unknown): string {
   return typeof value === "string"
@@ -43,9 +42,7 @@ export function isWorkspaceGitOperationInProgress(value: unknown): boolean {
  * workspace and the setting's key or file (never a value), or null.
  */
 export function workspaceGitSettingRefusal(value: unknown): string | null {
-  const text = readFailureText(value);
-  if (text !== REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE && !text.startsWith(`${REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE}:`)) return null;
-  return remoteWorkspaceCaptureFailureMessage({ message: text }) === text ? text : null;
+  return remoteWorkspaceGitSettingRefusal(value);
 }
 
 /**

@@ -2087,11 +2087,7 @@ return result};`);
     if (fault === "object-symlink") await fs.symlink(outside, path.join(repo, ".git", "objects", "pack", "unrelated-link"));
     const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
     await expect(captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() }))
-      .rejects.toThrow(new RegExp(`^${{
-        "unsupported-filter": "remote_workspace_archive_unsupported_git_setting: repo=repository key=remote\\.origin\\.partialclonefilter reason=filter_not_supported",
-        "alternate-store": "remote_workspace_archive_unsupported_git_setting: repo=repository file=objects/info/alternates reason=alternate_object_store",
-        "object-symlink": "remote_workspace_archive_unsafe_git_link",
-      }[fault]}$`));
+      .rejects.toThrow(fault === "object-symlink" ? /^remote_workspace_archive_unsafe_git_link$/ : /^remote_workspace_archive_unsupported_git_setting$/);
     expect(await fs.readFile(path.join(repo, "saved.txt"), "utf8")).toBe("retained accepted work\n");
     expect(await fs.readFile(outside, "utf8")).toBe("outside sentinel\n");
   });
@@ -2120,10 +2116,12 @@ return result};`);
     const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
     const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
       .then(() => null, (error: Error) => error);
-    expect(failure?.message).toBe(refusal);
-    expect(failure?.message).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
-    // The run's cause and the save-rest policy carry the same text.
+    // The message keeps the stable code; the cause names the repository and the key.
+    expect(failure?.message).toBe("remote_workspace_archive_unsupported_git_setting");
+    expect((failure?.cause as Error | undefined)?.message).toBe(refusal);
+    // The run's cause and the recovery action carry this same text.
     expect(remoteWorkspaceFailureCause(failure)).toBe(refusal);
+    expect(remoteWorkspaceFailureCause(failure)).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
     expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained accepted work\n");
   });
 

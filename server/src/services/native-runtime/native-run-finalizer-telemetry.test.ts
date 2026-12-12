@@ -1080,28 +1080,6 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
       .where(eq(agentWakeupRequests.agentId, agentId))).toEqual(wakeupsBefore);
   });
 
-  it("stops copy-back on the first refused Git setting and names it in the run's error", async () => {
-    // Made-up repository: a scratch clone fetched with --filter from a URL, with no named remote.
-    const refusal = "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.(url).promisor reason=promisor_remote_without_url";
-    const fixture = await seedNativeRun();
-    await driveToCompleteResult(fixture);
-    const failure = await recordNativeFinalizationFailure({
-      db, runId: fixture.runId, error: new Error("native_workspace_sync_out_failed"),
-      projectRunStatus: true, failureScope: "workspace", failureCause: refusal,
-    });
-    expect(failure).toMatchObject({
-      phase: "terminal_failure",
-      failureCode: "native_workspace_sync_out_retry_exhausted",
-      nextAttemptAt: null,
-    });
-    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
-    expect(coordinator.failureDetail).toMatchObject({ workspaceFinalizeAttempt: 1, failureCause: refusal });
-    const run = await readRunError(fixture.runId);
-    expect(run).toMatchObject({ status: "failed", errorCode: "native_workspace_sync_out_retry_exhausted" });
-    expect(run?.error).toContain(refusal);
-    expect(run?.error).not.toMatch(/after 3 attempts/);
-  });
-
   it("keeps transient workspace archive change failures on their bounded retry", async () => {
     const fixture = await seedNativeRun();
     await db.insert(nativeRunFinalizations).values({

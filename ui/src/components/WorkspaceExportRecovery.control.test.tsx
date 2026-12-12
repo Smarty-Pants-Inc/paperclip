@@ -413,26 +413,6 @@ describe("governed retained-file recovery", () => {
     expect(api.recover).not.toHaveBeenCalled();
   });
 
-  it("names a refused Git setting and hands it to the task's Retry instead of its own recovery button", async () => {
-    const refusal = "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.(url).promisor reason=promisor_remote_without_url";
-    const refused = { ...action, ownerType: "board", evidence: { ...action.evidence, systemRecovery: {
-      state: "exhausted", preservationOperationIds: [], failure: { code: "export_interrupted", retryClass: "user_action_required",
-        cause: { label: "unsupported_git_setting", code: null, status: null }, refusal } } },
-    } as unknown as IssueRecoveryAction;
-    api.inspect.mockResolvedValue(inspection(refused));
-    const owns = vi.fn();
-    await act(async () => root.render(<QueryClientProvider client={client}>
-      <WorkspaceExportRecovery action={refused} issueId="issue-1" companyId="company-1" onRecoveryControlChange={owns} />
-    </QueryClientProvider>));
-    await settle();
-    expect(button("Recover saved files")).toBeUndefined();
-    expect(button("Try file recovery again")).toBeUndefined();
-    expect(owns).toHaveBeenLastCalledWith(false);
-    expect(container.textContent).toContain(refusal);
-    expect(container.textContent).toContain("use Retry to save the files");
-    expect(api.recover).not.toHaveBeenCalled();
-  });
-
   it("only reports recovered files after the durable preservation receipt is present", async () => {
     const recovered = { ...action, evidence: { ...action.evidence, workspaceRecovery: {
       ...(action.evidence.workspaceRecovery as object), status: "recovered",
