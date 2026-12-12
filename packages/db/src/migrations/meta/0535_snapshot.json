@@ -1638,6 +1638,34 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "activity_log_company_agent_issue_idx": {
+          "name": "activity_log_company_agent_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "entity_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"agent_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -17487,6 +17515,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "last_resumed_at": {
+          "name": "last_resumed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "issue_prefix": {
           "name": "issue_prefix",
           "type": "text",
@@ -17545,6 +17579,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "instructions_prefix": {
+          "name": "instructions_prefix",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "interaction_resolver_governance": {
           "name": "interaction_resolver_governance",
@@ -41427,6 +41467,34 @@
           "method": "btree",
           "with": {}
         },
+        "issue_comments_company_agent_author_idx": {
+          "name": "issue_comments_company_agent_author_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "author_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_comments\".\"author_agent_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "issue_comments_company_issue_human_author_idx": {
           "name": "issue_comments_company_issue_human_author_idx",
           "columns": [
@@ -47786,6 +47854,34 @@
           "method": "btree",
           "with": {}
         },
+        "issues_company_agent_creator_idx": {
+          "name": "issues_company_agent_creator_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_by_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"created_by_agent_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "issues_company_project_non_conv_idx": {
           "name": "issues_company_project_non_conv_idx",
           "columns": [
@@ -48377,6 +48473,18 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "label_key": {
+          "name": "label_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "label_value": {
+          "name": "label_value",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "color": {
           "name": "color",
@@ -75513,6 +75621,6 @@
     "tables": {},
     "columns": {}
   },
-  "id": "51f0f51a-fae4-4e24-88f0-d4d8a28fa4a0",
-  "prevId": "3fc0e194-e922-4e60-9237-00dd227a2bc8"
+  "id": "de68c993-a258-4dae-b1d5-0e018aa3fa51",
+  "prevId": "a6bcc251-b487-4034-b649-f29bb7203fc3"
 }
