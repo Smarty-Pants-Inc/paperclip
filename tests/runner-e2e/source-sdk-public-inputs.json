@@ -448,7 +448,7 @@
     "packages/shared/src/types/board-bootstrap.ts": "e28099cda9a3c359ce5abd1da5ca1b12357156ab",
     "packages/shared/src/types/budget.ts": "4faee2b71bdb110694a1237b76e1e7b0e71fd09c",
     "packages/shared/src/types/chat-channels.ts": "664dfe6af4eab119f085978c744d26ffa393a483",
-    "packages/shared/src/types/chat-github.ts": "be6e7c951620ee6d107af651fba440938f973ddc",
+    "packages/shared/src/types/chat-github.ts": "1b42014267f9c15702d2e1e563ef6e8d650498e7",
     "packages/shared/src/types/company-portability.ts": "76ce2cd19c05d788f57cde743c83b663a584648b",
     "packages/shared/src/types/company-skill.ts": "259ee322e01e0c97532a6d5ff2e9753e3c1de460",
     "packages/shared/src/types/company.ts": "6e564a126452e5d04b6beff490566894d6cf8cc7",
