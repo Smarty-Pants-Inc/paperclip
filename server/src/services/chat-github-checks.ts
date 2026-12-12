@@ -24,7 +24,6 @@ import {
 import {
   githubReviewAllowsBoardMetadata,
   githubReviewCheckCandidates,
-  githubReviewCheckReceipt,
   githubReviewCheckTarget,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
@@ -184,16 +183,15 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           }
           let posted: { id: number; html_url: string } | undefined;
           if (fresh.result?.state !== state) {
-            const head = { repositoryId: event.repositoryId, endpointId: action.endpointId,
-              number: event.pullNumber, headSha: event.headSha };
-            checkReceipt = checkReceipt ?? review?.checkId ?? await githubReviewCheckReceipt(db, {
-              ...head, companyId: action.companyId, runtimeGeneration: Number(fresh.payload.runtimeGeneration),
-            });
-            const candidates = await githubReviewCheckCandidates(request, head.headSha, checkReceipt);
+            const attempt = { repositoryId: event.repositoryId, endpointId: action.endpointId,
+              number: event.pullNumber, headSha: event.headSha, deliveryId: event.deliveryId,
+              runtimeGeneration: Number(fresh.payload.runtimeGeneration) };
+            checkReceipt ??= review?.checkId ?? null;
+            const candidates = await githubReviewCheckCandidates(request, attempt.headSha, checkReceipt);
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
-              ...head, appId: source.endpoint.botExternalId,
-            }, allowBoardMetadata, candidates, checkReceipt);
+              ...attempt, appId: source.endpoint.botExternalId,
+            }, candidates, checkReceipt);
             let detailsUrl: string | null = nonPrivateDetailsUrl;
             if (allowBoardMetadata) {
               const origin = runtimePublicOrigin();
@@ -204,15 +202,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 ? `${origin}/${encodeURIComponent(source.companyPrefix)}/${detailsPath}`
                 : null;
             }
-            // GitHub retains a completed check's conclusion when PATCHed back to
-            // queued/in_progress. A fresh attempt needs a new check run with the
-            // same stable name; otherwise a prior success still looks passing.
-            const updateCheck =
-              check &&
-              !(check.status === "completed" && status !== "completed");
-            // Do not reopen a confirmed terminal check or create a replacement.
-            // The next assessment can update its conclusion on the same ID.
-            if (updateCheck || checkReceipt === null) posted = await request<{ id: number; html_url: string }>(
+            // Do not reopen a completed run for the same attempt. A new attempt
+            // has a different marker and creates a new run with the stable name.
+            const updateCheck = check && !(check.status === "completed" && status !== "completed");
+            if (updateCheck || !check) posted = await request<{ id: number; html_url: string }>(
               updateCheck ? `/check-runs/${check.id}` : "/check-runs",
               {
                 method: updateCheck ? "PATCH" : "POST",

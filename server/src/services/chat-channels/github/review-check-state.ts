@@ -43,11 +43,12 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   ) {
     return { disposition: "connection_changed" as const };
   }
-  const [review] = await db
+  const [latestReview] = await db
     .select()
     .from(chatGitHubReviews)
     .where(
       and(
+        eq(chatGitHubReviews.companyId, action.companyId),
         eq(chatGitHubReviews.endpointId, action.endpointId),
         eq(chatGitHubReviews.repositoryId, event.repositoryId),
         eq(chatGitHubReviews.pullNumber, event.pullNumber),
@@ -56,6 +57,12 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     )
     .orderBy(desc(chatGitHubReviews.createdAt))
     .limit(1);
+  const review = latestReview?.event.deliveryId === event.deliveryId ? latestReview : undefined;
+  // A new admitted delivery can queue before its review row exists. An older
+  // delivery (or a denied automatic trigger) must not take over the latest review.
+  if (latestReview && !review && (!action.payload.admitted || action.createdAt <= latestReview.createdAt)) {
+    return { disposition: "superseded_attempt" as const };
+  }
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
   let run = review?.runId
     ? (

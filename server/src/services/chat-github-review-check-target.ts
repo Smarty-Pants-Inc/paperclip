@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
-import { chatActions, chatGitHubReviews, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { chatActions, type Db } from "@paperclipai/db";
 
 // Omitting non-private Details can default to the App homepage on POST or retain an old URL on PATCH.
 const GITHUB_REVIEW_SETUP_GUIDE_URL = "https://docs.paperclip.ing/connectors/github-review-bot-setup/";
@@ -26,30 +26,22 @@ type GitHubReviewCheckRun = {
   app?: { id?: number };
 };
 
-type CheckHead = { repositoryId: string; endpointId: string; number: number; headSha: string };
+type CheckAttempt = { repositoryId: string; endpointId: string; number: number; headSha: string;
+  deliveryId: string; runtimeGeneration: number };
 
-/** Read under the PR publication lease. Queuing can precede a review row, and
- * the assessment or a second delivery for the same head can have a different action ID. */
-export async function githubReviewCheckReceipt(db: Db, head: CheckHead & {
-  companyId: string; runtimeGeneration: number;
-}) {
+/** Read under the PR publication lease. A queued check can precede its review
+ * row, but another delivery for the same head never lends its receipt. */
+export async function githubReviewCheckReceipt(db: Db, attempt: CheckAttempt & { companyId: string }) {
   const [action] = await db.select({ result: chatActions.result }).from(chatActions).where(and(
-    eq(chatActions.companyId, head.companyId), eq(chatActions.endpointId, head.endpointId),
+    eq(chatActions.companyId, attempt.companyId), eq(chatActions.endpointId, attempt.endpointId),
     eq(chatActions.kind, "github_review_check"),
-    sql`${chatActions.payload}->>'runtimeGeneration' = ${String(head.runtimeGeneration)}`,
-    sql`${chatActions.payload}->'event'->>'repositoryId' = ${head.repositoryId}`,
-    sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(head.number)}`,
-    sql`${chatActions.payload}->'event'->>'headSha' = ${head.headSha}`,
-    sql`${chatActions.result}->>'checkReceipt' is not null`,
-  )).orderBy(desc(chatActions.updatedAt), desc(chatActions.id)).limit(1);
-  if (typeof action?.result?.checkReceipt === "string") return action.result.checkReceipt;
-  // An assessment can be the first publisher (no status action).
-  const [review] = await db.select({ checkId: chatGitHubReviews.checkId }).from(chatGitHubReviews).where(and(
-    eq(chatGitHubReviews.companyId, head.companyId), eq(chatGitHubReviews.endpointId, head.endpointId),
-    eq(chatGitHubReviews.repositoryId, head.repositoryId), eq(chatGitHubReviews.pullNumber, head.number),
-    eq(chatGitHubReviews.headSha, head.headSha), isNotNull(chatGitHubReviews.checkId),
-  )).orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id)).limit(1);
-  return review?.checkId ?? null;
+    eq(chatActions.providerActionId, `github-check:${attempt.deliveryId}`),
+    sql`${chatActions.payload}->>'runtimeGeneration' = ${String(attempt.runtimeGeneration)}`,
+    sql`${chatActions.payload}->'event'->>'repositoryId' = ${attempt.repositoryId}`,
+    sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(attempt.number)}`,
+    sql`${chatActions.payload}->'event'->>'headSha' = ${attempt.headSha}`,
+  )).limit(1);
+  return typeof action?.result?.checkReceipt === "string" ? action.result.checkReceipt : null;
 }
 
 export async function githubReviewCheckCandidates(
@@ -71,22 +63,21 @@ export async function githubReviewCheckCandidates(
 }
 
 export function githubReviewCheckTarget(
-  binding: CheckHead & { appId: string | null },
-  allowBoardMetadata: boolean,
+  binding: CheckAttempt & { appId: string | null },
   checks: readonly GitHubReviewCheckRun[],
   confirmedId: string | null,
 ) {
-  const { repositoryId, endpointId, number, headSha, appId } = binding;
-  const legacyId = `${endpointId}:${number}:${headSha}`;
-  const externalId = allowBoardMetadata ? legacyId : createHash("sha256")
-    .update(JSON.stringify(["paperclip.github.review-check.v1", repositoryId, endpointId, number, headSha]))
+  const { repositoryId, endpointId, number, headSha, deliveryId, runtimeGeneration, appId } = binding;
+  const head = [repositoryId, endpointId, number, headSha];
+  const marker = (version: string, ...suffix: unknown[]) => createHash("sha256")
+    .update(JSON.stringify([`paperclip.github.review-check.${version}`, ...head, ...suffix]))
     .digest("hex");
-  const matches = (check: GitHubReviewCheckRun, key: string) =>
-    check.external_id === key && String(check.app?.id) === appId;
-  const candidates = confirmedId === null ? checks : checks.filter(item => String(item.id) === confirmedId);
-  const check = candidates.find(item => matches(item, externalId)) ??
-    (allowBoardMetadata ? undefined : candidates.find(item =>
-      (confirmedId !== null || item.status === "queued" || item.status === "in_progress") && matches(item, legacyId)));
+  const externalId = marker("v2", deliveryId, runtimeGeneration);
+  // Head-only markers have no attempt identity. Use them only with a confirmed receipt.
+  const acceptedMarkers = confirmedId === null ? [externalId] : [externalId, marker("v1"), `${endpointId}:${number}:${headSha}`];
+  const check = checks.find(item =>
+    String(item.app?.id) === appId && acceptedMarkers.includes(item.external_id ?? "") &&
+    (confirmedId === null || String(item.id) === confirmedId));
   if (confirmedId !== null && !check) throw new Error("GitHub Review check receipt does not match the bound App and review");
   return { check, externalId, nonPrivateDetailsUrl: GITHUB_REVIEW_SETUP_GUIDE_URL };
 }

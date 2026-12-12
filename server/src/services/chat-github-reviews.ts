@@ -1498,16 +1498,15 @@ export function githubChatReviewService(
               }, source, firstInlineReceipt, api, lease, async () => { await currentHead(review.headSha); });
             }
             await currentHead(review.headSha);
-            const head = { repositoryId: source.repositoryId, endpointId: source.endpoint.id,
-              number: source.number, headSha: review.headSha };
-            const checkId = review.checkId ?? await githubReviewCheckReceipt(db, {
-              ...head, companyId: action.companyId, runtimeGeneration: Number(action.payload.runtimeGeneration),
-            });
-            const candidates = await githubReviewCheckCandidates(api.request, review.headSha, checkId);
+            const attempt = { repositoryId: source.repositoryId, endpointId: source.endpoint.id,
+              number: source.number, headSha: review.headSha, deliveryId: review.event.deliveryId,
+              runtimeGeneration: Number(action.payload.runtimeGeneration) };
+            const checkId = review.checkId ?? await githubReviewCheckReceipt(db, { ...attempt, companyId: action.companyId });
+            const candidates = await githubReviewCheckCandidates(api.request, attempt.headSha, checkId);
             const { allowBoardMetadata } = await currentHead(review.headSha);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
-              ...head, appId: source.endpoint.botExternalId,
-            }, allowBoardMetadata, candidates, checkId);
+              ...attempt, appId: source.endpoint.botExternalId,
+            }, candidates, checkId);
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
             const postedCheck = await api.request<{
               id: number;
