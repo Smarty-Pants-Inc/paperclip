@@ -60,4 +60,25 @@ describe("server-side tool input variants", () => {
     expect(messages[1]).toContain("This exact call has now failed 2 times with the same arguments.");
     expect(messages[2]).toMatch(/^This call was not run: create_case already failed 2 times/);
   });
+
+  it("refuses human-input variants missing required payload fields with a named 422 before any dispatch", async () => {
+    const error = await reject("request_human_input", { idempotencyKey: "k", interactionKind: "project_git_authorization", title: "T", prompt: "P", continuationPolicy: "wake_assignee", payload: {} });
+    expect(error).toBeInstanceOf(HttpError);
+    expect((error as HttpError).status).toBe(422);
+    expect((error as HttpError).message).toBe("Invalid tool input for request_human_input: project_git_authorization requires payload.projectId, the project's UUID.");
+    const questions = await reject("request_human_input", { idempotencyKey: "k", interactionKind: "questions", title: "T", prompt: "P", continuationPolicy: "wake_assignee", payload: { version: 1 } });
+    expect((questions as HttpError).message).toContain('interactionKind: "questions" requires payload.questionSet');
+  });
+
+  it("lets the repeated failure guard stop the third identical human-input rejection", async () => {
+    const epoch = new SessionAuthorityEpoch(A, authority);
+    const args = { idempotencyKey: "k", interactionKind: "project_git_authorization", title: "T", prompt: "P", continuationPolicy: "wake_assignee", payload: {} };
+    const messages: string[] = [];
+    for (const callId of ["1", "2", "3"]) {
+      messages.push(await epoch.execute({ tool: "request_human_input", callId, arguments: args }).then(() => "ran", (error: Error) => error.message));
+    }
+    expect(messages[0]).toMatch(/^Invalid tool input for request_human_input: project_git_authorization requires payload\.projectId/);
+    expect(messages[1]).toContain("This exact call has now failed 2 times with the same arguments.");
+    expect(messages[2]).toMatch(/^This call was not run: request_human_input already failed 2 times/);
+  });
 });
