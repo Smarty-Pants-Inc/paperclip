@@ -93,6 +93,8 @@ type LaunchAssetsInput = {
     filesystemRoot: string;
   } | null;
   caBundleMapping: { sourcePath: string; targetPath: string } | null;
+  /** A confirmed miss from this launch's already-awaited harness inspection. */
+  freshRuntimeContextAbsent?: boolean;
   stageFile: (input: StageAsset) => Promise<void>;
   stageDirectory: (input: StageAsset) => Promise<void>;
   stageRuntimeBundle?: (input: StageAsset) => Promise<void>;
@@ -233,11 +235,15 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         // Sync-in targets (a sandbox provider's own file road) skip the same
         // verified bundles; only the missing ones are synced as before. A check
         // that cannot run there (no node on the box) sends every bundle, as before.
-        const bundlesToStage = await missingRuntimeBundles(input.runner, assets, false).catch(() => assets);
+        const probe = () => missingRuntimeBundles(input.runner, assets, false).catch(() => assets);
+        const bundlesToStage = input.freshRuntimeContextAbsent ? assets : await (input.trace
+          ? input.trace.measure("stage.asset.runtime_context.bundle_probe", probe) : probe());
         const stage = async () => { for (const { sourcePath, targetPath, mode } of bundlesToStage) await input.stageDirectory({ sourcePath, targetPath, mode }); };
         if (input.trace) {
-          await input.trace.measure("stage.asset.runtime_context.bundles", stage,
-            { attributes: { sent: bundlesToStage.length, skipped: assets.length - bundlesToStage.length } });
+          await input.trace.measure("stage.asset.runtime_context.bundles", stage, { attributes: {
+            strategy: input.freshRuntimeContextAbsent ? "confirmed_fresh_miss" : "guest_probe",
+            contextReused: bundlesToStage.length < assets.length,
+          } });
         } else await stage();
       } else {
         // Callers without runtime-bundle staging stay unchanged.

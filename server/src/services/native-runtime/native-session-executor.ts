@@ -20257,12 +20257,14 @@ async function createRunnerdBackendWithinSessionClaim(
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
     accept: "suspended" | "idle_ready" = "suspended",
+    lookForFreshRuntimeContext = false,
   ): Promise<{
     complete: boolean;
     runnerState: Record<string, unknown> | null;
     providerSessionIdentity: Record<string, unknown> | null;
     incompleteReason: "unavailable" | "not_suspended" | "provider_unopened" | null;
     notSuspendedRunId?: string | null;
+    runtimeContextAbsent?: true;
     runnerBytes?: string;
     providerBytes?: string;
   }> => {
@@ -20291,14 +20293,20 @@ async function createRunnerdBackendWithinSessionClaim(
     const escapedProviderState = posix
       .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
       .replaceAll("'", "'\\''");
+    const inspectState = `${requirements.join(" && ")} && test -f '${escapedProviderState}' && ` + (accept === "idle_ready"
+      ? `(base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`
+      : `base64 < '${escapedRunnerState}'`);
+    const contextAbsentMarker = "paperclip-runtime-context-absent";
+    const contextPath = lookForFreshRuntimeContext && remoteRunnerFilesystemRoot
+      ? posix.join(remoteRunnerFilesystemRoot, "context").replaceAll("'", "'\\''") : null;
+    // Share the already-awaited inspection. A failed read alone doesn't prove
+    // the bundle tree absent; require an explicit guest receipt before staging.
+    const command = contextPath
+      ? `if ${inspectState}; then exit 0; else result=$?; if [ ! -e '${contextPath}' ] && [ ! -L '${contextPath}' ]; then printf '%s\\n' '${contextAbsentMarker}'; fi; exit "$result"; fi`
+      : inspectState;
     const inspect = () => remoteCommandRunner.execute({
       command: "sh",
-      args: [
-        "-c",
-        `${requirements.join(" && ")} && test -f '${escapedProviderState}' && ` + (accept === "idle_ready"
-          ? `(base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`
-          : `base64 < '${escapedRunnerState}'`),
-      ],
+      args: ["-c", command],
       bypassSession: true,
       timeoutMs: 10_000,
     });
@@ -20344,6 +20352,8 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerState: null,
         providerSessionIdentity: null,
         incompleteReason: "unavailable",
+        ...(contextPath && !inspected.timedOut && inspected.exitCode === 1 && inspected.stdout.trim() === contextAbsentMarker
+          ? { runtimeContextAbsent: true } : {}),
       };
     }
     const warmBytes = accept === "idle_ready" ? inspected.stdout.trim().split("\n") : undefined;
@@ -20687,6 +20697,7 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   const ensureRemoteRunner = async (launchScope: "launch" | "recovery" | "none" = "launch") => {
+    let freshRuntimeContextAbsent = false;
     await measureNativeRunnerSpan(
       input.trace,
       "stage.sync",
@@ -20875,7 +20886,12 @@ async function createRunnerdBackendWithinSessionClaim(
                     );
                   } else {
                     const reuseStartedAtMs = Date.now();
-                    const state = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", () => inspectRemoteHarnessState("host_preparation"));
+                    const inspectFreshRuntimeContext = launchScope === "launch" && sandboxLeaseAcquisition?.outcome === "created"
+                      && !backupAvailable && !adoptedProcess && !input.restartRecovery && !input.remoteWarmRecovery
+                      && !input.relaunchReleased && !!remoteCommandRunner.syncIn && remoteRuntimeContext !== null;
+                    const state = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", () =>
+                      inspectRemoteHarnessState("host_preparation", "suspended", inspectFreshRuntimeContext));
+                    freshRuntimeContextAbsent = state.runtimeContextAbsent === true;
                     if (
                       state.complete &&
                       state.runnerState &&
@@ -20965,6 +20981,7 @@ async function createRunnerdBackendWithinSessionClaim(
               ? { source: await runtimeContextSource.forStaging(), target: remoteRuntimeContext, filesystemRoot: remoteRunnerFilesystemRoot }
               : null,
             caBundleMapping: remoteCaBundleMapping,
+            freshRuntimeContextAbsent,
             stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
             stageDirectory: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
             stageRuntimeBundle: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset, runtimeBundle: true }),
