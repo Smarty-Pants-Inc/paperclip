@@ -167,7 +167,8 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
   return sentences.some((sentence, index) => {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
     const negationPattern = /\b(?:do not|don['’]t|never|no need to)\b/iu;
-    const outputsForClause = (clause: string, prohibitionOpen: boolean) => {
+    const outputsForClause = (clause: string, inheritedProhibition: boolean) => {
+      let prohibitionOpen = inheritedProhibition;
       const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
@@ -179,6 +180,9 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
         }
         // In "Do not run tools, change task status or write files", only or/nor carries the prohibition.
         if (!negation && prohibitionOpen && /\b(?:or|nor)\s*$/iu.test(before) && !/\binstead\b/iu.test(before)) return [];
+        // After an affirmative verb, "export or save" offers a choice. In a prohibited
+        // chain like "or create or write files", both verbs return above instead.
+        prohibitionOpen = false;
         // Bind each object to its own verb. A denied write or "create no files"
         // cannot suppress a separate requested report in this same clause.
         const output = clause.slice(create.index + create[0].length, creates[createIndex + 1]?.index);
