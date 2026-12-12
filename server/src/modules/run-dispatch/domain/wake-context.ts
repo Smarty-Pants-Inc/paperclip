@@ -206,24 +206,6 @@ export function readPendingInteractionWakeId(
 }
 
 /**
- * The interactions whose responses a run consumes. A pending card's wake
- * names a card its agent must answer, not a response to that agent, so that
- * card is left out.
- */
-export function responseInteractionIdsForWake(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-): string[] {
-  const context = parseObject(contextSnapshot);
-  const interactionId = readNonEmptyString(context.interactionId);
-  const listed = Array.isArray(context.interactionIds)
-    ? context.interactionIds.filter((id): id is string => typeof id === "string")
-    : [];
-  const requestedCardId = readPendingInteractionWakeId(context);
-  return [...new Set([...(interactionId ? [interactionId] : []), ...listed])]
-    .filter((id) => id !== requestedCardId);
-}
-
-/**
  * Whether a wake may run while its issue still has unresolved blockers: a
  * verified comment or human-response interaction, or a stalled child or blocker
  * (`issue_blocker_stalled`, once per stall), which the assignee must be able

@@ -41,7 +41,6 @@ export {
   isResolvedInteractionContinuationWakeContext,
   isPendingInteractionWakeOrigin,
   readPendingInteractionWakeId,
-  responseInteractionIdsForWake,
 } from "./domain/wake-context.js";
 export type {
   RetryReasonKind,
