@@ -52,6 +52,7 @@ import { RunFileCardsContext } from "./RunFileCardsContext";
 import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import type { TaskChatMessageItem } from "./task-chat-model";
+import { useCancelledCaseHandoffNote } from "./case-handoff-notes";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 interface TaskChatBubbleProps {
@@ -180,7 +181,9 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   const human = item.author === "human";
   const ownMessage = human && item.isCurrentUser === true;
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
-  return (
+  // A settled run can render the saved comment body without a bubble shell.
+  const cancelledHandoff = useCancelledCaseHandoffNote(item.id);
+  const body = (
     <div
       data-conversation-text={ownMessage ? "human" : progress ? "progress" : "final"}
       data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
@@ -203,6 +206,16 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
       </MarkdownBody>
       {children}
     </div>
+  );
+  return (
+    <>
+      {body}
+      {cancelledHandoff ? (
+        <span className="block px-1 text-xs text-muted-foreground" data-testid="task-chat-case-handoff-cancelled">
+          {cancelledHandoff}
+        </span>
+      ) : null}
+    </>
   );
 }
 
