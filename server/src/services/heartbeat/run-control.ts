@@ -155,7 +155,7 @@ import {
 } from "../budgets.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { deriveCommentId } from "../../modules/run-dispatch/index.js";
-import { WakeQueueApplicationError } from "../../modules/wake-queue/index.js";
+import { WakeQueueApplicationError, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { isUuidLike } from "@paperclipai/shared";
 import {
   type ProviderResourceDisposition,
@@ -760,7 +760,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       inArray(agentWakeupRequests.requestedByActorType, ["user", "system"]),
       requestId ? eq(agentWakeupRequests.id, requestId) : undefined,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-    )).orderBy(asc(agentWakeupRequests.requestedAt)).limit(50);
+    )).orderBy(...wakeDispatchOrder).limit(50);
     if (interruptedPreparation) {
       if (pending.length || requestId) await recordInterruptedPreparationContinuation(db, run, "delegated");
       else {
