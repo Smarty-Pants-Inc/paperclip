@@ -3211,12 +3211,17 @@ export function heartbeatService(
           contextSnapshot: context,
         });
         if (cancelled.updated) {
-          await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: error.message });
-          const retry = await scheduleBoundedRetryForRun(cancelled.run ?? run, agent, { now,
-            retryReason: FOREIGN_WARM_OWNER_WAIT_RETRY_REASON, wakeReason: "foreign_warm_owner_retry",
-            maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1, delayMs });
-          if (retry.outcome !== "scheduled") await releaseIssueExecutionAndPromote(cancelled.run ?? run);
-          await finalizeAgentStatus(run.agentId, "cancelled");
+          let scheduled = false;
+          try {
+            await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: error.message });
+            const retry = await scheduleBoundedRetryForRun(cancelled.run ?? run, agent, { now,
+              retryReason: FOREIGN_WARM_OWNER_WAIT_RETRY_REASON, wakeReason: "foreign_warm_owner_retry",
+              maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1, delayMs, preserveWakeContext: true });
+            scheduled = retry.outcome === "scheduled";
+          } finally {
+            if (!scheduled) await releaseIssueExecutionAndPromote(cancelled.run ?? run);
+            await finalizeAgentStatus(run.agentId, "cancelled");
+          }
         }
         return true;
       };

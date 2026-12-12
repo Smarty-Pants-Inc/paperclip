@@ -16224,6 +16224,7 @@ async function executePaperclipNativeSessionAttempt(
                 return;
               }
               entry.released = true;
+              if (crossProcessWorkEnabled() && entry.providerLeaseId) await recordWarmClose(entry, "released Runner handed to its plugin task");
             }
           } catch {
             // The business turn already settled. An unknown release stays owned and active.

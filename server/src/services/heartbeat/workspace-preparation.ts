@@ -1752,7 +1752,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       // An ordinary acquisition whose newest predecessor stop is still pending
       // chooses its box only after the wrapper arbitrates that stop outside this
       // fence, then resumes here in a fresh one (#22515).
-      if (!predecessorStopArbitration && !workspaceAcquisition && !retainedSandbox && !("reattachRemoteLease" in acquisitionRequest)
+      if (!workspaceAcquisition && !retainedSandbox && !("reattachRemoteLease" in acquisitionRequest)
         && shouldResetTaskSessionForWake(run.contextSnapshot)) {
         const fencedOwnerHold = await envOrchestrator.fencedWarmOwnerBeforeFreshSession?.(acquisitionRequest);
         if (fencedOwnerHold) throw fencedOwnerHold;

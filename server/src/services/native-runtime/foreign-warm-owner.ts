@@ -1,6 +1,6 @@
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import { controllerInstances, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
+import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS } from "@paperclipai/adapter-utils";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { currentProcessProbe, proveOwnerGone } from "../owner-proof.js";
 import { proveControllerInstance } from "../controller-instance-lease.js";
@@ -15,7 +15,7 @@ export const FOREIGN_WARM_OWNER_WAIT_RETRY_REASON = "foreign_warm_owner_wait";
 export const FOREIGN_WARM_OWNER_RETRY_MS = 30_000;
 
 const warmIdleTimeoutMsSql = (run: typeof heartbeatRuns) => sql`coalesce((${run.runnerProfileJson}
-  #>> '{nativeExecutionInput,session,lifecyclePolicy,idleTimeoutMs}')::bigint, ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})`;
+  #>> '{nativeExecutionInput,session,lifecyclePolicy,idleTimeoutMs}')::bigint, ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS})`;
 
 export function foreignWarmOwnerHoldsSql(runId: SQL | string): SQL {
   const bootId = currentControllerBootId();
@@ -25,9 +25,9 @@ export function foreignWarmOwnerHoldsSql(runId: SQL | string): SQL {
     where owner_run.id = ${runId}
       and owner_final.controller_boot_id is not null and owner_final.controller_boot_id <> ${bootId}
       and owner_run.runner_profile_json #>> '{nativeExecutionInput,session,lifecyclePolicy,mode}' = 'warm'
-      and owner_run.finished_at is not null
+      and owner_run.status = 'succeeded' and owner_run.finished_at is not null
       and owner_run.finished_at + make_interval(secs => (coalesce((owner_run.runner_profile_json
-        #>> '{nativeExecutionInput,session,lifecyclePolicy,idleTimeoutMs}')::bigint, ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})
+        #>> '{nativeExecutionInput,session,lifecyclePolicy,idleTimeoutMs}')::bigint, ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS})
         + ${FOREIGN_WARM_OWNER_CLOSE_MARGIN_MS}) / 1000.0) > now()
       and owner_boot.stopped_at is null and owner_boot.fenced_at is null
       and not exists (select 1 from ${heartbeatRunEvents} closed where closed.company_id = owner_run.company_id
@@ -151,7 +151,7 @@ async function readFencedWarmOwner(db: Db, input: { companyId: string; runId: st
     .innerJoin(controllerInstances, eq(controllerInstances.bootId, nativeRunFinalizations.controllerBootId))
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
       sql`${nativeRunFinalizations.controllerBootId} <> ${bootId}`, sql`${controllerInstances.fencedAt} is not null`,
-      sql`${controllerInstances.stoppedAt} is null`,
+      sql`${controllerInstances.stoppedAt} is null`, eq(heartbeatRuns.status, "succeeded"),
       sql`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,session,lifecyclePolicy,mode}' = 'warm'`,
       sql`not exists (select 1 from ${heartbeatRunEvents} closed where closed.company_id = ${input.companyId}
         and closed.run_id = ${input.runId} and closed.event_type = ${NATIVE_WARM_SESSION_CLOSED_EVENT})`)).limit(1);

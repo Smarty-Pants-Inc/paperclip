@@ -505,7 +505,7 @@ export function environmentRunOrchestrator(
       const newest = await newestScopedReusableLease(db, { companyId: input.companyId, environmentId: environment.id,
         heartbeatRunId: input.heartbeatRunId, agentId: input.agentId, issueId: input.issueId,
         executionWorkspaceId: input.persistedExecutionWorkspace?.id ?? null });
-      if (!newest?.runId || !newest.providerLeaseId) return null;
+      if (!newest?.runId || !newest.providerLeaseId || (newest.status !== "released" && newest.status !== "retained")) return null;
       return await fencedWarmOwnerHold(db, { companyId: input.companyId, priorRunId: newest.runId, providerLeaseId: newest.providerLeaseId });
     } catch (error) {
       logger.warn({ err: error, runId: input.heartbeatRunId }, "fenced warm owner check failed; acquiring as before");
