@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { HttpError, unprocessable } from "../errors.js";
 
 /**
- * The deployment's model policy: which model and reasoning level a new native Pi agent or task assignment may
+ * The deployment's model policy: which model and reasoning level a new agent or native Pi task assignment may
  * use, read from a pinned copy of the shared model-policy table (the same file and schema the deployment's own
  * tooling reads). The deployment supplies the file and its expected digest (PAPERCLIP_MODEL_POLICY_FILE,
  * PAPERCLIP_MODEL_POLICY_SHA256); Core holds no policy of its own. With neither set there is no policy. With
@@ -172,9 +172,10 @@ function matchingException(policy: ModelPolicy, row: Row, subjects: string[], mo
   }) ?? null;
 }
 
-/** Admits one new native Pi agent or task assignment, or throws 422 model_policy_required (before any write). */
+/** Admits one new agent or task assignment, or throws 422 model_policy_required (before any write). */
 export function assertModelPolicy(policy: ModelPolicy, request: {
   point: ModelPolicyPoint; role: string | null | undefined; agentId?: string | null; model: unknown; thinking: unknown; now?: Date;
+  adapterModelId?: boolean; thinkingField?: string;
 }): void {
   const role = named(request.role) ? request.role.trim() : "";
   const agentId = named(request.agentId) ? request.agentId.trim() : "";
@@ -184,7 +185,7 @@ export function assertModelPolicy(policy: ModelPolicy, request: {
     : !agentRows.length && role ? policy.rows.find(entry => entry.v2_roles.includes(role) && entry.v2_points.includes(request.point))
     : undefined;
   const refuse = (reason: string, fields: string[] = []) => unprocessable(
-    `model_policy_required: name an allowed provider/model and reasoning level; see hiring-models and policy ${policy.sha256}; `
+    `model_policy_required: name an allowed ${request.adapterModelId ? "model ID" : "provider/model"} and reasoning level; see hiring-models and policy ${policy.sha256}; `
     + `an off-table pick needs a matching recorded exception. ${reason}`,
     { code: "model_policy_required", policy: policy.sha256, point: request.point, role, ...(agentId ? { agentId } : {}), row: row?.class ?? null,
       allowed: (row?.allowed ?? []).filter(pick => aboveFloor(policy, pick.model, pick.thinking))
@@ -193,7 +194,9 @@ export function assertModelPolicy(policy: ModelPolicy, request: {
   );
   const model = named(request.model) ? request.model.trim() : "";
   const thinking = named(request.thinking) ? request.thinking.trim() : "";
-  const missing = [...(/^[^/\s]+\/\S+$/.test(model) ? [] : ["model"]), ...(thinking ? [] : ["thinking"])];
+  const qualified = /^[^/\s]+\/\S+$/.test(model);
+  const validModel = qualified || (request.adapterModelId === true && /^[^/\s]+$/.test(model));
+  const missing = [...(validModel ? [] : ["model"]), ...(thinking ? [] : [request.thinkingField ?? "thinking"])];
   if (missing.length) throw refuse(`This request names no ${missing.join(" and no ")}; nothing is inherited.`, missing);
   if (agentRows.length > 1) {
     throw refuse(`Agent ${agentId} is listed on ${agentRows.length} policy rows (${agentRows.map(entry => entry.class).join(", ")}); an agent may be on one row only.`);
