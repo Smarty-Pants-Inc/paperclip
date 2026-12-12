@@ -18,7 +18,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -4073,6 +4073,24 @@ export function issueRoutes(
   };
   const environmentsSvc = environmentService(db);
 
+  async function managedPiSelectionEnvironment(
+    issue: Pick<IssueRouteSnapshot, "conversationAgentId" | "executionWorkspaceSettings">,
+    agent: { id: string; adapterType: string; adapterConfig: unknown; defaultEnvironmentId: string | null },
+    submittedEnvironmentId?: string | null,
+    readDb = db,
+  ) {
+    if (issue.conversationAgentId !== agent.id || !isNativePiAgent(agent) || !agent.defaultEnvironmentId
+      || submittedEnvironmentId
+      || parseIssueExecutionWorkspaceSettings(issue.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId) return undefined;
+    const [environment, settings] = await Promise.all([
+      (readDb === db ? environmentsSvc : environmentService(readDb)).getById(agent.defaultEnvironmentId),
+      (readDb === db ? instanceSettings : instanceSettingsService(readDb)).getReadOnly(),
+    ]);
+    return settings && settings.general.executionMode !== "kubernetes"
+      && environment?.driver === "sandbox" && environment.status === "active"
+      ? environment.id : undefined;
+  }
+
   async function queueTaskWatchdogEvaluation(
     issue: { id: string; companyId: string },
     runId?: string | null,
@@ -7484,11 +7502,15 @@ export function issueRoutes(
     if (req.actor.type !== "board") return true;
     const hold = await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
     if (!hold) return true;
+    sendPausedCommentRefusal(res, issue.id, hold);
+    return false;
+  }
+
+  function sendPausedCommentRefusal(res: Response, issueId: string, hold: { holdId: string; rootIssueId: string }) {
     res.status(409).json({
       error: "Task is paused. Resume it before sending a message.",
-      details: { issueId: issue.id, holdId: hold.holdId, rootIssueId: hold.rootIssueId },
+      details: { issueId, holdId: hold.holdId, rootIssueId: hold.rootIssueId },
     });
-    return false;
   }
 
   async function assertAgentMayLeaveBlocked(
@@ -15858,7 +15880,10 @@ export function issueRoutes(
         if (modelAgent?.companyId === existing.companyId) {
           updateFields.assigneeAdapterOverrides = normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
           await validatePiGatewayModelSelection(db, modelAgent,
-            existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides);
+            existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides,
+            req.actor.type === "board" && req.actor.userId === existing.conversationUserId
+              ? { id: existing.id, environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId) }
+              : undefined);
           if (modelAgent.adapterType === "paperclip_runner" && parseObject(modelAgent.adapterConfig).provider === "pi_rpc") {
             let previous = existing.assigneeAdapterOverrides;
             // Invalid old rows must remain repairable with a qualified pick.
@@ -20978,6 +21003,11 @@ export function issueRoutes(
       const agent = resolved.agent;
       const existing = await svc.getConversation(companyId, agent.id, req.actor.userId);
       if (existing && !(await assertIssueReadAllowed(req, res, existing))) return;
+      if (isNativePiAgent(agent)) {
+        void warmPiGatewayModelCatalog(db, agent, req.actor.userId, existing?.assigneeAdapterOverrides).catch(() => {
+          logger.warn({ code: "pi_gateway_warmup_failed" }, "Could not warm the Pi gateway model list");
+        });
+      }
       if (existing || method === "get") {
         res.json(existing ? (await withConversationReadState(db, companyId, req.actor.userId, [existing]))[0] : null);
         return;
@@ -21052,18 +21082,46 @@ export function issueRoutes(
         if (req.actor.userId !== issue.conversationUserId) throw forbidden("Only the conversation owner can send messages or start a new session");
         if (!req.body.clientRequestId) throw unprocessable("Chat messages require a clientRequestId for safe retries");
         if (!(await assertAgentIssueCommentAllowed(req, res, issue))) return;
-        if (req.body.body.trim() !== "/new" && !(await assertBoardCommentNotPaused(req, res, issue))) return;
+        const isReset = req.body.body.trim() === "/new";
+        const sendHold = isReset ? null : await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
         const publications: ActivityPublication[] = [];
         const comment = await db.transaction(async (tx) => {
-          await tx.select({ id: issueRows.id }).from(issueRows).where(and(
+          const txDb = tx as unknown as Db;
+          const [lockedSelection] = await tx.select({
+            assigneeAdapterOverrides: issueRows.assigneeAdapterOverrides,
+            executionWorkspaceSettings: issueRows.executionWorkspaceSettings,
+          }).from(issueRows).where(and(
             eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId),
           )).for("update");
-          const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-            eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+          // Read the receipt after acquiring the lock (it may have just been
+          // committed by the prior sender). Project only Pi's agent inputs.
+          const [sendState] = await tx.select({
+            existing: issueComments.id,
+            agent: {
+              id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType,
+              adapterConfig: agents.adapterConfig, runtimeConfig: agents.runtimeConfig,
+              defaultEnvironmentId: agents.defaultEnvironmentId,
+            },
+          }).from(issueRows).leftJoin(issueComments, and(
+            eq(issueComments.companyId, issueRows.companyId), eq(issueComments.issueId, issueRows.id),
             eq(issueComments.authorUserId, userId), eq(issueComments.clientRequestId, req.body.clientRequestId),
-          ));
+          )).leftJoin(agents, and(
+            eq(agents.id, issueRows.conversationAgentId), eq(agents.companyId, issueRows.companyId),
+            !isReset && !sendHold ? and(eq(agents.adapterType, "paperclip_runner"), isNull(issueComments.id)) : sql`false`,
+          )).where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId)));
+          const existing = sendState?.existing;
+          // An accepted request keeps its receipt even if the chat is now paused or its settings changed.
+          if (!existing && sendHold) return null;
+          const agent = sendState?.agent;
+          if (!existing && lockedSelection && agent && isNativePiAgent(agent)) {
+            await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
+              id: issue.id,
+              environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
+              initialSend: { credentialDb: db },
+            });
+          }
           const chatDeliveryIntent = !existing && req.body.chatDelivery ? {
             ...req.body.chatDelivery, revision: randomUUID(), state: "pending" as const,
             ...(req.body.chatDelivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
@@ -21085,6 +21143,11 @@ export function issueRoutes(
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
         });
+        if (!comment && sendHold) {
+          sendPausedCommentRefusal(res, issue.id, sendHold);
+          return;
+        }
+        if (!comment) throw new Error("Chat comment did not produce a receipt");
         for (const publication of publications) publishActivity(publication);
         const reportRefusal = (error: unknown, step: "delivery" | "interrupt_plan" | "interrupt_dispatch") => {
           if (!isChatCommentPostCommitRefusal(error)) throw error;
@@ -21094,7 +21157,8 @@ export function issueRoutes(
           "Chat comment was saved, but post-commit work was refused");
         };
         let intent = comment.chatDeliveryIntent;
-        if (intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
+        // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
+        if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
           try {
             await issueReferencesSvc.syncComment(comment.id);

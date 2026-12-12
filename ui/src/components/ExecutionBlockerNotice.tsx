@@ -2,7 +2,7 @@ import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
-import { EXECUTION_BLOCKER_PERSON_RETRY_ACTION, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { EXECUTION_BLOCKER_PERSON_RETRY_ACTION, readProviderFailure, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { AlertCircle, LoaderCircle, PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
@@ -441,14 +441,21 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     ? repairCanRetry ? ` ${retryAlternative}` : ""
     : repairCanRetry && !hasRetryInstruction(repairText)
       ? hasOtherContinuation(repairText) ? ` ${retryAlternative}` : " Press Retry to continue from your saved work." : "";
-  if (workspaceRepairRequired) return statusCopy(`${visibleRepairText}${repairInstruction}`,
+  const repairProviderFailure = conversationMode && workspaceRepairRequired && observedStatus === "failed"
+    ? readProviderFailure(observedResultJson?.providerFailure) ?? presentation?.providerFailure : null;
+  const thinkingRefusal = /^pi_(?:thinking_level_unavailable|probe_thinking_mismatch|set_thinking_level_failed):\s*/;
+  const repairSelectionReason = repairProviderFailure?.provider === "pi_rpc" && repairProviderFailure.phase === "startup"
+    && (repairProviderFailure.category === "model_unavailable"
+      || (repairProviderFailure.category === "invalid_request" && thinkingRefusal.test(repairProviderFailure.message)))
+    ? repairProviderFailure.message.replace(thinkingRefusal, "").split("; model set '", 1)[0] : "";
+  if (workspaceRepairRequired) return statusCopy([`${visibleRepairText}${repairInstruction}`, repairSelectionReason].filter(Boolean).join(" "),
     <div className={cn(!repairRecovering && "pt-4", className)}>
       <div role="status" aria-label="Task status"
         className={cn("flex items-center gap-3 text-sm", repairRecovering
           ? "text-muted-foreground" : "rounded-lg bg-destructive/10 p-4 text-foreground")}>
         {repairRecovering ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" />
           : <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
-        <span className="min-w-0 flex-1">{visibleRepairText}{repairInstruction}</span>
+        <span className="min-w-0 flex-1">{visibleRepairText}{repairInstruction}{repairSelectionReason && <span className="block break-words">{repairSelectionReason}</span>}</span>
         {repairCanRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
