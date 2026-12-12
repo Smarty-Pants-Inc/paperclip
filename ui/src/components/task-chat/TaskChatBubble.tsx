@@ -181,7 +181,9 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   const human = item.author === "human";
   const ownMessage = human && item.isCurrentUser === true;
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
-  return (
+  // A settled run can render the saved comment body without a bubble shell.
+  const cancelledHandoff = useCancelledCaseHandoffNote(item.id);
+  const body = (
     <div
       data-conversation-text={ownMessage ? "human" : progress ? "progress" : "final"}
       data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
@@ -204,6 +206,16 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
       </MarkdownBody>
       {children}
     </div>
+  );
+  return (
+    <>
+      {body}
+      {cancelledHandoff ? (
+        <span className="block px-1 text-xs text-muted-foreground" data-testid="task-chat-case-handoff-cancelled">
+          {cancelledHandoff}
+        </span>
+      ) : null}
+    </>
   );
 }
 
@@ -242,7 +254,6 @@ function TaskChatBubbleContent({
   const timestamp = coordinator && recordedTimestamp && !item.optimistic
     ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
   const { enabled: artifactsV1 } = useArtifactsV1Enabled();
-  const cancelledHandoff = useCancelledCaseHandoffNote(item.id);
   const openText = useContext(TextAttachmentContext);
   const runFileCards = useContext(RunFileCardsContext);
   // Task attachments share the page gallery; standalone images retain the bubble viewer.
@@ -380,11 +391,6 @@ function TaskChatBubbleContent({
           <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={item.kvLabels} />
         </div>
-      ) : null}
-      {cancelledHandoff ? (
-        <span className="px-1 text-xs text-muted-foreground" data-testid="task-chat-case-handoff-cancelled">
-          {cancelledHandoff}
-        </span>
       ) : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
         <div

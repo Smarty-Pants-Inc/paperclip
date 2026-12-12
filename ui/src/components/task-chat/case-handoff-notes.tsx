@@ -31,7 +31,7 @@ export function CaseHandoffNotesProvider({ issueId, children }: { issueId: strin
   const notes = useMemo(() => new Map((handoffs.data?.items ?? [])
     .filter((handoff) => handoff.issueId === issueId && handoff.commentId)
     .map((handoff) => [handoff.commentId!, handoff] as const)), [handoffs.data, issueId]);
-  return <CaseHandoffNotesContext.Provider value={notes}>{children}</CaseHandoffNotesContext.Provider>;
+  return <CaseHandoffNotesContext.Provider value={enabled ? notes : null}>{children}</CaseHandoffNotesContext.Provider>;
 }
 
 /** The note for a hand-over comment whose hand-over was cancelled; null otherwise. */
