@@ -866,7 +866,11 @@ archive({...workerData,signal:controller.signal}).then(result=>parentPort.postMe
         let result: Awaited<ReturnType<typeof workspaceArchive>> | undefined, failure: Error | undefined;
         worker.once("message", (message: { result?: typeof result; error?: Record<string, unknown> }) => {
           result = message.result;
-          if (message.error) failure = Object.assign(remoteWorkspaceArchiveError(String(message.error.message)), message.error);
+          // The posted message is applied once: a refused Git setting keeps the bare code as the message.
+          if (message.error) {
+            const { message: text, ...fields } = message.error;
+            failure = Object.assign(remoteWorkspaceArchiveError(String(text)), fields);
+          }
         });
         worker.once("error", error => { failure = error; });
         worker.once("exit", code => {
