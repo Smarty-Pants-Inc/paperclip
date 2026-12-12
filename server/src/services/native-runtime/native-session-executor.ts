@@ -15993,6 +15993,15 @@ async function executePaperclipNativeSessionAttempt(
                 payload: postResultCause });
             }
           });
+          // Hand the warm session back as the other failure roads do: the rethrow below
+          // skips the cleanup that would release it, and a busy owner is never closed
+          // (no idle timer, every close road skips it), so its backup is never written.
+          await boundedExecutionCleanup(async () => {
+            if (!ownershipUnverified && warmSessionId !== null && lifecyclePolicy.mode === "warm"
+                && !nativeRunsDetachingForRestart.has(runId)) {
+              await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
+            }
+          });
         }
         throw failure;
       });
