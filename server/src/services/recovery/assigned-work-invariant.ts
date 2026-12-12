@@ -347,9 +347,9 @@ export function verdictWithConversationLifted(facts: AssignedWorkFacts, verdict:
   return evaluateAssignedWork({ ...facts, issue: { ...facts.issue, isConversation: false } }, now);
 }
 
-/** The task's interruption is a system failure: it offers a Retry only the system acts on. */
+/** The task's interruption is a system failure that offers a Retry only the system acts on. */
 export function failedBySystem(facts: AssignedWorkFacts): boolean {
-  return facts.interruption?.responsibility === "system" && facts.interruption.state === "failed";
+  return facts.interruption?.responsibility === "system" && facts.interruption.state === "failed" && facts.interruption.canRetry;
 }
 
 /** Waits whose next move is the board's. */

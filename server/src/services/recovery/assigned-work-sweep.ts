@@ -1206,7 +1206,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           // it is stranded (held or not), and a block the board holds is the
           // board's wait.
           const base = lifted?.facts ?? taskFacts;
-          const chat = behind ? null : verdictWithConversationLifted(base, judged, at);
+          // A wait the board already holds stays a board wait (its hold is the board's move).
+          const boardWait = !behind && judged.kind === "ok" && judged.clause === "waiting" && heldForBoard(taskFacts, judged);
+          const chat = behind || boardWait ? null : verdictWithConversationLifted(base, judged, at);
           const chatStranded = chat && chat.kind === "violation" && !chat.stale && failedBySystem(base) ? chat : null;
           const chatWait = chat && chat.kind === "ok" ? chat : null;
           if (chatStranded) {
@@ -1221,7 +1223,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             summary.heldForBoardWaits += 1;
             summary.heldForBoardWaitsByReason[chatWait.reason] = (summary.heldForBoardWaitsByReason[chatWait.reason] ?? 0) + 1;
             held(issue, `heldForBoardWaits:${chatWait.reason}`);
-          } else if (!behind && judged.kind === "ok" && judged.clause === "waiting" && heldForBoard(taskFacts, judged)) {
+          } else if (boardWait && judged.kind === "ok" && judged.clause === "waiting") {
             summary.heldForBoardWaits += 1;
             summary.heldForBoardWaitsByReason[judged.reason] = (summary.heldForBoardWaitsByReason[judged.reason] ?? 0) + 1;
             held(issue, `heldForBoardWaits:${judged.reason}`);
