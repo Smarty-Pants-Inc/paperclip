@@ -1,4 +1,4 @@
-import { deferManualPauseForAcceptedResult } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, notKeptByCompanyPauseSql, saveCompanyPauseMessages } from "../pause-turn-before-cancel.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -1999,6 +1999,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (uniqueAgentIds.length === 0) return 0;
 
     return db.transaction(async tx => {
+      if (options.preservePauseDeferred) await saveCompanyPauseMessages(tx as unknown as Db, uniqueAgentIds);
       const wakeups = await tx
         .select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
         .from(agentWakeupRequests)
@@ -2010,6 +2011,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           // lift (work-intent outbox), so the pause's own stop keeps it.
           options.preservePauseDeferred ? sql`not (${agentWakeupRequests.status} = 'deferred_issue_execution'
             and coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') = 'pause_lifted')` : undefined,
+          options.preservePauseDeferred ? notKeptByCompanyPauseSql : undefined,
         ));
       if (!wakeups.length) return 0;
       for (const companyId of new Set(wakeups.map(row => row.companyId))) {
