@@ -22,6 +22,9 @@ import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { setTimeout as delay } from "node:timers/promises";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { FOREIGN_WARM_OWNER_WAIT_MS, fenceDeadForeignWarmOwner, fencedWarmOwnerHold, ForeignWarmOwnerHoldError, readForeignWarmOwner,
+  requestForeignWarmOwnerRelease, type ForeignWarmOwner } from "./native-runtime/foreign-warm-owner.js";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
   type RemoteRecoveryLeaseMismatchField, type TerminatedRemoteAllocation } from "./native-runtime/remote-recovery-lease-mismatch.js";
@@ -196,13 +199,14 @@ export type PredecessorStopPlan = {
   leaseId: string; predecessorRunId: string;
   /** One deadline for the whole arbitration, `performance.now()` milliseconds. */
   deadlineAt: number; enteredAt: number;
+  warmOwner?: ForeignWarmOwner;
 };
 type PredecessorStopScope = Pick<PredecessorStopPlan, "companyId" | "environmentId" | "heartbeatRunId" | "agentId"
   | "issueId" | "executionWorkspaceId">;
 
 async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
   const [newest] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata,
-    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
+    providerLeaseId: environmentLeases.providerLeaseId, runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
       eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .where(and(
@@ -321,6 +325,7 @@ export function environmentRunOrchestrator(
         heartbeatRunId: input.heartbeatRunId, issueId: input.issueId });
       return await environmentRuntime.acquireRunLease({ ...input, assertCompanyBinding: true });
     } catch (err) {
+      if (err instanceof ForeignWarmOwnerHoldError) throw err;
       // Lease acquisition precedes any provider work, so a failure without a
       // definite non-transient status (HTTP 5xx/429, errno, acquisition
       // deadline, unfinished creation, database error) is retried by the setup
@@ -413,6 +418,13 @@ export function environmentRunOrchestrator(
       const scope = { companyId: input.companyId, environmentId: environment.id, heartbeatRunId: input.heartbeatRunId,
         agentId: input.agentId, issueId: input.issueId, executionWorkspaceId: input.persistedExecutionWorkspace?.id ?? null };
       const newest = await newestScopedReusableLease(db, scope);
+      if (crossProcessWorkEnabled() && newest?.runId && newest.providerLeaseId && !newest.pendingStop
+        && (newest.status === "released" || newest.status === "retained")) {
+        const warmOwner = await readForeignWarmOwner(db, { companyId: scope.companyId, runId: newest.runId,
+          providerLeaseId: newest.providerLeaseId });
+        if (warmOwner) return { ...scope, leaseId: newest.id, predecessorRunId: newest.runId, warmOwner,
+          enteredAt, deadlineAt: enteredAt + FOREIGN_WARM_OWNER_WAIT_MS };
+      }
       if (!newest?.pendingStop || !newest.runId) return null;
       return { ...scope, leaseId: newest.id, predecessorRunId: newest.runId,
         enteredAt, deadlineAt: enteredAt + PREDECESSOR_STOP_ARBITRATION_MS };
@@ -433,6 +445,7 @@ export function environmentRunOrchestrator(
   async function arbitratePredecessorStop(plan: PredecessorStopPlan, options: {
     signal?: AbortSignal; claimFence: <T>(claim: () => Promise<T>) => Promise<T>;
   }): Promise<PredecessorStopArbitration> {
+    if (plan.warmOwner) return arbitrateForeignWarmOwner(plan, plan.warmOwner, options.signal);
     const elapsed = () => Math.round(performance.now() - plan.enteredAt);
     const log = { runId: plan.heartbeatRunId, predecessorRunId: plan.predecessorRunId, leaseId: plan.leaseId };
     // One loop, outside any fence, until the stop settles, is superseded, our one attempt ends, or D passes.
@@ -480,6 +493,44 @@ export function environmentRunOrchestrator(
     }
     options.signal?.throwIfAborted();
     // Selection rechecks that this lease is still the scope's newest before the arbitration counts.
+    return { deadlineAt: plan.deadlineAt, leaseId: plan.leaseId };
+  }
+
+  async function fencedWarmOwnerBeforeFreshSession(input: Parameters<typeof acquireForRun>[0]): Promise<ForeignWarmOwnerHoldError | null> {
+    if (!crossProcessWorkEnabled() || input.reattachRemoteLease || input.recoverPluginTask
+      || (!input.persistedExecutionWorkspace && !input.issueId)) return null;
+    try {
+      const { environment } = await resolveRunEnvironment(input);
+      if (environment.driver !== "sandbox" || environment.config.reuseLease !== true) return null;
+      const newest = await newestScopedReusableLease(db, { companyId: input.companyId, environmentId: environment.id,
+        heartbeatRunId: input.heartbeatRunId, agentId: input.agentId, issueId: input.issueId,
+        executionWorkspaceId: input.persistedExecutionWorkspace?.id ?? null });
+      if (!newest?.runId || !newest.providerLeaseId || (newest.status !== "released" && newest.status !== "retained")) return null;
+      return await fencedWarmOwnerHold(db, { companyId: input.companyId, priorRunId: newest.runId, providerLeaseId: newest.providerLeaseId });
+    } catch (error) {
+      logger.warn({ err: error, runId: input.heartbeatRunId }, "fenced warm owner check failed; acquiring as before");
+      return null;
+    }
+  }
+
+  async function arbitrateForeignWarmOwner(plan: PredecessorStopPlan, owner: ForeignWarmOwner,
+    signal?: AbortSignal): Promise<PredecessorStopArbitration> {
+    const log = { runId: plan.heartbeatRunId, ownerRunId: owner.runId, leaseId: plan.leaseId };
+    let checkedAt = Number.NEGATIVE_INFINITY;
+    for (let current: ForeignWarmOwner | null = owner; ;) {
+      signal?.throwIfAborted();
+      if ((await newestScopedReusableLease(db, plan))?.id !== plan.leaseId) break;
+      current = await readForeignWarmOwner(db, { companyId: plan.companyId, runId: owner.runId, providerLeaseId: owner.providerLeaseId });
+      if (!current || plan.deadlineAt <= performance.now()) break;
+      if (performance.now() - checkedAt >= 5_000) {
+        checkedAt = performance.now();
+        if (await fenceDeadForeignWarmOwner(db, current)) break;
+        await requestForeignWarmOwnerRelease(db, { companyId: plan.companyId, runId: plan.heartbeatRunId, owner: current });
+        logger.info({ ...log, atMs: Math.round(performance.now() - plan.enteredAt) }, "asked another controller to release its warm sandbox owner");
+      }
+      await delay(Math.max(1, Math.min(500, plan.deadlineAt - performance.now())), undefined, signal ? { signal } : undefined);
+    }
+    signal?.throwIfAborted();
     return { deadlineAt: plan.deadlineAt, leaseId: plan.leaseId };
   }
 
@@ -1129,6 +1180,7 @@ export function environmentRunOrchestrator(
     acquireForRun,
     planPredecessorStop,
     arbitratePredecessorStop,
+    fencedWarmOwnerBeforeFreshSession,
     confirmWorkspaceTaskPlacement,
     realizeForRun,
     releaseForRun,

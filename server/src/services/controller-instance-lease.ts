@@ -102,6 +102,19 @@ export function installControllerConnectionFence(connectionStrings: readonly (st
   assertDeclaredDatabaseEndpoints(connectionStrings.filter((value): value is string => Boolean(value)));
 }
 
+const localLeaseHolds = new Set<() => boolean>();
+export function registerControllerLeaseHold(holds: () => boolean): () => void {
+  localLeaseHolds.add(holds);
+  return () => { localLeaseHolds.delete(holds); };
+}
+export function wakeControllerLeaseHold(): void {
+  const current = state;
+  if (!current || current.stopped || current.active) return;
+  current.active = true;
+  current.wake();
+}
+const holdsLocalLeaseWork = () => [...localLeaseHolds].some(holds => holds());
+
 /** In-progress records stamped with this boot id: the process-owned kinds of the ownership registry. */
 function holdsStampedWorkSql(bootId: string) {
   // An import or plugin job claim: the claim table exists only with cross-process work.
@@ -247,7 +260,7 @@ export async function tickControllerInstanceLease(): Promise<void> {
   const stampSeqAtStart = current.stampSeq;
   current.lastTickAt = Date.now();
   // Held until a renewal sees the stamped record committed (or rolled back past the cap).
-  const stampedRecently = Date.now() - current.lastStampWallAt < STAMP_COMMIT_GRACE_MS
+  const stampedRecently = holdsLocalLeaseWork() || Date.now() - current.lastStampWallAt < STAMP_COMMIT_GRACE_MS
     || (current.unobservedStampSince !== null && Date.now() - current.unobservedStampSince < UNOBSERVED_STAMP_CAP_MS);
   let result: RenewResult | "failed";
   try { result = await withTimeout(current.renew(stampedRecently), RENEW_TIMEOUT_MS); } catch (error) {

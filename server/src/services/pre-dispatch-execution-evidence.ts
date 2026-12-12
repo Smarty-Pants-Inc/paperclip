@@ -12,7 +12,8 @@ export function isPreDispatchResourceWait(run: Pick<typeof heartbeatRuns.$inferS
     (run.errorCode === "workspace_busy" && evidence.kind === "workspace_wait" ||
       run.errorCode === "agent_directory_busy" && evidence.kind === "agent_directory_wait" ||
       ["ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait"].includes(run.errorCode ?? "") &&
-      evidence.kind === "ai_connection_wait");
+      evidence.kind === "ai_connection_wait" ||
+      run.errorCode === "native_foreign_warm_owner_unreleased" && evidence.kind === "foreign_warm_owner_wait");
 }
 
 export function isAgentDirectoryPreparationWait(run: Pick<typeof heartbeatRuns.$inferSelect,

@@ -6,7 +6,6 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { deriveTaskKey } from "./run-preparation.js";
-import { shouldResetTaskSessionForWake } from "./run-state.js";
 
 export const WARM_RUN_DISPATCH_AFFINITY_MS = 5_000;
 const MAX_PENDING_DISPATCH_SCOPES = 4_096;
@@ -93,8 +92,7 @@ function createProcessRunDispatch(db: Db) {
       for (const hint of scopes) wakeScope(hint);
     },
     async deferToWarmOwner(run: Run, adapterType: string) {
-      if (deadlineListeners.size === 0 || run.startedAt ||
-        shouldResetTaskSessionForWake(run.contextSnapshot)) return false;
+      if (deadlineListeners.size === 0 || run.startedAt) return false;
       const taskKey = deriveTaskKey(run.contextSnapshot, null);
       if (!taskKey) return false;
       const [prior] = await db.select({ finishedAt: heartbeatRuns.finishedAt })
@@ -113,7 +111,8 @@ function createProcessRunDispatch(db: Db) {
           isNull(controllerInstances.stoppedAt), isNull(controllerInstances.fencedAt)))
         .limit(1);
       if (!prior?.finishedAt || deadlineListeners.size === 0) return false;
-      const at = Math.max(run.createdAt.getTime(), prior.finishedAt.getTime()) + WARM_RUN_DISPATCH_AFFINITY_MS;
+      const at = Math.max(run.createdAt.getTime(), run.scheduledRetryAt?.getTime() ?? 0, prior.finishedAt.getTime())
+        + WARM_RUN_DISPATCH_AFFINITY_MS;
       if (at <= Date.now()) return false;
       if (!affinityDeadlines.has(run.id)) {
         affinityDeadlines.set(run.id, { at, hint: JSON.stringify({ companyId: run.companyId, runId: run.id }) });
