@@ -26,24 +26,32 @@ jobs:
       - name: Free runner disk
         run: |
           set -euo pipefail
-          echo "Disk before cleanup:"
-          df -h
+          # The full cold build is estimated at 86.5 GiB. Keep headroom for
+          # BuildKit and stop reclaiming space once the Docker disk has 96 GiB.
+          docker_root="$(docker info --format '{{.DockerRootDir}}')"
+          minimum=$((96 * 1024 * 1024 * 1024))
+          enough_space() {
+            available="$(sudo df -B1 --output=avail -- "$docker_root" | tail -n 1)" || exit 1
+            [[ "$available" =~ ^[[:space:]]*[0-9]+$ ]] || exit 1
+            printf 'Docker disk free: %s bytes\n' "${available// /}"
+            (( available >= minimum ))
+          }
 
-          sudo apt-get clean || true
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/share/swift \
-            /usr/local/lib/android \
-            /usr/local/share/boost \
-            /usr/local/share/powershell \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /opt/hostedtoolcache/PyPy \
-            /opt/hostedtoolcache/Ruby || true
-          docker system prune -af || true
-
-          echo "Disk after cleanup:"
-          df -h
+          if enough_space; then exit 0; fi
+          for path in /usr/local/lib/android /usr/share/swift /usr/share/dotnet \
+            /usr/local/share/boost /usr/local/share/powershell /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Ruby; do
+            [[ -e "$path" ]] || continue
+            echo "Removing unused runner toolchain: $path"
+            sudo rm -rf -- "$path"
+            if enough_space; then exit 0; fi
+          done
+          sudo apt-get clean
+          if enough_space; then exit 0; fi
+          docker system prune -af
+          if enough_space; then exit 0; fi
+          echo '::error::Docker disk still has less than 96 GiB free after cleanup.'
+          exit 1
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
@@ -55,6 +63,7 @@ jobs:
         uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
 
       - name: Set up Docker Buildx
+        id: builder
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
         with:
           buildkitd-config-inline: |
@@ -63,23 +72,21 @@ jobs:
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: &build-action docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
-          context: .
-          target: production
-          platforms: linux/amd64
-          build-args: |
+          builder: &build-instance ${{ steps.builder.outputs.name }}
+          context: &build-context .
+          target: &build-target production
+          platforms: &build-platforms linux/amd64
+          build-args: &build-args |
             PAPERCLIP_BUILD_COMMIT=${{ github.sha }}
             CLI_TOOLS_CACHE_EPOCH=${{ steps.tools-epoch.outputs.epoch }}
           push: true
           tags: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:${{ github.sha }}
-          labels: |
+          labels: &build-labels |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          # The last completed cache export replaces this manifest. It cannot change a release tag.
-          # A cache export failure must not prevent verification of a successfully pushed image.
-          cache-from: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache
-          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
+          cache-from: &cache-import type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache
 
       - name: Verify and report published image
         shell: bash
@@ -99,3 +106,23 @@ jobs:
           [[ "$published_digest" == "$DIGEST" ]] || fail 'Full-SHA tag does not match the build digest.'
 
           printf 'Commit: `%s`\n\nVerified image: `%s@%s`\n' "$GITHUB_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          printf '::notice title=Fix-line image verified::%s %s\n' "$GITHUB_SHA" "$DIGEST"
+
+      # Reuse the same builder and inputs after verification; export no release image.
+      - name: Export build cache
+        uses: *build-action
+        continue-on-error: true
+        env:
+          DOCKER_BUILD_SUMMARY: 'false'
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        with:
+          builder: *build-instance
+          context: *build-context
+          target: *build-target
+          platforms: *build-platforms
+          build-args: *build-args
+          labels: *build-labels
+          cache-from: *cache-import
+          outputs: type=cacheonly
+          provenance: false
+          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
