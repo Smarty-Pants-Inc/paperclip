@@ -474,7 +474,6 @@ import {
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
-import { addressedCardWakeKey } from "../services/addressed-interaction-card.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -19629,7 +19628,7 @@ export function issueRoutes(
               sourceRunId: interaction.sourceRunId ?? null,
               mutation: "interaction",
             },
-            idempotencyKey: addressedCardWakeKey(interaction.id),
+            idempotencyKey: `interaction-pending:${interaction.id}`,
             requestedByActorType: actor.actorType,
             requestedByActorId: actor.actorId,
             contextSnapshot: {

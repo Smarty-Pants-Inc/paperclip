@@ -19,10 +19,6 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 export const MAX_TURN_CONTINUATION_RETRY_REASON = "max_turns_continuation";
-/** The wake reason of a pending card's addressee (the issue route's card wake). */
-export const PENDING_INTERACTION_WAKE_REASON = "interaction_pending";
-/** A retry replaces `wakeReason`; this keeps the reason of the wake it retries. */
-export const ORIGINAL_WAKE_REASON_KEY = "originalWakeReason";
 export const WORKSPACE_BUSY_RETRY_REASON = "workspace_busy";
 export const AI_CONNECTION_POOL_WAIT_RETRY_REASON = "ai_connection_pool_wait";
 export const AI_CONNECTION_BUSY_RETRY_REASON = "ai_connection_busy";
@@ -186,23 +182,6 @@ export function allowsIssueInteractionWake(
   const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
   if (!wakeReason || !allowedWakeReasons.has(wakeReason)) return false;
   return Boolean(deriveCommentId(contextSnapshot));
-}
-
-/** The run answers a pending card's wake, directly or as a retry of one. */
-export function isPendingInteractionWakeOrigin(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-): boolean {
-  const context = parseObject(contextSnapshot);
-  return readNonEmptyString(context.wakeReason) === PENDING_INTERACTION_WAKE_REASON ||
-    readNonEmptyString(context[ORIGINAL_WAKE_REASON_KEY]) === PENDING_INTERACTION_WAKE_REASON;
-}
-
-/** The card a pending-card wake names, or null for any other wake. */
-export function readPendingInteractionWakeId(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-): string | null {
-  if (!isPendingInteractionWakeOrigin(contextSnapshot)) return null;
-  return readNonEmptyString(parseObject(contextSnapshot).interactionId);
 }
 
 /**
