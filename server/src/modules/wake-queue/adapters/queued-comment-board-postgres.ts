@@ -557,9 +557,11 @@ async function lockBoardQueueRows(input: BoardQueueTarget) {
   if (!currentIssue) throw new QueuedCommentMutationError("queued_comment_issue_not_found", "Issue not found");
   if (input.revision && isChatDispatchRevision(input.revision)) {
     const group = await lockChatDispatchGroup(input.tx, currentIssue, { ...input, revision: input.revision });
-    const wake = group.members.find(({ comment }) => comment.id === input.commentId)?.wake;
-    if (!wake) throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
-    return { issue: currentIssue, wake, group };
+    const member = input.commentId === undefined
+      ? group.members[0]
+      : group.members.find(({ comment }) => comment.id === input.commentId);
+    if (!member) throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
+    return { issue: currentIssue, wake: member.wake, group };
   }
   const wake = await input.tx
     .select()

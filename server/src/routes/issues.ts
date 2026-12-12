@@ -19169,7 +19169,7 @@ export function issueRoutes(
       const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{ firstTurnRunId: string } | { runToInterrupt: string | null }> => {
         const locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
-          allowStoppedTarget: true,
+          revision: req.body.revision, allowStoppedTarget: true,
         });
         requireQueuedCommentMutationTarget(locked.queue, req.body.queueId, req.body.revision);
         if (locked.state !== "deferred" || !locked.queue.entries.length ||
