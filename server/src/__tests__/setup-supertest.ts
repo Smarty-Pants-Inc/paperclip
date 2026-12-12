@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
-import { beforeEach } from "vitest";
+import { beforeEach, expect } from "vitest";
 import { createRequire } from "node:module";
 import type { AddressInfo, Server as NetServer } from "node:net";
 import os from "node:os";
@@ -43,6 +43,16 @@ if (!process.env.CODEX_HOME) {
   const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-vitest-codex-home-"));
   fs.writeFileSync(path.join(codexHome, "auth.json"), '{"OPENAI_API_KEY":"sk-vitest"}\n', { mode: 0o600 });
   process.env.CODEX_HOME = codexHome;
+}
+
+// Only the direct helper suite's isolated worker needs a clean PATH. Its bare
+// `git credential fill` must reach Git, not the agent's GitHub launcher.
+if (
+  process.platform === "linux" &&
+  expect.getState().testPath === path.join(import.meta.dirname, "git-credentials.test.ts") &&
+  fs.existsSync("/usr/bin/git")
+) {
+  process.env.PATH = "/usr/bin:/bin";
 }
 
 // The automatic Tailscale HTTPS default (PAP-17158) probes for a real host
