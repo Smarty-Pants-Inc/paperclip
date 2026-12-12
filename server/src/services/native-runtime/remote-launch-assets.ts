@@ -237,7 +237,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         // that cannot run there (no node on the box) sends every bundle, as before.
         const probe = () => missingRuntimeBundles(input.runner, assets, false).catch(() => assets);
         const bundlesToStage = input.freshRuntimeContextAbsent ? assets : await (input.trace
-          ? input.trace.measure("stage.asset.runtime_context.bundle_probe", probe) : probe());
+          ? input.trace.measure("stage.asset.runtime_context.bundle_probe", probe, { deferRunLog: true }) : probe());
         const stage = async () => { for (const { sourcePath, targetPath, mode } of bundlesToStage) await input.stageDirectory({ sourcePath, targetPath, mode }); };
         if (input.trace) {
           await input.trace.measure("stage.asset.runtime_context.bundles", stage, { attributes: {
