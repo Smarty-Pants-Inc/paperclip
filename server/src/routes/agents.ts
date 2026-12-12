@@ -232,6 +232,7 @@ import {
 import {
   getNativeSessionSteeringState,
   interruptNativeTurn,
+  nativeSessionAttached,
   NativeRuntimeRequestResolutionError,
   resolveNativeRuntimeRequest,
 } from "../services/native-runtime/native-session-executor.js";
@@ -7902,13 +7903,19 @@ export function agentRoutes(
         return;
       }
       await claim(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
+      const terminalTurnEvents = ["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"];
+      const hasTurnEvent = async (eventTypes: string[]) => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, eventTypes))).limit(1)).length > 0;
+      // A governed wait hides a started turn from interrupt before its end or accepted result is stored. Only this process's
+      // own session can show that: the start is read before asking it, and `attached` in the tick interruptNativeTurn reads it.
+      // With no session here (restart recovery has not reattached it yet) a stored start proves nothing, so Stop holds.
+      const startedBefore = !preparing && await hasTurnEvent(["turn.started"]);
+      const attached = !preparing && nativeSessionAttached(runId);
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
       const landed = typeof outcome === "object" && outcome !== null;
       if (landed) { await returnQueued().catch(error => logger.warn({ error, runId }, "person Stop could not return queued messages")); await settle("confirmed"); }
-      const hasTurn = async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, ["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]))).limit(1)).length > 0;
-      if (outcome === "no_turn" && !finishing?.resultId && !await hasTurn()) {
+      if (outcome === "no_turn" && !finishing?.resultId && !(attached && startedBefore) && !await hasTurnEvent(terminalTurnEvents)) {
         // Before the first provider turn, Stop returns the prompt instead of delivering it.
         const stoppedBeforeTurn = await settleStartupStop();
         if (stoppedBeforeTurn) {
@@ -7940,7 +7947,7 @@ export function agentRoutes(
               const sent = await interruptNativeTurn({ runId, reason: "person_stop", timeoutMs: 10_000 }).catch(() => null);
               if (sent && sent !== "no_turn") { await returnQueued().catch(() => undefined); return; }
             }
-            if (await hasTurn()) return;
+            if (await hasTurnEvent(terminalTurnEvents)) return;
             await new Promise(resolve => setTimeout(resolve, Date.now() >= stopDeadline ? 1_000 : 250));
         } })().catch(error => logger.warn({ error, runId }, "person Stop turn wait failed")).finally(() => { personStopHolds.delete(runId); logger.info({ runId, why }, "person Stop hold ended"); });
         return;
