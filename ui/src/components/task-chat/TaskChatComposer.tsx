@@ -978,7 +978,7 @@ export function TaskChatComposer({
   const modelRetry = showConversationModel && !creation && !queuedEdit && !pause && !takeover && !canShowStop
     ? modelRetryControl : null;
   useRetryDrawn(modelRetry?.runId, modelRetry?.onDrawn);
-  const agentModel = modelAgents?.get(assigneeValue.slice(6))?.adapterConfig.model;
+  const agentModel = modelRetry ? modelAgents?.get(assigneeValue.slice(6))?.adapterConfig?.model : undefined;
   const retryChoice = modelRetry && localRunSettings && taskRetryModelCorrectionSchema.safeParse({
     model: localRunSettings.model ?? agentModel, effort: localRunSettings.effort,
   }).data;
