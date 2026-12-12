@@ -44,6 +44,12 @@ export function isPortHolderRecoveryBlocked(error: NativePredecessorRetirementUn
   return error.cause instanceof Error && error.cause.message === `runner_port_holder_${PORT_HOLDER_RECOVERY_BLOCKED_REASON}`;
 }
 
+/** When the refusal names a deadline for the holder (smarty-dev#24907): recheck until then, epoch ms. */
+export function portHolderRecheckUntil(error: NativePredecessorRetirementUnprovenError): number | null {
+  const until = isPortHolderRecoveryBlocked(error) ? (error.cause as { recheckUntil?: unknown }).recheckUntil : undefined;
+  return typeof until === "number" && Number.isSafeInteger(until) && until > 0 ? until : null;
+}
+
 /** The typed error itself or one of its first causes (AggregateError members included). */
 export function findNativePredecessorRetirementUnproven(error: unknown): NativePredecessorRetirementUnprovenError | null {
   const pending: unknown[] = [error];
@@ -66,6 +72,8 @@ export type PredecessorRetirementFallback = {
   cause?: typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   /** The holder is a failed run's live Runner: the continuation waits for it, never at once. */
   recheckHolder?: true;
+  /** The holder's deadline plus one recheck, epoch ms: the recheck window reaches at least this far. */
+  recheckUntil?: number;
   predecessorRunId: string | null;
   replacedProviderLeaseIds: string[];
   /** Dispatch compatibility hint, not evidence of when the issue entered blocked. */
