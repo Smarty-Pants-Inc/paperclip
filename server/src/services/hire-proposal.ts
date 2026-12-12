@@ -37,8 +37,8 @@ function toActivate(payload: Payload, target: Target | undefined, fresh: boolean
 }
 
 /**
- * Validates the choices a hire decision will activate. Native Pi always requires explicit choices; with a
- * policy pin other model-selecting adapters also check their submitted or saved model and reasoning level.
+ * Returns the payload the decision can activate after checking its choices. An unlinked native Pi hire uses the
+ * validated role and config for creation; other decisions keep their payload, including linked patch semantics.
  */
 export async function resolveApprovedHireRunner(db: Db, companyId: string, payload: Payload, target?: Target | null, fresh = false) {
   // A linked proposal whose agent is gone cannot be decided, whatever its adapter. The decision also refuses any
@@ -47,10 +47,10 @@ export async function resolveApprovedHireRunner(db: Db, companyId: string, paylo
   const { adapterType, config } = toActivate(payload, target, fresh);
   // Only internal provisioners issue this marker. Replaying their exact pending config is not a new pick.
   if (!fresh && payload.systemModelDefaults === true && target?.status === "pending_approval"
-    && target.adapterType === adapterType && jsonEqual(payload.adapterConfig, target.adapterConfig)) return;
+    && target.adapterType === adapterType && jsonEqual(payload.adapterConfig, target.adapterConfig)) return payload;
   const nativePi = classify(payload, target) === "native";
   const policyConfigured = isModelPolicyConfigured();
-  if (!nativePi && !policyConfigured) return;
+  if (!nativePi && !policyConfigured) return payload;
   const normalized = nativePi ? normalizePiHireConfig(config) : config;
   // Approval checks the role activation uses: the proposal's, else the pending agent's saved role.
   let role = typeof payload.role === "string" && (!nativePi || payload.role.trim()) ? payload.role : null;
@@ -62,16 +62,19 @@ export async function resolveApprovedHireRunner(db: Db, companyId: string, paylo
   }
   // A new agent saved with no role gets the schema's default role. The pending agent's id is passed, so a row
   // that names it in v2_agents applies.
-  if (nativePi) assertPiHireModelPolicy(role ?? "general", normalized, pendingId);
+  const activationRole = role ?? "general";
+  if (nativePi) assertPiHireModelPolicy(activationRole, normalized, pendingId);
   if (policyConfigured && !(fresh && nativePi)) {
     // Activation uses the replacement config whole, or retains the pending agent's config if absent, even
     // when changing the adapter type. Check that actual pick, not a provider inferred from a replaced config.
     const effective = !fresh && !isPlainRecord(payload.adapterConfig) && isPlainRecord(target?.adapterConfig)
       ? target.adapterConfig : config;
     if (!nativePi || !isNativePiAgent({ adapterType, adapterConfig: effective })) {
-      assertAdapterHireModelPolicy(role ?? "general", adapterType, effective, pendingId);
+      assertAdapterHireModelPolicy(activationRole, adapterType, effective, pendingId);
     }
   }
+  // A new agent must be written with the same values validated here, including for older approvals that saved aliases.
+  return nativePi && pendingId === null ? { ...payload, role: activationRole, adapterConfig: normalized } : payload;
 }
 
 /**
