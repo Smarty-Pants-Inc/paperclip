@@ -1,6 +1,9 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
+import { claimReservedReplacement, lockPreparingReplacement, preparingReplacementOwner, type ReplacementPreparation } from "./operator-replacement-claim.js";
+import { findClaimedReplacement, lockClaimedAllocations, writeOperatorReplacement } from "./operator-replacement.js";
+import { nativeSha256 } from "./native-runtime/canonical.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -179,7 +182,8 @@ async function currentWorkspace(tx: Transaction, companyId: string, workspaceId:
 }
 
 /** Acquire company → task → run before the caller locks the workspace. */
-export async function lockWorkspaceRunParents(tx: Transaction, companyId: string, runId: string, expectedIssueId?: string | null) {
+export async function lockWorkspaceRunParents(tx: Transaction, companyId: string, runId: string, expectedIssueId?: string | null,
+  replacementEnvironment?: { id: string; configDigest: string }) {
   const fields = { nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
     contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'` };
   const [selected] = await tx.select(fields).from(heartbeatRuns).where(and(
@@ -193,6 +197,10 @@ export async function lockWorkspaceRunParents(tx: Transaction, companyId: string
     const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
     if (!issue) throw new Error("remote_workspace_run_binding_changed");
+  }
+  if (replacementEnvironment) {
+    const [environment] = await tx.execute(sql`select config from environments where id = ${replacementEnvironment.id} for update`);
+    if (!environment || nativeSha256(environment.config) !== replacementEnvironment.configDigest) throw conflict("operator_replacement_environment_changed");
   }
   const [current] = await tx.select(fields).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
@@ -217,6 +225,7 @@ export class RemoteWorkspaceWriterActiveError extends HttpError {
 }
 
 export async function reserveRemoteWorkspace(input: {
+  replacement?: ReplacementPreparation;
   db: Db; companyId: string; issueId: string; runId: string; agentId: string; environmentId: string;
   projectId: string | null; projectWorkspaceId: string | null; existingWorkspaceId: string | null;
   source: RemoteWorkspaceSource; storage?: StorageService;
@@ -232,6 +241,9 @@ export async function reserveRemoteWorkspace(input: {
   return input.db.transaction(async tx => {
     await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, input.companyId)).for("key share");
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
+    const pending = await lockPreparingReplacement(tx as unknown as Db, { companyId: input.companyId,
+      issueId: input.issueId, environmentId: input.environmentId, runId: input.runId,
+      workspaceId: input.existingWorkspaceId ?? issue?.executionWorkspaceId ?? null });
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("update");
     if (!issue || !run || run.agentId !== input.agentId || run.status !== "running" ||
       ![run.nativeIssueId, run.issueId, object(run.contextSnapshot).issueId].includes(input.issueId)) throw forbidden("Workspace preparation requires its current task execution.");
@@ -302,6 +314,10 @@ export async function reserveRemoteWorkspace(input: {
       if (hold.kind === "unattributed") throw conflict(REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, { code: "remote_workspace_writer_pending" });
       if (authority.writerRunId === input.runId) return existing;
       const next: RemoteWorkspaceAuthority = { ...authority, source, epoch: authority.epoch + 1, writerRunId: input.runId };
+      if (pending) await claimReservedReplacement(tx as unknown as Db, { pending, prepared: input.replacement, task: issue,
+        workspaceId: existing.id, environmentId: input.environmentId, epoch: next.epoch, runId: input.runId,
+        changed: Boolean(input.fresh || input.recoverySourceRunIds?.length || uncertain.length)
+          || nativeSha256(source) !== nativeSha256(authority.source) });
       const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...existing.metadata, remoteWorkspace: next,
         ...(authority.snapshotId && existing.metadata?.remoteWorkspaceSnapshotRepositories === undefined
           ? { remoteWorkspaceSnapshotRepositories: { snapshotId: authority.snapshotId, repositories: authority.source.repositories ?? [] } } : {}),
@@ -379,6 +395,15 @@ async function cleanupSavedExports(input: { db: Db; companyId: string; workspace
   }
 }
 
+export function projectedReplacementCwd(workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">, base: string) {
+  const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+  const directory = authority && publishedWorkspaceDirectory(workspace, authority);
+  if (!directory || workspace.metadata?.nativeWorkspaceMigration || !path.posix.isAbsolute(base)) {
+    throw new Error("operator_replacement_workspace_projection_missing");
+  }
+  return path.posix.join(base, ".paperclip-workspaces", directory);
+}
+
 function publishedWorkspaceDirectory(workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">,
   authority: RemoteWorkspaceAuthority) {
   const publishedRoot = authority.snapshotId && (authority.location?.remoteCwd ?? workspace.providerRef);
@@ -453,6 +478,21 @@ export async function prepareRemoteWorkspace(input: {
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
   const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
     publishedWorkspaceDirectory(input.workspace, initial) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
+  const replacement = await findClaimedReplacement(input.db, input.workspace.companyId, input.runId);
+  if (replacement) {
+    if (sameAllocation || initial.dirty || replacement.workspacePublished || replacement.targetLeaseId !== input.lease.id
+      || replacement.targetProviderLeaseId !== input.lease.providerLeaseId || replacement.environmentId !== input.lease.environmentId
+      || initial.location?.leaseId !== replacement.sourceLeaseId || initial.snapshotId !== replacement.snapshotId
+      || initial.epoch !== replacement.epoch || replacement.workspaceId !== input.workspace.id
+      || replacement.targetBase !== target.remoteCwd || projectedReplacementCwd(input.workspace, target.remoteCwd) !== remoteRoot
+      || replacement.remoteCwd !== remoteRoot || input.runtimeProvisionCommand?.trim()
+      || (initial.source.repositories ?? []).some(repo => !isSavedWorkspaceRepository(input.workspace, initial, repo))) {
+      throw new Error("operator_replacement_workspace_changed");
+    }
+    const { verifyReplacementImage } = await import("./native-runtime/native-session-executor.js");
+    await verifyReplacementImage(replacement, target);
+    await input.assertOwned?.();
+  }
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
@@ -585,7 +625,8 @@ export async function prepareRemoteWorkspace(input: {
     remoteRoot, target, recoveredFiles, retiredOperationIds, assertOwned: input.assertOwned, storage: input.storage });
   await input.assertOwned?.();
   const prepared = await input.db.transaction(async tx => {
-    await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId);
+    await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, replacement?.issueId,
+      replacement ? { id: replacement.environmentId, configDigest: replacement.configDigest } : undefined);
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== initial.epoch || current.writerRunId !== input.runId) throw new Error("remote_workspace_authority_changed");
@@ -603,6 +644,16 @@ export async function prepareRemoteWorkspace(input: {
       && current.snapshotId === initial.snapshotId && recoveredFiles.length === 0
       && ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository))
       ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: authority.epoch, runId: input.runId, snapshotId: initial.snapshotId } : undefined;
+    if (replacement) {
+      const db = tx as unknown as Db;
+      const { source, move } = await lockClaimedAllocations(db, replacement);
+      if (!unchangedBaseline || move.workspacePublished || current.dirty || current.snapshotId !== move.snapshotId
+        || current.location?.leaseId !== source.id || !move.targetBase || projectedReplacementCwd(workspace, move.targetBase) !== remoteRoot
+        || move.remoteCwd !== remoteRoot || move.sourceVersion !== replacement.sourceVersion || !restoredExport) {
+        throw new Error("operator_replacement_workspace_not_unchanged");
+      }
+      await writeOperatorReplacement(db, source, { ...move, workspacePublished: true }, preparingReplacementOwner(move, input.runId));
+    }
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, input.lease.id),
       eq(environmentLeases.companyId, workspace.companyId))).for("update");
     if (!lease || lease.status !== "active" || lease.environmentId !== input.lease.environmentId

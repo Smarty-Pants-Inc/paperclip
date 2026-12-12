@@ -53,6 +53,12 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
     const original = marker.originalLeasePolicy
       ?? (isRecord(lease.metadata?.reusableSandboxLease) ? "reuse_by_environment" : undefined);
     if (original !== "reuse_by_environment" || !lease.provider || !lease.providerLeaseId) continue;
+    // An operator replacement's provisional worker never returns to warm reuse:
+    // its move's settlement gives it to ordinary cleanup.
+    const [provisional] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, input.companyId),
+      sql`${environmentLeases.operatorReplacement}->>'targetLeaseId' = ${lease.id}`)).limit(1);
+    if (provisional) continue;
     // The stop that the hold required is confirmed and nothing is reopening it.
     if (!hasConfirmedSandboxStopAndRetain(lease)) continue;
     // These files were saved by this recovery, from this exact allocation.

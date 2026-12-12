@@ -49,6 +49,12 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   callerOwnsWriter?: boolean;
   /** The caller is the recovery/save path itself and will settle any restore hold. */
   allowWithRequiredWorkspaceRecovery?: boolean;
+  /** Only operator-replacement recovery passes this, for its own ended
+   * provisional run, after proving under the same locks that the run's durable
+   * controller record holds only recovery traffic and no turn or result.
+   * Its resumed session identity, process and recovery
+   * checkpoint then count as no work; every other check still applies. */
+  recoveryOnlyRunId?: string;
   isSavedRepository: (repository: Repository) => boolean;
 }): Promise<{ proven: true; baseline: UnchangedBaseline } | { proven: false; reason: UnchangedProofRefusal }> {
   const { workspace, authority } = input;
@@ -76,10 +82,11 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     && (hasRequiredWorkspaceRecovery(run.resultJson) || hasWorkspaceRestoreFailure(run.resultJson))) {
     return { proven: false, reason: "workspace_recovery_required" };
   }
-  const beforeProviderTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null
+  const recoveryOnly = input.recoveryOnlyRunId !== undefined && input.recoveryOnlyRunId === runId;
+  const beforeProviderTurn = recoveryOnly || readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null
     // A follow-up stopped before its first turn has the same proof in its own journal.
     || await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
-  if (run.sessionIdAfter !== null) return { proven: false, reason: "process_recorded" };
+  if (run.sessionIdAfter !== null && !recoveryOnly) return { proven: false, reason: "process_recorded" };
   if (!beforeProviderTurn && (run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null)
     && !await carriesInheritedRunnerIdentity(tx, run)) return { proven: false, reason: "process_recorded" };
   const profile = object(run.runnerProfileJson);

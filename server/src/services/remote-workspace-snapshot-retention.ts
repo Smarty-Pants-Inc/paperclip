@@ -1,8 +1,9 @@
 import { and, asc, eq, exists, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { replacementPinsSnapshotSql } from "./operator-replacement-retention.js";
 import type { StorageService } from "../storage/types.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -61,7 +62,7 @@ function abandonedUploadOperationId(row: Snapshot) {
 }
 
 type Pin = { kind: "workspace" } | { kind: "import" | "child"; snapshotId: string } | { kind: "operation"; operationId: string }
-  | { kind: "run"; runId: string } | { kind: "recovery"; actionId: string };
+  | { kind: "run"; runId: string } | { kind: "recovery"; actionId: string } | { kind: "replacement"; leaseId: string };
 type PinRow = { companyId: SQL; id: SQL; workspaceId: SQL; sourceOperationId: SQL; abandonedOperationId: SQL; sourceIssueId: SQL; importedChild: SQL };
 const RETENTION_PIN = "retentionPin";
 const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
@@ -119,7 +120,13 @@ const recoveryPin = (row: PinRow) => and(sql`${issueRecoveryActions.companyId} =
     or ${issueRecoveryActions.evidence}->>'workspaceId' = ${row.workspaceId}::text
     or ${issueRecoveryActions.evidence}->'remoteWorkspace'->>'snapshotId' = ${row.id}::text)`);
 
+// An operator replacement holds its committed snapshot from `requested` until it settles.
+const replacementPin = (row: PinRow) => replacementPinsSnapshotSql(row.companyId, row.id);
+
 async function pinned(db: ReadDb, row: Snapshot): Promise<Pin | null> {
+  const [replacement] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
+    .where(replacementPin(literalPinRow(row, null))).limit(1);
+  if (replacement) return { kind: "replacement", leaseId: replacement.id };
   const [workspace] = await db.select({ sourceIssueId: executionWorkspaces.sourceIssueId, metadata: executionWorkspaces.metadata })
     .from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, row.companyId), eq(executionWorkspaces.id, row.executionWorkspaceId)));
   if ((workspace?.metadata?.remoteWorkspace as { snapshotId?: unknown } | undefined)?.snapshotId === row.id) return { kind: "workspace" };
@@ -136,7 +143,7 @@ async function pinned(db: ReadDb, row: Snapshot): Promise<Pin | null> {
   return recovery ? { kind: "recovery", actionId: recovery.id } : null;
 }
 
-function recordedPinId(key: "snapshotId" | "operationId" | "runId" | "actionId") {
+function recordedPinId(key: "snapshotId" | "operationId" | "runId" | "actionId" | "leaseId") {
   const value = sql`${snapshot.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>${sql.raw(`'${key}'`)}`;
   return sql`(case when ${value} ~* ${UUID_PATTERN} then (${value})::uuid end)`;
 }
@@ -153,6 +160,8 @@ function recordedPinHolds(db: Db) {
     when 'run' then ${exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, recordedPinId("runId")), runPin(row))))}
     when 'recovery' then ${exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
       .where(and(eq(issueRecoveryActions.id, recordedPinId("actionId")), recoveryPin(row))))}
+    when 'replacement' then ${exists(db.select({ id: environmentLeases.id }).from(environmentLeases)
+      .where(and(eq(environmentLeases.id, recordedPinId("leaseId")), replacementPin(row))))}
     else false end)`;
 }
 

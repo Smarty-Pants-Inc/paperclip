@@ -267,6 +267,7 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
       // A stop receipt is new evidence for a save hold waiting on it, and for
       // an ended run whose unsaved files wait on it before they get a hold.
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionFinalization);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeRunProjection,
         JSON.stringify({ companyId: lease.companyId, runId: lease.heartbeatRunId }));
     }

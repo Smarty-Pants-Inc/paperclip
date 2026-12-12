@@ -1,4 +1,5 @@
 import type { Db } from "@paperclipai/db";
+import { expireReplacementRequest } from "./operator-replacement-admission.js";
 import { ENVIRONMENT_CLEANUP_RETRY_MS, nextEnvironmentCleanupAt } from "./environment-cleanup-state.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
@@ -87,6 +88,7 @@ export function registerEnvironmentCleanupWork(
   }
   let initial = true;
   const pending = register(DELIVERY_QUEUES.environmentCleanup, async () => {
+    await expireReplacementRequest(db);
     await input.sweepPending(initial ? 0 : ENVIRONMENT_CLEANUP_RETRY_MS);
     initial = false;
   }, () => nextEnvironmentCleanupAt(db), spacing, input.instanceScanLease);

@@ -1,4 +1,5 @@
 import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
+import { readOperatorReplacement, unresolvedReplacement } from "./operator-replacement.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -567,8 +568,31 @@ export async function listExecutionBlockersForIssues(
   options?: ListExecutionBlockersOptions,
 ): Promise<Map<string, ExecutionBlocker | null>> {
   const uniqueIds = [...new Set(issueIds)];
+  if (!uniqueIds.length) return new Map();
+  const holds = await db.select({ issueId: environmentLeases.issueId, move: environmentLeases.operatorReplacement })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+      inArray(environmentLeases.issueId, uniqueIds), unresolvedReplacement));
+  const heldIssues = new Set(holds.map(row => row.issueId));
+  const result = await listActionAndOwnershipBlockers(db, companyId, uniqueIds, heldIssues, options);
+  // An owner can be gone before its recovery action is written. Preserve any
+  // specific repair/containment instructions, but never offer new execution.
+  for (const row of holds) {
+    const move = readOperatorReplacement(row.move);
+    if (!move?.recoveryRunId || move.issueId !== row.issueId || move.companyId !== companyId) continue;
+    const current = result.get(move.issueId);
+    const blocker = current?.runId === move.recoveryRunId ? current : {
+      recoveryActionId: null, runId: move.recoveryRunId, agentId: move.agentId,
+      cause: "native_continuation_requires_reconciliation",
+      nextAction: "Wait for the previous worker to stop and its files to be recovered before continuing.",
+    };
+    result.set(move.issueId, { ...blocker, canContinue: false, canRetry: false, canReconstructWorkspace: false });
+  }
+  return result;
+}
+
+async function listActionAndOwnershipBlockers(db: Db, companyId: string, uniqueIds: string[],
+  heldIssues: ReadonlySet<string | null>, options?: ListExecutionBlockersOptions) {
   const result = new Map<string, ExecutionBlocker | null>(uniqueIds.map((id) => [id, null]));
-  if (!uniqueIds.length) return result;
 
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
   const stillHeld = not(restoreHoldReleasedForCurrentOwnerPredicate(options?.pendingHandoffOwner));
@@ -817,10 +841,11 @@ export async function listExecutionBlockersForIssues(
     const reconstructionPending = Boolean(
       (ctx.action.evidence.executionReconciliation as { workspaceReconstruction?: unknown } | undefined)?.workspaceReconstruction
       && ctx.action.evidence.continuationDelivery === "pending");
-    const eligibleContinuation = Boolean(!ctx.restoreHold && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
+    const held = heldIssues.has(ctx.issueId);
+    const eligibleContinuation = Boolean(!held && !ctx.restoreHold && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status) && canContinueCancelledRun(ctx.run));
     const recoveredFailure = Boolean(ctx.restoreHold && savedWorkOffersRetry(workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
-    const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
+    const canRetryCandidate = Boolean(!held && (!ctx.restoreHold || recoveredFailure) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status));
     return { ...ctx, workspaceRepairRequired, workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, eligibleContinuation, recoveredFailure, canRetryCandidate };
   });

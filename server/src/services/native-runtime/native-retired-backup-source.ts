@@ -5,7 +5,8 @@ import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease } from 
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
-import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { readNativeHarnessBackupStamp, type NativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { settledReplacementWithoutTurn } from "./operator-replacement-proof.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
 
 /** Durable run events that prove a provider session did work in a run. */
@@ -18,6 +19,26 @@ export const NATIVE_PROVIDER_DURABLE_EVENT_TYPES = new Set([
   "provider.event",
   "provider.rpc_result",
 ]);
+
+/** Read-only, also used before claiming a deliberate replacement. Only the
+ * restore itself has a current run to exclude. Filter proved recovery traffic
+ * in the query, before LIMIT: another run may have done real work after it. */
+export async function hasLaterNativeBackupWork(db: Pick<Db, "select">, input: {
+  companyId: string; sourceLeaseId: string; stamp: NativeHarnessBackupStamp; currentRunId?: string;
+}): Promise<boolean> {
+  const [later] = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
+    .where(and(
+      eq(heartbeatRunEvents.companyId, input.companyId),
+      eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.nativeSessionId, input.stamp.normalizedSessionId),
+      input.currentRunId ? ne(heartbeatRuns.id, input.currentRunId) : undefined,
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
+      gt(heartbeatRunEvents.createdAt, new Date(input.stamp.completedAt)),
+      sql`not (${settledReplacementWithoutTurn(input)})`,
+    )).limit(1);
+  return Boolean(later);
+}
 
 export function nativeHarnessBackupManifestSha256(manifestBytes: Buffer | string): string {
   return `sha256:${createHash("sha256").update(manifestBytes).digest("hex")}`;
@@ -86,17 +107,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
   if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, input.currentRunId)) return false;
   // Provider work recorded after the checkpoint means the destroyed sandbox
   // held newer state than this backup. Restoring would silently rewind it.
-  const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
-    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
-    .where(and(
-      eq(heartbeatRunEvents.companyId, input.companyId),
-      eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
-      ne(heartbeatRuns.id, input.currentRunId),
-      inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
-      gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
-    )).limit(1);
-  if (later.length) return false;
+  if (await hasLaterNativeBackupWork(db, { companyId: input.companyId, sourceLeaseId: lease.id,
+    currentRunId: input.currentRunId, stamp })) return false;
   return !idleSource || await supersedeIdleWarmSource(db, lease, input);
 }
 

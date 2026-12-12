@@ -24,6 +24,7 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeHarnessBackupExpirationScope } from "../native-harness-backup-expiration-notifications.js";
 import { deleteRetiredNativeHarnessBackup, durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
 import { retireObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
+import { replacementPinsSession } from "../operator-replacement-retention.js";
 import type { StorageService } from "../../storage/types.js";
 import { releaseExpiredNativeProviderArtifactRun } from "./native-provider-artifacts.js";
 
@@ -210,6 +211,11 @@ async function sessionRetentionBlocker(
         eq(heartbeatRuns.nativeSessionId, input.identity.normalizedSessionId),
       ),
     );
+  // An operator replacement holds this session's backup and both runs' checkpoints until it settles.
+  if (await replacementPinsSession(tx, { companyId: owner.companyId, sessionId: input.identity.normalizedSessionId,
+    runIds: [input.identity.runId, ...runs.map(run => run.id)], scopeDigest: input.scopeDigest })) {
+    return { reason: "operator_replacement" };
+  }
   if (runs.some((run) => LIVE_RUN_STATUSES.includes(run.status) || !run.finishedAt)) {
     return { reason: "live_run" };
   }
@@ -457,6 +463,9 @@ export function nativeHarnessBackupExpirationService(
             const current = header && readNativeCheckpointRetirement(header.material, candidate);
             if (!current || current.retiredAt !== retirement.retiredAt || current.agentId !== retirement.agentId
               || current.sessionId !== retirement.sessionId || current.runIds.join(",") !== retirement.runIds.join(",")) return false;
+            // Recheck before the irreversible delete: a live operator replacement keeps both runs' checkpoints.
+            if (await replacementPinsSession(tx, { companyId: retirement.companyId, sessionId: retirement.sessionId,
+              runIds: [candidate.runId, ...retirement.runIds] })) return false;
             const rows = await tx.delete(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, retirement.companyId),
               eq(nativeRunnerCheckpoints.runId, candidate.runId))).returning({ part: nativeRunnerCheckpoints.part });
             return rows.length > 0;

@@ -1179,14 +1179,78 @@ export async function surfaceNativeControllerNamespaceAttention(db: Db, input: {
       // renewing its lease for a bounded wait, the run ends and the task
       // continues in a fresh, isolated run. Recording the stops is optional
       // and only makes that faster.
-      nextAction: input.remoteProcess
-        ? "The server running this task restarted. Paperclip continues the task in a fresh run from its saved work shortly. Using the task's ordinary Stop action is optional and only makes that faster."
-        : "The server running this task restarted. Paperclip continues the task in a fresh run from its saved work shortly.",
+      nextAction: await claimedReplacementRun(db, input.run.companyId, input.run.id)
+        // A provisional replacement worker's run is held, never ended by a wait.
+        ? input.remoteProcess
+          ? "The server running this task's replacement worker restarted and cannot be confirmed stopped yet."
+            + " Paperclip stops that worker, keeps the task's saved work and the agent's session, and continues once"
+            + " that server is proven stopped. Nothing restarts the task by itself."
+          : "The server running this task's replacement worker restarted, and its processes cannot be verified from here."
+            + " Paperclip stops that worker and keeps the task's saved work and the agent's session. Once the provider"
+            + " confirms the worker stopped, record that the original host's controller and provider are contained"
+            + " to continue. Nothing restarts the task by itself."
+        : input.remoteProcess
+          ? "The server running this task restarted. Paperclip continues the task in a fresh run from its saved work shortly. Using the task's ordinary Stop action is optional and only makes that faster."
+          : "The server running this task restarted. Paperclip continues the task in a fresh run from its saved work shortly.",
       createOnly: !existing, supersedeOnIdentityChange: true,
       attemptCount: 0, maxAttempts: null, timeoutAt: null, lastAttemptAt: null,
       wakePolicy: null, monitorPolicy: null,
     });
   }
+}
+
+/** Whether `runId` is the claimed, uncommitted run of an operator replacement. */
+async function claimedReplacementRun(db: Pick<Db, "select">, companyId: string, runId: string) {
+  const [row] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, companyId),
+    sql`${environmentLeases.operatorReplacement}->>'runId' = ${runId}`,
+    sql`${environmentLeases.operatorReplacement}->>'phase' = 'claimed'`)).limit(1);
+  return Boolean(row);
+}
+
+/**
+ * Ends a native run whose restart replay met a permanent conflict, exactly as
+ * a blocked restart recovery does: the run fails with
+ * `native_restart_recovery_blocked`, its coordinator settles terminal and
+ * blocked, the task gets the board-owned `active_run_watchdog` action, and the
+ * run's prepared workspace is preserved. Call inside the caller's transaction
+ * after its own locks. Returns false, changing nothing, when the run or its
+ * coordinator is no longer the unsettled owner.
+ */
+export async function blockNativeRestartRecovery(tx: Db, input: { companyId: string; runId: string; reason: string }) {
+  const now = new Date();
+  const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId))).for("update");
+  const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.runId))).for("update");
+  if (!coordinator || !run || coordinator.resultId || !["observed", "retryable_failure"].includes(coordinator.phase)) return false;
+  const updatedRun = await writeBlockedNativeRestartRun(tx, run, now, input.reason);
+  if (!updatedRun) return false;
+  await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+  const [settled] = await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
+    nextAttemptAt: null, failureCode: "native_restart_recovery_blocked",
+    failureDetail: { ...coordinator.failureDetail, reason: input.reason }, recoveryState: "blocked", updatedAt: now,
+  }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId),
+    eq(nativeRunFinalizations.attempt, coordinator.attempt), eq(nativeRunFinalizations.phase, coordinator.phase),
+    isNull(nativeRunFinalizations.resultId))).returning({ runId: nativeRunFinalizations.runId });
+  if (!settled) throw new Error("native_restart_blocked_coordinator_changed");
+  await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId: coordinator.issueId });
+  await tx.update(issues).set({ executionRunId: null, updatedAt: now }).where(and(eq(issues.id, coordinator.issueId),
+    eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
+  await tx.update(issues).set({ checkoutRunId: null, updatedAt: now }).where(and(eq(issues.id, coordinator.issueId),
+    eq(issues.companyId, run.companyId), eq(issues.checkoutRunId, run.id)));
+  const [task] = await tx.select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status }).from(issues)
+    .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId)));
+  if (task?.assigneeAgentId === run.agentId && !["done", "cancelled"].includes(task.status)) {
+    await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: run.companyId, sourceIssueId: coordinator.issueId,
+      kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: run.agentId,
+      cause: "native_restart_recovery_blocked", fingerprint: `native-restart:${run.id}`,
+      evidence: { runId: run.id, reason: input.reason, providerAttempt: coordinator.attempt },
+      nextAction: "This run stopped before it finished. Your saved work is kept.",
+      maxAttempts: 3, wakePolicy: null, supersedeOnIdentityChange: true });
+  }
+  await preserveNativeFailedWorkspace(tx, updatedRun);
+  return true;
 }
 
 export async function claimNativeRestartRecoveries(input: {
@@ -1566,7 +1630,19 @@ export async function claimNativeRestartRecoveries(input: {
         && (row.coordinator.leaseExpiresAt === null || leaseLapsedAt !== null || ownerControllerStopped)
         && (namespaceAttentionNeeded || controllerHostUnverified);
       let unverifiedWaitEndsAt: number | null = null;
-      if (unverifiableLapsedController) {
+      // A provisional replacement owner whose process space cannot be verified
+      // is never ended by the wait: only a proven stopped or fenced boot, or the
+      // operator's recorded containment, releases it. Its board action stays.
+      const provisionalOwner = unverifiableLapsedController && !ownerControllerStopped
+        && await claimedReplacementRun(tx as unknown as Db, row.run.companyId, row.run.id);
+      if (unverifiableLapsedController && provisionalOwner) {
+        unverifiedWaitEndsAt = now.getTime() + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS;
+        // Its provider side is stopped by the target's own stop-only intent; the
+        // provider's receipt settles that lease, after which the operator's
+        // original-host containment can release the owner.
+        const { requestReplacementTargetStop } = await import("../operator-replacement-recovery.js");
+        await requestReplacementTargetStop(tx as unknown as Db, { companyId: row.run.companyId, runId: row.run.id });
+      } else if (unverifiableLapsedController) {
         // The bounded wait starts when the run's controller went away (its lease
         // lapsed), not when a later server first looked: a successor that boots
         // minutes later, or re-records the wait, must not restart the clock.
@@ -2027,8 +2103,13 @@ export async function claimNativeRestartRecoveries(input: {
 
       const hold = admission.exhausted;
       const preserveExecutionBinding = hold !== null;
-      const claimKind = hold || ownershipChanged || exhaustedRemoteRetry || interruptionExpired ? null : classification.claimKind;
-      const reason = hold?.reason ?? (ownershipChanged
+      // A provisional operator-replacement run (claimed, never committed) is
+      // never relaunched or reattached: it ends here, and its move's own
+      // recovery settles it. A committed move keeps its restart.
+      const provisionalReplacement = !hold && await claimedReplacementRun(tx as unknown as Db, row.run.companyId, row.run.id);
+      const claimKind = hold || provisionalReplacement || ownershipChanged || exhaustedRemoteRetry || interruptionExpired
+        ? null : classification.claimKind;
+      const reason = hold?.reason ?? (provisionalReplacement ? "operator_replacement_provisional" : ownershipChanged
         ? "task_ownership_or_status_changed"
         : exhaustedRemoteRetry ? "execution_recovery_budget_exhausted"
           : interruptionExpired ? "native_interruption_deadline_exceeded" : classification.reason);
@@ -2417,6 +2498,9 @@ async function boundAwaitingEvidence(db: Db, candidate: { runId: string; company
       }
       const lapsedFor = decidedAt.getTime() - Math.max(since, leaseExpiresAt);
       if (lapsedFor < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS && decidedAt.getTime() - since < NATIVE_RESTART_EVIDENCE_HARD_CAP_MS) return waiting;
+      // A provisional replacement owner is released only by proof or recorded
+      // containment, never by elapsed time.
+      if (await claimedReplacementRun(tx as unknown as Db, row.run.companyId, row.run.id)) return waiting;
       const reason = `restart_evidence_timeout:${disposition.reason}`.slice(0, 120);
       const controller = await currentNativeControllerIdentity();
       const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, row, decidedAt, reason, historyEntry({ now: decidedAt, restartKind, controller,
