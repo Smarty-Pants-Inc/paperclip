@@ -161,7 +161,7 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
-  deliveryRun?: { id: string; canSteer: boolean; hasBacklog: boolean };
+  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -988,7 +988,7 @@ export function TaskChatComposer({
   const defaultKey = submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter";
   const queueKey = isMac ? "Ctrl+⌘+Enter" : "Ctrl+Alt+Enter";
   const interruptKey = isMac ? "Shift+⌘+Enter" : "Ctrl+Shift+Enter";
-  const defaultSendLabel = offerDelivery && !offerDelivery.canSteer ? "Send, after this reply" : "Send";
+  const defaultSendLabel = offerDelivery?.waitsForReply ? "Send, after this reply" : "Send";
   const SendControlGroup = offerDelivery ? "div" : Fragment;
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
