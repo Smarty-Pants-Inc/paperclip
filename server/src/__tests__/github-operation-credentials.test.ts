@@ -167,17 +167,18 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const a = await sharedApp(input, "example-org/app");
       const b = await sharedApp(input, "second-org/app", new Date("2026-02-01"));
       const directory = await mkdtemp(join(tmpdir(), "github-app-launcher-"));
-      const printToken = `#!${process.execPath}\nprocess.stdout.write(process.env.GH_TOKEN || '');\n`;
-      await promisify(execFile)("git", ["init", "-q", directory]);
-      await promisify(execFile)("git", ["-C", directory, "remote", "add", "origin", "https://github.com/example-org/app.git"]);
-      await writeFile(join(directory, "gh"), printToken, { mode: 0o700 });
-      await writeFile(join(directory, "git"), `#!${process.execPath}
-if (process.argv.includes('credential') || process.argv.includes('get-url')) {
-  const result = require('node:child_process').spawnSync('/usr/bin/git', process.argv.slice(2), { env: process.env, stdio: 'inherit' });
-  process.exit(result.status ?? 1);
-}
-process.stdout.write(process.env.GH_TOKEN || '');
-`, { mode: 0o700 });
+      // Use a fixed interpreter path so deep Node installs cannot break the fixtures' shebangs.
+      const printToken = `printf '%s' "$GH_TOKEN"\n`;
+      await promisify(execFile)("/usr/bin/git", ["init", "-q", directory]);
+      await promisify(execFile)("/usr/bin/git", ["-C", directory, "remote", "add", "origin", "https://github.com/example-org/app.git"]);
+      await writeFile(join(directory, "gh"), `#!/bin/sh\n${printToken}`, { mode: 0o700 });
+      await writeFile(join(directory, "git"), `#!/bin/sh
+for arg do
+  case "$arg" in
+    credential|get-url) exec /usr/bin/git "$@" ;;
+  esac
+done
+${printToken}`, { mode: 0o700 });
       const target = remote ? { kind: "remote" as const, transport: "sandbox" as const, providerKey: "test", remoteCwd: directory,
         runner: { execute: async (command: { command: string; args?: string[]; cwd?: string; env?: Record<string, string>; stdin?: string }) => {
           const startedAt = new Date().toISOString();
