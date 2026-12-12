@@ -539,6 +539,8 @@ export interface IssueChatComposerHandle {
   focus: () => void;
   /** false when the text could not be kept in the draft store (the caller must not delete its source). */
   restoreDraft: (submittedBody: string) => boolean | void;
+  /** Keep the draft already owned by this withdrawn request and stop replaying it. */
+  takeBackWithdrawnSubmission?: (attemptId: string, authorUserId: string) => boolean;
   /** IDs whose own copies were written and read back from durable storage. */
   restoreStoppedMessages?: (
     comments: readonly { id: string; body: string }[],

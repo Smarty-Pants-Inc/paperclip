@@ -5661,7 +5661,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
     if (!account.isCurrentAccount()) return true;
     const composer = composerIssueIdRef.current === withdrawn.issueId ? commentComposerRef.current : null;
-    const restored = composer?.restoreStoppedMessages?.([withdrawn], undefined, { onlyWhenEmpty: true })
+    const kept = !!withdrawn.clientRequestId && !!currentUserId && withdrawn.authorUserId === currentUserId &&
+      composer?.takeBackWithdrawnSubmission?.(withdrawn.clientRequestId, currentUserId) === true;
+    const restored = kept || composer?.restoreStoppedMessages?.([withdrawn], undefined, { onlyWhenEmpty: true })
       .includes(withdrawn.id) === true;
     // A matching composer can still be busy. Park the confirmed return until
     // the original task's composer can acknowledge it without changing a draft.

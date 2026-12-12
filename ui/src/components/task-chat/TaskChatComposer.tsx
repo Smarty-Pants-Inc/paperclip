@@ -564,6 +564,19 @@ export function TaskChatComposer({
   const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
+    takeBackWithdrawnSubmission: (attemptId, authorUserId) => {
+      if (!draftKey || creation || queuedEdit || submittingRef.current ||
+        uncertainSubmission?.attemptId !== attemptId || draftOwner !== authorUserId ||
+        loadDraftSubmission(draftKey)?.attemptId !== attemptId ||
+        uncertainSubmission.requestOwner !== authorUserId) return false;
+      // The retained draft already has the text, next draft, and upload receipts.
+      // A withdrawal ends replay, but must not consume any of that draft.
+      clearDraftSubmission(draftKey, attemptId);
+      if (loadDraftSubmission(draftKey)?.attemptId === attemptId) return false;
+      settledSubmissionIds.current.add(JSON.stringify([draftKey, attemptId]));
+      setUncertainSubmission(null);
+      return true;
+    },
     restoreStoppedMessages: (comments, orderedIds, options) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
       if (options?.onlyWhenEmpty && (queuedEditBackupRef.current || bodyRef.current || attachmentsRef.current.length)) {
@@ -1407,8 +1420,9 @@ export function TaskChatComposer({
     if (!isCurrentAccount()) return "pending";
     const submission = uncertainSubmission;
     const request = replayableRequest(submission, draftOwner);
-    if (!submission || !request || !onAdd) return "rejected";
     const taskKey = draftKey;
+    if (!submission || !request || !onAdd ||
+      settledSubmissionIds.current.has(JSON.stringify([taskKey, submission.attemptId]))) return "rejected";
     const args = [
       request.body,
       request.reopen,
