@@ -428,8 +428,10 @@ protocol. The controller uses this list for a new chat only when it can bind the
 chat to one explicitly selected pack and the gateway list is available.
 Editing the selection checks it on PATCH; the first message checks it in the
 comment POST before saving or enqueuing it. A retry of an accepted message keeps
-its original receipt. If the chat has prior run history or the pack, route,
-or gateway list is unknown, Pi owns any refusal after Send.
+its original receipt; while the chat is paused, the retry returns that receipt
+and leaves the message owed instead of delivering it. If the chat has prior run
+history or the pack, route, or gateway list is unknown, Pi owns any refusal
+after Send.
 
 ### Daytona duplex close receipts
 
