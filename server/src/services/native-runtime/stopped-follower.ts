@@ -7,7 +7,7 @@ import type { DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.j
 
 /** Events that mean the provider session opened or worked. Taking over the warm
  * process (`native.process_start_requested`) is not one of them. */
-const PROVIDER_WORK_EVENT_TYPES = ["harness.ready", "session.started", "session.resumed", "session.updated",
+export const PROVIDER_WORK_EVENT_TYPES = ["harness.ready", "session.started", "session.resumed", "session.updated",
   "turn.submitted", ...PROVIDER_TURN_ACCEPTED_EVENT_TYPES, "turn.completed", "turn.failed", "provider.event", "provider.rpc_result",
   "tool.execution.started", "item.started", ...PROVIDER_PROGRESS_EVENT_TYPES];
 
