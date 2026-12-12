@@ -50,8 +50,7 @@ jobs:
           if enough_space; then exit 0; fi
           docker system prune -af
           if enough_space; then exit 0; fi
-          echo '::error::Docker disk still has less than 96 GiB free after cleanup.'
-          exit 1
+          echo '::warning::Docker disk still has less than the 96 GiB cleanup target; the build may run out of space.'
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
