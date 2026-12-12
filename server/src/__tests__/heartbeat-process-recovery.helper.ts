@@ -3789,12 +3789,18 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     await preparing(third!.id, "current");
     const drained = await heartbeat.drainRunningRunsForShutdown("SIGTERM");
-    expect(drained.interruptedRunIds).toEqual([third!.id]);
+    // A setup before provider work is handed to the next controller, not interrupted.
+    expect(drained).toMatchObject({ interruptedRunIds: [], restartSuspendedRunIds: [third!.id] });
     const exited = randomUUID();
     await db.update(heartbeatRuns).set({ controllerBootId: exited, controllerProcess: { bootId: exited,
       pid: Number(spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout),
       hostHash: currentControllerProcessStamp().hostHash, processStartedAt: new Date(Date.now() - 120_000).toISOString() } })
       .where(eq(heartbeatRuns.id, third!.id));
+    // The next controller (a fresh process: its own module state) revokes the
+    // handed-off setup and continues it.
+    vi.resetModules();
+    const { heartbeatService: nextControllerHeartbeat } = await import("../services/heartbeat.js");
+    await nextControllerHeartbeat(db).reapOrphanedRuns();
     await settleUnrecoverableExecutions(db);
     await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: true });
     expect(await successorOf(third!.id)).toMatchObject({ agentId, status: "scheduled_retry",

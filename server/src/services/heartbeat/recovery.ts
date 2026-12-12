@@ -1431,7 +1431,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (agent.adapterType === "paperclip_runner" && run.runtimeMode === "legacy" && run.scopeKind === "issue" &&
           run.issueId && run.executionStage === "preparing" && run.controllerBootId === legacyControllerBootId &&
           await handoffLegacyControllerPreparation(db, run,
-            sql`coalesce(${portableTaskPreparationLeaseId(db, run)}, 'setup_before_provider_work')`,
+            sql`coalesce((${portableTaskPreparationLeaseId(db, run)})::text, 'setup_before_provider_work')`,
             () => markHandedOffByThisController(run.id))) {
         restartSuspendedRunIds.push(run.id);
         return;
