@@ -161,3 +161,10 @@ export async function holdFreshSuccessorOfFencedOwner(db: Db, input: {
     closesBy: owner.closesBy, stamp: { controllerPid: null, controllerHostHash: null, controllerProcessStartedAt: null, updatedAt: new Date() } },
   "owner_dead_unproven");
 }
+
+export function findForeignWarmOwnerHold(error: unknown): ForeignWarmOwnerHoldError | null {
+  for (let cause = error, depth = 0; cause && depth < 6; cause = (cause as { cause?: unknown }).cause, depth++) {
+    if (cause instanceof ForeignWarmOwnerHoldError) return cause;
+  }
+  return null;
+}

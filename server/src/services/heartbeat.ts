@@ -1,5 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
-import { FOREIGN_WARM_OWNER_RETRY_MS, FOREIGN_WARM_OWNER_WAIT_RETRY_REASON, ForeignWarmOwnerHoldError } from "./native-runtime/foreign-warm-owner.js";
+import { FOREIGN_WARM_OWNER_RETRY_MS, FOREIGN_WARM_OWNER_WAIT_RETRY_REASON, findForeignWarmOwnerHold } from "./native-runtime/foreign-warm-owner.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
@@ -3197,8 +3197,10 @@ export function heartbeatService(
       try {
         executionControl.controller.signal.throwIfAborted();
         preparedWorkspace = await prepareWorkspace();
-      } catch (error) {
-        if (error instanceof ForeignWarmOwnerHoldError) {
+      } catch (caught) {
+        const hold = findForeignWarmOwnerHold(caught);
+        if (hold) {
+          const error = hold;
           const now = new Date();
           const delayMs = Math.max(1_000, Math.min(error.reason === "owner_alive_unreleased" ? FOREIGN_WARM_OWNER_RETRY_MS : Infinity,
             error.owner.closesBy.getTime() - now.getTime()));
@@ -3223,6 +3225,7 @@ export function heartbeatService(
           }
           return;
         }
+        const error = caught;
         if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) throw error;
         retryWorkspaceCandidate = undefined;
         freshWorkspace = freshRetryFallback;
