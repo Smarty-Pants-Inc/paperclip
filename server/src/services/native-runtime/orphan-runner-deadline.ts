@@ -113,7 +113,20 @@ export const SANDBOX_RUNNER_PORT_OWNER_SCRIPT = [
   "process.stdout.write(found.join(nl));",
 ].join("");
 
-/** Identity paths of port holders the root scan cannot see (outside `<runtimeRoot>/sessions/`); null when unreadable. */
+const RUNNER_RUNTIME_SUFFIX = "/.paperclip-runtime/paperclip-runner";
+const RUNNER_IDENTITY_LAYOUT = /\/\.paperclip-runtime\/paperclip-runner\/sessions\/[^/]+\/runner\/runner-process\.identity$/;
+
+/** The box's lease root: the working directory a runtime root sits in, above any realized workspace allocation. */
+export function sandboxLeaseRoot(runtimeRoot: string): string {
+  const cwd = runtimeRoot.endsWith(RUNNER_RUNTIME_SUFFIX) ? runtimeRoot.slice(0, -RUNNER_RUNTIME_SUFFIX.length) : runtimeRoot;
+  const allocation = cwd.indexOf("/.paperclip-workspaces/");
+  return allocation > 0 ? cwd.slice(0, allocation) : cwd;
+}
+
+/**
+ * Identity paths of port holders the root scan cannot see (outside `<runtimeRoot>/sessions/`), in a Runner session's
+ * own layout under the box's lease root, so a foreign process is never matched; null when unreadable.
+ */
 export async function findSandboxRunnerPortOwners(runner: CommandManagedRuntimeRunner, input: { runtimeRoot: string;
   ownSessionRoot: string }): Promise<string[] | null> {
   const result = await runner.execute({
@@ -123,8 +136,9 @@ export async function findSandboxRunnerPortOwners(runner: CommandManagedRuntimeR
   }).catch(() => null);
   if (!result || result.timedOut || result.exitCode !== 0) return null;
   const scanned = posix.join(input.runtimeRoot, "sessions") + "/";
-  return [...new Set(result.stdout.split("\n").map(line => line.trim()))].filter(path => path.startsWith("/")
-    && path.endsWith("/runner/runner-process.identity") && !path.startsWith(scanned) && !/[\t\r]/.test(path));
+  const leaseRoot = sandboxLeaseRoot(input.runtimeRoot) + "/";
+  return [...new Set(result.stdout.split("\n").map(line => line.trim()))].filter(path => path.startsWith(leaseRoot)
+    && posix.normalize(path) === path && RUNNER_IDENTITY_LAYOUT.test(path) && !path.startsWith(scanned) && !/[\t\r]/.test(path));
 }
 
 export type OrphanRunnerFacts = {
