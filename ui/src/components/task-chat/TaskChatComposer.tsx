@@ -561,10 +561,14 @@ export function TaskChatComposer({
       requestOwner: pending.requestOwner,
     });
   }
+  const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
-    restoreStoppedMessages: (comments, orderedIds) => {
+    restoreStoppedMessages: (comments, orderedIds, options) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
+      if (options?.onlyWhenEmpty && (queuedEditBackupRef.current || bodyRef.current || attachmentsRef.current.length)) {
+        return [];
+      }
       const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
       if (!restored) return [];
       bodyRef.current = restored.body;
@@ -582,16 +586,9 @@ export function TaskChatComposer({
       return !draftKey || loadDraft(draftKey).includes(submittedBody);
     },
   }));
-  // A cancellation can return while the original POST is still settling.
-  // Its page owner keeps the text visible and retries custody when this box
-  // becomes available; never acknowledge it while a submission owns the draft.
-  useLayoutEffect(() => {
-    if (draftKey && !creation && !queuedEdit && !submitting && !uncertainSubmission) onRestoreReady?.();
-  }, [draftKey, creation, queuedEdit, submitting, uncertainSubmission, onRestoreReady]);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedEditRef = useRef(queuedEdit);
   queuedEditRef.current = queuedEdit;
-  const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   const previousQueuedEditIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -717,6 +714,13 @@ export function TaskChatComposer({
     window.addEventListener("beforeunload", flushDraft);
     return () => window.removeEventListener("beforeunload", flushDraft);
   }, [draftKey]);
+
+  // Notify after restoring the draft that was set aside for a queued edit.
+  // Clearing a draft can also make room for a parked cancellation return.
+  const hasDraftInput = Boolean(body || attachments.length);
+  useEffect(() => {
+    if (draftKey && !creation && !queuedEdit && !submitting && !uncertainSubmission) onRestoreReady?.();
+  }, [draftKey, creation, queuedEdit, submitting, uncertainSubmission, hasDraftInput, onRestoreReady]);
 
   const canAcceptFiles =
     !pause &&

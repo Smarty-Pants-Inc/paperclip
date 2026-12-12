@@ -4929,7 +4929,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     const key = cancelledReturnDraftKey(taskId, currentUserId);
     const parked = loadParkedCommentDrafts(key);
     if (!parked.length) return;
-    const restored = commentComposerRef.current?.restoreStoppedMessages?.(parked) ?? [];
+    const restored = commentComposerRef.current?.restoreStoppedMessages?.(parked, undefined, { onlyWhenEmpty: true }) ?? [];
     if (restored.length) discardStoppedCommentDrafts(key, restored);
   }, [issue?.id, issueId, currentUserId, restoreCancelledComment, removeCommentFromCache, queryClient]);
 
@@ -5661,10 +5661,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
     if (!account.isCurrentAccount()) return true;
     const composer = composerIssueIdRef.current === withdrawn.issueId ? commentComposerRef.current : null;
-    const restored = composer !== null && composer.restoreDraft(withdrawn.body) !== false;
-    // The original send may still own the draft. Keep the confirmed return
-    // separate until the originating task's composer can accept it.
-    const parked = !composer && !!currentUserId && withdrawn.authorUserId === currentUserId &&
+    const restored = composer?.restoreStoppedMessages?.([withdrawn], undefined, { onlyWhenEmpty: true })
+      .includes(withdrawn.id) === true;
+    // A matching composer can still be busy. Park the confirmed return until
+    // the original task's composer can acknowledge it without changing a draft.
+    const parked = !restored && !!currentUserId && withdrawn.authorUserId === currentUserId &&
       parkRestoredCommentDraft(cancelledReturnDraftKey(withdrawn.issueId, currentUserId), withdrawn);
     await removeCommentFromCache(withdrawn.id);
     invalidateIssueDetail();
@@ -5674,8 +5675,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       pushToast({
         title: "Queued comment canceled",
         body: restored ? "The queued message was restored to the composer."
-          : parked ? "Open the original task to edit the restored draft."
-            : `Your message (copy it): ${withdrawn.body}`,
+          : parked && composer ? "The queued message will return when the composer is free."
+            : parked ? "Open the original task to edit the restored draft."
+              : `Your message (copy it): ${withdrawn.body}`,
         tone: restored || parked ? "success" : "error",
       });
     }
