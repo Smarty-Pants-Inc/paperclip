@@ -2317,6 +2317,7 @@ function isClosedIssueStatus(
 
 function shouldImplicitlyMoveCommentedIssueToTodo(input: {
   issueStatus: string | null | undefined;
+  conversation: boolean;
   assigneeAgentId: string | null | undefined;
   actorType: "agent" | "user";
   actorId: string;
@@ -2345,14 +2346,11 @@ function shouldImplicitlyMoveCommentedIssueToTodo(input: {
   ) {
     return false;
   }
-  // Only human comments should implicitly reopen finished work.
-  // Agent-authored comments remain communicative unless reopen was explicit.
+  // A comment on a cancelled task is a note unless the caller asks to reopen.
+  // Preserve conversation delivery and the existing Done and Blocked paths.
   if (input.actorType !== "user") return false;
-  if (
-    !isClosedIssueStatus(input.issueStatus) &&
-    input.issueStatus !== "blocked"
-  )
-    return false;
+  if (input.issueStatus === "cancelled" && !input.conversation) return false;
+  if (!isClosedIssueStatus(input.issueStatus) && input.issueStatus !== "blocked") return false;
   if (
     typeof input.assigneeAgentId !== "string" ||
     input.assigneeAgentId.length === 0
@@ -16128,6 +16126,7 @@ export function issueRoutes(
           (!!commentBody &&
             shouldImplicitlyMoveCommentedIssueToTodo({
               issueStatus: existing.status,
+              conversation: isConversation(existing),
               assigneeAgentId: requestedAssigneeAgentId,
               actorType: actor.actorType,
               actorId: actor.actorId,
@@ -17003,7 +17002,10 @@ export function issueRoutes(
       // issue stays terminal and the reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate)) {
+      const cancelledNote = !!commentBody && existing.status === "cancelled" &&
+        !isConversation(existing) && !effectiveMoveToTodoRequested &&
+        (typeof updateFields.status !== "string" || isClosedIssueStatus(updateFields.status));
+      if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate) && !cancelledNote) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,
@@ -21279,6 +21281,7 @@ export function issueRoutes(
         (explicitMoveToTodoRequested ||
           shouldImplicitlyMoveCommentedIssueToTodo({
             issueStatus: issue.status,
+            conversation: isConversation(issue),
             assigneeAgentId: issue.assigneeAgentId,
             actorType: actor.actorType,
             actorId: actor.actorId,
@@ -21323,7 +21326,8 @@ export function issueRoutes(
       // reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace) {
+      const cancelledNote = issue.status === "cancelled" && !isConversation(issue) && !effectiveMoveToTodoRequested;
+      if (closedExecutionWorkspace && !cancelledNote) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,

@@ -476,6 +476,10 @@ npx paperclipai issue release <issue-id>
 npx paperclipai issue force-release <issue-id>
 ```
 
+On a Cancelled task, `issue comment` saves a note. It does not reopen the task
+or wake its assignee. To request more work, a board user can pass `--reopen`
+with the comment. Agent resume permissions are unchanged.
+
 `issue create` sent from an agent run bound to an ordinary execution task is parented under that task when `--parent-id` is omitted; pass `--standalone` to create intentionally top-level work (`parentId: null`). The two flags are mutually exclusive.
 
 Issue subresources are exposed as Paperclip API wrappers. Commands that map to broad server schemas accept JSON payloads and validate them with shared schemas before sending.
