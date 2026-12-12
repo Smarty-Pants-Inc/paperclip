@@ -1,4 +1,4 @@
-import { agentWakeupRequests, heartbeatRuns, personStopReceipts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, personStopReceipts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
@@ -161,10 +161,22 @@ async function resumesPersonStoppedRun(db: Db, run: { companyId: string; id: str
   return previous?.sessionIdAfter === current.sessionIdBefore && personStoppedRun(db, { companyId: run.companyId, id: previous.id });
 }
 
+async function ranNoFailedTool(db: Db, run: { companyId: string; id: string }) {
+  const body = (key: string) => sql`coalesce(${heartbeatRunEvents.payload} #>> ${`{prpEvent,payload,${key}}`}, ${heartbeatRunEvents.payload} ->> ${key})`;
+  const [failed] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    eq(heartbeatRunEvents.eventType, "tool.execution.completed"),
+    sql`(lower(${body("status")}) in ('failed', 'error', 'cancelled', 'canceled', 'interrupted', 'aborted') or ${body("exitCode")} <> '0')`)).limit(1);
+  return !failed;
+}
+
 export async function withoutStoppedRunRetry(db: Db, input: { companyId: string; runId: string; decision: NativeStatusDecision }) {
-  const held = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && STOP_HELD_RETRY_CAUSES.includes(effect.cause);
+  type Effect = NativeStatusDecision["effects"][number];
+  const held = (effect: Effect) => effect.kind === "schedule_retry" && STOP_HELD_RETRY_CAUSES.includes(effect.cause);
   if (!input.decision.effects.some(held)) return input.decision;
   const run = { companyId: input.companyId, id: input.runId };
-  if (!await personStoppedRun(db, run) && !await resumesPersonStoppedRun(db, run)) return input.decision;
-  return { ...input.decision, effects: input.decision.effects.filter(effect => !held(effect)) };
+  if (await personStoppedRun(db, run)) return { ...input.decision, effects: input.decision.effects.filter(effect => !held(effect)) };
+  const environmentRetry = (effect: Effect) => effect.kind === "schedule_retry" && effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE;
+  if (!input.decision.effects.some(environmentRetry) || !await resumesPersonStoppedRun(db, run) || !await ranNoFailedTool(db, run)) return input.decision;
+  return { ...input.decision, effects: input.decision.effects.filter(effect => !environmentRetry(effect)) };
 }
