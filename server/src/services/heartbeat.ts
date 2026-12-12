@@ -3193,38 +3193,39 @@ export function heartbeatService(
           appendRunEvent,
         },
       }));
+      const deferForForeignWarmOwner = async (caught: unknown) => {
+        const error = findForeignWarmOwnerHold(caught);
+        if (!error) return false;
+        const now = new Date();
+        const delayMs = Math.max(1_000, Math.min(error.reason === "owner_alive_unreleased" ? FOREIGN_WARM_OWNER_RETRY_MS : Infinity,
+          error.owner.closesBy.getTime() - now.getTime()));
+        const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+          error: error.message, errorCode: error.code, finishedAt: now,
+          resultJson: {
+            executionRecovery: { kind: "foreign_warm_owner_wait", providerWorkStarted: false, reason: error.reason,
+              ownerRunId: error.owner.runId },
+            cancellation: { source: "control_plane", expected: true, initiator: { type: "system" }, reason: error.message,
+              recordedAt: now.toISOString() },
+            retryAt: new Date(now.getTime() + delayMs).toISOString(),
+          },
+          contextSnapshot: context,
+        });
+        if (cancelled.updated) {
+          await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: error.message });
+          const retry = await scheduleBoundedRetryForRun(cancelled.run ?? run, agent, { now,
+            retryReason: FOREIGN_WARM_OWNER_WAIT_RETRY_REASON, wakeReason: "foreign_warm_owner_retry",
+            maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1, delayMs });
+          if (retry.outcome !== "scheduled") await releaseIssueExecutionAndPromote(cancelled.run ?? run);
+          await finalizeAgentStatus(run.agentId, "cancelled");
+        }
+        return true;
+      };
       let preparedWorkspace;
       try {
         executionControl.controller.signal.throwIfAborted();
         preparedWorkspace = await prepareWorkspace();
       } catch (caught) {
-        const hold = findForeignWarmOwnerHold(caught);
-        if (hold) {
-          const error = hold;
-          const now = new Date();
-          const delayMs = Math.max(1_000, Math.min(error.reason === "owner_alive_unreleased" ? FOREIGN_WARM_OWNER_RETRY_MS : Infinity,
-            error.owner.closesBy.getTime() - now.getTime()));
-          const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
-            error: error.message, errorCode: error.code, finishedAt: now,
-            resultJson: {
-              executionRecovery: { kind: "foreign_warm_owner_wait", providerWorkStarted: false, reason: error.reason,
-                ownerRunId: error.owner.runId },
-              cancellation: { source: "control_plane", expected: true, initiator: { type: "system" }, reason: error.message,
-                recordedAt: now.toISOString() },
-              retryAt: new Date(now.getTime() + delayMs).toISOString(),
-            },
-            contextSnapshot: context,
-          });
-          if (cancelled.updated) {
-            await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: error.message });
-            const retry = await scheduleBoundedRetryForRun(cancelled.run ?? run, agent, { now,
-              retryReason: FOREIGN_WARM_OWNER_WAIT_RETRY_REASON, wakeReason: "foreign_warm_owner_retry",
-              maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1, delayMs });
-            if (retry.outcome !== "scheduled") await releaseIssueExecutionAndPromote(cancelled.run ?? run);
-            await finalizeAgentStatus(run.agentId, "cancelled");
-          }
-          return;
-        }
+        if (await deferForForeignWarmOwner(caught)) return;
         const error = caught;
         if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) throw error;
         retryWorkspaceCandidate = undefined;
@@ -3243,7 +3244,11 @@ export function heartbeatService(
         if (Object.hasOwn(mergedConfig, "workspaceStrategy")) runtimeConfig.workspaceStrategy = mergedConfig.workspaceStrategy;
         else delete runtimeConfig.workspaceStrategy;
         preparedSession = await prepareSession();
-        preparedWorkspace = await prepareWorkspace();
+        try { preparedWorkspace = await prepareWorkspace(); }
+        catch (fallbackError) {
+          if (await deferForForeignWarmOwner(fallbackError)) return;
+          throw fallbackError;
+        }
       }
       const {
         persistedRunnerProfile,
