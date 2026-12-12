@@ -52,6 +52,7 @@ import { RunFileCardsContext } from "./RunFileCardsContext";
 import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import type { TaskChatMessageItem } from "./task-chat-model";
+import { useCancelledCaseHandoffNote } from "./case-handoff-notes";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 interface TaskChatBubbleProps {
@@ -241,6 +242,7 @@ function TaskChatBubbleContent({
   const timestamp = coordinator && recordedTimestamp && !item.optimistic
     ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
   const { enabled: artifactsV1 } = useArtifactsV1Enabled();
+  const cancelledHandoff = useCancelledCaseHandoffNote(item.id);
   const openText = useContext(TextAttachmentContext);
   const runFileCards = useContext(RunFileCardsContext);
   // Task attachments share the page gallery; standalone images retain the bubble viewer.
@@ -378,6 +380,11 @@ function TaskChatBubbleContent({
           <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={item.kvLabels} />
         </div>
+      ) : null}
+      {cancelledHandoff ? (
+        <span className="px-1 text-xs text-muted-foreground" data-testid="task-chat-case-handoff-cancelled">
+          {cancelledHandoff}
+        </span>
       ) : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
         <div
