@@ -224,6 +224,15 @@ export function useStopStartingRun({
         },
         () => undefined,
       );
+      const heldRunId = issue?.executionRunId;
+      if (heldRunId) {
+        void heartbeatsApi.get(heldRunId).then(
+          (run) => {
+            if (run.status === "failed" && run.execution?.canStop === true) taskRead.waitingRetry ??= run.id;
+          },
+          () => undefined,
+        );
+      }
     }
     // The run may still be on its way. Wait for it as before. A Stop with no
     // message of its own gives up when a later send starts: it cannot tell
