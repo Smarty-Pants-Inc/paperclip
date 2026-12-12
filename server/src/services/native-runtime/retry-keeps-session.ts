@@ -15,9 +15,15 @@ const RUNNER_PROCESS_LOST_CODES = new Set(["native_runner_process_exited", "proc
  * exit code is not process loss: Pi can exit on its own for a session or provider error. */
 const PI_KILLED_ON_SIGNAL = "^Pi exited unexpectedly \\(SIG[A-Z0-9]+\\)$";
 
-/** The automatic continuation of a failed turn ended by process loss: its Runner was lost, or its Runner reported
- * that Pi died on a signal. Its own session backup is still the current one, so nothing replaced that session. */
-async function continuationLostItsProcess(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string): Promise<boolean> {
+function keptSessionOnRetry(context: Record<string, unknown> | null) {
+  return typeof context?.taskRetryRequestId === "string" && context.forceFreshSession !== true;
+}
+
+/** A failed-turn continuation gets a new context, not its parent's Retry marker. The queue records
+ * retryOfRunId from the applied status decision. Only allow the exception if that same-session
+ * parent did not already spend the person's Retry and this continuation lost its process. */
+async function canResumeLostContinuation(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string): Promise<boolean> {
+  if (!run.retryOfRunId || !run.nativeSessionId) return false;
   const [lost] = RUNNER_PROCESS_LOST_CODES.has(run.errorCode ?? "") ? [{ id: run.id }]
     : await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
@@ -26,10 +32,14 @@ async function continuationLostItsProcess(tx: Db, run: typeof heartbeatRuns.$inf
       sql`${heartbeatRunEvents.payload}#>>'{prpEvent,runId}' = ${run.id}::text`,
       sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,error,message}' ~ ${PI_KILLED_ON_SIGNAL}`)).limit(1);
   if (!lost) return false;
-  const [backup] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
-    eq(nativeHarnessBackups.companyId, run.companyId), eq(nativeHarnessBackups.issueId, issueId),
-    eq(nativeHarnessBackups.runId, run.id), eq(nativeHarnessBackups.status, "current"))).limit(1);
-  return Boolean(backup);
+  const [parent] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .innerJoin(nativeHarnessBackups, and(eq(nativeHarnessBackups.companyId, heartbeatRuns.companyId),
+      eq(nativeHarnessBackups.issueId, heartbeatRuns.nativeIssueId), eq(nativeHarnessBackups.runId, run.id),
+      eq(nativeHarnessBackups.status, "current")))
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.retryOfRunId),
+      eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.nativeSessionId, run.nativeSessionId))).limit(1);
+  return parent?.context != null && !keptSessionOnRetry(parent.context);
 }
 
 /** Ours. The caller holds the issue lock and has already authenticated the task Retry
@@ -61,10 +71,9 @@ export async function retryKeepsSession(tx: Db, input: {
   // One exception (smarty-dev#23133): this person's Retry may resume after the automatic continuation when that
   // continuation ended by process loss with its session backup current; a lost process does not show the session
   // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
-  const sourceContext = record(source.contextSnapshot);
-  if (typeof sourceContext.taskRetryRequestId === "string" && sourceContext.forceFreshSession !== true) return false;
+  if (keptSessionOnRetry(source.contextSnapshot)) return false;
   if (await isFailedTurnContinuationRun(tx, source, input.issueId)
-      && !await continuationLostItsProcess(tx, source, input.issueId)) return false;
+      && !await canResumeLostContinuation(tx, source, input.issueId)) return false;
   // A task bound to an external chat continues a Board Retry in a fresh session as the person who pressed it, never
   // with the external requester's authority (doc/connections/GITHUB.md): it stays stock.
   const [connected] = await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(
