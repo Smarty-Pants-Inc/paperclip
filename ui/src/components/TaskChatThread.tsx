@@ -182,6 +182,7 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { Button } from "@/components/ui/button";
 import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
 import { isRedundantAiRecoveryNotice, latestSameRunHandoffTimestamp } from "@/lib/issue-chat-messages";
+import { queuedInterruptUnavailableReason } from "@/lib/issue-queued-comment-queue";
 import { isLiveIssueRun, isTerminalIssueStatus } from "@/lib/liveIssueIds";
 import {
   resolveTaskChatBlockers,
@@ -5267,9 +5268,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Agent Chat: Interrupt while the agent starts cancels the start; the tray says it sends when the agent starts.
       if (conversationMode && queuedMessageQueue?.steeringDisposition === "temporarily_unavailable") return null;
 
-      const witnessedQueue = conversationMode && queuedMessageQueue?.queueId &&
-        queuedMessageQueue.entries.some(({ comment }) => comment.id === item.id) ? queuedMessageQueue : null;
+      const queuedComment = queuedMessageQueue?.entries.find(({ comment }) => comment.id === item.id)?.comment;
+      const witnessedQueue = conversationMode && queuedMessageQueue?.queueId && queuedComment ? queuedMessageQueue : null;
       if (conversationMode && !witnessedQueue) return null;
+      const reason = queuedInterruptUnavailableReason((queuedComment ?? commentsById.get(item.id))?.chatDeliveryIntent);
+      if (reason) return <span className="text-xs text-muted-foreground">{reason}</span>;
       const isInterrupting = interruptingQueuedRunId === runId;
       return (
         <Button
@@ -5285,7 +5288,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         </Button>
       );
     },
-    [steeringAnchorByCommentId, stopPending, stoppingReply, composerPause, interruptingQueuedRunId, onInterruptQueued, conversationMode, queuedMessageQueue],
+    [steeringAnchorByCommentId, stopPending, stoppingReply, composerPause, interruptingQueuedRunId, onInterruptQueued, conversationMode, queuedMessageQueue, commentsById],
   );
 
   const reopenToolReview = useCallback((interactionId: string) => {
