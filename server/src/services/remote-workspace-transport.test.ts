@@ -2087,9 +2087,44 @@ return result};`);
     if (fault === "object-symlink") await fs.symlink(outside, path.join(repo, ".git", "objects", "pack", "unrelated-link"));
     const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
     await expect(captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() }))
-      .rejects.toThrow(fault === "object-symlink" ? /^remote_workspace_archive_unsafe_git_link$/ : /^remote_workspace_archive_unsupported_git_setting$/);
+      .rejects.toThrow(new RegExp(`^${{
+        "unsupported-filter": "remote_workspace_archive_unsupported_git_setting: repo=repository key=remote\\.origin\\.partialclonefilter reason=filter_not_supported",
+        "alternate-store": "remote_workspace_archive_unsupported_git_setting: repo=repository file=objects/info/alternates reason=alternate_object_store",
+        "object-symlink": "remote_workspace_archive_unsafe_git_link",
+      }[fault]}$`));
     expect(await fs.readFile(path.join(repo, "saved.txt"), "utf8")).toBe("retained accepted work\n");
     expect(await fs.readFile(outside, "utf8")).toBe("outside sentinel\n");
+  });
+
+  it("names the repository and the key when a promisor remote named by its URL has no url key", async () => {
+    // The scratch repository an agent makes with `git init` and
+    // `git fetch --depth 1 --filter=blob:none <URL> <commit>`: Git records
+    // remote.<URL>.promisor and remote.<URL>.partialclonefilter, and no url key.
+    const origin = await repository(); await git(origin, "config", "uploadpack.allowFilter", "true");
+    await git(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
+    const commit = (await git(origin, "rev-parse", "HEAD")).stdout.trim();
+    const repo = path.join(workspace, "work", "fork");
+    await fs.mkdir(repo, { recursive: true });
+    await git(repo, "init", "-q");
+    await git(repo, "fetch", "-q", "--depth", "1", "--filter=blob:none", pathToFileURL(origin).href, commit);
+    // Name the promisor by a made-up URL with a credential, as a fetch from a
+    // credentialed URL would. The refusal must name the key, never the URL.
+    const url = "https://SYNTHETIC_PRIVATE_USER:SYNTHETIC_PRIVATE_TOKEN@example.invalid/source.git";
+    await git(repo, "config", "--rename-section", `remote.${pathToFileURL(origin).href}`, `remote.${url}`);
+    const config = (await git(repo, "config", "--local", "--list")).stdout;
+    expect(config).toContain(`remote.${url}.promisor=true`);
+    expect(config).toContain(`remote.${url}.partialclonefilter=blob:none`);
+    expect(config).not.toContain(`remote.${url}.url=`);
+    await fs.writeFile(path.join(workspace, "saved.txt"), "retained accepted work\n");
+    const refusal = "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.(url).promisor reason=promisor_remote_without_url";
+    const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
+    const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
+      .then(() => null, (error: Error) => error);
+    expect(failure?.message).toBe(refusal);
+    expect(failure?.message).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
+    // The run's cause and the save-rest policy carry the same text.
+    expect(remoteWorkspaceFailureCause(failure)).toBe(refusal);
+    expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained accepted work\n");
   });
 
   it("identifies a timed-out preparation without exposing transport output or retrying it", async () => {
