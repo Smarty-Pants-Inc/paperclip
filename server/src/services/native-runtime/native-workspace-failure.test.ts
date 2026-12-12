@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyNativeWorkspaceFailure,
   isWorkspaceGitOperationInProgress,
+  workspaceGitSettingRefusal,
   workspaceSaveRestCause,
 } from "./native-workspace-failure.js";
 import { remoteWorkspaceCaptureFailureMessage } from "../remote-workspace-snapshot-archive.js";
@@ -73,5 +74,26 @@ describe("native workspace failure classification and save-rest policy", () => {
     expect(text).toContain("Retry");
     expect(text).not.toContain("git_operation_in_progress");
     expect(text).not.toMatch(/administrator|\bowner\b|board member|inspect the run|environment/i);
+  });
+  // Never-OK guard: only the archive's own grammar reaches a run's cause or a
+  // recovery record; a refusal that carries a URL, a path or a token is dropped.
+  it("drops a forged Git setting refusal from the run's cause and the recovery record", () => {
+    for (const forged of [
+      "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.https://user:token@example.invalid/x.promisor reason=promisor_remote_without_url",
+      "remote_workspace_archive_unsupported_git_setting: repo=/home/user/work key=remote.origin.url reason=setting_not_supported",
+      "remote_workspace_archive_unsupported_git_setting: repo=work/../x key=remote.origin.url reason=setting_not_supported",
+      "remote_workspace_archive_unsupported_git_setting: repo=work fork key=remote.origin.url reason=setting_not_supported",
+      "remote_workspace_archive_unsupported_git_setting: repo=work key=remote.origin.url reason=setting_not_supported value=secret",
+    ]) {
+      expect(remoteWorkspaceFailureCause(new Error(forged))).toBeNull();
+      expect(workspaceGitSettingRefusal(forged)).toBeNull();
+    }
+    const forged = failSystemRecovery(
+      reserveSystemRecoveryAttempt(createSystemRecovery(randomUUID()), 0)!,
+      new SystemRecoveryFailure("export_interrupted", "user_action_required"),
+      { now: 0, cause: { label: "unsupported_git_setting", code: null, status: null }, refusal: "token=SYNTHETIC_PRIVATE_TOKEN" },
+    );
+    expect(forged.failure?.refusal).toBeUndefined();
+    expect(exhaustedSystemRecoveryAction(forged)).not.toContain("SYNTHETIC_PRIVATE_TOKEN");
   });
 });
