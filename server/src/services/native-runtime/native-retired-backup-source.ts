@@ -69,7 +69,9 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
   const lease = tips[0]!;
   if (!retiredReusableLeasePredecessors(lease, source.filter(row => row.id !== lease.id))) return false;
   const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
-  const obsoleteStopped = lease.status === "expired" && ["lease_fingerprint_mismatch", "lease_expired"].includes(lease.failureReason ?? "")
+  // Done retires the reusable lease even when the provider stops rather than destroys the sandbox.
+  const obsoleteStopped = lease.status === "expired"
+    && ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done"].includes(lease.failureReason ?? "")
     && termination?.state === "stopped" && typeof termination.confirmedAt === "string" && Number.isFinite(Date.parse(termination.confirmedAt))
     && hasRemoteTerminationReceipt(lease) && !(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.currentRunId),
