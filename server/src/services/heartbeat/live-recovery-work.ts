@@ -8,6 +8,8 @@ import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notificati
 import type { LiveResourceRecoveryScope, LiveRunRecoveryScope } from "../live-run-recovery-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { activeRunHeldByLivePeerUntil, nativeRunHeldByLivePeerUntil } from "./recovery-run-ownership.js";
 
 function leaseDueAt(metadata: Record<string, unknown> | null) {
   const deferral = readLeaseReleaseDeferral(metadata);
@@ -18,7 +20,7 @@ const TERMINAL = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"
 const SETTLED_PENDING_BASE_DELAY_MS = 30_000;
 const SETTLED_PENDING_MAX_DELAY_MS = 15 * 60_000;
 type Scope = LiveRunRecoveryScope & LiveResourceRecoveryScope;
-type Entry = { id: string; companyId: string; runId?: string | null; dueAt: number };
+type Entry = { id: string; companyId: string; runId?: string | null; dueAt: number; heldByPeer?: boolean };
 type CheckScope = { companyId: string; runId?: string; leaseId?: string; agentId?: string;
   onDeferredDeadline(at: number): void; onError(error: unknown): void };
 type RunKind = "native" | "question" | "active" | "settled";
@@ -33,6 +35,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
   agent(scope: CheckScope): Promise<unknown>;
   enabled(): Promise<boolean>;
 }, canRun: () => boolean) {
+  const scoped = crossProcessWorkEnabled();
   function register(queue: DeliveryQueue, kind: RunKind | "orphanLease" | "shutdown" | "agent") {
     const cursors = new Map<string, string>();
     const settledOutcomes = new Map<string, { companyId: string; parked: boolean; attempts: number; notBefore: number }>();
@@ -79,8 +82,14 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
           if (page.complete) cursors.delete(key); else cursors.set(key, page.rows.at(-1)!.id);
           return { complete: page.complete, rows: applySettledOutcomes(key, scope, page.rows, page.complete) };
         } else {
-          const candidates = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
-            nextAttemptAt: nativeRunFinalizations.nextAttemptAt, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
+          const columns = { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+            nextAttemptAt: nativeRunFinalizations.nextAttemptAt, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt };
+          // With cross-process work, a run a live peer holds keeps its entry until the
+          // hold ends and is read again then; the expensive check waits for that.
+          const peerHold = !scoped ? undefined : kind === "native" ? nativeRunHeldByLivePeerUntil()
+            : kind === "active" ? activeRunHeldByLivePeerUntil() : undefined;
+          const candidates: Array<{ id: string; companyId: string; nextAttemptAt: Date | null;
+            leaseExpiresAt: Date | null; heldUntil?: Date | null }> = await db.select(peerHold ? { ...columns, heldUntil: peerHold } : columns)
             .from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
               eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
             .where(and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
@@ -96,8 +105,12 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
                   : and(eq(heartbeatRuns.status, "running"),
                     sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`),
             )).orderBy(asc(heartbeatRuns.id)).limit(100);
-          rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: kind === "native"
-            ? Math.max(Date.now(), row.nextAttemptAt?.getTime() ?? 0, row.leaseExpiresAt?.getTime() ?? 0) : Date.now() }));
+          rows = candidates.map(row => {
+            const dueAt = kind === "native"
+              ? Math.max(Date.now(), row.nextAttemptAt?.getTime() ?? 0, row.leaseExpiresAt?.getTime() ?? 0) : Date.now();
+            return row.heldUntil ? { id: row.id, companyId: row.companyId, dueAt: Math.max(dueAt, row.heldUntil.getTime()), heldByPeer: true }
+              : { id: row.id, companyId: row.companyId, dueAt };
+          });
         }
         const complete = rows.length < 100;
         if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
@@ -168,7 +181,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
           const loaded = await load(currentScope);
           const current = (Array.isArray(loaded) ? loaded : loaded.rows).find(row => row.id === entry.id);
           if (!current) return null;
-          if (current.dueAt > Date.now()) return current;
+          if (current.dueAt > Date.now() || current.heldByPeer) return current;
         }
         let next: number | null = null;
         const errors: unknown[] = [];

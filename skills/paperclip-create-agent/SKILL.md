@@ -14,7 +14,7 @@ Use this skill when you are asked to hire/create an agent.
 
 You need either:
 
-- board access, or
+- user access, or
 - agent permission `can_create_agents=true` in your company
 
 If you do not have this permission, keep the current task assigned to yourself
@@ -120,7 +120,9 @@ Before submitting, walk the draft-review checklist end-to-end and fix any item t
 
 ### 8. Submit hire request
 
-Always name both the model and the reasoning level in `adapterConfig`. A hire that leaves either to a default is a failure. For a native Pi agent use `"adapterType": "paperclip_runner"` with `"adapterConfig": {"provider": "pi_rpc", "model": "<provider>/<model>", "piRpcThinkingLevel": "medium"}`. The level is one of off, minimal, low, medium, high, xhigh, max. For other adapters, set that adapter's documented effort field.
+Always name both the model and the reasoning level in `adapterConfig`. A hire that leaves either to a default is a failure. For other adapters, set that adapter's documented effort field.
+
+A native Pi hire (`paperclip_runner`, `provider: "pi_rpc"`) returns 422 if it omits `model` or `piRpcThinkingLevel` (off, minimal, low, medium, high, xhigh, max). Read the company skill `hiring-models`; if unavailable, use `GET /api/agents/{id}` to copy a working Pi agent's model and level where you have access, or ask your manager. Board users can open Company settings → Connections (`/company/settings/connections`) or query `GET /api/companies/{companyId}/ai-connections`.
 
 ```sh
 curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-hires" \
@@ -146,7 +148,7 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
 
 - if the response has `approval`, the hire is `pending_approval`
 - monitor and discuss on the approval thread
-- when the board approves, you will be woken with `PAPERCLIP_APPROVAL_ID`; read linked issues and close/comment follow-up
+- when a user approves, you will be woken with `PAPERCLIP_APPROVAL_ID`; read linked issues and close/comment follow-up
 
 ```sh
 curl -sS "$PAPERCLIP_API_URL/api/approvals/<approval-id>" \
@@ -209,7 +211,7 @@ controls, confinement and turn limits. Native Claude uses existing API-key and
 subscription connections. Its configured effort requires provider acknowledgment. Setup and authentication errors never silently change runners.
 Existing agents keep their saved execution after unrelated edits. An approved
 hire uses the configuration reviewed by the board. `inheritRuntimeFrom: caller`
-keeps its existing runtime inheritance and credential restrictions.
+is not available for Pi. Use `hire_agent` with `model` and `reasoningLevel`.
 
 CLI equivalents: `paperclipai agent create --runner legacy --payload-json ...`
 and `paperclipai agent hire --runner legacy --payload-json ...`.

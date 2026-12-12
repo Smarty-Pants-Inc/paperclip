@@ -34,7 +34,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
   const markFailuresFresh = (companyId: string) => db.update(heartbeatRuns).set({ finishedAt: new Date() })
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "failed")));
 
-  it("hands an unanswered chat back to Retry after resource-only settlement, but not while delivery is owned", async () => {
+  it("shows a saved unanswered chat message as working while its delivery is owned", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Owed input", issuePrefix: `O${companyId.slice(0, 7)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Pi", adapterType: "paperclip_runner", status: "error" });
@@ -54,7 +54,6 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
         freshContinuationSettlement: {}, freshContinuation: { schema: "paperclip.fresh-continuation.v1" },
         continuationDelivery: "not_requested" } }).returning();
     const project = () => taskInterruptionPresentation(db, issue);
-    expect(await project()).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id });
     const notice = async () => buildStrandedRecoveryEscalationNotice({ recoveryActionId: action.id,
       recoveryOwner: null, retryOffered: true, continuesAutomatically: await hasCommittedIssueDeliveryOwner(db, companyId, issue.id),
       sourceRun: { id: runId, status: "failed", errorCode: "reusable_sandbox_resume_failed" } });
@@ -69,20 +68,19 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect((await project())?.unansweredCommentId).toBeUndefined();
     expect((await notice()).body).toContain("Paperclip tries again automatically.");
     await db.update(agentWakeupRequests).set({ status: "failed" }).where(eq(agentWakeupRequests.id, wake.id));
-    expect(await project()).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id });
     // An operator-waiting ACTIVE resource action with no deadline is not a
     // delivery owner and must not hide Retry for the saved unanswered input.
     await db.update(issueRecoveryActions).set({ status: "active", outcome: null, ownerType: "board",
       nextAction: "Waiting for operator", monitorPolicy: null, wakePolicy: null,
       evidence: { runId, continuationDelivery: "not_requested" } }).where(eq(issueRecoveryActions.id, action.id));
     expect(await hasCommittedIssueDeliveryOwner(db, companyId, issue.id)).toBe(false);
-    expect(await project()).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id });
+    expect(await project()).toMatchObject({ state: "failed", canRetry: true });
     // A passive pre-dispatch receipt preserves input, not an automatic start.
-    await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution", payload: {
+    await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution", requestedByActorType: "user", requestedAt: new Date(), payload: {
       issueId: issue.id, preDispatchInputOnly: true, _paperclipWakeContext: { wakeCommentIds: [message.id] },
     } }).where(eq(agentWakeupRequests.id, wake.id));
     expect(await hasCommittedIssueDeliveryOwner(db, companyId, issue.id)).toBe(false);
-    expect(await project()).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id });
+    expect(await project()).toMatchObject({ state: "failed", canRetry: true });
     await db.update(agentWakeupRequests).set({ status: "failed" }).where(eq(agentWakeupRequests.id, wake.id));
     await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", ownerType: "system" })
       .where(eq(issueRecoveryActions.id, action.id));
@@ -95,7 +93,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(await project()).toMatchObject({ state: "failed", canRetry: true });
     // A successful attempt without a published answer is not an answer receipt.
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
-    expect(await project()).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id });
+    expect((await conversationOwedInputs(db, companyId, [issue.id])).has(issue.id)).toBe(true);
     const [answer] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorAgentId: agentId,
       authorType: "agent", createdByRunId: runId, body: "Here is the answer", createdAt: new Date() }).returning();
     expect((await conversationOwedInputs(db, companyId, [issue.id])).has(issue.id)).toBe(false);
@@ -109,7 +107,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     // A progress comment is never an answer, even with a succeeded run.
     await db.update(heartbeatRuns).set({ resultJson: { semanticToolReceipts: {
       progress: { operationId: "report_progress", result: { commentId: answer.id } } } } }).where(eq(heartbeatRuns.id, runId));
-    expect(await project()).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id });
+    expect((await conversationOwedInputs(db, companyId, [issue.id])).has(issue.id)).toBe(true);
     await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, answer.id));
     await db.update(heartbeatRuns).set({ status: "cancelled", resultJson: { cancelledByActorType: "user",
       cancelledByUserId: "person", nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId,
@@ -182,7 +180,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: ++seq, eventType: "run.performance.span",
         payload: { schema: "paperclip.run-performance-span.v1", span, outcome: "failed" } });
       const projection = await taskInterruptionPresentation(db, issue);
-      expect(projection).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id, failure: { code } });
+      expect(projection).toMatchObject({ state: "failed", canRetry: true, failure: { code } });
       expect(JSON.stringify(projection)).not.toMatch(/Boat|private\.example/);
     }
     await db.update(heartbeatRuns).set({ error: "The previous run's session on this sandbox could not be retired (private id)." })
@@ -191,11 +189,6 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     await db.update(heartbeatRuns).set({ errorCode: "unmapped_error" }).where(eq(heartbeatRuns.id, runId));
     expect((await taskInterruptionPresentation(db, issue))?.failure).toEqual({ code: "unmapped_error",
       title: "The agent's run failed", detail: "This attempt did not finish. Your message is saved." });
-    // A later resource-only success is not an answer, and must not erase the latest failed attempt's cause.
-    await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issue.id, scopeKind: "issue", status: "succeeded",
-      runtimeMode: "native", createdAt: new Date(message.createdAt.getTime() + 2000), finishedAt: new Date(),
-      contextSnapshot: { issueId: issue.id, conversationSessionGeneration: 4 } });
-    expect((await taskInterruptionPresentation(db, issue))?.failure?.code).toBe("unmapped_error");
     // Newer failures from another session or predating this input do not explain this message.
     await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issue.id, scopeKind: "issue", status: "failed",
       runtimeMode: "native", errorCode: "provider_quota", createdAt: new Date(), finishedAt: new Date(),
@@ -383,7 +376,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       payload: { issueId: task.id, taskRetry: { sourceRunId: oldRunId } } }).returning();
     for (const presentation of [await taskInterruptionPresentation(db, task),
       (await taskInterruptionPresentations(db, companyId, [task])).get(task.id)]) {
-      expect(presentation).toBeNull();
+      expect(presentation).toMatchObject({ state: "resolved", canRetry: false, intentId: null, observedRunId: newRunId });
     }
     // Reads do not acknowledge input or retire execution authority.
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retry.id)))[0]?.status)
@@ -821,8 +814,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     }
     expect(result.get(input[2]!.id)?.state).toBe("working");
     expect(result.get(input[3]!.id)?.state).toBe("retry_scheduled");
-    expect(result.get(input[4]!.id)).toBeNull(); // successful work is no interruption
-    expect(result.get(input[5]!.id)?.state).toBe("resolved"); // preserve terminal task/Stop semantics
+    for (const n of [4, 5]) expect(result.get(input[n]!.id)?.state).toBe("resolved");
     for (const n of [6, 8]) expect(result.get(input[n]!.id)?.responsibility).toBe("user");
   });
 

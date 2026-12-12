@@ -78,6 +78,7 @@ export type {
   RunnerLaunchPreparer,
   DurableRecoveryIdentity,
   DurablePrpCheckpoint,
+  RunnerApplicationFrontier,
   RunnerProcessHandle,
   RunnerProcessLaunchSpec,
   StrictCompletionContractInput,
@@ -223,6 +224,7 @@ export const validatePrpStructuredRunResult =
 
 export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailure;
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
+export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
 export const NativeProviderStateIncompatibleError = runner.NativeProviderStateIncompatibleError;
 export const NativeProviderSideEffectPendingError = runner.NativeProviderSideEffectPendingError;
 export const NativeProviderProcessCrashedError = runner.NativeProviderProcessCrashedError;

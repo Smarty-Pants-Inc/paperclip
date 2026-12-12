@@ -2,6 +2,7 @@ import type {
   IssueCommentAuthorType,
   IssueCommentDerivedAuthorSource,
   IssueCommentMetadata,
+  IssueCommentChatDeliveryIntent,
   IssueCommentPresentation,
   SchemaBlock,
   SourceTrustMetadata,
@@ -39,6 +40,7 @@ export const issueComments = pgTable(
     body: text("body").notNull(),
     presentation: jsonb("presentation").$type<IssueCommentPresentation | null>(),
     metadata: jsonb("metadata").$type<IssueCommentMetadata | null>(),
+    chatDeliveryIntent: jsonb("chat_delivery_intent").$type<IssueCommentChatDeliveryIntent | null>(),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
     deletedByType: text("deleted_by_type").$type<"agent" | "user">(),
     deletedByAgentId: uuid("deleted_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
@@ -75,6 +77,22 @@ export const issueComments = pgTable(
       table.issueId,
       table.createdAt,
     ),
+    companyDirectHumanAuthorIdx: index("issue_comments_company_direct_human_author_idx")
+      .on(table.companyId, table.authorUserId, table.issueId, table.id)
+      .where(
+        sql`${table.authorUserId} IS NOT NULL AND ${table.authorAgentId} IS NULL AND ${table.derivedAuthorAgentId} IS NULL AND ${table.createdByRunId} IS NULL AND COALESCE(${table.authorType}, 'user') = 'user' AND (${table.metadata} IS NULL OR COALESCE(${table.metadata}->>'sourceChannel', '') = '')`,
+      )
+      .concurrently(),
+    companyIssueHumanAuthorIdx: index("issue_comments_company_issue_human_author_idx")
+      .on(table.companyId, table.issueId, table.createdAt, table.authorUserId)
+      .where(
+        sql`${table.deletedAt} IS NULL AND ${table.authorUserId} IS NOT NULL AND ${table.authorAgentId} IS NULL AND ${table.derivedAuthorAgentId} IS NULL`,
+      )
+      .concurrently(),
+    companyIssueUserMentionIdx: index("issue_comments_company_issue_user_mention_idx")
+      .on(table.companyId, table.issueId, table.createdAt)
+      .where(sql`${table.deletedAt} IS NULL AND POSITION('](user://' IN ${table.body}) > 0`)
+      .concurrently(),
     bodySearchIdx: index("issue_comments_body_search_idx").using("gin", table.body.op("gin_trgm_ops")),
   }),
 );

@@ -53,6 +53,11 @@ function inheritedScalar(key: string, value: unknown): unknown {
   return typeof value === "string" || typeof value === "boolean" ? value : undefined;
 }
 
+export function nativeRunnerHireProvider(adapterConfig: Record<string, unknown> | null | undefined): string | undefined {
+  const provider = adapterConfig?.provider;
+  return typeof provider === "string" ? provider : undefined;
+}
+
 export function inheritNativeRunnerAdapterConfig(adapterConfig: unknown): Record<string, unknown> {
   const source = isRecord(adapterConfig) ? adapterConfig : {};
   const inherited = Object.fromEntries(

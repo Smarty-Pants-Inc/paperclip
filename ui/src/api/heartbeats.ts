@@ -62,7 +62,7 @@ export interface ActiveRunForIssue {
 export interface LiveRunForIssue {
   resultJson?: HeartbeatRun["resultJson"];
   execution?: HeartbeatRun["execution"];
-  runModel: RunModel | null;
+  runModel?: RunModel | null;
   id: string;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
@@ -152,6 +152,11 @@ export const heartbeatsApi = {
   conversationEvents: (runId: string, afterSeq = 0, limit = 200, options?: RequestOptions) =>
     api.get<HeartbeatRunEvent[]>(
       `/heartbeat-runs/${runId}/events?view=conversation&afterSeq=${encodeURIComponent(String(afterSeq))}&limit=${encodeURIComponent(String(limit))}`,
+      options,
+    ),
+  reasoningEvents: (runId: string, afterSeq = 0, limit = 200, options?: RequestOptions) =>
+    api.get<HeartbeatRunEvent[]>(
+      `/heartbeat-runs/${encodeURIComponent(runId)}/events?view=reasoning&afterSeq=${encodeURIComponent(String(afterSeq))}&limit=${encodeURIComponent(String(limit))}`,
       options,
     ),
   taskPanelActivations: (runId: string, options?: RequestOptions) =>

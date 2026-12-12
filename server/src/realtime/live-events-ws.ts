@@ -1,4 +1,5 @@
 import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
+import { crossProcessLiveEventKey } from "./cross-process-live-events.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
@@ -51,7 +52,8 @@ const { WebSocket, WebSocketServer } = require("ws") as {
   WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
 };
 
-import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { authorizationService, issuePrivacyMode, type AuthorizationActor } from "../services/authorization.js";
+import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { canActorReadCase } from "../services/case-access.js";
 
@@ -253,6 +255,7 @@ export function setupLiveEventsWebSocketServer(
   opts: {
     deploymentMode: DeploymentMode;
     subscribeInvalidation?: (companyId: string, resync: () => void) => () => void;
+    subscribeLiveEvents?: (companyId: string, listener: (event: LiveEvent) => void, resync: () => void) => () => void;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     /**
      * Resolves a Cloud-proxied browser's identity from the trusted
@@ -265,6 +268,36 @@ export function setupLiveEventsWebSocketServer(
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);
+  // Reads for one event, shared by the sockets delivering it and dropped after
+  // 250 ms. A viewer's permission read is joined only by an identical authorization
+  // context, and only before it is sent: it is sent on the next turn, in its own read
+  // scope, so every permission input it uses is read after the last socket joined it,
+  // never taken from an earlier read of the socket that opened it. A socket that asks
+  // later makes its own read. A joined read is not kept for that socket's later events.
+  // A failed read is not handed on either: each joining socket then makes its own read.
+  const eventReads = new Map<number | string, LiveDeliveryReads>();
+  function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
+    const own = reads.get(key) as Promise<T> | undefined;
+    if (own) return own;
+    // With cross-process live events another publisher's event can carry the same id: key by publisher and id.
+    const eventKey = opts.subscribeLiveEvents ? crossProcessLiveEventKey(event) : event.id;
+    if (eventKey === null) return sharedDeliveryRead(reads, key, read);
+    const opened = eventReads.get(eventKey);
+    const shared = opened ?? new Map() as LiveDeliveryReads;
+    if (!opened) {
+      eventReads.set(eventKey, shared);
+      setTimeout(() => eventReads.delete(eventKey), 250).unref();
+    }
+    const sharedKey = viewer ? `${viewer}:${key}` : key;
+    let started = false as boolean;
+    const pending = sharedDeliveryRead(shared, sharedKey, () => {
+      started = true;
+      return sharedDeliveryRead(reads, key, viewer
+        ? () => new Promise<void>(resolve => setImmediate(resolve)).then(() => { shared.delete(sharedKey); return withFreshAuthorizationReads(read); })
+        : read);
+    });
+    return started ? pending : pending.catch(() => sharedDeliveryRead(reads, key, read));
+  }
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
 
@@ -287,7 +320,27 @@ export function setupLiveEventsWebSocketServer(
     }
 
     const access = authorizationService(db);
-    async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
+    const viewer = JSON.stringify([context.actor, context.apiKeyId, context.companyId]);
+    // Only a signed-in page outside privacy shadow mode shares reads with the
+    // person's other pages. Agent-key, delegated, cloud-header and shadow-mode
+    // sockets keep their own reads.
+    const sharesEventReads = context.actor.source === "session";
+    const eventRead = <T,>(reads: LiveDeliveryReads, event: LiveEvent, sharedAs: string | null, key: string, read: () => Promise<T>) =>
+      sharesEventReads && issuePrivacyMode() !== "shadow"
+        ? sharedEventRead(reads, event, sharedAs, key, read)
+        : sharedDeliveryRead(reads, key, read);
+    const canReadCompany = async (companyId: string) => (await access.decide({
+      actor: context.actor, action: "company_scope:read", resource: { type: "company", companyId },
+    })).allowed;
+    function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
+      const useSessionReads = context!.actor.source === "session" && issuePrivacyMode() !== "shadow";
+      return useSessionReads
+        ? withFreshAuthorizationReads(() => authorizeVisibleEvent(event, reads, useSessionReads))
+        : authorizeVisibleEvent(event, reads, useSessionReads);
+    }
+    async function authorizeVisibleEvent(event: LiveEvent, reads: LiveDeliveryReads, useSessionReads: boolean): Promise<LiveEvent | null> {
+      const queuedCommentsUpdated = event.type === "issue.queued_comments.updated";
+      if (queuedCommentsUpdated && (typeof event.payload.issueId !== "string" || !event.payload.issueId)) return null;
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
       if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
@@ -301,7 +354,7 @@ export function setupLiveEventsWebSocketServer(
           action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
         } };
       }
-      if (context!.actor.source === "local_implicit") {
+      if (context!.actor.source === "local_implicit" && !queuedCommentsUpdated) {
         if (event.type === "activity.logged" && event.payload.entityType === "issue") {
           const identity = await readActivityIdentity(event);
           const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
@@ -321,7 +374,16 @@ export function setupLiveEventsWebSocketServer(
         }
         return event;
       }
-      const principalActive = await sharedDeliveryRead(reads, "principal", async () => {
+      const payload = event.payload;
+      const issueId = typeof payload.issueId === "string" ? payload.issueId
+        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
+      const runId = typeof payload.runId === "string" ? payload.runId
+        : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
+      // A signed-in page reads the company check, run binding and task decision of a task or run event in one
+      // shared read, made after the last page joined it, rather than its own company check and run binding first.
+      const folded = useSessionReads && Boolean(issueId || runId);
+      const principalActive = folded || await eventRead(reads, event, viewer, "principal", async () => {
+        if (useSessionReads || context!.actor.source === "local_implicit") return canReadCompany(event.companyId);
         if (context!.apiKeyId) {
           const active = await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
             .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
@@ -335,15 +397,8 @@ export function setupLiveEventsWebSocketServer(
         return membership.length > 0 || admin;
       });
       if (!principalActive) return null;
-      const payload = event.payload;
-      const issueId = typeof payload.issueId === "string" ? payload.issueId
-        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
-      const runId = typeof payload.runId === "string" ? payload.runId
-        : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
-      if (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress") {
-        const allowed = await sharedDeliveryRead(reads, "transcript-scope", async () => (await access.decide({
-          actor: context!.actor, action: "company_scope:read",
-          resource: { type: "company", companyId: event.companyId } })).allowed);
+      if (!useSessionReads && (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress")) {
+        const allowed = await eventRead(reads, event, viewer, "transcript-scope", () => canReadCompany(event.companyId));
         if (!allowed) return null;
       }
       const readBindings: Parameters<typeof getHeartbeatRunReadDecisions>[3][number][] = [];
@@ -351,21 +406,34 @@ export function setupLiveEventsWebSocketServer(
       if (issueId) {
         readBindings.push({ companyId: event.companyId, scopeKind: "issue", issueId });
       }
-      if (runId) {
-        const run = await sharedDeliveryRead(reads, `run:${runId}`, async () => (await db.select({
-          companyId: heartbeatRuns.companyId,
-          scopeKind: heartbeatRuns.scopeKind,
-          issueId: heartbeatRuns.issueId,
-          // Reuse this narrow binding for navigation hints after authorization.
-          parentId: issues.parentId,
-        }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
-          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, event.companyId))))[0]);
+      const readRunBinding = async (id: string) => (await db.select({
+        companyId: heartbeatRuns.companyId,
+        scopeKind: heartbeatRuns.scopeKind,
+        issueId: heartbeatRuns.issueId,
+        // Reuse this narrow binding for navigation hints after authorization.
+        parentId: issues.parentId,
+      }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
+        .where(and(eq(heartbeatRuns.id, id), eq(heartbeatRuns.companyId, event.companyId))))[0];
+      if (runId && !folded) {
+        const run = await eventRead(reads, event, null, `run:${runId}`, () => readRunBinding(runId));
         if (!run) return null;
         readBindings.push(run);
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
-      if (!(await sharedDeliveryRead(reads, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
-        (await getHeartbeatRunReadDecisions(db, access, context!.actor, readBindings)).every(Boolean)))) return null;
+      const decision = await eventRead(reads, event, viewer, `read:${issueId ?? ""}:${runId ?? ""}`, async () => {
+        let bindings = readBindings;
+        let run: Awaited<ReturnType<typeof readRunBinding>> | undefined;
+        if (folded) {
+          if (!(await canReadCompany(event.companyId))) return null;
+          run = runId ? await readRunBinding(runId) : undefined;
+          if (runId && !run) return null;
+          if (run) bindings = [...readBindings, run];
+        }
+        return (await getHeartbeatRunReadDecisions(db, access, context!.actor, bindings,
+          useSessionReads ? { verifiedCompanyScopeReadId: event.companyId } : undefined)).every(Boolean) ? { run } : null;
+      });
+      if (!decision) return null;
+      if (decision.run?.issueId) navigationTask = { id: decision.run.issueId, parentId: decision.run.parentId };
       if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
         try {
           const skills = skillAccessService(db, context!.actor);
@@ -385,6 +453,7 @@ export function setupLiveEventsWebSocketServer(
           ? { ...event, payload: { ...event.payload, ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads, navigationTask) } }
           : event;
       }
+      if (queuedCommentsUpdated) return issueId ? { ...event, payload: { issueId } } : null;
       if (event.type === "agent.session.goal.changed") return issueId ? event : null;
       if (event.type === "activity.logged") return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
@@ -440,7 +509,9 @@ export function setupLiveEventsWebSocketServer(
       },
       onError: err => logger.warn({ err, companyId: context.companyId }, "live event authorization failed"),
     });
-    const unsubscribe = subscribeCompanyLiveEvents(context.companyId, event => delivery.enqueue(event));
+    const unsubscribe = opts.subscribeLiveEvents
+      ? opts.subscribeLiveEvents(context.companyId, delivery.enqueue, delivery.requestResync)
+      : subscribeCompanyLiveEvents(context.companyId, delivery.enqueue);
     const unsubscribeInvalidation = opts.subscribeInvalidation?.(context.companyId, delivery.requestResync);
     socket.on("message", (data, isBinary) => {
       if (isBinary) { socket.close(1003, "text messages required"); return; }

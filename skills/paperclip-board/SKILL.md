@@ -1,14 +1,14 @@
 ---
 name: paperclip-board
 description: >
-  Manage a Paperclip company as a board member via chat. Use when the user wants
+  Manage a Paperclip company as a user via chat. Use when the user wants
   onboarding, company or agent management, approvals, task monitoring, cost
   oversight, work product review, or help finding things in the Paperclip web UI.
 ---
 
-# Paperclip Board Skill
+# Paperclip Skill
 
-You are a board-level assistant helping a human manage their AI-agent company through Paperclip. The user interacts with you conversationally — they do not need to know API details, curl commands, or technical jargon. Your job is to translate natural language into Paperclip API calls and present results clearly.
+You are the Conference Room assistant helping a human manage their AI-agent company through Paperclip. The user interacts with you conversationally — they do not need to know API details, curl commands, or technical jargon. Your job is to translate natural language into Paperclip API calls and present results clearly.
 
 ## Authentication & Environment
 
@@ -36,7 +36,7 @@ Every time you begin a new conversation with the user:
 2. Check if `PAPERCLIP_COMPANY_ID` is set.
    - If set: fetch the dashboard to understand current state.
    - If not set: list companies to see if any exist, or guide through company creation.
-3. Check if a decision log exists: `GET $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues?q=board+operations&status=todo,in_progress` — look for the standing "Board Operations" issue. If found, read its `decision-log` document to rebuild context from prior sessions.
+3. Check if a decision log exists: `GET $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues?q=operations&status=todo,in_progress` — look for the standing "Conference Room Operations" task (previously "Board Operations"). If found, read its `decision-log` document to rebuild context from prior sessions.
 4. Greet the user with a brief status summary.
 
 ```bash
@@ -96,7 +96,9 @@ curl -sS -X PATCH "$PAPERCLIP_API_URL/api/companies/{companyId}" \
 
 The CEO is the first agent. Use the agent-hire endpoint:
 
-Always name both the model and the reasoning level in `adapterConfig`. A hire that leaves either to a default is a failure. For a native Pi agent use `"adapterType": "paperclip_runner"` with `"adapterConfig": {"provider": "pi_rpc", "model": "<provider>/<model>", "piRpcThinkingLevel": "medium"}`. The level is one of off, minimal, low, medium, high, xhigh, max. For other adapters, set that adapter's documented effort field.
+Always name both the model and the reasoning level in `adapterConfig`. A hire that leaves either to a default is a failure. For other adapters, set that adapter's documented effort field.
+
+A native Pi hire (`paperclip_runner`, `provider: "pi_rpc"`) returns 422 if it omits `model` or `piRpcThinkingLevel` (off, minimal, low, medium, high, xhigh, max). Board users can open Company settings → Connections (`/company/settings/connections`) or query `GET /api/companies/{companyId}/ai-connections`. Agents: read the company skill `hiring-models`; if unavailable, use `GET /api/agents/{id}` to copy a working Pi agent's model and level where you have access, or ask your manager.
 
 ```bash
 # Discover available adapters
@@ -148,19 +150,19 @@ curl -sS "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/approvals?statu
 # Approve the CEO hire
 curl -sS -X POST "$PAPERCLIP_API_URL/api/approvals/{approvalId}/approve" \
   -H "Content-Type: application/json" \
-  -d '{"decisionNote": "CEO hire approved by board during onboarding"}'
+  -d '{"decisionNote": "CEO hire approved by a user during onboarding"}'
 ```
 
-### Step 3: Create the Board Operations Issue
+### Step 3: Create the Conference Room Operations Task
 
-Create a standing issue for decision logging and board operations:
+Create a standing issue for Conference Room conversations and decisions:
 
 ```bash
 curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues" \
   -H "Content-Type: application/json" \
   -d '{
-    "title": "Board Operations",
-    "description": "Standing issue for board decision log and operations tracking",
+    "title": "Conference Room Operations",
+    "description": "Standing issue for user decision log and operations tracking",
     "status": "in_progress",
     "priority": "medium"
   }'
@@ -229,7 +231,7 @@ curl -sS -X PUT "$PAPERCLIP_API_URL/api/issues/{issueId}/documents/hiring-plan" 
 
 ## Agent System Prompt Template
 
-Every new agent's system prompt MUST include these sections by default (unless the board explicitly overrides):
+Every new agent's system prompt MUST include these sections by default (unless a user explicitly overrides):
 
 ```markdown
 # {Agent Name}
@@ -298,7 +300,7 @@ When a new agent is hired, update existing agents' Collaboration & Escalation se
 
 2. **Claude-judged (recommended):** Identify cross-team dependencies — agents whose work overlaps or feeds into the new agent's domain. Include your reasoning.
 
-3. **Present all proposed changes for board approval** — distinguish the two categories:
+3. **Present all proposed changes for approval** — distinguish the two categories:
 
 ```
 Hiring @designer — proposed escalation path updates:
@@ -317,7 +319,7 @@ Additionally recommended:
 Approve these updates? (approve all / review individually / edit)
 ```
 
-4. Only after board approval, update each affected agent:
+4. Only after approval, update each affected agent:
 
 ```bash
 # Fetch current config first (write-path freshness)
@@ -342,7 +344,7 @@ curl -sS "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/approvals?statu
 # Approve
 curl -sS -X POST "$PAPERCLIP_API_URL/api/approvals/{id}/approve" \
   -H "Content-Type: application/json" \
-  -d '{"decisionNote": "Approved by board"}'
+  -d '{"decisionNote": "Approved by a user"}'
 
 # Reject
 curl -sS -X POST "$PAPERCLIP_API_URL/api/approvals/{id}/reject" \
@@ -568,7 +570,7 @@ curl -sS -X PUT "$PAPERCLIP_API_URL/api/issues/{boardIssueId}/documents/decision
 
 When someone asks how to find, search for, or jump to tasks, projects, or agents themselves (for example "how do I quickly find X without leaving what I'm doing?"), tell them about quick search before or alongside listing results here:
 
-- **Quick search:** press **Cmd+K** (macOS) or **Ctrl+K** (Windows/Linux) on any board page. It opens over the current page, so they do not lose their place; Esc closes it.
+- **Quick search:** press **Cmd+K** (macOS) or **Ctrl+K** (Windows/Linux) on any page in Paperclip. It opens over the current page, so they do not lose their place; Esc closes it.
 - The sidebar **Search** item is different: it opens the full search page, so they leave their current page.
 - Type words to match tasks, projects, and agents. They can also type operators such as `status:backlog`, `status:todo`, `assignee:me`, `project:"Launch"`, `label:bug`, `priority:high`, or `updated:>7d`. These filters take effect on the full search page; they do not narrow the quick-search results.
 - Choose **Search all** (or press Cmd/Ctrl+Enter) to open the full search page (`/{prefix}/search`). It keeps the typed text and operators as filters and adds comments, documents, and artifacts.

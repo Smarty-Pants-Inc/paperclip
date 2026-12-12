@@ -31,6 +31,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { AgentStatusBadge } from "./StatusBadge";
+import { agentDisplayStatus } from "@/lib/agent-status-presentation";
 import { agentsApi } from "../api/agents";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
@@ -318,7 +319,7 @@ export function AgentActionButtons({
       try {
         return await agentsApi.create(resolvedCompanyId, payload);
       } catch (error) {
-        if (error instanceof ApiError && error.status === 409 && error.message.includes("requires board approval")) {
+        if (error instanceof ApiError && error.status === 409 && /requires (?:board )?approval/i.test(error.message)) {
           const hire = await agentsApi.hire(resolvedCompanyId, payload);
           return hire.agent;
         }
@@ -651,7 +652,7 @@ export function AgentActionButtons({
       {terminateDialog}
       {showStatus && (
         <span className="hidden sm:inline">
-          <AgentStatusBadge status={agent.status} />
+          <AgentStatusBadge status={agentDisplayStatus(agent)} />
         </span>
       )}
       {children}

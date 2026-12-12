@@ -20,8 +20,9 @@ async function geometry(page: Page, safe = 34) {
   await expect.poll(async () => Math.abs((await bar(page).boundingBox())!.y - (viewport.height - Math.max(8, safe) - 48))).toBeLessThanOrEqual(1);
   const box = (await bar(page).boundingBox())!;
   expect(Math.abs(box.height - 48)).toBeLessThanOrEqual(1);
-  expect(Math.abs(box.x - 14)).toBeLessThanOrEqual(1);
-  expect(Math.abs(viewport.width - box.x - box.width - 14)).toBeLessThanOrEqual(1);
+  const expectedWidth = Math.min(320, viewport.width - 28);
+  expect(Math.abs(box.width - expectedWidth)).toBeLessThanOrEqual(1);
+  expect(Math.abs(box.x - (viewport.width - expectedWidth) / 2)).toBeLessThanOrEqual(1);
   expect(Math.abs(viewport.height - box.y - box.height - Math.max(8, safe))).toBeLessThanOrEqual(1);
   const items = nav(page).locator("a, button");
   await expect(items).toHaveCount(4);

@@ -1,3 +1,4 @@
+import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -75,6 +76,7 @@ import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
+import type { AuthorizationActor } from "./authorization.js";
 import { issueService } from "./issues.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -163,6 +165,7 @@ async function resolveRoutineResponsibleUserId(db: Db, companyId: string, actorU
 }
 
 type Actor = {
+  workspaceSelectionActor?: AuthorizationActor;
   agentId?: string | null;
   agentCompanyId?: string;
   userId?: string | null;
@@ -688,6 +691,13 @@ function isRoutineUuidInput(id: string): boolean {
   return /^(?:[0-9a-f]{4}-?){7}[0-9a-f]{4}$/i.test(value);
 }
 
+// A paused assignee only delays the work: the wake layer saved the refused
+// wake as a wait on the task, and resuming the agent starts the task.
+function isPausedAssigneeRefusal(error: unknown) {
+  return error instanceof HttpError && error.status === 409
+    && (error.details as { reason?: unknown } | null | undefined)?.reason === "paused";
+}
+
 export function routineService(
   db: Db,
   deps: {
@@ -991,43 +1001,13 @@ export function routineService(
     await assertAgentInteraction(executor, { companyId: routine.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId,
       operation: "assign", targetAgentId: routine.assigneeAgentId, parentIssueId: routine.parentIssueId, lock: true });
     const snapshot = await buildRoutineRevisionSnapshot(executor, routine);
-    const nextRevisionNumber = routine.latestRevisionId ? routine.latestRevisionNumber + 1 : 1;
-    const now = new Date();
-    const [revision] = await executor
-      .insert(routineRevisions)
-      .values({
-        companyId: routine.companyId,
-        routineId: routine.id,
-        revisionNumber: nextRevisionNumber,
-        title: snapshot.routine.title,
-        description: snapshot.routine.description,
-        snapshot,
-        changeSummary: options.changeSummary ?? null,
-        restoredFromRevisionId: options.restoredFromRevisionId ?? null,
-        createdByAgentId: actor.agentId ?? null,
-        createdByUserId: actor.userId ?? null,
-        createdByRunId: actor.runId ?? null,
-        responsibleUserId: snapshot.routine.responsibleUserId ?? null,
-        createdAt: now,
-      })
-      .returning();
-
-    const [updatedRoutine] = await executor
-      .update(routines)
-      .set({
-        latestRevisionId: revision.id,
-        latestRevisionNumber: nextRevisionNumber,
-        updatedAt: now,
-      })
-      .where(eq(routines.id, routine.id))
-      .returning();
-
-    const routineForDocument = updatedRoutine ?? {
-      ...routine,
-      latestRevisionId: revision.id,
-      latestRevisionNumber: nextRevisionNumber,
-      updatedAt: now,
-    };
+    const { revision, routine: routineForDocument } = await persistRoutineRevision(executor, routine, snapshot, {
+      changeSummary: options.changeSummary ?? null,
+      restoredFromRevisionId: options.restoredFromRevisionId ?? null,
+      createdByAgentId: actor.agentId ?? null,
+      createdByUserId: actor.userId ?? null,
+      createdByRunId: actor.runId ?? null,
+    });
     await upsertRoutineDescriptionDocument(executor, routineForDocument, actor, {
       changeSummary: options.changeSummary ?? null,
     });
@@ -1694,6 +1674,38 @@ export function routineService(
       .then((rows) => rows[0]?.issues ?? null);
   }
 
+  // A task kept for a paused assignee has no live run yet, so the live lookup
+  // above cannot see it. Count it as active so an identical trigger does not
+  // add another task while the assignee stays paused.
+  async function findKeptExecutionIssueForPausedAssignee(
+    routine: typeof routines.$inferSelect,
+    executor: Db,
+    dispatchFingerprint: string,
+    assigneeAgentId: string | null,
+    origin: { kind: string; id: string | null },
+  ) {
+    if (!assigneeAgentId) return null;
+    return executor
+      .select({ issue: issues })
+      .from(issues)
+      .innerJoin(agents, and(eq(agents.id, issues.assigneeAgentId), eq(agents.status, "paused")))
+      .where(
+        and(
+          eq(issues.companyId, routine.companyId),
+          eq(issues.originKind, origin.kind),
+          eq(issues.originId, origin.id ?? routine.id),
+          eq(issues.originFingerprint, dispatchFingerprint),
+          eq(issues.assigneeAgentId, assigneeAgentId),
+          eq(issues.status, "todo"),
+          isNull(issues.executionRunId),
+          visibleIssueCondition(),
+        ),
+      )
+      .orderBy(asc(issues.createdAt))
+      .limit(1)
+      .then((rows) => rows[0]?.issue ?? null);
+  }
+
   async function finalizeRun(runId: string, patch: Partial<typeof routineRuns.$inferInsert>, executor: Db = db) {
     return finalizeRoutineRun(executor, runId, patch);
   }
@@ -2000,12 +2012,16 @@ export function routineService(
 
       let createdIssue: Awaited<ReturnType<typeof issueSvc.create>> | null = null;
       try {
-        const activeIssue = await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
-          kind: issueOriginKind,
-          id: issueOriginId,
-          allowLegacyDefault: !creationRunFingerprint,
-        });
-        if (activeIssue && input.routine.concurrencyPolicy !== "always_enqueue") {
+        const activeIssue = input.routine.concurrencyPolicy === "always_enqueue" ? null
+          : await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
+            kind: issueOriginKind,
+            id: issueOriginId,
+            allowLegacyDefault: !creationRunFingerprint,
+          }) ?? await findKeptExecutionIssueForPausedAssignee(input.routine, txDb, dispatchFingerprint, assigneeAgentId, {
+            kind: issueOriginKind,
+            id: issueOriginId,
+          });
+        if (activeIssue) {
           // Coalescing has no cross-connection create or wakeup await.
           await checkInteraction(tx, true);
           const status = input.routine.concurrencyPolicy === "skip_if_active" ? "skipped" : "coalesced";
@@ -2030,6 +2046,7 @@ export function routineService(
           createdIssue = await issueSvc.create(input.routine.companyId, {
             // Lock on create's connection, not the routine's awaiting connection.
             assertCanCreateIssue: (createTx) => checkInteraction(createTx, true),
+            workspaceSelectionActor: input.actor?.workspaceSelectionActor,
             projectId,
             projectWorkspaceId,
             goalId: input.routine.goalId,
@@ -2094,18 +2111,23 @@ export function routineService(
         }
 
         // Keep the dispatch lock until the issue is linked to a queued heartbeat run.
-        await queueIssueAssignmentWakeup({
-          heartbeat,
-          issue: createdIssue,
-          reason: "issue_assigned",
-          mutation: "create",
-          contextSource: "routine.dispatch",
-          responsibleUserId,
-          requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
-          requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
-          requestedByActorCompanyId: interactionActorCompanyId,
-          rethrowOnError: true,
-        });
+        try {
+          await queueIssueAssignmentWakeup({
+            heartbeat,
+            issue: createdIssue,
+            reason: "issue_assigned",
+            mutation: "create",
+            contextSource: "routine.dispatch",
+            responsibleUserId,
+            requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
+            requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
+            requestedByActorCompanyId: interactionActorCompanyId,
+            rethrowOnError: true,
+          });
+        } catch (error) {
+          // Keep the task for a paused assignee; any other refusal removes it below.
+          if (!isPausedAssigneeRefusal(error)) throw error;
+        }
         const updated = await finalizeRun(createdRun.id, {
           status: "issue_created",
           linkedIssueId: createdIssue.id,
@@ -2599,7 +2621,7 @@ export function routineService(
       const nextTitle = patch.title ?? existing.title;
       const nextDescription = patch.description === undefined ? existing.description : patch.description;
       const nextEnv = patch.env === undefined
-        ? existing.env
+        ? undefined
         : patch.env === null
           ? null
           : await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, patch.env, {
@@ -2712,7 +2734,7 @@ export function routineService(
           activityGatePolicy: patch.activityGatePolicy ?? locked.activityGatePolicy,
           activityGateScope: patch.activityGateScope ?? locked.activityGateScope,
           variables: nextVariables,
-          env: nextEnv,
+          env: nextEnv === undefined ? locked.env : nextEnv,
           responsibleUserId: patch.responsibleUserId ?? locked.responsibleUserId ?? responsibleUserId,
           updatedByAgentId: actor.agentId ?? null,
           updatedByUserId: actor.userId ?? null,

@@ -68,6 +68,7 @@ export interface PluginLoginTarget {
 }
 
 export interface EnvironmentCapabilities {
+  sandboxProvider?: string;
   /** Company-visible login environments in manifest preference order, keyed by plugin. */
   pluginLoginTargets?: Record<string, PluginLoginTarget[]>;
   /** Namespaced plugin driver keys that can host a login on a saved agent. */

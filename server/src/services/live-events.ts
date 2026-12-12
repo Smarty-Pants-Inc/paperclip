@@ -1,12 +1,16 @@
 import { EventEmitter } from "node:events";
+import { afterTransactionCommit } from "@paperclipai/db";
 import type { LiveEvent, LiveEventType } from "@paperclipai/shared";
 
 type LiveEventPayload = Record<string, unknown>;
 type LiveEventListener = (event: LiveEvent) => void;
+export type LiveEventSource = { activityId: string } | { runEventId: number };
+type CompanyPublicationListener = (event: LiveEvent, source?: LiveEventSource) => void;
 
 const emitter = new EventEmitter();
 emitter.setMaxListeners(0);
 const allCompanyEvents = Symbol("all-company-live-events");
+let publicationEmitter: EventEmitter | undefined;
 
 let nextEventId = 0;
 
@@ -29,10 +33,13 @@ export function publishLiveEvent(input: {
   companyId: string;
   type: LiveEventType;
   payload?: LiveEventPayload;
-}) {
+}, source?: LiveEventSource) {
   const event = toLiveEvent(input);
   emitter.emit(input.companyId, event);
   emitter.emit(allCompanyEvents, event);
+  if (publicationEmitter) {
+    afterTransactionCommit(() => publicationEmitter?.emit("publication", event, source));
+  }
   return event;
 }
 
@@ -63,4 +70,13 @@ export function subscribeGlobalLiveEvents(listener: LiveEventListener) {
 export function subscribeAllCompanyLiveEvents(listener: LiveEventListener) {
   emitter.on(allCompanyEvents, listener);
   return () => emitter.off(allCompanyEvents, listener);
+}
+
+export function subscribeCompanyLivePublications(listener: CompanyPublicationListener) {
+  const publications = publicationEmitter ??= new EventEmitter().setMaxListeners(0);
+  publications.on("publication", listener);
+  return () => {
+    publications.off("publication", listener);
+    if (publicationEmitter === publications && !publications.listenerCount("publication")) publicationEmitter = undefined;
+  };
 }

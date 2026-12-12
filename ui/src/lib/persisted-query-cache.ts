@@ -41,7 +41,7 @@ function displayData(value: unknown, denied: ReadonlySet<string>, excluded: Read
       if (key === "runtimeConfig") return [key, {}];
       if (key === "adapterConfig") {
         const config = object(item);
-        return [key, Object.fromEntries(["provider", "model", "agent", "acpxAgent", "effort", "modelReasoningEffort", "reasoningEffort", "thinking", "variant"]
+        return [key, Object.fromEntries(["provider", "model", "agent", "acpxAgent", "effort", "modelReasoningEffort", "reasoningEffort", "piRpcThinkingLevel", "thinking", "variant"]
           .filter(field => typeof config?.[field] === "string").map(field => [field, config![field]]).concat(typeof config?.fastMode === "boolean" ? [["fastMode", config.fastMode]] : []))];
       }
       return [key, displayData(item, denied, excluded)];
@@ -77,9 +77,10 @@ export function taskChatFirstFrameRef(key: readonly unknown[]): string | null {
   const tail = (...values: string[]) => rest.length === values.length && values.every((value, index) => rest[index] === value);
   switch (kind) {
     case "comments": return tail("recent") ? ref : null;
-    case "activity":
-      if (tail("recent") || tail("comment-inputs", "batch-ids")) return ref;
-      return rest.length === 3 && rest[0] === "comment-inputs" && rest[1] === "batch" && Array.isArray(rest[2]) ? ref : null;
+    case "activity": return tail("recent") ? ref : null;
+    case "comment-inputs":
+      if (tail("batch-ids")) return ref;
+      return rest.length === 2 && rest[0] === "batch" && Array.isArray(rest[1]) ? ref : null;
     case "runs": return tail("recent-window") ? ref : null;
     case "documents": return tail("plan") ? ref : null;
     case "interactions": case "attachments": case "live-runs": case "active-run": case "work-products": return rest.length === 0 ? ref : null;

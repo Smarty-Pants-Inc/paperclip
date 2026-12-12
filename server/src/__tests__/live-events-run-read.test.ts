@@ -1,4 +1,5 @@
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
+import { secretSafeTaskTitle } from "../services/task-title-secrets.js";
 import { plugins, heartbeatRunEvents } from "@paperclipai/db";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -15,17 +16,67 @@ import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { WebSocket } from "ws";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agentApiKeys, agents, authUsers, companies, companyMemberships, createDb,
-  heartbeatRuns, issueAccessGrants, issueComments, issues, type Db,
+  heartbeatRuns, issueAccessGrants, issueComments, issues, projects, type Db,
 } from "@paperclipai/db";
+import type { LiveEvent } from "@paperclipai/shared";
 import * as schema from "@paperclipai/db/schema/index";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
+import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
+import { idleWorkSnapshot, subscribeIdleWorkSettled } from "../services/task-admission.js";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+
+type RunReadClient = { socket: WebSocket; events: LiveEvent[] };
+
+async function publishThroughSockets(clients: RunReadClient[], publish: () => LiveEvent[]) {
+  const events = publish();
+  if (idleWorkSnapshot().active) {
+    await new Promise<void>(resolve => {
+      const unsubscribe = subscribeIdleWorkSettled(() => { unsubscribe(); resolve(); });
+    });
+  }
+  await Promise.all(clients.map(async ({ socket }) => {
+    const pong = once(socket, "pong");
+    socket.ping();
+    await pong;
+  }));
+  return events;
+}
+
+function receivedFrom(client: RunReadClient, published: LiveEvent[]) {
+  const ids = new Set(published.map(event => event.id));
+  return client.events.filter(event => ids.has(event.id));
+}
+
+async function setRunInterests(client: RunReadClient, runIds: string[], revision = 1) {
+  const message = once(client.socket, "message");
+  client.socket.send(JSON.stringify({ type: "live.interests", version: 1, revision, runIds }));
+  const [bytes] = await message;
+  expect(JSON.parse(bytes.toString())).toMatchObject({ type: "live.subscribed", revision });
+}
+
+const runFrames = [
+  "heartbeat.run.status", "heartbeat.run.event", "heartbeat.run.status", "heartbeat.run.log",
+  "heartbeat.run.status", "heartbeat.run.tool_progress", "heartbeat.run.progress", "heartbeat.run.queued",
+  "heartbeat.run.startup_stage",
+] as const;
+
+function expectedRunFrames(published: LiveEvent[], interested: boolean) {
+  return published.map(event => {
+    if (!interested && (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress")) {
+      return { ...event, type: "heartbeat.run.activity", payload: {
+        runId: event.payload.runId, agentId: event.payload.agentId, lastOutputAt: event.createdAt,
+      } };
+    }
+    return event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress"
+      ? event : { ...event, toastEligible: false };
+  });
+}
 
 describe("live-event run read boundaries", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
@@ -46,6 +97,100 @@ describe("live-event run read boundaries", () => {
     if (previousMasterKey === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY;
     else process.env.PAPERCLIP_SECRETS_MASTER_KEY = previousMasterKey;
     await temporary?.cleanup();
+  });
+
+  async function sessionRunFixture() {
+    const companyId = randomUUID(), viewer = randomUUID(), control = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Session live reads", issuePrefix: `SL${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values([viewer, control].map(id => ({
+      id, name: "Fixture viewer", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date(),
+    })));
+    await db.insert(companyMemberships).values([viewer, control].map(principalId => ({
+      companyId, principalType: "user", principalId, membershipRole: "viewer", status: "active",
+    })));
+    const [project] = await db.insert(projects).values({ companyId, name: "Live project" }).returning({ id: projects.id });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Fixture agent", adapterType: "process" }).returning({ id: agents.id });
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Live task", projectId: project.id, responsibleUserId: control,
+    });
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, issueId, scopeKind: "issue", status: "running",
+    }).returning({ id: heartbeatRuns.id });
+    const target = { runId: run.id, issueId };
+
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, {
+      deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async headers => {
+        const userId = headers.get("x-fixture-session");
+        return userId === viewer || userId === control ? { user: { id: userId }, session: { id: randomUUID(), userId } } : null;
+      },
+    });
+    onTestFinished(async () => {
+      await Promise.all([...wss.clients].map(client => {
+        const closed = new Promise<void>(resolve => client.on("close", resolve));
+        client.terminate();
+        return closed;
+      }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void })
+        .close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    async function connect(headers: Record<string, string> = { "x-fixture-session": viewer }): Promise<RunReadClient> {
+      const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`, { headers });
+      const events: LiveEvent[] = [];
+      socket.on("message", bytes => events.push(JSON.parse(bytes.toString())));
+      await once(socket, "open");
+      return { socket, events };
+    }
+    async function connectViewers() {
+      const [interested, uninterested, legacy, unaffected] = await Promise.all([
+        connect(), connect(), connect(), connect({ "x-fixture-session": control }),
+      ]);
+      await Promise.all([setRunInterests(interested, [target.runId]), setRunInterests(uninterested, [])]);
+      return [interested, uninterested, legacy, unaffected];
+    }
+    const setMembership = (status: "suspended" | "archived") => db.update(companyMemberships).set({ status })
+      .where(eq(companyMemberships.principalId, viewer));
+    const publish = (type: LiveEvent["type"]) => publishLiveEvent({
+      companyId, type, payload: {
+        runId: target.runId, agentId: agent.id,
+        ...(type === "heartbeat.run.status" ? { status: "running" } : {}),
+        ...(type === "heartbeat.run.log" ? { chunk: "fixture transcript" } : {}),
+      },
+    });
+    const publishRun = () => runFrames.map(type => publish(type));
+    return { companyId, viewer, connectViewers, setMembership, publishRun };
+  }
+
+  function expectRunProjections([interested, uninterested, legacy, control]: RunReadClient[],
+    published: LiveEvent[], viewerAllowed: boolean, controlAllowed = true) {
+    for (const [name, client] of Object.entries({ interested, uninterested, legacy })) {
+      expect.soft(receivedFrom(client, published), name).toEqual(viewerAllowed ? expectedRunFrames(published, name !== "uninterested") : []);
+    }
+    expect.soft(receivedFrom(control, published), "unaffected viewer").toEqual(controlAllowed ? expectedRunFrames(published, true) : []);
+  }
+
+  it("ignores an older open authorization scope when checking a live session event", async () => {
+    const f = await sessionRunFixture();
+    const sockets = await f.connectViewers();
+    const access = authorizationService(db);
+    const canReadCompany = async () => (await access.decide({
+      actor: { type: "board", userId: f.viewer, source: "session" }, action: "company_scope:read",
+      resource: { type: "company", companyId: f.companyId },
+    })).allowed;
+    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), true);
+    await withFreshAuthorizationReads(async () => {
+      expect(await canReadCompany()).toBe(true);
+      await f.setMembership("suspended");
+      expect(await withFreshAuthorizationReads(canReadCompany)).toBe(false);
+      expect(await canReadCompany()).toBe(true);
+      expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), false);
+    });
+    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), false);
   });
 
   it.each(["ready", "disabled", "error", "upgrade_pending"] as const)("restores a structured activation for an installed %s plugin", async status => {
@@ -340,7 +485,8 @@ describe("live-event run read boundaries", () => {
         expect(JSON.stringify(payload)).not.toContain(registered.slice(0, 9));
       }
       const titleWithPath = `${homedir()}/notify-task ${registered}`;
-      await db.update(issues).set({ title: titleWithPath }).where(eq(issues.id, issueId));
+      // Titles reach storage only through the secret check on write.
+      await db.update(issues).set({ title: await secretSafeTaskTitle(db, { companyId, issueId, title: titleWithPath }) }).where(eq(issues.id, issueId));
       const deliverTitle = async (action: string) => {
         const message = once(socket, "message");
         publishLiveEvent({ companyId, type: "activity.logged", payload: { action, entityType: "issue", entityId: issueId,
@@ -367,7 +513,8 @@ describe("live-event run read boundaries", () => {
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: registered }).returning();
       failRedaction = true;
       const refused = await deliver(comment.id, registered);
-      expect(refused.issueTitle).toBeNull();
+      // A failed comment check drops only the preview; the stored title is already secret-free.
+      expect(refused.issueTitle).toBe(maskedTitle?.issueTitle);
       expect(refused.notificationDetails).not.toHaveProperty("bodySnippet");
       expect(JSON.stringify(refused)).not.toContain(registered);
     } finally {
@@ -413,14 +560,16 @@ describe("live-event run read boundaries", () => {
       for (let event = 0; event < 3; event += 1) {
         for (const message of await deliver()) expect(message.payload.issueTitle).toBe("Review ***REDACTED***");
       }
-      expect(registryQueries).toHaveLength(6);
-      expect(resolve).toHaveBeenCalledTimes(3);
+      // Titles are secret-free at rest, so alerts read no run history for them.
+      expect(registryQueries).toHaveLength(0);
+      expect(resolve).not.toHaveBeenCalled();
+      // A secret registered after the title was saved is removed from the stored title.
       const nextSecret = "newly-registered-fanout-value";
-      await registry.register(companyId, run.id, nextSecret);
       await db.update(issues).set({ title: `Review ${nextSecret}` }).where(eq(issues.id, issueId));
+      await registry.register(companyId, run.id, nextSecret);
       for (const message of await deliver()) expect(message.payload.issueTitle).toBe("Review ***REDACTED***");
-      expect(registryQueries).toHaveLength(8);
-      expect(resolve).toHaveBeenCalledTimes(5);
+      expect(registryQueries).toHaveLength(0);
+      expect(resolve).not.toHaveBeenCalled();
     } finally {
       resolve.mockRestore();
       sockets.forEach(socket => socket.terminate());
@@ -454,13 +603,15 @@ describe("live-event run read boundaries", () => {
     const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
     try {
       await once(socket, "open");
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: "Bounded comment body" }).returning();
       const received = once(socket, "message");
-      publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.updated", entityType: "issue", entityId: issueId,
-        actorType: "system", details: { status: "blocked" } } });
+      publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.comment_added", entityType: "issue", entityId: issueId,
+        actorType: "system", details: { commentId: comment.id, status: "blocked" } } });
       const [bytes] = await received;
       const event = JSON.parse(bytes.toString());
-      expect(event.payload.issueTitle).toBeNull();
-      expect(event.payload.notificationDetails).toEqual({ status: "blocked" });
+      // Over budget, the comment preview is hidden but the task keeps its name.
+      expect(event.payload.issueTitle).toBe("Bounded title");
+      expect(event.payload.notificationDetails).not.toHaveProperty("bodySnippet");
       expect(registryQueries).toHaveLength(2);
       expect(resolve).not.toHaveBeenCalled();
       await db.$client.unsafe('ANALYZE heartbeat_runs');
@@ -486,7 +637,8 @@ describe("live-event run read boundaries", () => {
       publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.updated", entityType: "issue", entityId: oversizedIssue,
         actorType: "system", details: { status: "blocked" } } });
       const [oversizedBytes] = await oversizedMessage;
-      expect(JSON.parse(oversizedBytes.toString()).payload.issueTitle).toBeNull();
+      // Registration removed the secret from the stored title.
+      expect(JSON.parse(oversizedBytes.toString()).payload.issueTitle).toBe("***REDACTED***");
       expect(resolve).not.toHaveBeenCalled();
     } finally {
       resolve.mockRestore();

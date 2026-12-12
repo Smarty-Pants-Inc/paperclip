@@ -1,0 +1,49 @@
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/run-terminal-statuses.js";
+
+/**
+ * Lease metadata, written once, before a release that stops and keeps a sandbox closes
+ * a warm session held on it: the close is owed, since when, and how many tries failed.
+ * It names its lease, so a copy that a provider echoes onto a later lease of the same
+ * box owes nothing.
+ */
+export const WARM_CLOSE_OWED_KEY = "warmCloseOwed";
+/** How long a release keeps a sandbox running for a busy or failing warm close, from the mark, before it stops and keeps it. */
+export const WARM_CLOSE_HOLD_MS = 5 * 60_000;
+export type WarmCloseOwed = { leaseId: string; since: string; failedCloses: number };
+
+/** The close this lease owes, when its marker names this lease. */
+export function readWarmCloseOwed(lease: { id: string; metadata: Record<string, unknown> | null }): WarmCloseOwed | null {
+  const owed = lease.metadata?.[WARM_CLOSE_OWED_KEY];
+  if (!owed || typeof owed !== "object" || Array.isArray(owed)) return null;
+  const record = owed as Record<string, unknown>;
+  if (record.leaseId !== lease.id || typeof record.since !== "string" || !Number.isFinite(Date.parse(record.since))) return null;
+  return { leaseId: lease.id, since: record.since,
+    failedCloses: typeof record.failedCloses === "number" ? record.failedCloses : 0 };
+}
+
+/**
+ * A finished run of this agent on this task whose sandbox is still held for a warm
+ * close it owes (running, busy or retried). The task's next run stays queued until that
+ * release stops and keeps the sandbox, then resumes it with the saved session. The
+ * release bounds the hold (WARM_CLOSE_HOLD_MS from the mark, never renewed).
+ */
+export async function runOwingWarmClose(db: Db, input: {
+  companyId: string; agentId: string; issueId: string; runId: string;
+}): Promise<string | null> {
+  const [owing] = await db.select({ runId: heartbeatRuns.id }).from(environmentLeases)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
+      eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+    .where(and(
+      eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.issueId, input.issueId),
+      eq(environmentLeases.status, "active"),
+      eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+      sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
+      sql`${environmentLeases.metadata}->${WARM_CLOSE_OWED_KEY}->>'leaseId' = ${environmentLeases.id}::text`,
+      ne(environmentLeases.heartbeatRunId, input.runId),
+      inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+    )).limit(1);
+  return owing?.runId ?? null;
+}

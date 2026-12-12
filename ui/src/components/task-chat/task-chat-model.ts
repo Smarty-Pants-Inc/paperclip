@@ -13,6 +13,8 @@
  * CSS motion tokens in ui/src/index.css.
  */
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
+import type { RunWorkMark } from "@/api/activity";
+import type { NativeRunReasoningSource } from "@/components/transcript/useNativeRunReasoning";
 import type {
   Issue,
   TaskBrowser,
@@ -203,6 +205,19 @@ export interface TaskChatMessageItem {
   runAgentId?: string | null;
   /** Raw comment timestamp (ISO) — the collapsed system row shows relative time. */
   createdAtIso?: string;
+}
+
+export interface TaskChatWorkHistory {
+  label?: string;
+  inspect: () => void;
+  message?: string;
+  /** Text-free work marks for one settled segment until its full history is available. */
+  compact?: {
+    source: NativeRunReasoningSource;
+    marks: readonly RunWorkMark[];
+    startMs: number;
+    endMs: number;
+  };
 }
 
 /** Collapsed chain-of-thought (ACP agent_thought_chunk). */
@@ -460,6 +475,8 @@ export interface TaskChatProviderActivityItem {
   outputTruncated?: boolean;
   /** Index of the latest provider event coalesced into this activity. */
   transcriptIndex?: number;
+  /** First provider event coalesced into this activity. */
+  eventSeq?: number;
   /** Provider activity identity, e.g. the delegation id for a subagent. */
   activityId?: string;
   /** Delegation (subagent) execution that made this tool call. */
@@ -636,6 +653,7 @@ export type TaskChatTurnChildItem =
   | TaskChatActivityPhaseItem
   | TaskChatPlanDocumentItem
   | Extract<TaskChatItem, { kind: "task_handoff" }>
+  | TaskChatTaskCreatedItem
   | TaskChatProtocolItem;
 
 /**
@@ -669,12 +687,18 @@ export interface TaskChatTurnItem {
   /** The answer, not its identity header, owns the run's terminal notice. */
   footerNotice?: TaskChatMarkerItem | TaskChatMessageItem;
   footerRetryMarker?: TaskChatMarkerItem;
+  /** A saved final owns its footer, but has not received the run's finish. */
+  awaitingRunFinish?: boolean;
   waitingLabel?: string | null;
   finishedAtMs?: number | null;
   /** New-runner turns keep identity above their ordered timeline. */
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
+  /** The posted reply owns this segment’s final text. */
+  hasSavedReply?: boolean;
+  /** Inspect the full activity of a compact, saved reply on demand. */
+  workHistory?: TaskChatWorkHistory;
   /** Durable response shown after the ordered Paperclip Runner timeline. */
   finalResponse?: TaskChatMessageItem;
   /** MCP servers the harness could not start for this run (run-health banner). */
@@ -689,6 +713,7 @@ export interface TaskChatTurnItem {
     tokensLabel?: string;
     /** Failed/interrupted turns get a ✗ affordance instead of ✓. */
     failed?: boolean;
+    cancelled?: boolean;
     personStopped?: boolean;
   };
 }
@@ -698,6 +723,8 @@ export interface TaskChatTaskCreatedItem {
   kind: "task_created";
   task: Pick<Issue, "id" | "identifier" | "title" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "unblockDescriptor" | "blockedInboxAttention" | "interruption">;
   isSubtask: boolean;
+  originRunId?: string | null;
+  atMs?: number;
   timestamp: string;
 }
 

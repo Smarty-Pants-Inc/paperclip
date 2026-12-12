@@ -14,6 +14,7 @@
 
 import {
   isRetryableUpstreamFailure,
+  isTransientUpstreamHttpStatus,
   isUpstreamBadGatewayFailureCode,
 } from "@paperclipai/shared";
 import { CancelledError } from "@tanstack/react-query";
@@ -203,6 +204,19 @@ function isRetryableUpstreamBadGateway(err: unknown): boolean {
 }
 
 /**
+ * A remote MCP app answered Paperclip with its own outage or rate-limit status
+ * (5xx, 408, 425 or 429), which Paperclip relays as a structured 502. The
+ * server already treats this as an expected connection failure, not a
+ * Paperclip fault; the UI still shows the message.
+ */
+export function isRemoteMcpAppUnavailableError(err: unknown): boolean {
+  if (!isStructuredUpstreamBadGateway(err)) return false;
+  if (!structuredApplicationCodes(err).includes("mcp_remote_http_error")) return false;
+  const status = record(record(record(err)?.body)?.details)?.status;
+  return typeof status === "number" && isTransientUpstreamHttpStatus(status);
+}
+
+/**
  * True for a machine code (`tenant_app_unavailable`, `WORKER_UNAVAILABLE`,
  * `TIMEOUT`) rather than a sentence a person wrote. Single readable words such
  * as "Forbidden" are not codes.
@@ -319,6 +333,22 @@ export function errorRetryAfterMs(err: unknown): number | null {
 // --- Copy -----------------------------------------------------------------------------
 
 /**
+ * Copy for a task, comment or message over the server's size limit for one
+ * piece of text. `schema_fence_parse_error` has this one meaning, and the
+ * server sends the limit with it.
+ */
+function textTooLongCopy(err: unknown): { title: string; body: string } | null {
+  const details = record(record(record(err)?.body)?.details);
+  if (!details || details.code !== "schema_fence_parse_error") return null;
+  const maxChars = details.maxChars;
+  const limit = typeof maxChars === "number" ? ` of ${maxChars.toLocaleString("en-US")} characters` : "";
+  return {
+    title: "Too long to save",
+    body: `This text is over the limit${limit}. Shorten it and try again.`,
+  };
+}
+
+/**
  * User-facing copy for any error. Never returns a raw `snake_case` code:
  * known codes use the table above, readable server messages pass through for
  * client errors, and everything else uses the copy for its kind.
@@ -328,7 +358,7 @@ export function describeError(err: unknown, options: DescribeErrorOptions = {}):
   const retryable = isStructuredUpstreamBadGateway(err)
     ? isRetryableUpstreamBadGateway(err)
     : (kind === "transient" || kind === "unknown");
-  const coded = errorCodes(err).map((code) => CODE_COPY[code]).find(Boolean);
+  const coded = textTooLongCopy(err) ?? errorCodes(err).map((code) => CODE_COPY[code]).find(Boolean);
   const fallback = KIND_COPY[kind];
 
   let body: string;

@@ -3,7 +3,7 @@ import type { TranscriptContentVersion, TranscriptEntry, UIAdapterModule } from 
 import { parseCodexStdoutLine, buildPaperclipRunnerConfig } from "@paperclipai/adapter-codex-local/ui";
 import { CodexLocalConfigFields } from "../codex-local/config-fields";
 import { isRunLogOnlyProviderEvent } from "@/components/transcript/run-log-only-events";
-import { createBridgeCallPairing, type BridgeCallPairing } from "@/components/transcript/bridge-call-pairing";
+import { createBridgeCallPairing, type BridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
 import { summarizeToolInput } from "@/components/task-chat/transcript-adapter";
 
 type JsonRecord = Record<string, unknown>;
@@ -143,6 +143,7 @@ export function canonicalRunnerContentVersion(event: JsonRecord): TranscriptCont
   if (!at && !sequenced) return undefined;
   return {
     at,
+    ...(event.eventType === "item.completed" && typeof event.sourceEventId === "string" ? { sourceEventId: event.sourceEventId } : {}),
     ...(sequenced ? { sequence, scope: JSON.stringify([event.sourceInstanceId ?? event.normalizedSessionId ?? null, event.sourceSeq === undefined ? event.turnId ?? null : null]) } : {}),
     completed: /\.(completed|failed|cancelled|interrupted|closed)$/.test(text(event.eventType)),
   };

@@ -28,8 +28,14 @@ import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
+import { lockAgentWork } from "./hiring-manager.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
+  // A new manager only: a write that keeps reportsTo (a rollback, for example) adds no report.
+  if (data.reportsTo) {
+    const [current] = await tx.select({ companyId: agents.companyId, reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, id));
+    if (current && current.reportsTo !== data.reportsTo) await lockAgentWork(tx, current.companyId, data.reportsTo);
+  }
   const pluginOrigin = currentPluginInteractionOrigin();
   if (pluginOrigin) options = { ...options, recordRevision: { ...options?.recordRevision,
     createdByAgentId: pluginOrigin.agentId, createdByUserId: null, source: options?.recordRevision?.source ?? "plugin_agent" } };
@@ -48,7 +54,7 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     operation: "mention", texts: changedConfigurationText(data, existing) });
   if (data.permissions !== undefined) data = { ...data, permissions: preserveAgentInteractionPermissions(existing.permissions, data.permissions) };
   if (options?.recordRevision?.createdByAgentId && data.budgetMonthlyCents !== undefined && data.budgetMonthlyCents !== existing.budgetMonthlyCents) {
-    throw forbidden("Only board operators can change agent budgets");
+    throw forbidden("Only users can change agent budgets");
   }
   await notifyAttentionRetentionWork(db, { companyId: existing.companyId });
   const id = existing.id;
@@ -56,7 +62,7 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   if (existing.status === "pending_approval" && !options?.allowPendingApprovalConfigUpdate) {
     const changedFields = changedPendingApprovalConfigFields(agentRecordQueries(db).normalizeAgentRow(existing), data);
     if (changedFields.length > 0) {
-      throw conflict("Pending approval agent configuration cannot be changed before board approval", {
+      throw conflict("Pending approval agent configuration cannot be changed before approval", {
         code: "pending_approval_agent_config_frozen",
         agentId: id,
         fields: changedFields,

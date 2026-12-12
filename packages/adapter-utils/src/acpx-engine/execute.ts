@@ -148,6 +148,7 @@ import type {
   TurnCompletion,
 } from "./run-contracts.js";
 import { createRunResourceLedger } from "./run-resource-ledger.js";
+import { resolveAcpxThinkingEffort } from "./thinking-effort.js";
 import { acpxAccountingModel } from "./accounting-model.js";
 import { settleAcpRun, type SettlementSteps } from "./settlement-sequence.js";
 import {
@@ -1554,15 +1555,6 @@ export function resolveStalledToolTimeoutMs(
   return Math.max(ACPX_STALLED_TOOL_TIMEOUT_MS, ...toolBounds.map((value) => value + ACPX_STALLED_TOOL_MARGIN_MS));
 }
 
-function normalizeRequestedThinkingEffort(config: Record<string, unknown>): string {
-  return (
-    asString(config.modelReasoningEffort, "") ||
-    asString(config.reasoningEffort, "") ||
-    asString(config.thinkingEffort, "") ||
-    asString(config.effort, "")
-  ).trim();
-}
-
 function buildCodexStartupConfig(input: {
   existingConfig: string | undefined;
   requestedModel: string;
@@ -2025,7 +2017,7 @@ async function buildRuntime(input: {
   const permissionMode = normalizePermissionMode(config);
   const nonInteractivePermissions = normalizeNonInteractivePermissions(config);
   const requestedModel = asString(config.model, "").trim();
-  const requestedThinkingEffort = normalizeRequestedThinkingEffort(config);
+  const requestedThinkingEffort = resolveAcpxThinkingEffort(config);
   const fastMode = acpxAgent === "codex" && config.fastMode === true;
   const runtimeMcpServers = input.ctx.runtimeMcp?.getServers() ?? [];
   const mcpIdentity = runtimeMcpServers.map(({ name, url, connectionId }) => ({
@@ -2122,8 +2114,10 @@ async function buildRuntime(input: {
     // are absent from tempKeysApplied and keep their compatibility protection.
     if (!scratchKeys.has(key) || value !== scratch.dir) resolvedAdapterEnv[key] = value;
   }
-  if (acpxAgent === "claude" && isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)) {
-    env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS);
+  // The controller's own provider settings are a fallback only for a local target.
+  const providerFallbackEnv: NodeJS.ProcessEnv = executionTargetIsRemote ? {} : process.env;
+  if (acpxAgent === "claude" && isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? providerFallbackEnv.ANTHROPIC_BASE_URL)) {
+    env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? providerFallbackEnv.ANTHROPIC_CUSTOM_HEADERS);
     resolvedAdapterEnv.ANTHROPIC_CUSTOM_HEADERS = env.ANTHROPIC_CUSTOM_HEADERS;
   }
   if (authToken) env.PAPERCLIP_API_KEY = authToken;

@@ -10,14 +10,13 @@ const labels: Record<ProviderFailure["category"], string> = {
 };
 
 export function providerFailureTitle(failure: ProviderFailure) {
-  const provider = ({ anthropic: "Claude", openai: "OpenAI", sandbox: "Sandbox provider" } as Record<string, string>)[failure.provider] ?? failure.provider;
+  const provider = ({ anthropic: "Claude", openai: "OpenAI", antigravity: "Google Antigravity", google: "Google", sandbox: "Sandbox provider" } as Record<string, string>)[failure.provider] ?? failure.provider;
   return `${provider}: ${labels[failure.category]}`;
 }
 
 export function ProviderFailureNotice({ failure, actions, children, className }: {
   failure: ProviderFailure; actions?: ReactNode; children?: ReactNode; className?: string;
 }) {
-  const provider = ({ anthropic: "Claude", openai: "OpenAI", antigravity: "Google Antigravity", google: "Google", sandbox: "Sandbox provider" } as Record<string, string>)[failure.provider] ?? failure.provider;
   return (
     <InlineBanner tone="danger" title={providerFailureTitle(failure)} actions={actions} className={className}>
       <div className="flex flex-col gap-2">

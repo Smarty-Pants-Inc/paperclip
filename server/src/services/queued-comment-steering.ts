@@ -13,12 +13,13 @@ export async function deliverSteeredMessage(db: Db, input: {
   messageId: string;
   message: string;
   identity: RunIdentityContext | null;
+  expectedTurnId?: string;
   onAcknowledged?: () => Promise<void>;
 }) {
   return await storedSteeringAcknowledgement(input.executor ?? db, input.identity ?? {
     companyId: input.companyId, runId: input.runId, messageId: input.messageId,
-  }) ?? await steerNativeSession({
-    runId: input.runId, correlationId: input.messageId, message: input.message,
+  }, input.expectedTurnId) ?? await steerNativeSession({
+    runId: input.runId, correlationId: input.messageId, message: input.message, expectedTurnId: input.expectedTurnId,
     onAcknowledged: input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined),
   });
 }

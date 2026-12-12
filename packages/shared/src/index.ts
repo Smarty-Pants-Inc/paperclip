@@ -1,3 +1,16 @@
+export {
+  COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
+  DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,
+  type ComputerFileUploadContentEncoding,
+  type ComputerFileUploadTarget,
+  type CreateComputerFileUploadSessionResponse,
+  type CommitComputerFileUploadResponse,
+} from "./types/computer-file-upload.js";
+export {
+  computerFileUploadContentEncodingSchema,
+  createComputerFileUploadSessionSchema,
+  type CreateComputerFileUploadSessionInput,
+} from "./validators/computer-file-upload.js";
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export { CASE_HANDOFF_STATES, handoffCaseSchema, agentCaseHandoffSchema, doneCaseHandoffSchema, caseWorkflowDocumentTextSchema, caseInitialDocumentSchema, caseInitialDocumentsSchema, type CaseInitialDocument, type CaseHandoffState, type CaseHandoffDestinationKind, type AgentCaseHandoffInput, type DoneCaseHandoffInput, type HandoffCaseInput, type HandoffCaseResult, type CaseHandoff, type CaseWorkflowTransition } from "./case-handoffs.js";
 export * from "./slack-app-manifest.js";
@@ -332,6 +345,7 @@ export {
   connectionMethodRequiresConfiguration,
   connectionMethodSupportsCatalogSetup,
   connectionMethodSupportsAutomaticOAuth,
+  connectionMethodUsesManagedConnector,
   credentialConfigPath,
   connectionCredentialConfigPath,
   getAppDefinitionForUrl,
@@ -339,9 +353,11 @@ export {
   getAvailableConnectionMethod,
   getAvailableConnectionMethods,
   getConnectableAppDefinition,
+  getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
   isConnectableAppSlug,
   isAppStoreVisibleSlug,
+  isRetiredReconnectableConnectionMethod,
   listPluginAppDefinitions,
   recommendedDefaultsForApp,
   resolveConnectionMethodServerUrl,
@@ -355,7 +371,13 @@ export {
   pluginAppSlug,
   reviewedToolRisk,
 } from "./plugin-apps.js";
-export { isConnectorFeatureEnabled, nativeConnectorRequiresCustomerOAuthApp } from "./connector-availability.js";
+export {
+  isConnectorFeatureEnabled,
+  nativeConnectorRequiresCustomerOAuthApp,
+  nativeConnectorYieldsToAggregators,
+  type NativeConnectorYieldOptions,
+  type NativeConnectorYieldOverride,
+} from "./connector-availability.js";
 export { getAppDefinitionForApplicationKey } from "./connector-identity.js";
 export {
   connectionSetupStateForApp,
@@ -369,6 +391,7 @@ export * from "./google-workspace-connectors.js";
 export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
+export * from "./buffer-connectors.js";
 export * from "./linkedin-connectors.js";
 export {
   BLOCKED_MCP_PROVIDERS,
@@ -1270,6 +1293,7 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentChatDeliveryIntent,
   IssueRecentComments,
   IssueChatBootstrap,
   IssueChatBootstrapItem,
@@ -2182,6 +2206,7 @@ export {
   issueBlockedInboxSeveritySchema,
   issueBlockedInboxStateSchema,
   updateIssueSchema,
+  updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   issueExecutionPolicySchema,
   requiredQualityReviewSchema,
@@ -2395,6 +2420,7 @@ export {
   type AttentionClose,
   type AttentionTransfer,
   ENV_VAR_NAME_RE,
+  secretRuntimeBindingPath,
   looksLikeCredentialToken,
   SECRET_SHAPED_ENV_NAME_ERROR,
   SECRET_SHAPED_ACCESS_ALIAS_ERROR,
@@ -3068,7 +3094,7 @@ export { ACCOUNT_HANDLE_MAX_LENGTH, toAccountHandle } from "./account-handle.js"
 export type { ExecutionContinuationEnvelope } from "./types/execution-continuation.js";
 export type { ExecutionAgentQueue, ExecutionProjection, ExecutionReconciliation, ExecutionBlocker, TaskInterruptionPresentation } from "./types/execution-projection.js";
 
-export { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "./types/execution-projection.js";
+export { EXECUTION_BLOCKER_PERSON_RETRY_ACTION, EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "./types/execution-projection.js";
 export * from "./types/voice-sessions.js";
 export * from "./validators/voice-sessions.js";
 

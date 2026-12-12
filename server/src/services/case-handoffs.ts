@@ -15,6 +15,7 @@ import { authorizationDeniedDetails, authorizationService, type AuthorizationAct
 import { assertActorCanReadCase, assertCaseTrustedForExecution, canActorReceiveCase, retainCaseAccessSource } from "./case-access.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { caseHandoffWaitsForPersonStop } from "./native-runtime/native-person-stop-delivery.js";
 import { issueService } from "./issues.js";
 import { documentService } from "./documents.js";
 import { applyCaseWorkflow, captureCaseWorkflow } from "./case-workflows.js";
@@ -43,7 +44,7 @@ function canonical(value: unknown): string {
 function identity(actor: AuthorizationActor) {
   if (actor.type === "agent" && actor.agentId) return { actorType: "agent" as const, actorId: actor.agentId };
   if (actor.type === "board") return { actorType: "user" as const, actorId: actor.userId ?? "board" };
-  throw forbidden("Authenticated agent or board access required");
+  throw forbidden("Authenticated agent or user access required");
 }
 
 function companyAllowed(actor: AuthorizationActor, companyId: string) {
@@ -649,6 +650,13 @@ export function caseHandoffService(db: Db) {
         const [row] = await tx.select().from(caseHandoffs).where(eq(caseHandoffs.id, handoffId)).for("update");
         if (!row || row.state !== "awaiting_release") return row ?? null;
         if (!issue || !caseRow) throw notFound("Case work no longer exists");
+        // Seam 0233: wait for a person's Stop on this source run, whether it
+        // was recorded by the local route or routed to the execution owner.
+        if (row.sourceRunId) {
+          const [source] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, resultJson: heartbeatRuns.resultJson })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, row.sourceRunId), eq(heartbeatRuns.companyId, row.companyId)));
+          if (source && await caseHandoffWaitsForPersonStop(tx, source)) return row;
+        }
         const updated = await apply(tx, row, caseRow, issue, publications, undefined, cloudAuthority);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.caseHandoffs, row.id);
         return updated;

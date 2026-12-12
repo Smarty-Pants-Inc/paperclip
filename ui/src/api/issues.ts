@@ -53,6 +53,27 @@ import { api, ApiError, detachInflightGet, type RequestOptions } from "./client"
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
+import { markIssueReadComment } from "../lib/issue-queued-comment-queue";
+
+type ChatDelivery = Pick<NonNullable<IssueComment["chatDeliveryIntent"]>, "mode" | "runId">;
+export type QueuedInterruptWitness = {
+  queueId: string; revision: string;
+  target: { commentId: string; revision: string; targetRunId: string | null };
+};
+
+export function queuedInterruptWitness(queue: IssueQueuedCommentQueue, commentId: string): QueuedInterruptWitness {
+  const comment = queue.entries.find(entry => entry.comment.id === commentId)?.comment;
+  if (!queue.queueId || !comment) throw new Error("The queued messages changed. Refresh and try again.");
+  const intent = comment.chatDeliveryIntent;
+  return {
+    queueId: queue.queueId, revision: queue.revision,
+    target: {
+      commentId,
+      revision: intent?.revision ?? new Date(comment.updatedAt).toISOString(),
+      targetRunId: queue.targetRunId,
+    },
+  };
+}
 
 function hasCommentReceipt(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -391,7 +412,11 @@ export const issuesApi = {
     api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
   deleteLabel: (id: string) => api.delete<IssueLabel>(`/labels/${id}`),
   getCore: (id: string, options?: RequestOptions) => api.get<Issue>(`/issues/${id}?view=core`, options),
-  recentComments: (id: string, options?: RequestOptions) => api.get<IssueRecentComments>(`/issues/${id}/recent-comments`, options),
+  recentComments: async (id: string, options?: RequestOptions) => {
+    const recent = await api.get<IssueRecentComments>(`/issues/${id}/recent-comments`, options);
+    recent.comments.forEach(markIssueReadComment);
+    return recent;
+  },
   get: (id: string, options?: RequestOptions) =>
     options
       ? api.get<Issue>(`/issues/${id}`, options)
@@ -566,10 +591,15 @@ export const issuesApi = {
     return api.get<IssueComment[]>(
       `/issues/${id}/comments${qs ? `?${qs}` : ""}`,
       options,
-    );
+    ).then(comments => comments.map(markIssueReadComment));
   },
-  getQueuedComments: (id: string) =>
-    api.get<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments`),
+  getQueuedComments: async (id: string) => {
+    const queue = await api.get<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments`);
+    if (Array.isArray(queue?.entries)) for (const entry of queue.entries) {
+      if (entry?.comment) markIssueReadComment(entry.comment);
+    }
+    return queue;
+  },
   editQueuedComment: (
     id: string,
     commentId: string,
@@ -589,8 +619,14 @@ export const issuesApi = {
     ),
   interruptQueuedComments: (
     id: string,
-    data: { queueId: string; targetRunId: string | null; revision: string },
-  ) => api.post<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments/interrupt`, data),
+    data: QueuedInterruptWitness | { queueId: string; targetRunId: string | null; revision: string },
+  ) => {
+    // Sending a stopped queue uses the displayed queue revision, not a saved Interrupt intent.
+    const body = "target" in data && data.target.targetRunId === null
+      ? { queueId: data.queueId, revision: data.revision, targetRunId: null }
+      : data;
+    return api.post<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments/interrupt`, body);
+  },
   interruptLatestQueuedComments: async (id: string, expectedTargetRunId: string | null): Promise<IssueQueuedCommentQueue> => {
     const queue = await issuesApi.getQueuedComments(id);
     if (!queue.queueId || (queue.targetRunId && queue.targetRunId !== expectedTargetRunId)) {
@@ -603,9 +639,9 @@ export const issuesApi = {
   steerQueuedComment: (
     id: string,
     commentId: string,
-    data: { queueId: string; targetRunId: string; revision: string },
+    data: { queueId: string; targetRunId: string; revision: string; automatic?: boolean },
   ) =>
-    api.post<IssueQueuedCommentQueue>(
+    api.post<IssueQueuedCommentQueue & { steerPendingCommentId?: string }>(
       `/issues/${id}/queued-comments/${commentId}/steer`,
       data,
     ),
@@ -642,8 +678,8 @@ export const issuesApi = {
           data ?? {},
         ),
     ),
-  resumeReview: (id: string, interactionId: string) =>
-    api.post<{ wakeId: string }>(`/issues/${id}/interactions/${interactionId}/resume_review`, {}),
+  resumeReview: (id: string, interactionId: string, offer: string) =>
+    api.post<{ wakeId: string }>(`/issues/${id}/interactions/${interactionId}/resume_review`, { offer }),
   rejectInteraction: (id: string, interactionId: string, reason?: string) =>
     resolveInteractionOnce(
       id,
@@ -701,7 +737,7 @@ export const issuesApi = {
       { verdicts },
     ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
-    api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options),
+    api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options).then(markIssueReadComment),
   listFeedbackVotes: (id: string) =>
     api.get<FeedbackVote[]>(`/issues/${id}/feedback-votes`),
   getCostSummary: (id: string, options: { excludeRoot?: boolean } = {}) => {
@@ -740,16 +776,18 @@ export const issuesApi = {
     attachmentIds?: string[],
     clientRequestId?: string,
     nativeCommand?: "swarm",
+    chatDelivery?: ChatDelivery,
   ) =>
     confirmedCommentResponse(
-      api.post<IssueComment>(`/issues/${id}/comments`, {
+      api.post<IssueComment | { comment: IssueComment }>(`/issues/${id}/comments`, {
         body,
         ...(nativeCommand ? { nativeCommand } : {}),
+        ...(chatDelivery ? { chatDelivery } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),
         ...(attachmentIds?.length ? { attachmentIds } : {}),
-      }),
+      }).then(receipt => receipt && typeof receipt === "object" && "comment" in receipt ? receipt.comment : receipt),
       hasCommentReceipt,
     ),
   cancelComment: (id: string, commentId: string) =>

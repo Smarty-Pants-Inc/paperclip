@@ -295,7 +295,7 @@ export async function nativeRunLogPrefixCursor(input: {
     const sequence = input.handle.initialSequence ?? 0;
     const [company, , run, extra] = input.handle.logRef.split("/");
     if (input.handle.store !== "s3_segments" || company !== input.companyId || run !== input.runId || extra ||
-      !bytes || !Number.isSafeInteger(sequence) || sequence < 1) throw unproven();
+      !bytes || !Number.isSafeInteger(sequence) || sequence < 0 || (watermark > 0 && sequence === 0)) throw unproven();
     // A separate immutable proof binds this exact journal index/end/sequence/cursor.
     // Legacy maximum-cursor metadata alone never establishes ordered coverage.
     // Only explicitly coverage-preserving appends can carry the proof forward;

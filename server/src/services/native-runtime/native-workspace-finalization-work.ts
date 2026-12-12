@@ -1,12 +1,14 @@
 import { and, asc, eq, gt, ne, notExists } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { logger } from "../../middleware/logger.js";
 import { onNativeWorkspaceFinalizationRelease, type NativeWorkspaceFinalizationScope } from "../native-workspace-finalization-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { measureRunPhase, withRunWorkspaceFinalizationTiming } from "../execution-preparation-timing.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
+import { foreignNativeFinalizationControllerHeld, nativeFinalizationControllerColumns } from "./live-native-finalization.js";
 import { attemptNativeWorkspaceFinalization, recordNativeWorkspaceFinalizationFailure } from "./native-workspace-finalizer.js";
 
 type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number };
@@ -15,18 +17,47 @@ type AttemptInput = Parameters<typeof attemptNativeWorkspaceFinalization>[0];
 
 const OWNERSHIP_RECHECK_MS = 30_000;
 
+/**
+ * A copy-back has no wall-clock bound and does not observe this worker stop, so
+ * a stopping worker stops waiting for it instead of holding shutdown for the
+ * rest of a sandbox export. The work goes on (see `check`). One still running at
+ * exit is left exactly as a controller exit leaves it: its lock and receipt end
+ * with this process, and the next owner settles it once it proves this boot gone.
+ */
+function untilWorkerStops<T>(work: Promise<T>, signal: AbortSignal | undefined, runId: string): Promise<T> {
+  if (!signal) return work;
+  let abandoned = false;
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => {
+      abandoned = true;
+      logger.info({ runId }, "native workspace finalization worker stopped waiting for an attempt in flight");
+      reject(new Error("Native workspace finalization stopped"));
+    };
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+    work.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", stop);
+      if (abandoned) logger.info({ runId }, "native workspace finalization attempt ended after its worker stopped waiting");
+    });
+  });
+}
+
 export function nativeWorkspaceFinalizationWork(db: Db, options: {
   environmentRuntime?: AttemptInput["environmentRuntime"];
   pluginWorkerManager?: AttemptInput["pluginWorkerManager"];
   attempt?: typeof attemptNativeWorkspaceFinalization;
   onWorkspaceSettled(input: { runId: string; companyId: string; agentId: string; succeeded: boolean }): Promise<void>;
+  /** Receives each attempt together with its settlement, so shutdown can wait for both before the database closes. */
+  track?(work: Promise<unknown>): void;
 }) {
   function candidates(scope?: NativeWorkspaceFinalizationScope, after?: string) {
-    return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    const projection = { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
       leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
-      updatedAt: nativeRunFinalizations.updatedAt,
-    }).from(nativeRunFinalizations)
+      updatedAt: nativeRunFinalizations.updatedAt };
+    const selected: typeof projection & Partial<typeof nativeFinalizationControllerColumns> =
+      crossProcessWorkEnabled() ? { ...projection, ...nativeFinalizationControllerColumns } : projection;
+    return db.select(selected).from(nativeRunFinalizations)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
         eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
       .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
@@ -76,10 +107,33 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
     if (!row) return null;
     const due = entry(row);
     if (due.dueAt > Date.now()) return due;
+    if ("controllerBootId" in row && await foreignNativeFinalizationControllerHeld(row)) {
+      return { ...due, dueAt: Date.now() + OWNERSHIP_RECHECK_MS };
+    }
     if (signal?.aborted) throw new Error("Native workspace finalization stopped");
-    const outcome = await measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
+    // The settlement follows the attempt itself, so one that ends while the worker still runs records
+    // its outcome even if the worker stops during that record. An attempt that ends after its worker
+    // stopped records no failure: the stop itself (an aborted upload, a closing pool) can be its cause,
+    // and it must not use up the run's attempts. It is left as an exit leaves it, for the next owner.
+    const work = measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
       db, runId: current.id, environmentRuntime: options.environmentRuntime, pluginWorkerManager: options.pluginWorkerManager,
-    }));
+    })).then(outcome => {
+      if (signal?.aborted && failed(outcome)) {
+        logger.info({ runId: current.id }, "native workspace finalization attempt failed after its worker stopped; left for the next owner");
+        return null;
+      }
+      return settle(row, due, outcome);
+    });
+    options.track?.(work);
+    return untilWorkerStops(work, signal, current.id);
+  }
+  function failed(outcome: Awaited<ReturnType<typeof attemptNativeWorkspaceFinalization>>): boolean {
+    return outcome.kind !== "retry" && outcome.kind !== "waiting" && outcome.kind !== "inactive"
+      && !(outcome.kind === "completed" && outcome.operation.status === "succeeded");
+  }
+  async function settle(row: Awaited<ReturnType<typeof candidates>>[number], due: Entry,
+    outcome: Awaited<ReturnType<typeof attemptNativeWorkspaceFinalization>>): Promise<Entry | null> {
+    const scope = { companyId: row.companyId, runId: row.id };
     if (outcome.kind === "retry") return { ...due, dueAt: outcome.retryAt.getTime() };
     if (outcome.kind === "waiting") {
       // A pending stop proof rechecks on its own; the board action stays visible meanwhile.
@@ -88,12 +142,12 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
       }
       // This run is revisited only after a restart or a release notification.
       if (outcome.reason !== "owner_active") {
-        logger.info({ runId: current.id, reason: outcome.reason }, "native workspace finalization paused until the run is notified again");
+        logger.info({ runId: row.id, reason: outcome.reason }, "native workspace finalization paused until the run is notified again");
       }
       return null;
     }
     if (outcome.kind === "inactive" || (outcome.kind === "completed" && outcome.operation.status === "succeeded")) return null;
-    const failure = await recordNativeWorkspaceFinalizationFailure(db, current.id, outcome.operation);
+    const failure = await recordNativeWorkspaceFinalizationFailure(db, row.id, outcome.operation);
     if (failure.phase === "terminal_failure") {
       await options.onWorkspaceSettled({ runId: row.id, companyId: row.companyId, agentId: row.agentId, succeeded: false });
       return null;

@@ -1,5 +1,5 @@
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup } from "@/lib/native-model-catalog";
-import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
+import { PAPERCLIP_RUNNER_ACPX_PROFILES, PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { ExternalAgentInviteDialog } from "./ExternalAgentInviteDialog";
 import { useConnectionModels } from "../ai-connections/useConnectionModels";
 import { AgentCharacter } from "../AgentCharacter";
@@ -30,7 +30,7 @@ import type {
   Agent,
   EnvBinding,
 } from "@paperclipai/shared";
-import { ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, ANTIGRAVITY_API_KEY_DEFAULT_MODEL, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
 import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
@@ -44,7 +44,7 @@ import { QueryErrorState } from "../QueryView";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
 import { queryKeys } from "@/lib/queryKeys";
-import { cn, agentUrl } from "@/lib/utils";
+import { cn, agentRouteRef, agentUrl } from "@/lib/utils";
 import { getUIAdapter } from "@/adapters";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
 import {
@@ -84,6 +84,8 @@ import {
 import { adapterCuratesModelOrder } from "../../lib/model-utils";
 
 const controlClass = nativeSelectClassName;
+const nativePiEfforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const nativePiLevelKeys = ["piRpcThinkingLevel", "piThinkingLevel", "thinking", "modelReasoningEffort", "reasoningEffort", "effort"];
 const nativeSetupHarnesses: Record<string, string> = {
   codex: "codex_local", claude: "claude_local", opencode: "opencode_local", pi: "pi_local", cursor_cloud: "cursor_cloud",
 };
@@ -198,7 +200,6 @@ function Setup({
   const [connection, setConnection] = useState<ProviderConnection | null>(null);
   const [choosingAdapter, setChoosingAdapter] = useState(false);
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
-  const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
   const [repository, setRepository] = useState("");
   const [branch, setBranch] = useState("");
   const [createdInSession, setCreated] = useState<Agent | null>(null);
@@ -222,6 +223,9 @@ function Setup({
   });
   const created =
     (savedAgent.data?.companyId === companyId ? savedAgent.data : null) ?? currentCreated;
+  const nativePi = runner !== "legacy" && (runnerProvider === "pi_rpc" || created?.adapterConfig.provider === "pi_rpc");
+  const connectionHarness = nativePi ? "pi_rpc" : brandType; // the harness the server runs and checks connections for
+  const connectionModels = useConnectionModels(companyId, aiBinding, connectionHarness);
   const savedSetupChoice = pendingAgentSetupChoice(created);
   const resumeSavedChoice = savedSetupChoice && (adapterType !== savedSetupChoice.adapterType || runnerProvider !== savedSetupChoice.runnerProvider);
   useEffect(() => {
@@ -366,7 +370,7 @@ function Setup({
   const pendingAntigravity = unreleasedAntigravity && !antigravityCandidate;
   useEffect(() => { if (antigravityCandidate) setModel(current => current || antigravityCandidate.model); }, [antigravityCandidate?.model]);
   const defaultRunner = adapters.data?.find(adapter => adapter.type === adapterType)?.defaultRunner;
-  const efforts = brandType === "pi_local" && (runner === "paperclip" || (runner === "auto" && defaultRunner === "paperclip"))
+  const efforts = nativePi ? nativePiEfforts : brandType === "pi_local" && (runner === "paperclip" || (runner === "auto" && defaultRunner === "paperclip"))
     ? ["off", "low", "high", "max"] : isRunner ? [] : setupEfforts(adapterType, model);
   useEffect(() => {
     const transition = qualificationTransition.current;
@@ -471,18 +475,31 @@ function Setup({
   const ready = connectionReady && !preparingComputer;
   const busy = testState === "running" || saving || environmentSaving;
 
+  const resolveSetupModel = (currentModel: string, method?: string) => {
+    const cleaned = brandType === "antigravity_runtime" && currentModel === PAPERCLIP_RUNNER_DEFAULT_MODELS.acpx
+      ? ""
+      : currentModel;
+    if (cleaned) return cleaned;
+    if (brandType === "antigravity_runtime" && antigravityCandidate?.model) return antigravityCandidate.model;
+    return brandType === "antigravity_runtime" && method === "api_key"
+      ? ANTIGRAVITY_API_KEY_DEFAULT_MODEL
+      : "";
+  };
+
   function buildConfig(
     nextConnection = connection,
     binding = selectedBinding,
     setupRunner?: AgentRunner,
+    options?: { allowIncompleteModel?: boolean },
   ): Record<string, unknown> {
+    const effectiveModel = resolveSetupModel(model, (runtimeAiBinding ?? nextConnection?.aiConnection)?.method);
     const values = {
       ...defaultCreateValues,
       adapterType,
       runner,
       resolvedRunner: runner === "auto" ? setupRunner ?? defaultRunner : runner,
       model:
-        model || (brandType === "codex_local" ? DEFAULT_CODEX_LOCAL_MODEL : ""),
+        effectiveModel || (brandType === "codex_local" ? DEFAULT_CODEX_LOCAL_MODEL : ""),
       thinkingEffort: effort,
       dangerouslyBypassSandbox: adapterType === "codex_local" && runner === "legacy",
       envBindings: nextConnection?.env ?? {},
@@ -502,8 +519,14 @@ function Setup({
       ...(profile.provider === "acpx" ? { acpxPermissionMode: "approve-all" } : {}),
       ...(brandType === "pi_local" && effort ? { piThinkingLevel: effort } : {}),
     } : {};
+    const buildContext = (antigravityCandidate || options?.allowIncompleteModel)
+      ? {
+          ...(antigravityCandidate ? { candidateHarnesses: [antigravityCandidate] } : {}),
+          ...(options?.allowIncompleteModel ? { allowIncompleteModel: true } : {}),
+        }
+      : undefined;
     const config = getUIAdapter(preserveNativeHarness && runner === "paperclip" && brandType !== "pi_local" ? "paperclip_runner" : adapterType).buildAdapterConfig(preserveNativeHarness && runner === "paperclip" ? { ...values, adapterSchemaValues: nativeSchema } : values,
-      antigravityCandidate ? { candidateHarnesses: [antigravityCandidate] } : undefined);
+      buildContext);
     if (preserveNativeHarness && runner === "paperclip" && profile) {
       Object.assign(config, nativeSchema, profile.provider === "opencode" ? { opencodePermissionMode: "allow" } : profile.provider === "codex" ? { codexPermissionMode: "never" } : {}, paperclipRunnerCreationLifecycle(profile));
     }
@@ -511,7 +534,7 @@ function Setup({
       Object.assign(config, {
         provider: ["claude", "grok", "copilot", "pi", "antigravity", "kimi"].includes(runnerProvider) ? "acpx" : runnerProvider,
         ...(["claude", "grok", "copilot", "pi", "antigravity", "kimi"].includes(runnerProvider) ? { acpxAgent: runnerProvider } : {}),
-        ...(model ? { model } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
       });
     if (multiProvider && created) {
       // The simplified setup page does not edit these saved runtime policies.
@@ -526,8 +549,13 @@ function Setup({
         config.piThinkingLevel = effort;
         delete config.thinking;
       }
-      config.model = model;
+      config.model = effectiveModel;
       config.env = { ...((saved.env as object) ?? {}), ...((config.env as object) ?? {}) };
+    }
+    if (nativePi) {
+      config.provider = "pi_rpc";
+      for (const key of nativePiLevelKeys) delete config[key];
+      if (effort) config.piRpcThinkingLevel = effort;
     }
     if (!aiBinding && !nextConnection?.aiConnection && hasCredentialField) {
       applySetupCredentialConfig(config, {
@@ -578,6 +606,8 @@ function Setup({
     if (isDot && !allowUnmeteredProvider) throw new Error("Acknowledge external provider billing before creating your Dot agent.");
     if (multiProvider && (!model.trim() || !model.includes("/")))
       throw new Error("Choose or enter a model in provider/model format.");
+    if (nativePi && !model.trim()) throw new Error("Select a model.");
+    if (nativePi && !effort.trim()) throw new Error("Select a level.");
     if (
       adapterType === "cursor_cloud" &&
       !/^https:\/\/github\.com\/[^/]+\/[^/]+/.test(repository.trim())
@@ -651,8 +681,17 @@ function Setup({
     if (agent.pauseReason !== "setup") { setScreen("saved"); return; }
     const config = agent.adapterConfig;
     if (multiProvider || adapterType === "cursor_cloud") setRunner(agent.adapterType === "paperclip_runner" ? "paperclip" : "legacy");
-    setModel(typeof config.model === "string" && config.model ? config.model : antigravityCandidate?.model ?? "");
-    setEffort(String(config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort ?? config.thinkingEffort ?? config.piThinkingLevel ?? config.thinking ?? ""));
+    const binding = agent.runtimeConfig.aiConnection as AiConnectionBinding | undefined;
+    setModel(resolveSetupModel(typeof config.model === "string" ? config.model : "", binding?.method));
+    if (config.provider === "pi_rpc") {
+      // Match setup-only alias handling in resolveNativePiRunnerConfig and piRpcThinking.
+      const savedLevel = nativePiLevelKeys
+        .map(key => config[key]).map(value => typeof value === "string" ? value.trim() : value)
+        .find(value => value != null && value !== "" && value !== "auto");
+      setEffort(savedLevel === "none" ? "off" : typeof savedLevel === "string" && nativePiEfforts.includes(savedLevel) ? savedLevel : "");
+    } else {
+      setEffort(String(config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort ?? config.thinkingEffort ?? config.piThinkingLevel ?? config.thinking ?? ""));
+    }
     setEnvironmentOverride(agent.defaultEnvironmentId ?? "");
     setRepository(typeof config.repoUrl === "string" ? config.repoUrl : "");
     setBranch(typeof config.repoRef === "string" ? config.repoRef : typeof config.repoStartingRef === "string" ? config.repoStartingRef : "");
@@ -668,7 +707,6 @@ function Setup({
     const credential = config.apiKey ?? env[providerEntry?.[1] ?? envKey];
     if (credential && typeof credential === "object" && "type" in credential
       && ["secret_ref", "user_secret_ref"].includes(String(credential.type))) setProviderBinding(credential as EnvBinding);
-    const binding = agent.runtimeConfig.aiConnection as AiConnectionBinding | undefined;
     if (binding && connectionAdapter) setConnection({ env: {}, aiConnection: binding });
     else if (binding) setRuntimeAiBinding(binding);
     setScreen(binding || !connectionAdapter ? "runtime" : "connect");
@@ -679,7 +717,9 @@ function Setup({
     if (!created || completed) return;
     const binding = runtimeAiBinding ?? nextConnection?.aiConnection;
     const { aiConnection: _previousBinding, ...runtimeConfig } = created.runtimeConfig;
-    const config = testedConfig ?? buildConfig(nextConnection);
+    const config = testedConfig ?? buildConfig(nextConnection, selectedBinding, undefined, {
+      allowIncompleteModel: true,
+    });
     const staged: Array<{ remove: () => Promise<unknown> }> = [];
     let submitted = false;
     const rememberCredentials = () => {
@@ -696,7 +736,8 @@ function Setup({
       }
       submitted = true;
       const agent = await agentsApi.update(created.id, {
-        adapterType: requestAdapterType, runner, adapterConfig: config,
+        adapterType: requestAdapterType, runner,
+        adapterConfig: nativePi && effort ? { ...config, ...Object.fromEntries(nativePiLevelKeys.slice(1).filter(key => key in created.adapterConfig).map(key => [key, null])) } : config,
         defaultEnvironmentId: nativeCursorCloud ? null : selectedEnvironment || (forced.forced || managedOnly ? environmentId : null),
         runtimeConfig: { ...runtimeConfig, ...(binding ? { aiConnection: binding } : {}) },
         ...(antigravityCandidate ? { metadata: { ...created.metadata, setupAdapterPending: false, setupAdapterChoice: undefined } } : {}),
@@ -845,7 +886,19 @@ function Setup({
       });
       setApiKey("");
       setConnection(null);
-      await cache.cancelQueries({ queryKey: queryKeys.agents.detail(response.agent.id) });
+      const detailKey = queryKeys.agents.detail(response.agent.id);
+      if (nativePi) {
+        const routeKey = queryKeys.agents.detail(agentRouteRef(response.agent));
+        // Refetch warm detail entries from the GET that redacts inline values.
+        await Promise.all([
+          cache.invalidateQueries({ queryKey: detailKey, exact: true }),
+          ...[companyId, null].map(scope => cache.invalidateQueries({
+            queryKey: [...routeKey, scope], exact: true, refetchType: "all",
+          })),
+        ]);
+      } else {
+        await cache.cancelQueries({ queryKey: detailKey });
+      }
       setCreated(response.agent);
       appearanceDraft.clear();
       setScreen("saved");
@@ -853,10 +906,7 @@ function Setup({
         `/agents/new?${new URLSearchParams({ name: response.agent.name, adapterType, runnerProvider, ...(runner !== "auto" ? { runner } : {}), createdAgentId: response.agent.id })}`,
         { replace: true },
       );
-      cache.setQueryData(
-        queryKeys.agents.detail(response.agent.id),
-        response.agent,
-      );
+      if (!nativePi) cache.setQueryData(detailKey, response.agent);
       await Promise.all([
         cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) }),
         cache.invalidateQueries({
@@ -1148,7 +1198,9 @@ function Setup({
                         )?.message
                       }
                       onConnected={(next) => {
+                        const nextModel = resolveSetupModel(model, next.aiConnection?.method);
                         void saveDraft(next).then(() => {
+                          if (nextModel !== model) setModel(nextModel);
                           setConnection(next);
                           setRuntimeAiBinding(undefined);
                           setScreen("runtime");
@@ -1227,7 +1279,7 @@ function Setup({
                             checked={allowUnmeteredProvider} onChange={value => { setAllowUnmeteredProvider(value); resetTest(); }} />
                         </>}
                         {!connectionAdapter && aiProviderForAdapter(brandType) && (
-                          <AiConnectionField companyId={companyId} agentName={name} adapterType={brandType} model={model} environmentId={environmentId ?? undefined} value={aiBinding}
+                          <AiConnectionField companyId={companyId} agentName={name} adapterType={brandType} harnessType={connectionHarness} model={model} environmentId={environmentId ?? undefined} value={aiBinding}
                             onUseHarnessAuth={multiProvider ? () => { setRuntimeAiBinding(undefined); setConnection(null); resetTest(); } : undefined}
                             onChange={binding => { binding.mode !== "router" && setRuntimeAiBinding(binding); resetTest();
                               if (accountCatalogAvailable && hashKey([aiBinding ?? null]) === hashKey([binding ?? null])) void refreshAccountModels();
@@ -1239,7 +1291,7 @@ function Setup({
                           <div className="grid items-start gap-5 sm:grid-cols-2">
                             {showModel && !usingKimiApi && (
                               <ModelDropdown
-                                presentation={brandType === "codex_local" || multiProvider || connectionModels ? "searchable" : "native"}
+                                presentation={brandType === "codex_local" || brandType === "antigravity_runtime" || multiProvider || connectionModels ? "searchable" : "native"}
                                 models={connectionModels?.models ?? models.data ?? []}
                                 loadingModels={connectionModels?.isLoading ?? models.isLoading}
                                 onRefreshModels={connectionModels?.refreshModels ?? (accountCatalogAvailable ? async () => { await models.refetch(); } : undefined)}
@@ -1248,7 +1300,7 @@ function Setup({
                                 onChange={(value) => {
                                   setModel(connectionModels?.resolveModel(value) ?? value);
                                   if (
-                                    effort &&
+                                    !nativePi && effort &&
                                     !setupEfforts(adapterType, value).includes(
                                       effort,
                                     )
@@ -1268,8 +1320,8 @@ function Setup({
                                 }}
                                 open={modelOpen}
                                 onOpenChange={setModelOpen}
-                                allowDefault={!isKimi && !multiProvider && !accountBoundCatalog && !nativeCursorCloud}
-                                required={isKimi || multiProvider || accountBoundCatalog || nativeCursorCloud}
+                                allowDefault={!nativePi && !isKimi && !multiProvider && !accountBoundCatalog && !nativeCursorCloud}
+                                required={nativePi || isKimi || multiProvider || accountBoundCatalog || nativeCursorCloud}
                                 creatable={brandType !== "copilot_runtime"}
                                 groupByProvider={multiProvider && !connectionModels}
                                 preserveOrder={Boolean(connectionModels) || adapterCuratesModelOrder(brandType) || brandType === "antigravity_runtime"}
@@ -1282,13 +1334,14 @@ function Setup({
                                   onValueChange={value => { setEffort(value); resetTest(); }}
                                   options={[{ value: "", label: "Auto" }, ...efforts.map(value => ({ value, label: value }))]} /> : <NativeSelect
                                   aria-label="Thinking effort"
+                                  required={nativePi}
                                   value={effort}
                                   onChange={(event) => {
                                     setEffort(event.target.value);
                                     resetTest();
                                   }}
                                 >
-                                  <option value="">Auto</option>
+                                  <option value="" disabled={nativePi}>{nativePi ? "Select level (required)" : "Auto"}</option>
                                   {efforts.map((value) => (
                                     <option key={value} value={value}>
                                       {value}
@@ -1578,6 +1631,7 @@ function Setup({
                       </Button> : <Button
                         type="submit"
                         disabled={
+                          nativePi && (!model.trim() || !effort.trim()) ||
                           !ready ||
                           pendingAntigravity ||
                           busy ||

@@ -259,6 +259,7 @@ export function parseIssueExecutionWorkspaceSettings(
     ...(parsed.workspaceRuntime && typeof parsed.workspaceRuntime === "object" && !Array.isArray(parsed.workspaceRuntime)
       ? { workspaceRuntime: { ...(parsed.workspaceRuntime as Record<string, unknown>) } }
       : {}),
+    ...(typeof parsed.sandboxSize === "string" ? { sandboxSize: parsed.sandboxSize } : {}),
     ...(allowFqdns.length > 0 || allowCidrs.length > 0
       ? { networkEgress: { allowFqdns, allowCidrs } }
       : {}),
@@ -271,9 +272,8 @@ export function selectEnvironmentExecutionWorkspaceSettings(
 ): IssueExecutionWorkspaceSettings | null {
   if (!parsedSettings) return null;
   if (isolatedWorkspacesEnabled) return parsedSettings;
-  return parsedSettings.networkEgress
-    ? { networkEgress: parsedSettings.networkEgress }
-    : null;
+  const { networkEgress, sandboxSize } = parsedSettings;
+  return networkEgress || sandboxSize ? { ...(networkEgress && { networkEgress }), ...(sandboxSize && { sandboxSize }) } : null;
 }
 
 export type ExecutionWorkspaceEnvironmentSource =

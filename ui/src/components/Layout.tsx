@@ -39,6 +39,7 @@ import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
+import { SidebarConnectApps } from "./SidebarConnectApps";
 import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
@@ -590,6 +591,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               {sidebarOpen ? (
                 <AnnouncementWell health={health} placement="sidebar" />
               ) : null}
+              <SidebarConnectApps paused={!sidebarOpen} />
               <SidebarAccountMenu
                 deploymentMode={health?.deploymentMode}
               />
@@ -763,6 +765,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               )}
             </div>
           </div>
+          <SidebarConnectApps paused={!sidebarOpen} />
           <SidebarAccountMenu
             deploymentMode={health?.deploymentMode}
           />

@@ -39,6 +39,7 @@ export {
   type Db,
   afterTransactionCommit,
 } from "./client.js";
+export { LONG_PREPARED_SELECT_HINT } from "./prepared-queries.js";
 export {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -67,6 +68,15 @@ export { loadWithoutEmbeddedPostgresExitHooks } from "./embedded-postgres-lifecy
 export { issueRelations } from "./schema/issue_relations.js";
 export { issueReferenceMentions } from "./schema/issue_reference_mentions.js";
 export * from "./schema/index.js";
+export { processWorkClaims, provisionProcessWorkClaims } from "./process-work-claims.js";
+export {
+  DATABASE_CONNECTION_FENCED,
+  assertDeclaredDatabaseEndpoints,
+  controllerBootApplicationName,
+  parseDirectDatabaseEndpoints,
+  setDatabaseConnectionFence,
+  type DatabaseConnectionFence,
+} from "./postgres-connection.js";
 
 export { databaseWorkScopeKey, primeDatabaseWorkTransactionId, signalDatabaseWork, subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork } from "./work-signals.js";
 export { withDatabaseOperation } from "./response-capture.js";

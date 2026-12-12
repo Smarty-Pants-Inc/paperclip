@@ -30,7 +30,24 @@ import type {
 } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import { ApiError } from "@/api/client";
+import type { CompanyUserProfile } from "@/lib/company-members";
+import {
+  paperclipHumanAvatarUrl,
+  resolveIssueChatHumanAuthor,
+} from "@/lib/issue-chat-human-author";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
+import {
+  initialsForProfile,
+  resolveActorProfileAttribution,
+} from "@/components/CommentStructuredMeta";
+import { deriveInitials } from "@/components/Identity";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { extractImageRefs, stripStandaloneImageEmbeds } from "./task-chat-attachments";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import {
@@ -38,7 +55,7 @@ import {
   queuedMessageAutoSteerEligible,
   queuedMessageAutoSteerKey,
 } from "./queued-message-auto-steer";
-import { isQueuedInterruptHandoff, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
+import { isQueuedInterruptHandoff, queuedInterruptUnavailableReason, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -87,6 +104,102 @@ function queueActionErrorCode(error: unknown): string | null {
   return typeof detailCode === "string" ? detailCode : null;
 }
 
+export type QueuedMessageSender =
+  | {
+      kind: "agent";
+      name: string;
+      agent: AvatarAgent;
+    }
+  | {
+      kind: "human";
+      name: string;
+      avatarUrl: string | null;
+      initials: string;
+    };
+
+/**
+ * Resolves the sender badge for a queued message when it came from someone
+ * other than the current viewer (an agent, another teammate, or an actor
+ * profile). The viewer's own messages omit an avatar.
+ */
+export function resolveQueuedMessageSender(params: {
+  entry: IssueQueuedCommentEntry;
+  currentUserId?: string | null;
+  agentMap?: ReadonlyMap<string, AvatarAgent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
+}): QueuedMessageSender | null {
+  const { entry, currentUserId, agentMap, userLabelMap, userProfileMap } = params;
+  const { comment } = entry;
+  if (
+    comment.presentation?.kind === "system_notice" ||
+    comment.authorType === "system"
+  ) {
+    return null;
+  }
+
+  const agentId = comment.authorAgentId ?? comment.derivedAuthorAgentId ?? null;
+  if (agentId) {
+    const agent = agentMap?.get(agentId);
+    const name = agent?.name?.trim() || "Agent";
+    return {
+      kind: "agent",
+      name,
+      agent: agent ?? { id: agentId, name },
+    };
+  }
+  if (comment.authorType === "agent" && entry.source?.kind !== "interaction") {
+    return {
+      kind: "agent",
+      name: "Agent",
+      agent: { name: "Agent" },
+    };
+  }
+
+  const actorProfile = comment.actorProfile?.trim() || null;
+  if (actorProfile) {
+    const attribution = resolveActorProfileAttribution({
+      actorProfile,
+      authorUserId: comment.authorUserId,
+      userLabelMap,
+      userProfileMap,
+    });
+    const name = attribution?.viaUserLabel
+      ? `${attribution.profile} via ${attribution.viaUserLabel}`
+      : actorProfile;
+    return {
+      kind: "human",
+      name,
+      avatarUrl: null,
+      initials: initialsForProfile(actorProfile),
+    };
+  }
+
+  if (
+    comment.id.startsWith("optimistic-") ||
+    !comment.authorUserId ||
+    !currentUserId ||
+    comment.authorUserId === currentUserId
+  ) {
+    return null;
+  }
+
+  const human = resolveIssueChatHumanAuthor({
+    authorUserId: comment.authorUserId,
+    authorName: userLabelMap?.get(comment.authorUserId) ?? null,
+    currentUserId,
+    userProfileMap,
+  });
+  if (human.isCurrentUser) return null;
+
+  return {
+    kind: "human",
+    name: human.authorName,
+    avatarUrl: paperclipHumanAvatarUrl(human.avatarUrl),
+    initials: deriveInitials(human.authorName),
+  };
+}
+
 export interface TaskChatQueuedMessagesProps {
   agentStarting?: boolean; stopPending?: boolean;
   conversationMode?: boolean;
@@ -97,16 +210,21 @@ export interface TaskChatQueuedMessagesProps {
   queue: DisplayIssueQueuedCommentQueue;
   /** Page-projected thread messages; transport stays eligible for auto-steer. */
   hiddenCommentIds?: ReadonlySet<string>;
+  currentUserId?: string | null;
+  agentMap?: ReadonlyMap<string, AvatarAgent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
-  onSteer: (commentId: string, revision: string) => Promise<void>;
-  onInterrupt?: () => Promise<IssueQueuedCommentQueue | void>;
+  onSteer: (commentId: string, revision: string, automatic?: boolean) => Promise<void | "pending">;
+  onInterrupt?: (commentId: string) => Promise<IssueQueuedCommentQueue | void>;
   onDiscard: (commentId: string, revision: string) => Promise<void>;
   /** The queued message open in the editor; its automatic send waits for the save. */
   editingCommentId?: string | null;
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
   attemptedAutoSteerKeys?: Set<string>;
+  cancelledAutoSteerIds?: Set<string>;
   /** The thread's browser-local send receipts; never restricts manual controls. */
   autoSteerCommentIds?: ReadonlySet<string>;
 }
@@ -116,8 +234,10 @@ function SortableQueuedMessage({
   conversationMode,
   entry,
   queue,
+  sender,
   busy,
   queueMutationDisabled,
+  hasReorderPeer,
   action,
   autoSteerSecondsLeft,
   onEdit,
@@ -130,8 +250,10 @@ function SortableQueuedMessage({
   conversationMode?: boolean;
   entry: IssueQueuedCommentEntry;
   queue: IssueQueuedCommentQueue;
+  sender: QueuedMessageSender | null;
   busy: boolean;
   queueMutationDisabled: boolean;
+  hasReorderPeer: boolean;
   action: QueueAction;
   /** Seconds until this message is steered automatically, or null when it waits in the queue. */
   autoSteerSecondsLeft: number | null;
@@ -142,15 +264,19 @@ function SortableQueuedMessage({
   onCancelAutoSteer: () => void;
 }) {
   const immutableResponse = entry.source?.kind === "interaction";
+  const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
+  const showHandoff = !queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
+    (queue.steeringDisposition !== "available" && onInterrupt);
+  const interruptUnavailableReason = queue.targetRunId && showHandoff
+    ? queuedInterruptUnavailableReason(entry.comment.chatDeliveryIntent)
+    : null;
   const body = queuedMessageLabel(entry);
   const images = extractImageRefs(body).filter(image =>
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
   const preview = stripStandaloneImageEmbeds(body).replace(/\s+/g, " ").trim();
   const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
-  const sortable = useSortable({
-    id: entry.comment.id,
-    disabled: queueMutationDisabled || immutableResponse,
-  });
+  const reorderDisabled = queueMutationDisabled || immutableResponse || !hasReorderPeer;
+  const sortable = useSortable({ id: entry.comment.id, disabled: reorderDisabled });
   const style = {
     transform: CSS.Transform.toString(sortable.transform),
     transition: sortable.transition,
@@ -180,7 +306,7 @@ function SortableQueuedMessage({
         ref={sortable.setActivatorNodeRef}
         {...sortable.attributes}
         {...sortable.listeners}
-        disabled={queueMutationDisabled || immutableResponse}
+        disabled={reorderDisabled}
         aria-label={`Reorder queued message: ${label || "Images"}`}
         className="flex h-7 w-7 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
       >
@@ -193,6 +319,7 @@ function SortableQueuedMessage({
       />
       <div className="flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1 sm:flex-row sm:items-center sm:gap-2" title={label || undefined}>
         {label ? <MarkdownBody
+          replayContent="work"
           className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
           linkIssueReferences={false}
           mediaMode="omit"
@@ -206,8 +333,35 @@ function SortableQueuedMessage({
         </div> : null}
       </div>
 
+      {sender ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              tabIndex={0}
+              role="img"
+              aria-label={`Queued by ${sender.name}`}
+              data-testid={`task-chat-queued-sender-${entry.comment.id}`}
+              data-queued-sender-kind={sender.kind}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {sender.kind === "agent" ? (
+                <AgentAvatar agent={sender.agent} name={sender.name} size={20} />
+              ) : (
+                <Avatar size="xs" aria-hidden="true">
+                  {sender.avatarUrl ? <AvatarImage src={sender.avatarUrl} alt="" /> : null}
+                  <AvatarFallback>{sender.initials}</AvatarFallback>
+                </Avatar>
+              )}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="top">{sender.name}</TooltipContent>
+        </Tooltip>
+      ) : null}
+
       {stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Sends when the agent starts" : "Queued"}</span>
+      ) : entry.steeringPending ? (
+        <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
       ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
@@ -233,8 +387,9 @@ function SortableQueuedMessage({
             Cancel
           </button>
         </span>
-      ) : (queue.targetRunId || queue.state === "deferred") && (!queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
-        (queue.steeringDisposition !== "available" && onInterrupt) ? (
+      ) : showDeliveryAction && (interruptUnavailableReason ? (
+        <span className="px-1 text-xs text-muted-foreground">{interruptUnavailableReason}</span>
+      ) : showHandoff ? (
         <button
           type="button"
           onClick={onInterrupt}
@@ -329,6 +484,10 @@ function TaskChatQueuedMessageQueue({
   heldRequest = true,
   queue,
   hiddenCommentIds,
+  currentUserId = null,
+  agentMap,
+  userLabelMap,
+  userProfileMap,
   onEdit,
   onReorder,
   onSteer,
@@ -337,6 +496,7 @@ function TaskChatQueuedMessageQueue({
   editingCommentId = null,
   autoSteerDelayMs = null,
   attemptedAutoSteerKeys,
+  cancelledAutoSteerIds,
   autoSteerCommentIds,
 }: TaskChatQueuedMessagesProps) {
   const { text, reportHeld } = useTaskChatStatus();
@@ -348,10 +508,11 @@ function TaskChatQueuedMessageQueue({
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
-  const [cancelledAutoSteer, setCancelledAutoSteer] = useState<ReadonlySet<string>>(() => new Set());
-  const attemptedAutoSteer = useRef(attemptedAutoSteerKeys ?? new Set<string>());
-  // Recomputes the deadlines after an attempt; the set itself is a ref.
-  const [autoSteerAttempts, setAutoSteerAttempts] = useState(0);
+  const localCancelledAutoSteer = useRef(new Set<string>());
+  const localAttemptedAutoSteer = useRef(new Set<string>());
+  const cancelledAutoSteer = cancelledAutoSteerIds ?? localCancelledAutoSteer.current;
+  const attemptedAutoSteer = attemptedAutoSteerKeys ?? localAttemptedAutoSteer.current;
+  const [autoSteerChoiceVersion, setAutoSteerChoiceVersion] = useState(0);
   // First time this view offered each message revision for automatic steering.
   const firstEligibleAt = useRef(new Map<string, number>());
   const [now, setNow] = useState(() => Date.now());
@@ -420,14 +581,14 @@ function TaskChatQueuedMessageQueue({
     for (const entry of autoSteerEntries) {
       if (queuedMessageAutoSteerEligible({ queue, entry,
         holdsSend: autoSteerCommentIds?.has(entry.comment.id) ?? false,
-        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
+        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer, editingCommentId })) {
         const key = queuedMessageAutoSteerKey(entry);
         if (!firstEligibleAt.current.has(key)) firstEligibleAt.current.set(key, Date.now());
         deadlines.set(entry.comment.id, queuedMessageAutoSteerDeadline(entry, firstEligibleAt.current.get(key)!, autoSteerDelayMs));
       }
     }
     return deadlines;
-  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts, autoSteerCommentIds]);
+  }, [autoSteerEntries, queue, cancelledAutoSteer, attemptedAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerChoiceVersion, autoSteerCommentIds]);
 
   // Announce a new countdown once; the ticking text itself is not a live region.
   const announcedCountdowns = useRef(new Set<string>());
@@ -450,15 +611,15 @@ function TaskChatQueuedMessageQueue({
     if (pending || reordering) return;
     const due = autoSteerEntries.find(entry => {
       const deadline = autoSteerDeadlines.get(entry.comment.id);
-      // The deadlines memo does not see these refs change; check them here.
       return deadline !== undefined && (autoSteerDelayMs === 0 || deadline <= now)
         && (autoSteerCommentIds?.has(entry.comment.id) ?? false)
-        && !attemptedAutoSteer.current.has(queuedMessageAutoSteerKey(entry))
+        && !cancelledAutoSteer.has(entry.comment.id)
+        && !attemptedAutoSteer.has(queuedMessageAutoSteerKey(entry))
         && !optimisticDeliveryIds.current.has(entry.comment.id);
     });
     if (!due) return;
-    attemptedAutoSteer.current.add(queuedMessageAutoSteerKey(due));
-    setAutoSteerAttempts((count) => count + 1);
+    attemptedAutoSteer.add(queuedMessageAutoSteerKey(due));
+    setAutoSteerChoiceVersion((version) => version + 1);
     void runRowAction(due.comment.id, "steer", true);
   });
 
@@ -539,9 +700,16 @@ function TaskChatQueuedMessageQueue({
           : "Discarding queued message.",
     );
     try {
-      if (action === "steer") await onSteer(commentId, actionQueue.revision);
-      else if (action === "interrupt") {
-        const updatedQueue = await onInterrupt?.();
+      if (action === "steer") {
+        const result = automatic
+          ? await onSteer(commentId, actionQueue.revision, true)
+          : await onSteer(commentId, actionQueue.revision);
+        if (result === "pending") {
+          setAnnouncement("Steer recorded. The message is still queued.");
+          return;
+        }
+      } else if (action === "interrupt") {
+        const updatedQueue = await onInterrupt?.(commentId);
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           for (const entry of updatedQueue.entries) optimisticDeliveryIds.current.delete(entry.comment.id);
           setEntries(updatedQueue.entries.filter(entry => !optimisticDeliveryIds.current.has(entry.comment.id) && !hiddenCommentIds?.has(entry.comment.id)));
@@ -581,6 +749,10 @@ function TaskChatQueuedMessageQueue({
         ));
       }
       setAnnouncement("");
+      if (action === "steer" && queueActionErrorCode(error) === "queued_comment_order_mismatch") {
+        setVisibleError("An earlier message is waiting. Send or discard it first. Your message is still queued.");
+        return;
+      }
       if (hiddenCommentIds?.has(commentId) && attemptKey) {
         // Keep the bubble and this revision's explicit retry. A late rejection
         // must not attach itself to a newer revision or resurrect a delivered row.
@@ -645,6 +817,13 @@ function TaskChatQueuedMessageQueue({
             const queueMutationDisabled = Boolean(
               !queue.queueId || pending || reordering,
             );
+            const sender = resolveQueuedMessageSender({
+              entry,
+              currentUserId,
+              agentMap,
+              userLabelMap,
+              userProfileMap,
+            });
             return (
               <SortableQueuedMessage
                 agentStarting={agentStarting} stopPending={stopPending} waitingForRun={waitingForRun}
@@ -652,14 +831,19 @@ function TaskChatQueuedMessageQueue({
                 key={entry.comment.id}
                 entry={entry}
                 queue={queue}
+                sender={sender}
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
+                hasReorderPeer={ids.length > 1}
                 action={action}
                 autoSteerSecondsLeft={(() => {
                   const deadline = autoSteerDeadlines.get(entry.comment.id);
                   return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
                 })()}
-                onCancelAutoSteer={() => setCancelledAutoSteer(current => new Set(current).add(entry.comment.id))}
+                onCancelAutoSteer={() => {
+                  cancelledAutoSteer.add(entry.comment.id);
+                  setAutoSteerChoiceVersion((version) => version + 1);
+                }}
                 onEdit={() => onEdit(entry.comment.id)}
                 onSteer={() => void runRowAction(entry.comment.id, "steer")}
                 onInterrupt={

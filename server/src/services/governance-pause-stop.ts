@@ -31,6 +31,28 @@ export function isGovernancePauseStop(run: { status: string; resultJson?: Record
     || Object.keys(record(run.resultJson?.pauseStop)).length > 0;
 }
 
+/** A person's manual pause, and no other hold: the pause route's own stop, or the lifecycle stop
+ * of a pause whose recorded holds are exactly `manual`. A budget or company pause continues the
+ * runs it stopped through its own owner (budget-resume-continuation.ts, the saved-work sweep). */
+export function isManualOnlyPauseStop(run: { status: string; resultJson?: Record<string, unknown> | null }): boolean {
+  if (!isGovernancePauseStop(run)) return false;
+  const reason = record(run.resultJson?.cancellation).reason;
+  const stop = record(run.resultJson?.pauseStop);
+  const manualOnly = Array.isArray(stop.holds) && stop.holds.length === 1 && stop.holds[0] === "manual"
+    && stop.companyPauseReason == null;
+  if (reason === AGENT_PAUSE_STOP_REASON) return !("holds" in stop) || manualOnly;
+  return reason === AGENT_LIFECYCLE_STOP_REASON && manualOnly;
+}
+
+export function isOrdinaryCompanyPauseStop(run: { status: string; errorCode?: string | null; resultJson?: Record<string, unknown> | null }): boolean {
+  const cancellation = record(run.resultJson?.cancellation);
+  const stop = record(run.resultJson?.pauseStop);
+  return run.errorCode === "cancelled" && isGovernancePauseStop(run) && cancellation.reason === AGENT_LIFECYCLE_STOP_REASON
+    && cancellation.source === "control_plane" && !("treeHoldResume" in (run.resultJson ?? {}))
+    && Array.isArray(stop.holds) && stop.holds.length === 1 && stop.holds[0] === "company_paused"
+    && stop.companyPauseReason === null;
+}
+
 const AGENT_TERMINATION_STOP_REASONS: ReadonlySet<string> = new Set([
   AGENT_LIFECYCLE_STOP_REASON, AGENT_TERMINATED_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON]);
 

@@ -8,6 +8,7 @@ import {
 import { useAccountBoundMutation } from "./useAccountBoundMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "./useTaskCancellation";
 import type { Issue } from "@paperclipai/shared";
+import { ApiError } from "@/api/client";
 import { describeError, isTransientError } from "@/api/errors";
 import { issuesApi, type IssueUpdateResponse } from "@/api/issues";
 import { useToastActions } from "@/context/ToastContext";
@@ -16,6 +17,8 @@ import { applyOptimisticIssueFieldUpdate, matchesIssueRef } from "@/lib/optimist
 import { queryKeys } from "@/lib/queryKeys";
 
 export interface UpdateIssueVariables {
+  /** Read and confirm the edit's base in its existing issue write turn. Client-only. */
+  expectedDescription?: { read: () => string; confirm: (saved: string) => void };
   /** Issue id or identifier. */
   id: string;
   data: Record<string, unknown>;
@@ -34,7 +37,14 @@ export interface UpdateIssueContext {
  * second comment or interrupt twice. Updates with any of these never resend
  * on their own.
  */
-const NON_REPLAYABLE_FIELDS = ["comment", "interrupt", "attachmentIds", "reopen"] as const;
+const NON_REPLAYABLE_FIELDS = [
+  "comment",
+  "interrupt",
+  "attachmentIds",
+  "reopen",
+  "expectedExecutionStageId",
+  "expectedExecutionStageAttemptId",
+] as const;
 
 /** True when sending this update twice has the same effect as once. */
 export function isReplayableIssueUpdate(data: Record<string, unknown>): boolean {
@@ -192,10 +202,17 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
 
   const mutationOptions = {
     waitForTurn: (variables: UpdateIssueVariables) => issueWriteTurns.get(variables)?.ready,
-    mutationFn: (variables: UpdateIssueVariables) => variables.data.status === "cancelled"
-      ? cancelTask(variables.id, variables.data)
-      : issuesApi.update(variables.id, variables.data),
-    onMutate: async ({ id, data }: UpdateIssueVariables): Promise<UpdateIssueContext> => {
+    mutationFn: async ({ id, data, expectedDescription }: UpdateIssueVariables, { assertCurrentAccount }: { assertCurrentAccount: () => void }) => {
+      if (expectedDescription !== undefined) {
+        const current = await issuesApi.getCore(id, { cache: "no-store", fresh: true });
+        assertCurrentAccount();
+        if ((current.description ?? "") !== expectedDescription.read()) {
+          throw new ApiError("The body changed elsewhere. Your text is still here.", 409, {});
+        }
+      }
+      return data.status === "cancelled" ? cancelTask(id, data) : issuesApi.update(id, data);
+    },
+    onMutate: async ({ id, data, expectedDescription }: UpdateIssueVariables): Promise<UpdateIssueContext> => {
       const refs = new Set([id]);
       const cached = queryClient.getQueryData<Issue>(queryKeys.issues.detail(id));
       if (cached?.id) refs.add(cached.id);
@@ -206,9 +223,18 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
         ...[...refs].map((ref) => queryClient.cancelQueries({ queryKey: queryKeys.issues.detail(ref) })),
         ...(companyId ? [queryClient.cancelQueries({ queryKey: queryKeys.issues.list(companyId) })] : []),
       ]);
-      return { refs, rollback: data.status === "cancelled" ? [] : applyOptimisticIssueUpdate(queryClient, companyId, refs, data) };
+      return {
+        refs,
+        rollback:
+          expectedDescription !== undefined || data.status === "cancelled" ||
+          data.expectedExecutionStageId !== undefined ||
+          data.expectedExecutionStageAttemptId !== undefined
+            ? []
+            : applyOptimisticIssueUpdate(queryClient, companyId, refs, data),
+      };
     },
     onSuccess: (result: IssueUpdateResponse, variables: UpdateIssueVariables) => {
+      variables.expectedDescription?.confirm(result.description ?? "");
       onSuccess?.(result, variables);
     },
     onError: (error: Error, _variables: UpdateIssueVariables, context: UpdateIssueContext | undefined) => {

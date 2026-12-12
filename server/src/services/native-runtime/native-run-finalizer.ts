@@ -1,4 +1,6 @@
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isWorkspaceGitOperationInProgress, workspaceSaveRestCause } from "./native-workspace-failure.js";
@@ -8,6 +10,7 @@ import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { projectCommittedRun, recoveredExecutionFailureMetadata, settleNativeTerminalWake } from "./native-run-projection.js";
+import { promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
@@ -83,6 +86,7 @@ import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
   commitNativeStatusDecision,
   NativeStatusRaceError,
+  nativeRunTurnStopRequested,
   type NativeStatusCommitFailpoint,
 } from "./status-decision-committer.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -118,6 +122,8 @@ import {
 } from "../heartbeat-run-summary.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
+import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
+import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
 import {
@@ -239,7 +245,7 @@ async function claimCoordinator(input: {
   preserveProviderAttempt?: boolean;
 }) {
   const leaseOwner = `native-finalizer:${randomUUID()}`;
-  const now = new Date();
+  let now = new Date();
   const claimed = await input.db.transaction(async (tx) => {
     const coordinator = await tx
       .select()
@@ -270,6 +276,12 @@ async function claimCoordinator(input: {
     }
     if (coordinator.phase === "terminal_failure")
       throw new Error("native_finalization_terminal_failure");
+    // Several servers share this row: judge and grant by the database clock,
+    // read after the row lock, not by this host's clock from before the wait.
+    if (crossProcessWorkEnabled()) {
+      const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
+      now = new Date(clock.now);
+    }
     if (input.onlyWhenDue && coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
       throw new NativeFinalizationDeferredError("retry_not_due");
     if (
@@ -1040,14 +1052,26 @@ export async function recoverCommittedNativeChatResponse(
   return withRunResponsePresentationTiming(input.runId, () => recoverCommittedNativeChatResponseInScope(db, input));
 }
 
+// The live path opts in to the same locked transaction as recovery, without
+// letting it publish ordinary one-answer runs or settle the live owner's turn.
+export async function materializeCommittedSteeredChatReplies(
+  db: Db,
+  scope: { companyId: string; issueId: string; runId: string },
+) {
+  return withRunResponsePresentationTiming(scope.runId,
+    () => recoverCommittedNativeChatResponseInScope(db, { ...scope, steeredRepliesOnly: true }));
+}
+
 async function recoverCommittedNativeChatResponseInScope(
   db: Db,
-  input: { companyId: string; issueId: string; runId: string; onlyWhenDue?: boolean },
+  input: { companyId: string; issueId: string; runId: string; onlyWhenDue?: boolean; steeredRepliesOnly?: boolean },
 ): Promise<boolean> {
+  const replyActivity: ActivityPublication[] = [];
   let agentId: string | null = null;
   let materialized = false;
   let conversationReply = false;
   let settledWithoutReply = false;
+  let promotionHeld = null as { companyId: string; issueId: string } | null;
   const entered = beginRunPhase("response.transaction.entry");
   try {
     materialized = await measureRunPhase("response.transaction", () => db.transaction(async (transaction) => {
@@ -1109,6 +1133,10 @@ async function recoverCommittedNativeChatResponseInScope(
               'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration',
               'source', ${heartbeatRuns.contextSnapshot}->'source',
               'externalChatContinuation', ${heartbeatRuns.contextSnapshot}->'externalChatContinuation',
+              'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId',
+              'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds',
+              'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput',
+              'chatCompletionDeliveryIds', ${heartbeatRuns.contextSnapshot}->'chatCompletionDeliveryIds',
               'paperclipWake', jsonb_build_object('externalInteractionContinuation',
                 ${heartbeatRuns.contextSnapshot} #> '{paperclipWake,externalInteractionContinuation}')
             ) end`,
@@ -1194,7 +1222,7 @@ async function recoverCommittedNativeChatResponseInScope(
       if (record(decision.decisionJson).externalChatReviewPresentation)
         return false;
       const monitorResult = { nativeResult: result, finalizationPhase: "committed", finalizationReasonCode: decision.reasonCode };
-      if (readAcceptedTaskContinuationSummary(monitorResult) && run.status === "succeeded" &&
+      if (!input.steeredRepliesOnly && readAcceptedTaskContinuationSummary(monitorResult) && run.status === "succeeded" &&
           terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" &&
           terminal.reportedWorkDisposition === "yielded" && record(run.contextSnapshot).skipIssueComment !== true &&
           !await hasChatRunOwnedProviderInteraction(tx, input)) {
@@ -1243,6 +1271,7 @@ async function recoverCommittedNativeChatResponseInScope(
           // A conversation turn can yield while an approval, an execution
           // stage or a blocker holds its task; it still answered the person.
           (currentConversation && result.reportedWorkDisposition === "yielded" && terminal.reportedWorkDisposition === "yielded"));
+      if (input.steeredRepliesOnly && (!currentConversation || externalChatContext)) return false;
       const taskReplyEligible = run.status === "succeeded" &&
         record(run.contextSnapshot).skipIssueComment !== true &&
         terminal.runTerminalState === "succeeded" &&
@@ -1253,7 +1282,8 @@ async function recoverCommittedNativeChatResponseInScope(
         isExternalChatPresentationContext(run.contextSnapshot, replyAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON);
       if (taskReplyEligible && replyAuthorization &&
           (blockedTaskReply || externalChatTaskReply || replyAuthorization === "internal_agent_write")) {
-        const rows = await tx.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })
+        const rows = await tx.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload,
+          sourceEventId: heartbeatRunEvents.sourceEventId, protocolSchemaVersion: heartbeatRunEvents.protocolSchemaVersion })
           .from(heartbeatRunEvents).where(and(
             eq(heartbeatRunEvents.companyId, input.companyId),
             eq(heartbeatRunEvents.runId, run.id),
@@ -1280,7 +1310,8 @@ async function recoverCommittedNativeChatResponseInScope(
           }),
         });
         if (!finalAgentMessage && !blockedTaskReply) return false;
-        const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation, clientRequestId: issueComments.clientRequestId })
+        const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
+          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
           .from(issueComments).where(and(
             eq(issueComments.companyId, input.companyId),
             eq(issueComments.issueId, input.issueId),
@@ -1310,6 +1341,56 @@ async function recoverCommittedNativeChatResponseInScope(
           preferFinalResponseOverExistingComment: Boolean(preferredText) &&
             existingComment?.body.trim() !== preferredText?.trim(),
         });
+        if (currentConversation && !externalChatContext && !responseInput.interactionOwnsResponse &&
+            replyAuthorization === "internal_agent_write" && run.nativeSessionId && accepted.turnId && issue.conversationUserId &&
+            resolved.decision.commentAction === "create" && resolved.decision.chosenSource === "final_agent_message" &&
+            resolved.decision.sourceEventId && rows.length < 200) {
+          const replies = await readSteeredChatReplies(tx, {
+            companyId: run.companyId, issueId: issue.id, agentId: run.agentId, userId: issue.conversationUserId,
+            boundaryId: issue.conversationBoundaryCommentId, runId: run.id, sessionId: run.nativeSessionId,
+            turnId: accepted.turnId, contextSnapshot: run.contextSnapshot, resultJson: run.resultJson,
+            terminalSourceEventId: resolved.decision.sourceEventId, finals: rows, proposedItemIds, responseInput,
+          });
+          if (replies) {
+            await notifyChatRunMilestones(tx, input);
+            const continuousReplies = { ...record(record(run.resultJson).continuousReplies) };
+            let commentId: string | null = null;
+            for (const reply of replies) {
+              // Include soft-deleted comments in the lookup. Replaying a reply
+              // must not resurrect it or turn a same-text note into its receipt.
+              const existing = comments.find(c => c.authorAgentId === run.agentId && c.clientRequestId === reply.key);
+              if (existing) {
+                commentId = existing.id;
+              } else {
+                const comment = await issueService(db).addComment(issue.id, reply.text, { agentId: run.agentId, runId: run.id },
+                  { authorizationReason: replyAuthorization, completionReply: true, clientRequestId: reply.key }, tx);
+                if (comment.clientRequestId !== reply.key || comment.createdByRunId !== run.id || comment.authorAgentId !== run.agentId) {
+                  throw new Error("Steered chat reply did not return its exact comment");
+                }
+                commentId = comment.id;
+                await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, commentId, reply.text);
+                await logActivity(tx, {
+                  companyId: run.companyId, actorType: "agent", actorId: run.agentId, agentId: run.agentId,
+                  runId: run.id, issueId: issue.id, action: "issue.comment_added", entityType: "issue", entityId: issue.id,
+                  details: { commentId, authorizationReason: replyAuthorization, source: "run_presentation_resolver",
+                    presentationSource: resolved.decision.chosenSource },
+                }, replyActivity);
+              }
+              continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds };
+            }
+            await tx.update(heartbeatRuns).set({
+              resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+                continuousReplies,
+                presentationDecision: { ...resolved.decision, commentId,
+                  reasonCodes: [...resolved.decision.reasonCodes, "steered_chat_replies_materialized"] },
+              })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
+            }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+            agentId = run.agentId;
+            conversationReply = true;
+            return true;
+          }
+        }
+        if (input.steeredRepliesOnly) return false;
         if (resolved.decision.commentAction === "reuse" && typeof resolved.decision.commentId === "string") {
           if (existingComment?.body) {
             await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, existingComment.body);
@@ -1354,6 +1435,7 @@ async function recoverCommittedNativeChatResponseInScope(
         return true;
       }
       if (
+        input.steeredRepliesOnly ||
         result.reportedWorkDisposition !== "yielded" ||
         record(result.continuation).kind !== "response_wake" ||
         !Array.isArray(result.attentionRequests) ||
@@ -1418,7 +1500,9 @@ async function recoverCommittedNativeChatResponseInScope(
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
-      await projectCommittedRun({ db: tx, run, coordinator });
+      // The finalizer's transaction holds the task; a wake projection met held is promoted after it.
+      promotionHeld = await projectCommittedRun({ db: tx, run, coordinator, deferPromotion: true })
+        ? { companyId: run.companyId, issueId: coordinator.issueId } : null;
       agentId = run.agentId;
       return true;
     }));
@@ -1428,6 +1512,9 @@ async function recoverCommittedNativeChatResponseInScope(
   } finally {
     entered();
   }
+  for (const publication of replyActivity) publishActivity(publication);
+  if (input.steeredRepliesOnly) return materialized;
+  if (promotionHeld) await promoteDeferredWorkIntentsAfterCommit(db, { ...promotionHeld, trigger: "lock_released" });
   if (settledWithoutReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
   if (materialized && agentId) {
     if (conversationReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
@@ -1623,7 +1710,7 @@ export async function finalizeNativeRun(input: {
   const acceptedOutcome = readNativeAcceptedOutcome(envelope);
   const terminalState = applyNativeAcceptedOutcome(acceptedOutcome, terminal).runTerminalState;
 
-  await input.db
+  const readyForAssessment = await input.db
     .update(nativeRunFinalizations)
     .set({ phase: "ready_for_assessment", updatedAt: new Date() })
     .where(
@@ -1632,6 +1719,8 @@ export async function finalizeNativeRun(input: {
         eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner!),
       ),
     );
+  // Several servers: a token write that changed nothing means another finalizer holds the run.
+  if (crossProcessWorkEnabled() && readyForAssessment.count === 0) throw new NativeFinalizationDeferredError("lease_busy");
   const persistedIgnoredAttention = record(
     envelope.normalizationDiagnostics,
   ).ignoredAttentionRequests;
@@ -1643,8 +1732,11 @@ export async function finalizeNativeRun(input: {
   // require a visible recovery action instead of an unbounded wake loop.
   const allowIncompleteContinuation = record(sourceWake?.payload).continuationIdempotencyKey !== "native-completion-incomplete";
   let supersedesAssessmentId: string | null = coordinator.assessmentId;
+  // A routed Stop whose turn ended on its own stopped nothing: settle it from
+  // that evidence before its press mark can hold the task in progress.
+  const stopOvertaken = crossProcessWorkEnabled() && await input.db.transaction(tx => settleOvertakenPersonStop(tx, run.companyId, run.id));
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const savedStop = attempt === 0 ? run.resultJson : await input.db.select({ resultJson: heartbeatRuns.resultJson })
+    const savedStop = attempt === 0 && !stopOvertaken ? run.resultJson : await input.db.select({ resultJson: heartbeatRuns.resultJson })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
       .then(rows => rows[0]?.resultJson ?? run.resultJson);
     const stopRequested = nativeRunHasStopRequest(savedStop);
@@ -1971,10 +2063,18 @@ export async function finalizeNativeRun(input: {
       .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim()).filter(id => id.length > 0);
     if (returnedIds.length) await settleProviderReturnedStopInput(input.db, run, returnedIds);
     // A person's Stop (0236) or manual agent pause ends the turn, never the task.
-    if ((record(savedStop?.personStop).requestedAt !== undefined || record(savedStop?.pauseTurnStop).requestedAt !== undefined)
-      && authoritativeIssue.status === "in_progress"
-      && ["done", "in_review"].includes(proposedDecision.statusAction))
+    // A person's Stop also starts no turn by itself: its decision carries no continuation wake.
+    const stoppedContinuation = record(savedStop?.personStop).requestedAt !== undefined
+      && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation");
+    const stoppedStatusOverride = nativeRunTurnStopRequested(savedStop)
+      && (proposedDecision.toStatus !== authoritativeIssue.status
+        || ["done", "in_review"].includes(proposedDecision.statusAction));
+    if (authoritativeIssue.status === "in_progress" && (stoppedStatusOverride || stoppedContinuation))
       proposedDecision = { ...proposedDecision, statusAction: "in_progress", toStatus: "in_progress",
+        reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    // On any other status the task keeps the status and unblock note the person gave it.
+    else if (stoppedStatusOverride || stoppedContinuation)
+      proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
     const decision = conversationNativeDecision({
@@ -2004,7 +2104,7 @@ export async function finalizeNativeRun(input: {
       preservedMonitorWait,
       supersededMonitorWait,
     });
-    await input.db
+    const arbitrating = await input.db
       .update(nativeRunFinalizations)
       .set({
         phase: "arbitrating",
@@ -2022,6 +2122,7 @@ export async function finalizeNativeRun(input: {
           eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner!),
         ),
       );
+    if (crossProcessWorkEnabled() && arbitrating.count === 0) throw new NativeFinalizationDeferredError("lease_busy");
     try {
       const repairBoardResponseWait =
         boardResponseWait !== null &&
@@ -2046,6 +2147,7 @@ export async function finalizeNativeRun(input: {
         requireMonitorDelivery: decision.reasonCode === "scheduled_monitor_dispatched"
           ? monitorDelivery ?? undefined : undefined,
         requireSupersededMonitorWait: decision.reasonCode === "scheduled_monitor_superseded"
+          || (proposedDecision.reasonCode === "scheduled_monitor_superseded" && supersededMonitorWait?.commentId === null)
           ? supersededMonitorWait ?? undefined : undefined,
         requirePreservedMonitorWait: decision.reasonCode === "scheduled_monitor_preserved"
           ? preservedMonitorWait ?? undefined : undefined,
@@ -2089,7 +2191,10 @@ export async function finalizeNativeRun(input: {
                 gateId: governanceGate.id,
               }
             : undefined,
+        externalChatResponseTurn: externalChatResponseWaitAuthorization !== "not_applicable",
         failpoint: input.failpoint,
+        ...(crossProcessWorkEnabled() ? { requireFinalizer: { leaseOwner: claim.leaseOwner!,
+          stopRequested, turnStopRequested: nativeRunTurnStopRequested(savedStop) } } : {}),
       });
       crashPoint("native.finalize.after_decision_before_projection");
       const now = new Date();

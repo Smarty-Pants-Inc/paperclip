@@ -1,12 +1,25 @@
 import { notifyAgentRecovery, notifyCompanyRecovery, notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { serverRunLimit } from "./heartbeat/run-slot-admission.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
+export type QueuedRunAgentScope = { companyId: string; agentId?: string };
 /** `everyTask` re-checks every task of the company; see IssueRecoveryScope. */
-export type RunDispatchScope = { companyId: string; issueId?: string | null; runId?: string | null; everyTask?: boolean };
+export type RunDispatchScope = QueuedRunAgentScope & { issueId?: string | null; runId?: string | null; everyTask?: boolean };
 
 export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDispatchScope) {
+  const unlimited = serverRunLimit() === null;
+  if (crossProcessWorkEnabled() && unlimited && scope && !scope.everyTask && (scope.agentId || scope.runId)) {
+    const hint = scope.agentId ? { companyId: scope.companyId, agentId: scope.agentId } : { companyId: scope.companyId, runId: scope.runId };
+    await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch, JSON.stringify(hint));
+    return;
+  }
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch,
-    scope ? JSON.stringify({ companyId: scope.companyId }) : "*");
+    scope && unlimited ? JSON.stringify({ companyId: scope.companyId }) : "*");
+}
+
+export async function notifyQueuedRunCommitted(transaction: object, scope: { companyId: string; agentId: string }) {
+  if (crossProcessWorkEnabled() && serverRunLimit() === null) await notifyQueuedRunDispatch(transaction, scope);
 }
 
 export async function notifyRunDispatch(transaction: object, scope?: RunDispatchScope) {

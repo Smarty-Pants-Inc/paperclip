@@ -2638,18 +2638,20 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Max concurrent runs" hint={help.maxConcurrentRuns}>
-                <DraftNumberInput
-                  value={eff(
-                    "heartbeat",
-                    "maxConcurrentRuns",
-                    Number(heartbeat.maxConcurrentRuns ?? AGENT_DEFAULT_MAX_CONCURRENT_RUNS),
-                  )}
-                  onCommit={(v) => mark("heartbeat", "maxConcurrentRuns", v)}
-                  immediate
-                  className={inputClass}
-                />
-              </Field>
+              {!isExternalRunner && (
+                <Field label="Max concurrent runs" hint={help.maxConcurrentRuns}>
+                  <DraftNumberInput
+                    value={eff(
+                      "heartbeat",
+                      "maxConcurrentRuns",
+                      Number(heartbeat.maxConcurrentRuns ?? AGENT_DEFAULT_MAX_CONCURRENT_RUNS),
+                    )}
+                    onCommit={(v) => mark("heartbeat", "maxConcurrentRuns", v)}
+                    immediate
+                    className={inputClass}
+                  />
+                </Field>
+              )}
               <div className="rounded-md border border-border/70 px-3 py-2">
                 <ToggleField
                   label="Continue after max-turn stop"
@@ -2900,6 +2902,7 @@ export type AdapterLoginPanelProps = AdapterLoginDescriptor & {
   // timeout), excluding user cancellations and in-flight retries.
   onLoginFailed?: () => void;
   onOpenAuthorization?: () => void;
+  onReopenAuthorization?: () => void;
   onSubmitReady?: (submit: (() => void) | null) => void;
   onRetryReady?: (retry: (() => void) | null) => void;
   chrome?: AdapterLoginChrome;
@@ -2984,6 +2987,7 @@ function DisplayedCodeLoginPanel({
   aiConnection,
   onPromptReady,
   onOpenAuthorization,
+  onReopenAuthorization,
   onRetryReady,
   onLoginFailed,
 }: AdapterLoginPanelProps) {
@@ -3359,6 +3363,7 @@ function DisplayedCodeLoginPanel({
         providerName={connectSourceName(adapterType)}
         authorizationUrl={prompt?.url}
         onOpenAuthorization={onOpenAuthorization}
+        onReopenAuthorization={onReopenAuthorization}
         mode="displayed_code"
       >
         {failure ? (
@@ -3576,6 +3581,7 @@ function SubmittedBrowserCodeLoginPanel({
   aiConnection,
   onPromptReady,
   onOpenAuthorization,
+  onReopenAuthorization,
   onSubmitReady,
   onRetryReady,
 }: AdapterLoginPanelProps) {
@@ -4210,6 +4216,7 @@ function SubmittedBrowserCodeLoginPanel({
         providerName={connectSourceName(adapterType)}
         authorizationUrl={authorizationUrl ?? undefined}
         onOpenAuthorization={onOpenAuthorization}
+        onReopenAuthorization={onReopenAuthorization}
         mode="submitted_code"
       >
         {/* The plain-HTTP advisory survives the redesign. It is the one thing on
@@ -4647,11 +4654,6 @@ export function ModelDropdown({
         entries: [...entries].sort((a, b) => a.id.localeCompare(b.id)),
       }));
   }, [filteredModels, groupByProvider, preserveOrder, groupModel]);
-  const entryLabel = (model: AdapterModel) => {
-    const entry = groupModel?.(model);
-    return entry ? (entry.note ? `${entry.label} · ${entry.note}` : entry.label) : model.label;
-  };
-
   async function handleDetectModel() {
     if (!onDetectModel) return;
     setDetectingModel(true);
@@ -4689,9 +4691,9 @@ export function ModelDropdown({
           {extraModels.map(id => <option key={id} value={id}>{models.find(model => model.id === id)?.label ?? id}</option>)}
           {groupedModels.map(({ provider, heading, entries }) => groupByProvider || heading ? (
             <optgroup key={provider} label={heading ?? provider}>
-              {entries.map(model => <option key={model.id} value={model.id}>{groupByProvider ? model.label : entryLabel(model)}</option>)}
+              {entries.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
             </optgroup>
-          ) : entries.map(model => <option key={model.id} value={model.id}>{entryLabel(model)}</option>))}
+          ) : entries.map(model => <option key={model.id} value={model.id}>{model.label}</option>))}
           {creatable && <option value={customOption}>Enter custom model…</option>}
         </NativeSelect>
         {enteringCustomModel && (

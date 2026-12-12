@@ -14,7 +14,13 @@ export function missingRunLivenessCandidatesQuery(db: Db, companyId: string, iss
     .select({
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
       status: heartbeatRuns.status,
+      logStore: heartbeatRuns.logStore,
+      logRef: heartbeatRuns.logRef,
+      logBytes: heartbeatRuns.logBytes,
+      logSha256: heartbeatRuns.logSha256,
+      logExcerptRef: heartbeatRuns.logExcerptRef,
       contextSnapshot: heartbeatRuns.contextSnapshot,
       resultJson: heartbeatRuns.resultJson,
       stdoutExcerpt: heartbeatRuns.stdoutExcerpt,
@@ -22,6 +28,7 @@ export function missingRunLivenessCandidatesQuery(db: Db, companyId: string, iss
       error: heartbeatRuns.error,
       errorCode: heartbeatRuns.errorCode,
       continuationAttempt: heartbeatRuns.continuationAttempt,
+      logSpanIndexed: sql<boolean>`${heartbeatRuns.logSpanIndex} is not null`,
     })
     .from(heartbeatRuns)
     .where(

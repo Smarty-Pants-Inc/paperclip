@@ -1168,24 +1168,31 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           (entry): entry is [string, string] => typeof entry[1] === "string",
         ),
       );
+      const commandPrepEnv = executionTargetIsRemote ? { ...env } : env;
+      // The workspace context can still carry the controller agent home.
+      if (executionTargetIsRemote && agentHome && !Object.hasOwn(envConfigStrings, "AGENT_HOME")) {
+        delete commandPrepEnv.AGENT_HOME;
+      }
       await ensureAdapterExecutionTargetRuntimeCommandInstalled({
         runId,
         target: executionTarget,
         installCommand: ctx.runtimeCommandSpec?.installCommand,
         detectCommand: ctx.runtimeCommandSpec?.detectCommand,
         cwd,
-        env: runtimeEnv,
+        env: commandPrepEnv,
         timeoutSec,
         graceSec,
         onLog,
       });
-      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv);
+      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandPrepEnv, {
+        localEnv: runtimeEnv,
+      });
       const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, cwd, runtimeEnv);
       if (observabilityProfile) {
         let qualified = false;
         try {
           const version = await runAdapterExecutionTargetProcess(`${runId}-observability-version`, executionTarget, command, ["--version"], {
-            cwd, env: runtimeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
+            cwd, env: commandPrepEnv, localEnv: runtimeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
           });
           qualified = version.exitCode === 0 && /^codex-cli 0\.170\.0\s*$/.test(version.stdout.trim());
         } catch { /* Export qualification must not block baseline work. */ }

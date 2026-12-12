@@ -17,6 +17,7 @@ import { cn } from "../lib/utils";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
+import { useCachedUnreadChatCount } from "@/hooks/useCachedUnreadChatCount";
 import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 
@@ -30,6 +31,7 @@ interface MobileNavLinkItem {
   label: string;
   icon: typeof House;
   badge?: number;
+  ariaLabel?: string;
 }
 
 interface MobileNavActionItem {
@@ -41,12 +43,20 @@ interface MobileNavActionItem {
 
 type MobileNavItem = MobileNavLinkItem | MobileNavActionItem;
 
+function chatTab(unread: number): MobileNavLinkItem {
+  return {
+    type: "link", to: "/chats", label: "Chat", icon: MessageCircle, badge: unread,
+    ariaLabel: unread > 0 ? `Chat, ${unread} unread conversation${unread === 1 ? "" : "s"}` : undefined,
+  };
+}
+
 export function MobileBottomNav({ visible }: MobileBottomNavProps) {
   const location = useLocation();
   const { selectedCompanyId } = useCompany();
   const { openNewIssue } = useDialogActions();
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
+  const unreadChats = useCachedUnreadChatCount(selectedCompanyId);
   const inboxBadge = useInboxBadge(coordinatorWorkspaceEnabled ? null : selectedCompanyId);
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
   const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, coordinatorWorkspaceEnabled);
@@ -65,7 +75,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
       ...(responsibilitiesHome
         ? [{ type: "link", to: homePath, label: "Home", icon: House } as MobileNavItem]
         : []),
-      { type: "link", to: "/chats", label: "Chat", icon: MessageCircle },
+      chatTab(unreadChats),
       { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck },
       { type: "link", to: "/decisions", label: "Inbox", icon: Inbox, badge: attentionCount },
       { type: "action", label: "New task", icon: SquarePen, onClick: () => openNewIssue() },
@@ -83,9 +93,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
       },
     ] : [
       { type: "link", to: homePath, label: "Home", icon: House },
-      ...(agentChatEnabled
-        ? [{ type: "link", to: "/chats", label: "Chat", icon: MessageCircle } as MobileNavItem]
-        : []),
+      ...(agentChatEnabled ? [chatTab(unreadChats)] : []),
       { type: "action", label: "New Task", icon: SquarePen, onClick: () => openNewIssue() },
       {
         type: "link",
@@ -99,7 +107,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
         ? [{ type: "link", to: "/inbox", label: "Inbox", icon: Inbox, badge: inboxBadge.inbox } as MobileNavItem]
         : []),
     ],
-    [openNewIssue, inboxBadge.inbox, agentChatEnabled, combinedInboxTasksEnabled, coordinatorWorkspaceEnabled, attentionCount, homePath, responsibilitiesHome],
+    [unreadChats, openNewIssue, inboxBadge.inbox, agentChatEnabled, combinedInboxTasksEnabled, coordinatorWorkspaceEnabled, attentionCount, homePath, responsibilitiesHome],
   );
 
   return (
@@ -144,7 +152,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
               key={item.label}
               to={item.to}
               state={SIDEBAR_SCROLL_RESET_STATE}
-              aria-label={item.badge != null && item.badge > 0 ? `${item.label}, ${item.badge} items need attention` : item.label}
+              aria-label={"ariaLabel" in item ? item.ariaLabel : (item.badge != null && item.badge > 0 ? `${item.label}, ${item.badge} items need attention` : item.label)}
               className={({ isActive }) =>
                 cn(
                   "mobile-tab relative flex flex-col items-center justify-center font-medium transition-colors",
@@ -156,10 +164,10 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
             >
               {({ isActive }) => (
                 <>
-                  <span className="mobile-tab-icon">
+                  <span className="relative inline-flex items-center justify-center">
                     <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", isActive && "stroke-(length:--sw-2_3)")} />
                     {item.badge != null && item.badge > 0 && (
-                      <span aria-hidden="true" className="mobile-tab-badge absolute">
+                      <span aria-hidden="true" data-slot="mobile-nav-badge" className="mobile-tab-badge pointer-events-none absolute -top-1.5 left-3 tabular-nums">
                         {item.badge > 99 ? "99+" : item.badge}
                       </span>
                     )}

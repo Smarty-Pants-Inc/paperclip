@@ -1,5 +1,7 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { assertAgentInteraction } from "../../../services/agent-interaction-policy.js";
+import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
+import { nativeSteeringReserved } from "../../../services/native-runtime/native-steering-delivery.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
@@ -9,7 +11,8 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { isConversationReset } from "../../../services/agent-conversations.js";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, connectionIntentDeliveries, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
@@ -21,16 +24,20 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
-import { decideQueuedCommentWakeLookup } from "../domain/policy.js";
+import { decideQueuedCommentReorder, decideQueuedCommentWakeLookup } from "../domain/policy.js";
+import { WAKE_DISPATCH_SLOT } from "../dispatch-order.js";
+import { isChatDispatchRevision, lockChatDispatchGroup } from "./chat-dispatch-group.js";
+import { readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
-import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
+import { QueuedCommentMutationError, type ReorderQueuedCommentsInput, type ReorderQueuedCommentsResult } from "../application/queued-comment-use-cases.js";
 import type {
   LockedQueuedCommentState,
   QueuedCommentActor,
   QueuedCommentActivityLogInput,
   QueuedCommentActivityPublication,
+  QueuedCommentIssueContext,
   QueuedCommentIssueLockWriter,
   QueuedCommentQueueTransaction,
   QueuedCommentRunRow,
@@ -44,7 +51,7 @@ function toWakeRow(row: WakeRow): QueuedCommentWakeRow {
   return { id: row.id, agentId: row.agentId, status: row.status, runId: row.runId, payload: parseObject(row.payload) };
 }
 
-function toRunRow(row: RunRow): QueuedCommentRunRow {
+function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">): QueuedCommentRunRow {
   return { id: row.id, status: row.status, runtimeMode: row.runtimeMode,
     runtimeModeResolvedAt: row.runtimeModeResolvedAt, runnerProfileJson: row.runnerProfileJson,
     contextSnapshot: parseObject(row.contextSnapshot) };
@@ -66,15 +73,28 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
   let heldByFirstTurn: string[] = [];
   return {
     async updateCommentBody({ issueId, commentId, body, updatedAt }) {
-      const [existing] = await tx.select({ body: issueComments.body }).from(issueComments).where(and(
+      const [existing] = await tx.select({ body: issueComments.body, chatDeliveryIntent: issueComments.chatDeliveryIntent }).from(issueComments).where(and(
         eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)));
       if (!existing) return false;
       await assertAgentInteraction(tx, { companyId, actorAgentId: actor.actorType === "agent" ? actor.actorId : null,
         operation: "comment", issueId, texts: body === existing.body ? [] : [body], lock: true });
       await notifyStatusCardIssueChange(tx, companyId);
+      if (!isConversationReset(existing.body) && isConversationReset(body)) {
+        // An edit creating a reset boundary must not leave any previously
+        // permuted wake on the wrong side of its original chronology.
+        await tx.update(agentWakeupRequests)
+          .set({ payload: sql`${agentWakeupRequests.payload} - ${WAKE_DISPATCH_SLOT}::text`, updatedAt })
+          .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, wakeAgentId),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"),
+            sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+            sql`${agentWakeupRequests.payload} ? ${WAKE_DISPATCH_SLOT}::text`));
+      }
+      const chatDeliveryIntent = existing.chatDeliveryIntent?.mode === "interrupt" && existing.chatDeliveryIntent.state === "pending"
+        ? { ...existing.chatDeliveryIntent, state: "withdrawn" as const }
+        : existing.chatDeliveryIntent;
       const updated = await tx
         .update(issueComments)
-        .set({ body, updatedAt })
+        .set({ body, chatDeliveryIntent, updatedAt })
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning({ id: issueComments.id })
         .then((rows) => rows[0] ?? null);
@@ -289,21 +309,32 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
       return db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as Db;
         const companyId = input.issue.companyId;
+        const issueScope = and(eq(issues.id, input.issue.id), eq(issues.companyId, companyId));
 
-        await tx
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(eq(issues.id, input.issue.id), eq(issues.companyId, companyId)))
-          .for("update");
+        const [chat] = isChatDispatchRevision(input.revision)
+          ? await tx.select().from(issues).where(issueScope).for("update") : [];
+        const group = chat && input.revision
+          ? await lockChatDispatchGroup(tx, chat, { queueId: input.queueId, revision: input.revision }) : null;
+        const member = group?.members.find(({ comment }) => comment.id === input.commentId);
+        if (isChatDispatchRevision(input.revision) && !member) {
+          throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
+        }
+        let binding: Pick<QueuedCommentIssueContext, "assigneeAgentId" | "executionRunId"> = chat ?? input.issue;
+        if (!chat && crossProcessWorkEnabled()) {
+          // Cross-process: the assignee and run bound to the issue now, under its lock.
+          const [locked] = await tx.select({ assigneeAgentId: issues.assigneeAgentId, executionRunId: issues.executionRunId })
+            .from(issues).where(issueScope).for("update");
+          binding = locked ?? input.issue;
+        } else if (!chat) await tx.select({ id: issues.id }).from(issues).where(issueScope).for("update");
 
-        const wakeRow = await tx
+        const wakeRow = member?.wake ?? await tx
           .select()
           .from(agentWakeupRequests)
           .where(
             and(
               eq(agentWakeupRequests.id, input.queueId),
               eq(agentWakeupRequests.companyId, companyId),
-              input.issue.assigneeAgentId ? eq(agentWakeupRequests.agentId, input.issue.assigneeAgentId) : undefined,
+              binding.assigneeAgentId ? eq(agentWakeupRequests.agentId, binding.assigneeAgentId) : undefined,
             ),
           )
           .for("update")
@@ -360,8 +391,8 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           state = "queued";
         }
 
-        const activeRunId = state === "deferred" ? input.issue.executionRunId : null;
-        const activeRunRow = activeRunId
+        const activeRunId = state === "deferred" ? binding.executionRunId : null;
+        const activeRunRow = group ? group.activeRun : activeRunId
           ? await tx
               .select()
               .from(heartbeatRuns)
@@ -371,6 +402,9 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
               .then((rows) => rows[0] ?? null)
           : null;
 
+        if (input.commentId && nativeSteeringReserved(activeRunRow?.resultJson, wakeRow.id, input.commentId, wakeRow.payload)) {
+          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
+        }
         const transaction = buildTransaction(tx, companyId, input.issue.id, deps, wakeRow.agentId, input.actor);
         const wake = toWakeRow(wakeRow);
         const queueRun = queueRunRow ? toRunRow(queueRunRow) : null;
@@ -389,8 +423,51 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           savedResponse: Boolean(queuedInteractionId(wakeRow.payload)) };
         await assertAgentInteraction(tx, { companyId, actorAgentId: input.actor.actorType === "agent" ? input.actor.actorId : null,
           operation: "comment", issueId: input.issue.id, lock: true });
+        if (group && chat) {
+          // Edit and discard act on one receipt. Only the returned board
+          // projection is aggregate; no side effect sees another wake's IDs.
+          Object.assign(queue, { queueId: group.queueId, revision: group.revision });
+          transaction.buildQueueSnapshot = () => readBoardQueuedComments({ executor: tx, issue: chat,
+            activeRun: group.activeRun, actor: input.actor, steeringDisposition: "temporarily_unavailable" });
+        }
         return fn(locked, transaction);
       });
     },
   };
+}
+
+export async function reorderChatDispatchGroup(db: Db, deps: QueuedCommentQueuePostgresAdapterDeps,
+  input: ReorderQueuedCommentsInput): Promise<ReorderQueuedCommentsResult> {
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const { id, companyId } = input.issue;
+    const [issue] = await tx.select().from(issues).where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update");
+    if (!issue) throw new QueuedCommentMutationError("queued_comment_issue_not_found", "Issue not found");
+    const group = await lockChatDispatchGroup(tx, issue, input);
+    const currentIds = group.members.map(({ comment }) => comment.id);
+    if (decideQueuedCommentReorder({ currentIds, orderedIds: input.orderedCommentIds }).kind === "mismatch") {
+      throw new QueuedCommentMutationError("queued_comment_order_mismatch", "The queued message order does not match the current queue");
+    }
+    await assertAgentInteraction(tx, { companyId, actorAgentId: input.actor.actorType === "agent" ? input.actor.actorId : null,
+      operation: "comment", issueId: id, lock: true });
+    const byComment = new Map(group.members.map(member => [member.comment.id, member]));
+    const reordered = input.orderedCommentIds.flatMap((commentId, i) => {
+      const { wake, slot } = byComment.get(commentId)!;
+      return slot === group.members[i].slot ? [] : [{ id: wake.id, slot: group.members[i].slot }];
+    });
+    if (reordered.length) {
+      const slots = sql.join(reordered.map(({ id, slot }) => sql`when ${id}::uuid then ${slot}::jsonb`), sql` `);
+      await tx.update(agentWakeupRequests).set({ updatedAt: input.now, payload: sql`jsonb_set(${agentWakeupRequests.payload},
+        array[${WAKE_DISPATCH_SLOT}]::text[], case ${agentWakeupRequests.id} ${slots} end)` })
+        .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, reordered.map(row => row.id))));
+    }
+    const queue = await readBoardQueuedComments({ executor: tx, issue, activeRun: group.activeRun,
+      actor: input.actor, steeringDisposition: "temporarily_unavailable" });
+    const activityPublication = await buildTransaction(tx, companyId, id, deps, group.members[0].wake.agentId, input.actor).logActivity({
+      actorType: input.actor.actorType, actorId: input.actor.actorId, agentId: input.actor.agentId, runId: input.actor.runId,
+      agentApiKeyId: input.actor.agentApiKeyId, action: "issue.queued_comments_reordered", entityId: id,
+      details: { queueId: input.queueId, revision: queue.revision, orderedCommentIds: input.orderedCommentIds },
+    });
+    return { queue, activityPublication };
+  });
 }

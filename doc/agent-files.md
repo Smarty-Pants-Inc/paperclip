@@ -140,13 +140,10 @@ provider; restart recovery preserves files until retirement is proven.
 
 ## Run lifecycle
 
-1. Restore the canonical files under the agent lock, then copy them into a
-   private run directory without holding the lock. Reacquire the lock to check
-   that no managed write or restore invalidated the copy token. If the token
-   cannot confirm that, copy under the lock. Save a baseline of paths, kinds,
-   modes, and hashes. This is sync metadata, not a revision history.
-2. Stage the copy through the existing workspace transport. Point `AGENT_HOME`
-   and instruction guidance at that registered root.
+1. Under the agent lock, restore current files into a private run copy and save
+   a baseline of paths, kinds, modes, and hashes. This is sync metadata, not a
+   revision history.
+2. Stage the copy through the existing workspace transport. On a newly created Pi sandbox, operators can set `preparedAgentDirectorySnapshot` to the exact `from` of a save containing the public onboarding base. An exact single-file match can be copied from the verified, protected save into the same private, writable run root without a tar transfer. A missing or invalid base, a different mode or contents, or additional private files keeps the existing transport. Point `AGENT_HOME` and instruction guidance at that registered root; the baseline and collection do not change.
 3. For warm native Codex, capture a manifest and changed-file payload at each
    terminal turn boundary before admitting another turn. Check file metadata
    before and after streaming and hash the captured payload independently on
@@ -256,11 +253,16 @@ and can still submit their previously recorded revision IDs, which are checked
 against the corresponding bytes before a write.
 
 Working-copy receipts and native runtime inputs record the new file contract.
-A restored native session with no contract field keeps the old instruction-only
-copy shape, prompt digest, paths, and collector. Its writes use the compatibility
-bridge into current files, with the original baseline fence. Existing pending
-legacy candidates remain resolvable. Neither old task workspaces nor arbitrary
-external instruction roots are imported as agent directories.
+When there is no working copy registered for the current run, a restored
+native session selects the legacy instruction-only format only if its saved
+`workingCopy` descriptor has no `kind` and has both a non-empty `rootPath`
+and a non-empty `entryPath`. These fields identify the format; they do not
+supply paths or grant access. Registered copies keep their existing lifecycle.
+Legacy copies keep their prompt digest and collector. Their writes use the
+compatibility bridge into current files, with the original baseline fence.
+Existing pending legacy candidates remain resolvable. Neither old task
+workspaces nor arbitrary external instruction roots are imported as agent
+directories.
 
 Stock-agent and plugin resets update their declared files while retaining unrelated
 personal files and formerly configured entries. Automatic stock upgrades first

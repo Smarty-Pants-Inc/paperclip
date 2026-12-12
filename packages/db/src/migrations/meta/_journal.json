@@ -3638,15 +3638,92 @@
     {
       "idx": 521,
       "version": "7",
-      "when": 1796652821710,
-      "tag": "0521_useful_justice",
+      "when": 1796753799695,
+      "tag": "0521_clear_gargoyle",
       "breakpoints": true
     },
     {
       "idx": 522,
       "version": "7",
-      "when": 1796690060636,
-      "tag": "0522_repair_fork_run_indexes",
+      "when": 1796755018683,
+      "tag": "0522_shallow_luke_cage",
+      "breakpoints": true
+    },
+    {
+      "idx": 523,
+      "version": "7",
+      "when": 1796920386804,
+      "tag": "0523_dry_hellcat",
+      "breakpoints": true
+    },
+    {
+      "idx": 524,
+      "version": "7",
+      "when": 1796964550716,
+      "tag": "0524_slimy_chameleon",
+      "breakpoints": true
+    },
+    {
+      "idx": 525,
+      "version": "7",
+      "when": 1796964550717,
+      "tag": "0525_even_roxanne_simpson",
+      "breakpoints": true
+    },
+    {
+      "idx": 526,
+      "version": "7",
+      "when": 1796964550718,
+      "tag": "0526_useful_justice",
+      "breakpoints": true
+    },
+    {
+      "idx": 527,
+      "version": "7",
+      "when": 1796964550719,
+      "tag": "0527_repair_fork_run_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 528,
+      "version": "7",
+      "when": 1796964550720,
+      "tag": "0528_moaning_wolf_cub",
+      "breakpoints": true
+    },
+    {
+      "idx": 529,
+      "version": "7",
+      "when": 1796964550721,
+      "tag": "0529_mysterious_taskmaster",
+      "breakpoints": true
+    },
+    {
+      "idx": 530,
+      "version": "7",
+      "when": 1796964550722,
+      "tag": "0530_nebulous_darkstar",
+      "breakpoints": true
+    },
+    {
+      "idx": 531,
+      "version": "7",
+      "when": 1796989355892,
+      "tag": "0531_pi_history_restore_binding",
+      "breakpoints": true
+    },
+    {
+      "idx": 532,
+      "version": "7",
+      "when": 1797015416353,
+      "tag": "0532_smooth_stellaris",
+      "breakpoints": true
+    },
+    {
+      "idx": 533,
+      "version": "7",
+      "when": 1797015417353,
+      "tag": "0533_stiff_tyrannus",
       "breakpoints": true
     }
   ]

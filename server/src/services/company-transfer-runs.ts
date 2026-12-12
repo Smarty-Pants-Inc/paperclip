@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companyTransferRuns } from "@paperclipai/db";
+import { companyTransferRuns, processWorkClaims } from "@paperclipai/db";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { processStartedAt, processWorkOwnerGone, recordProcessWorkClaim, releaseProcessWorkClaim } from "./process-work-claims.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 // Durable run ledger for chunked company transfers. A run tracks one export
@@ -140,6 +142,42 @@ async function writeTransferRun<T>(db: Db, runId: string, write: (tx: Db) => Pro
   });
 }
 
+async function settleClaim(db: Db, runId: string, claimId: string, status: "completed" | "failed", error: string | null) {
+  return writeTransferRun(db, runId, async tx => {
+    if (!await releaseProcessWorkClaim(tx, { transferRunId: runId }, claimId)) return false;
+    const [row] = await tx.update(companyTransferRuns).set({ status, error, finishedAt: new Date(), updatedAt: new Date() })
+      .where(and(eq(companyTransferRuns.id, runId), eq(companyTransferRuns.status, "applying")))
+      .returning({ id: companyTransferRuns.id });
+    return Boolean(row);
+  });
+}
+
+const INTERRUPTED_APPLY = "apply interrupted by a restart — verify whether the import completed before retrying";
+
+async function recoverOwnedApplies(db: Db, runId?: string) {
+  const claims = await db.select({ owner: processWorkClaims, runId: companyTransferRuns.id })
+    .from(processWorkClaims).innerJoin(companyTransferRuns, eq(companyTransferRuns.id, processWorkClaims.transferRunId))
+    .where(and(eq(companyTransferRuns.status, "applying"), runId ? eq(companyTransferRuns.id, runId) : undefined));
+  const recovered: string[] = [];
+  for (const { owner, runId: id } of claims) {
+    if (await processWorkOwnerGone(owner) && await settleClaim(db, id, owner.id, "failed", INTERRUPTED_APPLY)) recovered.push(id);
+  }
+  // An apply left without a claim by a server without cross-process work (see processStartedAt).
+  const unclaimed = sql`not exists (select 1 from ${processWorkClaims} where ${processWorkClaims.transferRunId} = ${companyTransferRuns.id})`;
+  const orphans = await db.select({ id: companyTransferRuns.id }).from(companyTransferRuns)
+    .where(and(eq(companyTransferRuns.status, "applying"), lt(companyTransferRuns.updatedAt, processStartedAt), unclaimed,
+      runId ? eq(companyTransferRuns.id, runId) : undefined));
+  for (const { id } of orphans) {
+    const [adopted] = await writeTransferRun(db, id, async tx => tx.update(companyTransferRuns)
+      .set({ status: "failed", error: INTERRUPTED_APPLY, finishedAt: new Date(), updatedAt: new Date() })
+      .where(and(eq(companyTransferRuns.id, id), eq(companyTransferRuns.status, "applying"),
+        lt(companyTransferRuns.updatedAt, processStartedAt), unclaimed))
+      .returning({ id: companyTransferRuns.id }));
+    if (adopted) recovered.push(id);
+  }
+  return recovered;
+}
+
 export const companyTransferRunService = {
   getRun,
 
@@ -152,7 +190,12 @@ export const companyTransferRunService = {
 
   async getRunForActor(db: Db, runId: string, actorKey: string): Promise<CompanyTransferRunRow | null> {
     const run = await getRun(db, runId);
-    return run && run.actorKey === actorKey ? run : null;
+    if (!run || run.actorKey !== actorKey) return null;
+    if (run.status === "applying" && crossProcessWorkEnabled()) {
+      await recoverOwnedApplies(db, runId);
+      return getRun(db, runId);
+    }
+    return run;
   },
 
   /**
@@ -243,15 +286,18 @@ export const companyTransferRunService = {
    * the run retryable again); every concurrent loser gets `false` and must
    * not run the apply.
    */
-  async claimApply(db: Db, runId: string): Promise<boolean> {
-    const claimed = await writeTransferRun(db, runId, async tx => tx
-      .update(companyTransferRuns)
-      .set({ status: "applying", error: null, updatedAt: new Date() })
-      .where(
-        and(eq(companyTransferRuns.id, runId), inArray(companyTransferRuns.status, RESUMABLE_STATUSES)),
-      )
-      .returning({ id: companyTransferRuns.id }));
-    return claimed.length > 0;
+  async claimApply(db: Db, runId: string): Promise<boolean | string> {
+    const claimId = crossProcessWorkEnabled() ? randomUUID() : undefined;
+    return writeTransferRun(db, runId, async tx => {
+      const claimed = await tx.update(companyTransferRuns)
+        .set({ status: "applying", error: null, updatedAt: new Date() })
+        .where(and(eq(companyTransferRuns.id, runId), inArray(companyTransferRuns.status, RESUMABLE_STATUSES)))
+        .returning({ id: companyTransferRuns.id });
+      if (!claimed.length) return false;
+      if (!claimId) return true;
+      await recordProcessWorkClaim(tx, { transferRunId: runId }, claimId);
+      return claimId;
+    });
   },
 
   async start(db: Db, runId: string): Promise<void> {
@@ -315,7 +361,14 @@ export const companyTransferRunService = {
     return remaining;
   },
 
-  async complete(db: Db, runId: string): Promise<void> {
+  async complete(db: Db, runId: string, claimId?: string): Promise<void> {
+    if (crossProcessWorkEnabled()) {
+      if (!claimId) throw new Error("Transfer apply claim required");
+      if (!await settleClaim(db, runId, claimId, "completed", null) && (await getRun(db, runId))?.status !== "completed") {
+        throw new Error("Transfer apply claim no longer held");
+      }
+      return;
+    }
     await writeTransferRun(db, runId, async tx => tx
       .update(companyTransferRuns)
       .set({ status: "completed", error: null, finishedAt: new Date(), updatedAt: new Date() })
@@ -359,7 +412,8 @@ export const companyTransferRunService = {
    * completed run back to claimable and invite a duplicate import. When the
    * run already settled this is a no-op and returns false.
    */
-  async releaseApplyClaim(db: Db, runId: string, error: string): Promise<boolean> {
+  async releaseApplyClaim(db: Db, runId: string, error: string, claimId?: string): Promise<boolean> {
+    if (crossProcessWorkEnabled()) return claimId ? settleClaim(db, runId, claimId, "failed", error) : false;
     const released = await writeTransferRun(db, runId, async tx => tx
       .update(companyTransferRuns)
       .set({ status: "failed", error, finishedAt: new Date(), updatedAt: new Date() })
@@ -377,6 +431,7 @@ export const companyTransferRunService = {
    * applies may be live (e.g. from a periodic sweep) would kill them.
    */
   async recoverStrandedApplyingRuns(db: Db): Promise<string[]> {
+    if (crossProcessWorkEnabled()) return recoverOwnedApplies(db);
     const recovered = await writeTransferRun(db, "*", async tx => tx
       .update(companyTransferRuns)
       .set({
@@ -390,7 +445,15 @@ export const companyTransferRunService = {
     return recovered.map((row) => row.id);
   },
 
-  async fail(db: Db, runId: string, error: string): Promise<void> {
+  async fail(db: Db, runId: string, error: string, claimId?: string): Promise<boolean | void> {
+    if (crossProcessWorkEnabled()) {
+      if (claimId) return settleClaim(db, runId, claimId, "failed", error);
+      const rows = await writeTransferRun(db, runId, tx => tx.update(companyTransferRuns)
+        .set({ status: "failed", error, finishedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(companyTransferRuns.id, runId), inArray(companyTransferRuns.status, RESUMABLE_STATUSES)))
+        .returning({ id: companyTransferRuns.id }));
+      return rows.length > 0;
+    }
     await writeTransferRun(db, runId, async tx => tx
       .update(companyTransferRuns)
       .set({ status: "failed", error, finishedAt: new Date(), updatedAt: new Date() })

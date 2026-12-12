@@ -8,6 +8,7 @@ import { validatePrpEvent } from "../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isConfirmedCursorCloudTerminalObservation } from "./native-runtime/cursor-cloud-runtime.js";
 import { isAgentLifecycleStopRecord } from "./governance-pause-stop.js";
+import { readRunCancellation } from "./run-cancellation.js";
 
 export function hasAcknowledgedNativeRunStopRequest(run: {
   id: string; companyId: string; status: string; nativeIssueId: string | null;
@@ -29,8 +30,18 @@ export function hasAcknowledgedNativeRunStopReceipt(run: Parameters<typeof hasAc
 }
 
 export function hasAcknowledgedNativeStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
-  return run.resultJson?.cancelledByActorType === "user" &&
-    typeof run.resultJson.cancelledByUserId === "string" && Boolean(run.resultJson.cancelledByUserId) &&
+  const result = run.resultJson;
+  // Only the issue-comment interrupt records an agent's Stop, and it admits only the run agent's
+  // hiring manager: the same deliberate Stop as a person's. Every Stop reader keeps this field.
+  const byManager = result?.cancelledByActorType === "agent";
+  return (byManager || (result?.cancelledByActorType === "user" &&
+    typeof result.cancelledByUserId === "string" && Boolean(result.cancelledByUserId))) &&
+    hasAcknowledgedNativeRunStopReceipt(run);
+}
+
+export function hasAcknowledgedNativeIssueCancelStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
+  return parseObject(run.resultJson?.startupCancellation).errorCode === "issue_cancelled" &&
+    readRunCancellation(run.resultJson)?.expected === true &&
     hasAcknowledgedNativeRunStopReceipt(run);
 }
 

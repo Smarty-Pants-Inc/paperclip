@@ -143,6 +143,42 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
       adapterExecutionControls.has(input.source.id) ||
       (input.source.controllerLeaseExpiresAt && input.source.controllerLeaseExpiresAt > new Date())) return keepFresh("source_not_settled");
   if (sourceNeedsWorkspaceRepair(input.cause, input.source.resultJson)) return keepFresh("workspace_repair_required");
+  // Remote storage: Retry continues the task's own workspace at its next epoch, as a
+  // person's message does. Preparation keeps the saved root when the sandbox that holds it
+  // resumes; otherwise it restores the last committed save into a root on the new sandbox.
+  // Only a clean save that this task published, on a workspace no other task is bound to,
+  // qualifies; anything else keeps today's fresh attempt.
+  const [remote] = await db.select({ workspace: executionWorkspaces,
+    reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`,
+    nativeSync: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'`,
+    pendingSelection: issues.workspacePendingSelection,
+    headOwned: sql<boolean>`exists (select 1 from execution_workspace_snapshots s join ${workspaceOperations} o
+      on o.id = s.source_operation_id and o.company_id = s.company_id and o.execution_workspace_id = s.execution_workspace_id
+      where s.company_id = ${issues.companyId} and s.execution_workspace_id = ${executionWorkspaces.id}
+      and s.id::text = ${executionWorkspaces.metadata}#>>'{remoteWorkspace,snapshotId}' and s.status = 'committed'
+      and o.status = 'succeeded' and o.issue_id = ${issues.id})`,
+    otherBinding: sql<boolean>`exists (select 1 from ${issues} other where other.company_id = ${issues.companyId}
+      and other.execution_workspace_id = ${executionWorkspaces.id} and other.id <> ${issues.id})` }).from(issues)
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId),
+      eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.id, input.source.id),
+      eq(heartbeatRuns.agentId, input.agentId)))
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId))).limit(1);
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(remote?.reference);
+  if (remote && reference.success) {
+    const { workspace } = remote;
+    // A workspace choice queued for the next admission applies after this decision; keep stock's fresh attempt.
+    if (remote.pendingSelection) return keepFresh("remote_workspace_selection_pending");
+    if (remote.nativeSync !== null && remote.nativeSync !== undefined) return keepFresh("remote_workspace_mixed_profile");
+    const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+    if (!authority?.snapshotId) return keepFresh("remote_workspace_has_no_save");
+    if (authority.dirty || authority.writerRunId) return keepFresh("remote_workspace_unsaved");
+    if (reference.data.workspaceId !== workspace.id || workspace.sourceIssueId !== input.issueId
+      || (workspace.mode === "shared_workspace" && workspace.projectWorkspaceId)
+      || !reusableWorkspaceStatuses.includes(workspace.status)
+      || !remote.headOwned || remote.otherBinding) return keepFresh("remote_workspace_not_task_owned");
+    return { id: workspace.id, cwd: workspace.cwd };
+  }
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.source.id),
   ));

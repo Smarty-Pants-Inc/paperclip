@@ -65,6 +65,12 @@ export function agentFileTokenFromHash(h: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
+const AGENT_FILES_MIGRATION_REQUIRED = "AGENT_FILES_MIGRATION_REQUIRED";
+/** Legacy files that were never migrated are not on this server's filesystem. */
+export function isAgentFilesMigrationRequired(error: unknown): boolean {
+  return error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === AGENT_FILES_MIGRATION_REQUIRED;
+}
+
 /** Call under the agent row lock. Restore shared authority first; legacy local
  * adoption is allowed only on the server that actually owns the old directory. */
 export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
@@ -74,7 +80,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   const storedRoot = agent.adapterConfig.instructionsRootPath;
   if (durableAgentFilesEnabled() && typeof storedRoot === "string"
     && (path.resolve(storedRoot) !== root || !await readInstructionBytes(root, deriveBundleState(agent).entryFile))) {
-    throw new HttpError(503, "Migrate managed agent files on their current server before replacing its filesystem", { code: "AGENT_FILES_MIGRATION_REQUIRED" });
+    throw new HttpError(503, "Migrate managed agent files on their current server before replacing its filesystem", { code: AGENT_FILES_MIGRATION_REQUIRED });
   }
   const markerRoot = path.join(path.dirname(root), "file-sync");
   const marker = "adopted.json";
@@ -198,7 +204,7 @@ export function agentFileStore(db: Db) {
     return withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
       if (write) await assertAgentInteraction(tx, { companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
         operation: "configure", targetAgentId: agentId, lockAgentIds: texts.flatMap(extractAgentMentionIds), lock: "update" });
-      const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("no key update");
+      const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
       if (!agent) throw notFound("Agent not found");
       const bound = write ? await authorizeInstructionCommit(tx, actor, agent) : await authorizeInstructionRead(tx, actor, agent);
       const root = await adoptAgentFiles(tx, agent);

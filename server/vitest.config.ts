@@ -25,11 +25,14 @@ export default defineConfig({
     // Each server suite boots + tears down its own embedded Postgres in
     // beforeAll/afterAll. Under the loaded serial shard (maxWorkers=1) the
     // graceful shutdown can occasionally cross vitest's default 10s hookTimeout,
-    // producing flaky "Hook timed out in 10000ms" afterAll failures on CI. Give
-    // the boot/teardown hooks generous headroom; 30s is far above the observed
-    // worst-case teardown yet still catches a genuinely hung hook. teardownTimeout
-    // mirrors it for the same reason.
-    hookTimeout: 30000,
+    // producing flaky "Hook timed out in 10000ms" afterAll failures on CI.
+    // Allow 60 s for hooks and 30 s for teardown. The teardown limit is above
+    // the observed worst case but still catches a hung shutdown.
+    // agent-test-environment-routes.test.ts reloads the agent route graph
+    // (~3,900 modules) in beforeAll. On one box it hit 30 s in 1 of 5 runs on
+    // unmodified upstream and 2 of 5 on the fork. Restore hookTimeout to 30 s
+    // when the suite loads the route graph only once.
+    hookTimeout: 60_000,
     teardownTimeout: 30000,
     // The route/authz suites import very large modules (for example
     // src/routes/issues.ts and its dependency graph). The first test in each
@@ -38,7 +41,7 @@ export default defineConfig({
     // transform server on 8-core runners, with --retry=0 on Cloud Readiness),
     // simultaneous cold transforms regularly cross 15s and fail the first test,
     // which also lets fire-and-forget wakes leak into the next test. Match
-    // hookTimeout/teardownTimeout at 30s so cold module loading never flakes
+    // teardownTimeout at 30s so cold module loading has room to finish
     // while genuinely hung tests still fail well inside the 20 minute job limit.
     testTimeout: 30000,
     isolate: true,

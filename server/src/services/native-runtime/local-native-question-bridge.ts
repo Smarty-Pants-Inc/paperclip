@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { HarnessRuntimeRequestResolution, PrpEvent } from "../../vendor/paperclip-runner/index.js";
-import { flushNativeQuestionResponses, projectNativeRuntimeRequest, registerNativeQuestionCommandTarget } from "./native-question-bridge.js";
+import { flushNativeQuestionResponses, projectNativeRuntimeRequest, projectPendingNativeRuntimeRequests, registerNativeQuestionCommandTarget } from "./native-question-bridge.js";
 import { readPendingNativeRuntimeRequest } from "./runtime-request-resolution-authority.js";
 
 /** The in-process executor must perform the same card projection and response
@@ -45,6 +45,7 @@ export function createLocalNativeQuestionBridge(input: {
         },
       });
       await flushNativeQuestionResponses(input.db, input.binding.runId);
+      await projectPendingNativeRuntimeRequests({ db: input.db, binding: input.binding });
     },
     async observe(event: PrpEvent) {
       const request = event.payload.request as Record<string, unknown> | undefined;

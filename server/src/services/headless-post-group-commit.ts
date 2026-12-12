@@ -1,5 +1,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { assertAssigneesNotRetired } from "./hiring-manager.js";
+import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
   companies,
@@ -397,7 +399,7 @@ async function runCoalescedChannelPostsBatch(
             channelId: pi.channel.id,
             visibility: pi.issueVisibility,
             privacyRootIssueId: pi.privacyRootIssueId,
-            title: item.resolvedTitle,
+            title: credentialSafeTaskTitle(item.resolvedTitle),
             description: item.resolvedDescription,
             status: item.requestedStatus,
             scope: pi.scope,
@@ -420,6 +422,8 @@ async function runCoalescedChannelPostsBatch(
           };
         }),
       );
+      // A hiring manager's retirement of an assignee cannot interleave (see the helper).
+      await assertAssigneesNotRetired(tx, companyId, preparedIssues.map((pi) => pi.assigneeAgentId));
 
       await touchChannelsLastActivity(
         tx,
@@ -485,7 +489,7 @@ async function runCoalescedChannelPostsBatch(
           identifier: pi.identifier,
           actor: item.actor,
           payload: {
-            title: item.resolvedTitle,
+            title: credentialSafeTaskTitle(item.resolvedTitle),
             ...(item.resolvedDescription
               ? { description: item.resolvedDescription.slice(0, 4000) }
               : {}),
@@ -526,7 +530,7 @@ async function runCoalescedChannelPostsBatch(
           id: pi.newIssueId,
           companyId,
           identifier: pi.identifier,
-          title: item.resolvedTitle,
+          title: credentialSafeTaskTitle(item.resolvedTitle),
           description: item.resolvedDescription,
           status: item.requestedStatus,
           scope: pi.scope,

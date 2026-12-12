@@ -2,6 +2,7 @@ import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/
 import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
+import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
@@ -94,6 +95,7 @@ import { agentRouteRef } from "../lib/utils";
 import { markdownToPlainText } from "../lib/markdown-plain-text";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
+import { invalidateAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
 
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
@@ -310,7 +312,7 @@ function resolveActorLabel(
   if (actorType === "system") return "System";
   if (actorType === "user" && actorId) {
     return resolveUserName(queryClient, companyId, actorId) ??
-      (actorId === "board" || actorId === "local-board" ? "Board" : `User ${shortId(actorId)}`);
+      (actorId === "board" || actorId === "local-board" ? "User" : `User ${shortId(actorId)}`);
   }
   return actorType === "plugin" ? "Plugin" : "Unknown actor";
 }
@@ -712,10 +714,15 @@ function invalidateVisibleIssueRunQueries(
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(issueRef) });
     }
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(issueRef) });
+    // Steering capability follows the runner's turn, not only message changes:
+    // a waiting message can become steerable when the turn starts running.
+    void invalidateAfterInFlightRead(queryClient, queryKeys.issues.queuedComments(issueRef));
     if (status && TERMINAL_RUN_STATUSES.has(status)) {
       // A final comment can race the last in-flight history fetch. Reconcile
       // persisted messages after the turn settles.
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueRef) });
+      // A confirmation waits for its source run's workspace to finalize.
+      void invalidateAfterInFlightRead(queryClient, queryKeys.issues.interactions(issueRef));
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(issueRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(issueRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProductPullRequestRefresh(issueRef) });
@@ -1313,7 +1320,7 @@ function buildActivityToast(
       actorId === currentActor.agentId);
   if (isSelfActivity) return null;
 
-  const title = truncate((issue.title?.trim() || "Task").replace(/\s+/g, " "), 120);
+  const title = truncate((issue.title?.trim() || issue.ref).replace(/\s+/g, " "), 120);
   const actionLink = { label: "View task", href: issue.href };
   if (action === "issue.created") {
     return {
@@ -1425,8 +1432,14 @@ function buildRunStatusToast(
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
   if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
-  // Workspace contention is ordinary scheduling, not a failed user action.
-  if (errorCode === "workspace_busy" || errorCode === "agent_directory_busy") return null;
+  if (
+    errorCode === "workspace_busy" ||
+    errorCode === "agent_directory_busy" ||
+    errorCode === "workspace_runtime_updating" ||
+    errorCode === "runner_revision_mismatch"
+  ) {
+    return null;
+  }
   const contextSource = readString(payload.contextSource);
   const triggerDetail = readString(payload.triggerDetail);
   const name = nameOf(agentId) ?? "Agent";
@@ -1849,9 +1862,13 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
     queryClient.invalidateQueries({ queryKey: ["decisions", companyId] });
     queryClient.invalidateQueries({ queryKey: queryKeys.decisionQueues.list(companyId) });
-    queryClient.invalidateQueries({ queryKey: ["issues", "decision-receipts"] });
-    queryClient.invalidateQueries({ queryKey: ["issues", "chat-handoffs"] });
-    queryClient.invalidateQueries({ queryKey: ["issues", "pending-questions"] });
+    const chatTaskPanelsUnchanged = payload.chatTaskPanelsUnchanged === true && entityType === "issue" &&
+      (action === "issue.updated" || action === "issue.status_decision_recorded");
+    if (!chatTaskPanelsUnchanged) {
+      queryClient.invalidateQueries({ queryKey: ["issues", "decision-receipts"] });
+      queryClient.invalidateQueries({ queryKey: ["issues", "chat-handoffs"] });
+      queryClient.invalidateQueries({ queryKey: ["issues", "pending-questions"] });
+    }
   }
   const ownActorActivity =
     (actorType === "user" &&
@@ -2003,10 +2020,14 @@ function invalidateActivityQueries(
           },
         });
       }
-      const visibleConversation = !!options?.pathname && action === "issue.updated"
+      const nativeStatusDecision =
+        (action === "issue.updated" || action === "issue.status_decision_recorded") &&
+        actorType === "system" && actorId === "native-status-committer";
+      const refreshVisibleIssueComments = !!options?.pathname && (action === "issue.updated" || nativeStatusDecision)
         && (() => {
           const context = resolveVisibleIssueRouteContext(queryClient, options.pathname!, { isForegrounded: options.isForegrounded });
-          return !!context?.conversation && context.issueRefs.has(entityId);
+          return !!context?.issueRefs.has(entityId) &&
+            (context.conversation ? action === "issue.updated" : nativeStatusDecision);
         })();
       for (const ref of issueRefs) {
         const invalidationOptions =
@@ -2026,17 +2047,22 @@ function invalidateActivityQueries(
             predicate: () => !hasLocallySubmittedComment(queryClient, companyId, entityId, payload),
           });
         }
+        if (action === "issue.comment_added" || action === "issue.queued_comment_steered") {
+          const commentId = readString(details?.commentId) ?? readString(payload.commentInputId)
+            ?? readString(readRecord(payload.notificationDetails)?.commentId);
+          void invalidateCommentInputFacts(queryClient, ref, commentId);
+        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
           action === "issue.comment_added" ||
           isBoardCommentAction ||
           action === "issue.conversation_session_started" ||
-          visibleConversation
+          refreshVisibleIssueComments
         ) {
           queryClient.invalidateQueries({
             queryKey: queryKeys.issues.comments(ref),
-            ...(visibleConversation || isBoardCommentAction ? undefined : invalidationOptions),
+            ...(refreshVisibleIssueComments || isBoardCommentAction ? undefined : invalidationOptions),
           });
         }
         // Continuous replies update run receipts without ending the run.
@@ -2055,7 +2081,14 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(ref) });
         }
         if (action === "issue.conversation_session_started") {
+          // Signed-in events carry the checked hint; only trusted events carry details.
+          const boundaryCommentId = details?.automatic === true ? null
+            : readString(payload.commentInputId) ?? readString(details?.boundaryCommentId);
+          if (boundaryCommentId) void invalidateCommentInputFacts(queryClient, ref, boundaryCommentId);
           queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state", ref] });
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
+        }
+        if (action === "issue.review_resumed") {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
         }
         if (action && ISSUE_DOCUMENT_ACTIVITY_ACTIONS.has(action)) {
@@ -2551,6 +2584,16 @@ function handleLiveEvent(
     // The server saved a new provider rate-limit snapshot for this agent.
     const agentId = readString(payload.agentId);
     if (agentId) queryClient.invalidateQueries({ queryKey: queryKeys.agents.runtimeState(agentId) });
+    return;
+  }
+
+  if (event.type === "issue.queued_comments.updated") {
+    const issueId = readString(payload.issueId);
+    if (issueId) {
+      for (const ref of resolveIssueQueryRefs(queryClient, expectedCompanyId, issueId, payload)) {
+        void invalidateAfterInFlightRead(queryClient, queryKeys.issues.queuedComments(ref));
+      }
+    }
     return;
   }
 

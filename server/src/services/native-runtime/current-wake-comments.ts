@@ -25,6 +25,27 @@ export const CURRENT_WAKE_COMMENTS_RECEIPT_SCHEMA =
 export const NATIVE_CURRENT_WAKE_COMMENTS_UNREAD = "native_current_wake_comments_unread";
 export const NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ = "native_current_wake_comments_changed_after_read";
 
+const CURRENT_WAKE_COMMENTS_FENCE_FAILURES = {
+  run_missing_or_not_running: "native_current_wake_comments_binding_changed",
+  review_binding_changed: "native_current_wake_comments_binding_changed",
+  issue_assignee_mismatch: "native_current_wake_comments_binding_changed",
+  execution_run_id_mismatch: "native_current_wake_comments_binding_changed",
+  wake_binding_changed: "native_current_wake_comments_binding_changed",
+  receipt_incomplete: NATIVE_CURRENT_WAKE_COMMENTS_UNREAD,
+  receipt_binding_changed: NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ,
+  snapshot_changed: NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ,
+} as const;
+
+/** A closed branch label for the post-result diagnostic; the existing error message stays the same. */
+export class CurrentWakeCommentsFenceError extends Error {
+  readonly failureCode: (typeof CURRENT_WAKE_COMMENTS_FENCE_FAILURES)[keyof typeof CURRENT_WAKE_COMMENTS_FENCE_FAILURES];
+
+  constructor(readonly branch: keyof typeof CURRENT_WAKE_COMMENTS_FENCE_FAILURES) {
+    super(CURRENT_WAKE_COMMENTS_FENCE_FAILURES[branch]);
+    this.failureCode = CURRENT_WAKE_COMMENTS_FENCE_FAILURES[branch];
+  }
+}
+
 const CURRENT_WAKE_COMMENTS_RECEIPT_KEY = "currentWakeCommentsReceipt";
 const MAX_PAGE_BODY_CHARS = 12_000;
 const MAX_COMMENT_CHUNK_CHARS = 4_000;
@@ -783,7 +804,7 @@ export async function assertCurrentWakeCommentsRead(
       .for("update")
       .limit(1)
       .then((rows) => rows[0] ?? null);
-    if (!locked) throw new Error("native_current_wake_comments_binding_changed");
+    if (!locked) throw new CurrentWakeCommentsFenceError("run_missing_or_not_running");
     // The run handed its own task to a person: it finishes its turn without
     // task authority. Its finalizer preserves the person's task.
     const handedOff = nativeRunHandedOffTask(locked.resultJson, { id: input.issueId,
@@ -795,10 +816,11 @@ export async function assertCurrentWakeCommentsRead(
         ...input, contextSnapshot: locked.contextSnapshot, allowResolvedByRunId: input.runId,
       });
       if (!review || (review.interaction.status === "pending" && locked.issueExecutionRunId !== input.runId)) {
-        throw new Error("native_current_wake_comments_binding_changed");
+        throw new CurrentWakeCommentsFenceError("review_binding_changed");
       }
     } else if (!handedOff && (locked.issueAssigneeAgentId !== input.agentId || locked.issueExecutionRunId !== input.runId)) {
-      throw new Error("native_current_wake_comments_binding_changed");
+      throw new CurrentWakeCommentsFenceError(locked.issueAssigneeAgentId !== input.agentId
+        ? "issue_assignee_mismatch" : "execution_run_id_mismatch");
     }
     // After its own hand-off the run no longer resolves a current binding (it
     // does not own the task). It still must have read the wake it started with.
@@ -817,7 +839,7 @@ export async function assertCurrentWakeCommentsRead(
           ? currentBinding === null
           : currentBinding?.bindingDigest === expectedBinding.bindingDigest;
       if (!matchesExpected) {
-        throw new Error("native_current_wake_comments_binding_changed");
+        throw new CurrentWakeCommentsFenceError("wake_binding_changed");
       }
     }
     const binding = currentBinding;
@@ -826,17 +848,17 @@ export async function assertCurrentWakeCommentsRead(
       record(locked.resultJson)[CURRENT_WAKE_COMMENTS_RECEIPT_KEY],
     );
     if (!receipt || receipt.complete !== true || receipt.nextCursor !== null) {
-      throw new Error(NATIVE_CURRENT_WAKE_COMMENTS_UNREAD);
+      throw new CurrentWakeCommentsFenceError("receipt_incomplete");
     }
     if (receipt.bindingDigest !== binding.bindingDigest) {
-      throw new Error(NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ);
+      throw new CurrentWakeCommentsFenceError("receipt_binding_changed");
     }
     const snapshot = await currentWakeCommentsSnapshot(
       tx as unknown as Db,
       binding,
     );
     if (receipt.snapshotDigest !== snapshot.snapshotDigest) {
-      throw new Error(NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ);
+      throw new CurrentWakeCommentsFenceError("snapshot_changed");
     }
   });
 }

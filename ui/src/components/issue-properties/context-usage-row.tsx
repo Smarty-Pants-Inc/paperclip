@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useIssueContextUsage } from "@/hooks/useIssueContextUsage";
 import type { IssueContextCompaction, IssueContextUsage } from "@paperclipai/shared";
 import { issuesApi } from "../../api/issues";
 import { queryKeys } from "../../lib/queryKeys";
@@ -7,9 +7,6 @@ import { useOptionalToastActions } from "../../context/ToastContext";
 import { QueryErrorState, useQueryView } from "../QueryView";
 import { ContextUsageMeter, type ContextCompactState, type ContextUsage } from "../ContextUsageMeter";
 import { PropertyRow } from "./primitives";
-
-/** Refresh cadence while an agent run is reporting usage. */
-const ACTIVE_RUN_REFRESH_MS = 8_000;
 
 export function contextUsageFromIssue(value: IssueContextUsage): ContextUsage {
   return {
@@ -61,12 +58,7 @@ export function IssueContextUsageRow({
   issueStatus?: string;
   hasActiveRun: boolean;
 }) {
-  const query = useQuery({
-    queryKey: queryKeys.issues.contextUsage(issueId, assigneeAgentId),
-    queryFn: () => issuesApi.getContextUsage(issueId),
-    refetchInterval: hasActiveRun ? ACTIVE_RUN_REFRESH_MS : false,
-    staleTime: hasActiveRun ? 0 : 60_000,
-  });
+  const query = useIssueContextUsage({ issueId, assigneeAgentId, issueStatus, hasActiveRun });
   const view = useQueryView(query);
   const queryClient = useQueryClient();
   const toast = useOptionalToastActions();
@@ -89,19 +81,6 @@ export function IssueContextUsageRow({
       });
     },
   });
-  // Pick up the final measurement once the run settles.
-  const wasActive = useRef(hasActiveRun);
-  const { refetch } = query;
-  useEffect(() => {
-    if (wasActive.current && !hasActiveRun) void refetch();
-    wasActive.current = hasActiveRun;
-  }, [hasActiveRun, refetch]);
-  const previousStatus = useRef(issueStatus);
-  useEffect(() => {
-    if (previousStatus.current !== issueStatus) void refetch();
-    previousStatus.current = issueStatus;
-  }, [issueStatus, refetch]);
-
   if (view.data) {
     return (
       <PropertyRow label="Context">

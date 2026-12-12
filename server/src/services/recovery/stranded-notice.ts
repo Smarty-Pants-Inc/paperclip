@@ -1,6 +1,5 @@
-import { isNativeInputSizeRefusal } from "../native-input-refusal.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
-import type { IssueCommentMetadata, IssueCommentPresentation, TaskInterruptionPresentation } from "@paperclipai/shared";
+import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
@@ -135,6 +134,13 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     nextAction: "Check that the remote Runner received the update for this release, then retry the task.",
     tone: "danger",
   },
+  binding_not_allowed: {
+    title: "Secret not allowed by the low-trust boundary",
+    body: "This task runs under a low-trust boundary, and its agent, project, routine or environment settings use a secret "
+      + "that the boundary does not allow, so the agent was not started. Running it again with the same settings is refused again.",
+    nextAction: "Remove that secret from the settings, allow it in the low-trust boundary, or change the trust preset, then retry the task.",
+    tone: "danger",
+  },
 };
 
 export const NO_RUNNING_EXECUTION_NOTICE_TITLE = "Task could not continue";
@@ -219,9 +225,64 @@ export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
   "dot_config_invalid",
 ]);
 
+/** Describe disabled or dangling company secret refs, even when no affected setting can be named safely. */
+export function describeUnavailableCompanySecret(configuration: unknown) {
+  if (!configuration || typeof configuration !== "object" ||
+      !("reason" in configuration) || configuration.reason !== "secret_binding_missing" ||
+      !("missingBindings" in configuration) || !Array.isArray(configuration.missingBindings)) return null;
+
+  const settings = new Set<string>();
+  let hasAdapterSetting = false;
+  let hasOtherMissingBindings = false;
+  let hasUnlistedSettings = false;
+  let hasDisabled = false;
+  let hasDangling = false;
+  for (const binding of configuration.missingBindings) {
+    const disabled = binding?.errorCode === "secret_inactive";
+    if (binding?.bindingType !== "secret_ref" || (!disabled && binding.secretName !== null)) {
+      hasOtherMissingBindings = true;
+      continue;
+    }
+    hasDisabled ||= disabled;
+    hasDangling ||= !disabled;
+    const scope = binding.consumerType;
+    if (!["agent", "project", "environment", "routine"].includes(scope) ||
+        typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey)) {
+      hasUnlistedSettings = true;
+      continue;
+    }
+    const adapterSetting = scope === "agent" && binding.configPath === binding.envKey;
+    hasAdapterSetting ||= adapterSetting;
+    settings.add(`${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`);
+  }
+  if (!hasDisabled && !hasDangling) return null;
+  const names = [...settings].slice(0, 5).join(", ");
+  const more = settings.size > 5 ? ` and ${settings.size - 5} more` : "";
+  const setting = hasAdapterSetting ? "setting" : "environment variable";
+  const otherMissing = hasOtherMissingBindings ? " The run also reported other missing secret bindings." : "";
+  const otherRepairs = hasOtherMissingBindings ? " Fix the other missing bindings shown in the run details." : "";
+  const cause = !hasDisabled ? "an unavailable secret" : hasDangling ? "a disabled or unavailable secret" : "a disabled secret";
+  const repair = !hasDisabled ? "Remove" : hasDangling ? "Enable any disabled secret in Secrets, or remove" : "Enable the secret in Secrets, or remove";
+  const affectedSettings = names
+    ? `these settings reference ${cause} — ${names}${more}.${hasUnlistedSettings ? " Some affected settings are not listed." : ""}`
+    : `one or more settings reference ${cause}.`;
+  const repairTarget = hasUnlistedSettings
+    ? "the affected bindings or bind those settings to active secrets"
+    : `the affected ${setting} or replace its secret in the listed settings`;
+  return {
+    body: `The agent could not start because ${affectedSettings}${otherMissing}`,
+    nextAction: `${repair} ${repairTarget}.${otherRepairs} Then press Retry.`,
+  };
+}
+
 export function buildConfigurationIncompleteRecoveryNoticeSeed(
   configurationIncomplete?: Record<string, unknown> | null,
 ): StrandedRecoveryNoticeSeed {
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "project_git_authorization_required") {
+    return { title: "Choose GitHub access", tone: "danger",
+      body: "Paperclip needs permission to prepare this project's private repositories. Choose a connection in the GitHub authorization card on this task.",
+      nextAction: "Authorize your GitHub connection in the task. Paperclip will prepare the repositories and resume automatically." };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "workspace_base_ref_unresolved") {
     return {
       title: "Workspace base ref unavailable",
@@ -380,6 +441,10 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       tone: "danger",
     };
   }
+  const unavailableSecret = describeUnavailableCompanySecret(configurationIncomplete);
+  if (unavailableSecret) {
+    return { ...unavailableSecret, title: "Configuration incomplete", tone: "danger" };
+  }
   return {
     body:
       "The agent did not start because a secret it needs is not set. " +
@@ -439,7 +504,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
   const connectionFailure = failure && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
     ? { title: failure.title, body: failure.detail, nextAction: "Press Retry to start it again.", tone: "danger" as const } : null;
-  const inputFailure = isNativeInputSizeRefusal(input.sourceRun?.errorCode)
+  const inputFailure = input.sourceRun?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
     ? { title: nativePromptRefusalTitle(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       body: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       nextAction: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)), tone: "danger" as const }
@@ -482,7 +547,10 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     runRows.push(runLinkRow("Source run", input.sourceRun));
     const failureCode = input.sourceRun.errorCode?.trim();
     if (failureCode) runRows.push(keyValueRow("Failure code", failureCode));
-    const failureSummary = connectionFailure || inputFailure ? null : input.sourceRun.errorSummary?.trim();
+    // The structured cause identifies private secret refs even if older run text still contains their metadata.
+    const unavailableSecret = failureCode === "configuration_incomplete" &&
+      describeUnavailableCompanySecret(input.sourceRun.resultJson?.configurationIncomplete);
+    const failureSummary = connectionFailure || inputFailure || unavailableSecret ? null : input.sourceRun.errorSummary?.trim();
     if (failureSummary) runRows.push(keyValueRow("Failure summary", failureSummary));
   }
 
@@ -497,7 +565,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
-        ["provider_quota", "claude_auth_required", "acpx_auth_required"].includes(input.sourceRun?.errorCode ?? "")
+        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,
       sections,

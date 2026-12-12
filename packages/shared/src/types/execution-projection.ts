@@ -1,3 +1,6 @@
+export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
+  "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
+
 export interface ExecutionBlocker {
   /** Null when live execution authority itself blocks continuation. */
   recoveryActionId: string | null;
@@ -35,6 +38,7 @@ export interface ExecutionAgentQueue {
   agentName: string;
   /** The agent's concurrency limit (runtimeConfig.heartbeat.maxConcurrentRuns, as enforced). */
   maxConcurrentRuns: number;
+  concurrencyConfigurable?: boolean;
   /** The agent's runs that are running now. */
   runningCount: number;
   /** 1-based place among the agent's queued runs; 1 starts when the next slot frees. */
@@ -148,6 +152,7 @@ export interface TaskInterruptionPresentation {
   failure?: { code: string; title: string; detail: string };
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
   workspaceFailure?: { message: string };
+  runtimeSecretFailure?: { body: string; nextAction: string };
   /**
    * A configured workspace setup command exited non-zero before the agent
    * started (`setup_failed`). Bounded and redacted: the step, the configured
@@ -168,6 +173,7 @@ export interface TaskInterruptionPresentation {
   responsibility: "system" | "user";
   state: "working" | "retry_scheduled" | "failed" | "waiting_for_user" | "resolved";
   nextRetryAt: string | null;
+  retryScheduledReason?: "hourly_backoff";
   canRetry: boolean;
   retryAction?: "move_forward";
   userAction: "approval" | "question" | "reconnect" | "provider_billing" | "assign_agent" | "choose_model" | "resume" | "budget" | "project_access"
@@ -179,6 +185,10 @@ export interface TaskInterruptionPresentation {
   projectAccess?: { agentId: string; projectId: string | null; ready: boolean };
   sourceRunIds: string[];
   observedRunId: string | null;
+  /** Status of that exact attempt at projection time, independent of visible chat history. */
+  observedRunStatus?: string;
+  /** That exact attempt carries a person's Stop receipt: the person stopped it, so it is not a failure. */
+  observedRunPersonStopped?: boolean;
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

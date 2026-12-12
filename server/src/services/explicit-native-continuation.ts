@@ -5,7 +5,12 @@ import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type Du
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
-import { readTaskRetryIntent, retireTaskRetriesContinuedBy } from "./task-retry.js";
+import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
+import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
+import { hasNativeExecutionStartEvidence } from "./native-runtime/native-restart-recovery.js";
+import { personStopOutcome } from "./person-stop-result.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
+import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
@@ -17,7 +22,7 @@ import { readNativeWorkspaceSyncReference } from "./native-runtime/native-worksp
 import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
 import { createHash } from "node:crypto";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { canContinueCancelledRun, userStopBoundaryAt } from "./run-cancellation.js";
+import { canContinueCancelledRun, recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { readQueuedInteractionResponse } from "./queued-interaction-response.js";
 import { isCancelledNativeStartup, isFailedNativePreparation, isFailedNativePreparationRetryAncestor } from "./cancelled-native-startup.js";
 import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeGatedRunNeverLaunched, nativeRunNeverLaunched, recordedLocalExecutionStopped, recordUnidentifiedLocalRunnerStop } from "./native-local-process-stop.js";
@@ -45,6 +50,7 @@ import { isServerReplacementInterruption } from "./server-replacement-interrupti
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
 import { COORDINATOR_BUSY_MESSAGE, lockSourceCoordinator } from "./source-coordinator-lock.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "createdAt" |
@@ -843,18 +849,57 @@ async function readCommentRetryAuthority(db: Db, input: {
     evidence: { commentUpdatedAt: comment.updatedAt.toISOString(), commentBodyHash } } : null;
 }
 
+async function readCoalescedTaskRetryWake(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; requestId: string;
+}) {
+  const [wake] = await db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
+    eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.reason, "task_retry"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "coalesced"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+  ));
+  return wake;
+}
+
+function readOriginalContinueIntent(wake: Awaited<ReturnType<typeof readCoalescedTaskRetryWake>> | undefined,
+  parentRunId: string, predecessorRunId: unknown) {
+  const intent = readTaskRetryIntent(wake?.payload);
+  return wake?.requestedByActorId && wake.runId === parentRunId && wake.source === "on_demand" &&
+    wake.triggerDetail === "manual" && wake.idempotencyKey?.startsWith("task-retry:") &&
+    intent?.strategy === "continue" && intent.sourceRunId === predecessorRunId &&
+    intent.generationId === wake.id && intent.actorId === wake.requestedByActorId && !intent.initiatedBy &&
+    !intent.boardMessageOrigin && !intent.chatActionId && !intent.queuedChatRequestId && !intent.canonicalIntentId
+    ? intent : null;
+}
+
+/** Select the exact failure path to defer. Admission rereads this wake, and
+ * proves its full authority, after the executor has settled. */
+export async function isNativeRetirementRetryCandidate(db: Db, run: typeof heartbeatRuns.$inferSelect,
+  fallback: PredecessorRetirementFallback | null | undefined): Promise<boolean> {
+  if (run.status !== "failed" || run.runtimeMode !== "native" || run.scopeKind !== "issue" || !run.issueId ||
+      run.nativeIssueId !== run.issueId || run.contextSnapshot?.issueId !== run.issueId ||
+      fallback?.cause !== NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE) return false;
+  const explicit = run.contextSnapshot.explicitUserContinuation as Record<string, unknown> | undefined;
+  const requestId = z.string().guid().safeParse(explicit?.taskRetryRequestId);
+  if (!requestId.success || explicit?.commentId !== null || explicit.failedRunId || explicit.queuedCommentInterruptId ||
+      explicit.queuedCommentRequestId || explicit.previousRunId !== fallback.predecessorRunId) return false;
+  const wake = await readCoalescedTaskRetryWake(db, { companyId: run.companyId, issueId: run.issueId,
+    agentId: run.agentId, requestId: requestId.data });
+  return Boolean(readOriginalContinueIntent(wake, run.id, fallback.predecessorRunId));
+}
+
 /** A task Retry admits one plain continuation in the saved workspace. When that
  * run fails transiently, its bounded retry keeps the same actor and receipt;
  * chat and queued-message Retries keep their own contracts.
  *
  * A fresh-workspace Retry (selected at admission, or when its preparation found
- * the saved files unrestorable) is renewable only for a run that a graceful
- * shutdown stopped before provider work: the person asked for that fresh
- * attempt and it never ran. The successor carries the same workspace selection,
- * so it prepares the same attempt rather than the workspace the Retry left. */
+ * the saved files unrestorable) is renewable only when admission has proven
+ * that this attempt never reached provider work. The successor prepares the
+ * same selection rather than the workspace the Retry left. */
 async function readTaskRetryRetryAuthority(db: Db, input: {
   companyId: string; issueId: string; agentId: string; parentRunId: string; explicit: Record<string, unknown>;
   workspaceSelectionRenewable: boolean;
+  nativeRetirementTask?: typeof issues.$inferSelect;
 }): Promise<ContinuationRetryAuthority | null> {
   const { companyId, issueId, explicit } = input;
   const requestId = z.string().guid().safeParse(explicit.taskRetryRequestId);
@@ -863,18 +908,23 @@ async function readTaskRetryRetryAuthority(db: Db, input: {
   if (admittedReadiness && (!input.workspaceSelectionRenewable || !admittedReadiness.success
       || admittedReadiness.data.retryIntentId !== requestId.data
       || admittedReadiness.data.sourceRunId !== explicit.previousRunId)) return null;
-  const [wake] = await db.select().from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, requestId.data),
-    eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.reason, "task_retry"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "coalesced"),
-    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-  ));
-  const intent = readTaskRetryIntent(wake?.payload);
+  const wake = await readCoalescedTaskRetryWake(db, { companyId, issueId, agentId: input.agentId, requestId: requestId.data });
+  // Use the locked issue's transition into its current Block, not the fallback's
+  // unlocked status snapshot. Only a Block strictly older than the original Retry wake can pass.
+  const task = input.nativeRetirementTask;
+  if (task?.status === "blocked" && !(task.blockedTransitionAt && wake?.createdAt && task.blockedTransitionAt < wake.createdAt)) return null;
+  const intent = input.nativeRetirementTask
+    ? readOriginalContinueIntent(wake, input.parentRunId, explicit.previousRunId) : readTaskRetryIntent(wake?.payload);
   const freshAttempt = intent?.strategy === "fresh_isolated_workspace";
   if (!wake?.requestedByActorId || !wake.runId || !intent || intent.generationId !== wake.id ||
       intent.actorId !== wake.requestedByActorId ||
       !(intent.strategy === "continue" || (freshAttempt && input.workspaceSelectionRenewable)) ||
       intent.chatActionId || intent.queuedChatRequestId || intent.canonicalIntentId) return null;
+  if (input.nativeRetirementTask && (explicit.queuedCommentRequestId ||
+      !canActorRetryConversation(input.nativeRetirementTask, intent.actorId) ||
+      !await taskRetryMutationAllowed(db, { companyId, issueId, actorId: intent.actorId, actorSource: intent.actorSource }) ||
+      await hasPendingContinuationDecision(db, { companyId, issueId, actorId: intent.actorId,
+        taskRetrySourceRunId: intent.sourceRunId }))) return null;
   // The admitted run's authority may be its action ledger, an earlier
   // automatic-retry receipt, or the Retry receipt itself. Dispatch validation
   // of the parent below proves which one applies.
@@ -885,7 +935,27 @@ async function readTaskRetryRetryAuthority(db: Db, input: {
       sql`${issueRecoveryActions.evidence}->'explicitUserContinuation'->>'runId' = ${input.parentRunId}`,
       sql`${issueRecoveryActions.evidence}->'explicitUserContinuation'->>'taskRetryRequestId' = ${wake.id}`,
     ));
+  let sourceAuthorizationId = receipts[0]?.id ?? wake.id;
   let readiness: CarriedRetryReadiness | undefined = admittedReadiness?.success ? admittedReadiness.data : undefined;
+  if (input.nativeRetirementTask) {
+    const isOriginal = (auth: Record<string, unknown> | undefined): auth is Record<string, unknown> =>
+      auth?.runId === input.parentRunId && auth.previousRunId === intent.sourceRunId &&
+        auth.taskRetryRequestId === wake.id && auth.actorId === intent.actorId && auth.commentId === null &&
+        !auth.automaticRetry && !auth.failedRunId && !auth.interactionId && !auth.queuedCommentInterruptId && !auth.queuedCommentRequestId;
+    const original = receipts.find(receipt => isOriginal(receipt.evidence.explicitUserContinuation as Record<string, unknown> | undefined));
+    const authorization = (original?.evidence.explicitUserContinuation ??
+      (wake.payload?.taskRetry as Record<string, unknown> | undefined)?.continuation) as Record<string, unknown> | undefined;
+    if (!isOriginal(authorization)) return null;
+    sourceAuthorizationId = original?.id ?? wake.id;
+    // A continue intent can carry a fresh-isolated selection from its original
+    // admission. Preserve that selection without admitting fresh Retry intents.
+    if (authorization.readiness !== undefined) {
+      const originalReadiness = freshReadinessSchema.safeParse(authorization.readiness);
+      if (!originalReadiness.success || originalReadiness.data.retryIntentId !== wake.id ||
+          originalReadiness.data.sourceRunId !== intent.sourceRunId) return null;
+      readiness = originalReadiness.data;
+    }
+  }
   if (freshAttempt && readiness?.mode !== "fresh_isolated_workspace") {
     if (readiness) return null;
     // An automatic retry of the fresh attempt carries the selection on its receipt.
@@ -907,7 +977,7 @@ async function readTaskRetryRetryAuthority(db: Db, input: {
     }
   }
   return { continuation: { commentId: null, taskRetryRequestId: wake.id }, actorId: wake.requestedByActorId,
-    sourceAuthorizationId: receipts[0]?.id ?? wake.id, evidence: {}, ...(readiness ? { readiness } : {}) };
+    sourceAuthorizationId, evidence: {}, ...(readiness ? { readiness } : {}) };
 }
 
 /** A graceful server shutdown (an upgrade or restart) stopped this legacy run
@@ -923,11 +993,62 @@ function isShutdownInterruptedPreparation(run: typeof heartbeatRuns.$inferSelect
     && evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false;
 }
 
+/** Only the settled, exact warm-predecessor refusal is renewable. The task
+ * and failed run are already locked; take the coordinator without waiting on
+ * a native owner that may have taken that lock before the run lock. */
+async function canRenewNativeRetirementFallback(db: Db, parent: typeof heartbeatRuns.$inferSelect,
+  issueId: string, previousRunId: unknown): Promise<boolean> {
+  const fallback = readPredecessorRetirementFallback(parent.resultJson);
+  const leaseIds = fallback?.replacedProviderLeaseIds;
+  const result = parent.resultJson;
+  if (parent.status !== "failed" || parent.scopeKind !== "issue" || parent.issueId !== issueId ||
+      parent.nativeIssueId !== issueId || fallback?.cause !== NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
+      fallback.predecessorRunId !== previousRunId || previousRunId === parent.id ||
+      !Array.isArray(leaseIds) || !leaseIds.length || new Set(leaseIds).size !== leaseIds.length ||
+      !leaseIds.every(id => typeof id === "string" && id.length > 0) ||
+      parent.runnerProfileJson?.nativeWorkspaceSync != null || result?.firstTurnDispatchCommitted ||
+      personStopOutcome(result) || result?.personStopHeld != null || result?.startupCancellation != null ||
+      result?.retirementRetryStop != null || result?.executionCancellation != null ||
+      result?.cancelledByActorType === "user" || recordedUserStop(parent)) return false;
+  const { busy, coordinator } = await lockSourceCoordinator(db, parent.companyId, parent.id);
+  if (busy || !coordinator || coordinator.issueId !== issueId || coordinator.phase !== "terminal_failure" ||
+      coordinator.failureCode !== NATIVE_PRE_DISPATCH_FAILURE_CODE || coordinator.leaseOwner !== null ||
+      coordinator.leaseExpiresAt !== null || coordinator.resultId !== null || coordinator.nextAttemptAt !== null ||
+      coordinator.failureDetail?.successorRunId || await hasNativeExecutionStartEvidence(db, parent)) return false;
+  const [nativeResult] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, parent.companyId), eq(nativeRunResults.runId, parent.id),
+  )).limit(1);
+  if (nativeResult) return false;
+  const leases = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, metadata: environmentLeases.metadata })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, parent.companyId),
+      eq(environmentLeases.heartbeatRunId, parent.id), eq(environmentLeases.issueId, issueId),
+      eq(environmentLeases.leasePolicy, "reuse_by_environment"), inArray(environmentLeases.providerLeaseId, leaseIds),
+    )).for("update", { skipLocked: true });
+  return leases.length === leaseIds.length && new Set(leases.map(lease => lease.providerLeaseId)).size === leaseIds.length &&
+    leases.every(lease => {
+      const marker = readReplaceBeforeReuseMarker(lease.metadata);
+      return marker?.runId === parent.id && marker.predecessorRunId === previousRunId;
+    }) && !await hasPendingRunCleanup(db, parent.companyId, parent.id);
+}
+
+async function nativeRetirementDependenciesReady(db: Db, companyId: string, issueId: string): Promise<boolean> {
+  const { listIssueDependencyReadinessMap } = await import("./issues.js");
+  try {
+    return await db.transaction(async savepoint =>
+      (await listIssueDependencyReadinessMap(savepoint, companyId, [issueId], true)).get(issueId)?.isDependencyReady === true);
+  } catch (error) {
+    if (postgresErrorCode(error) === "55P03") return false;
+    throw error;
+  }
+}
+
 /** Re-admit a bounded automatic retry without lending it its parent's receipt.
  * The caller holds the task lock and creates the successor in this transaction.
  * Unchanged user messages and plain task Retries are renewable; Interrupt and
- * failed-run retry intents keep their separate one-run contracts. The
- * scheduler still owns retry and cleanup policy.
+ * failed-run retry intents keep their separate one-run contracts. The native
+ * exception renews only the original Task Retry after settled retirement
+ * refusal, in the interrupted-preparation lane. The scheduler still owns
+ * retry and cleanup policy.
  *
  * A failed or timed-out parent must still hold the task's claim. A parent that
  * a graceful shutdown stopped before provider work may also find the claim
@@ -939,6 +1060,7 @@ function isShutdownInterruptedPreparation(run: typeof heartbeatRuns.$inferSelect
 export async function admitExplicitContinuationRetry(input: {
   db: Db; companyId: string; issueId: string; agentId: string;
   parentRunId: string; successorRunId: string; now: Date;
+  allowNativeRetirementRenewal?: true;
 }): Promise<{ previousRunId: string; commentId: string | null; taskRetryRequestId?: string } | null> {
   const { db, companyId, issueId, agentId } = input;
   const [task] = await db.select().from(issues).where(and(
@@ -949,21 +1071,26 @@ export async function admitExplicitContinuationRetry(input: {
     eq(heartbeatRuns.agentId, agentId),
   )).for("update");
   const shutdownInterrupted = Boolean(parent && isShutdownInterruptedPreparation(parent));
+  const nativeRetirementRenewal = parent?.runtimeMode === "native" && input.allowNativeRetirementRenewal;
   const releasedClaim = Boolean(task && task.executionRunId === null && shutdownInterrupted);
   if (!task || task.assigneeAgentId !== agentId || (task.executionRunId !== input.parentRunId && !releasedClaim) ||
       ["done", "cancelled"].includes(task.status) || !parent ||
       (!["failed", "timed_out"].includes(parent.status) && !isAgentDirectoryPreparationWait(parent) && !shutdownInterrupted) ||
       !parent.finishedAt ||
-      parent.runtimeMode !== "legacy" || parent.contextSnapshot?.issueId !== issueId ||
+      (parent.runtimeMode !== "legacy" && !nativeRetirementRenewal) || parent.contextSnapshot?.issueId !== issueId ||
       (parent.nativeIssueId !== null && parent.nativeIssueId !== issueId) ||
       adapterExecutionControls.has(parent.id) ||
       await getExecutionBlocker(db, companyId, issueId)) return null;
   const context = parent.contextSnapshot;
   const explicit = context.explicitUserContinuation as Record<string, unknown> | undefined;
   if (!explicit || !z.string().guid().safeParse(explicit.previousRunId).success || explicit.failedRunId) return null;
+  if (nativeRetirementRenewal && (task.assigneeUserId || explicit.commentId !== null ||
+      !await canRenewNativeRetirementFallback(db, parent, issueId, explicit.previousRunId) ||
+      !await nativeRetirementDependenciesReady(db, companyId, issueId))) return null;
   const authority = explicit.commentId === null
     ? await readTaskRetryRetryAuthority(db, { companyId, issueId, agentId, parentRunId: parent.id, explicit,
-      workspaceSelectionRenewable: shutdownInterrupted })
+      workspaceSelectionRenewable: shutdownInterrupted || nativeRetirementRenewal === true,
+      ...(nativeRetirementRenewal ? { nativeRetirementTask: task } : {}) })
     : await readCommentRetryAuthority(db, { companyId, issueId, parentRunId: parent.id, explicit });
   if (!authority) return null;
   const [superseding] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(

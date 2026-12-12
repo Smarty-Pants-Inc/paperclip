@@ -52,6 +52,7 @@ export interface IssueChatLinkedRun {
   /** Existing first-turn receipt: these comments were folded into the opening input. */
   firstTurnCommentIds?: string[] | null;
   retryOfRunId?: string | null;
+  workPreview?: import("@/api/activity").RunWorkMark[];
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";
@@ -605,6 +606,7 @@ function createCommentMessage(args: {
     clientStatus: comment.clientStatus ?? null,
     queueState: comment.queueState ?? null,
     queueTargetRunId: comment.queueTargetRunId ?? null,
+    chatDeliveryIntent: comment.chatDeliveryIntent ?? null,
     queueReason: comment.queueReason ?? null,
     interruptedRunId: comment.interruptedRunId ?? null,
     followUpRequested: comment.followUpRequested === true,
@@ -666,7 +668,7 @@ function createTimelineEventMessage(args: {
     ? (agentMap?.get(event.actorId)?.name ?? event.actorId.slice(0, 8))
     : event.actorType === "system"
       ? "System"
-      : (formatAssigneeUserLabel(event.actorId, currentUserId, userLabelMap) ?? "Board");
+      : (formatAssigneeUserLabel(event.actorId, currentUserId, userLabelMap) ?? "User");
 
   const lines: string[] = [
     event.followUpRequested ? `${actorName} requested follow-up` : `${actorName} updated this issue`,
@@ -829,10 +831,10 @@ function runDurationLabel(run: {
       return durationText ? `Timed out after ${durationText}` : "Run timed out";
     case "cancelled":
       if (isOperatorInterruptedRun(run.resultJson, run.errorCode)) {
-        return durationText ? `Interrupted by board after ${durationText}` : "Interrupted by board";
+        return durationText ? `Interrupted by a user after ${durationText}` : "Interrupted by a user";
       }
       if (stopReason === "paused") {
-        return durationText ? `Paused by board after ${durationText}` : "Paused by board";
+        return durationText ? `Paused by a user after ${durationText}` : "Paused by a user";
       }
       return durationText ? `Cancelled after ${durationText}` : "Run cancelled";
     case "queued":
@@ -1066,7 +1068,7 @@ export function buildAssistantPartsFromTranscript(entries: readonly IssueChatTra
 
 function normalizeLiveRuns(
   liveRuns: readonly LiveRunForIssue[],
-  activeRun: ActiveRunForIssue | null | undefined,
+  activeRun: ActiveRunForIssue | LiveRunForIssue | null | undefined,
   issueId: string | undefined,
   issueStatus: string | null | undefined,
 ) {
@@ -1079,7 +1081,7 @@ function normalizeLiveRuns(
     deduped.set(activeRun.id, {
       id: activeRun.id,
       status: activeRun.status,
-      runModel: activeRun.runModel,
+      runModel: activeRun.runModel ?? null,
       invocationSource: activeRun.invocationSource,
       triggerDetail: activeRun.triggerDetail,
       contextCommentId: activeRun.contextCommentId,
@@ -1177,7 +1179,7 @@ export function buildIssueChatMessages(args: {
   timelineEvents: readonly IssueTimelineEvent[];
   linkedRuns: readonly IssueChatLinkedRun[];
   liveRuns: readonly LiveRunForIssue[];
-  activeRun?: ActiveRunForIssue | null;
+  activeRun?: ActiveRunForIssue | LiveRunForIssue | null;
   transcriptsByRunId?: ReadonlyMap<string, readonly IssueChatTranscriptEntry[]>;
   hasOutputForRun?: (runId: string) => boolean;
   includeSucceededRunsWithoutOutput?: boolean;
