@@ -176,11 +176,13 @@ export class CodexHarnessSession
       this.resultFingerprint = null;
       this.resultCallId = null;
       this.resultTurnId = null;
+      this.resultSourceSeq = null;
       this.dispositionOnlyRecoveryConsumed = false;
       this.dispositionOnlyRecoveryTurnId = null;
       this.restartContinuationTurnId = null;
       this.terminal = false;
       this.terminalTurns.clear();
+      this.terminalTurnSourceSeqs.clear();
       this.turnStarted = false;
       this.protocolFailed = false;
       this.protocolFailureCode = null;
@@ -209,8 +211,6 @@ export class CodexHarnessSession
     message: NativeUserMessage;
     /** Set by orchestration only after successful provider-session recovery. */
     continuation?: true;
-    /** Explicit semantic-result repair; ordinary prepared turns never set this. */
-    dispositionOnlyRecovery?: true;
     requestedCollaborationMode?: "default" | "plan";
     /** OpenCode/OpenRouter only. Applies to this turn, never subsequent turns. */
     reasoningMode?: "default" | "disabled";
@@ -223,7 +223,7 @@ export class CodexHarnessSession
     effectiveCollaborationMode: "default" | "plan";
   }> {
     this.assertProtocolIntegrity();
-    if (input.compact === true && (input.reasoningMode !== undefined || this.dispositionOnlyRecoveryAvailable || input.dispositionOnlyRecovery === true)) {
+    if (input.compact === true && (input.reasoningMode !== undefined || this.dispositionOnlyRecoveryAvailable)) {
       throw this.unsupported("context compaction", "compaction cannot combine with reasoning or disposition recovery");
     }
     // A compaction-only run resumes the session without a fresh usage report;
@@ -251,7 +251,7 @@ export class CodexHarnessSession
       );
     }
     const dispositionOnlyRecoveryAvailable = this.dispositionOnlyRecoveryAvailable;
-    const dispositionOnlyRecovery = dispositionOnlyRecoveryAvailable || input.dispositionOnlyRecovery === true;
+    const dispositionOnlyRecovery = dispositionOnlyRecoveryAvailable;
     // A native continuation already carries just new events and the current
     // completion IDs. Do not wrap it in the prior task objective/constraints
     // or re-invoke a skill whose instructions are already in this session.
@@ -964,12 +964,13 @@ export class CodexHarnessSession
               fingerprint: this.resultFingerprint,
               callId: this.resultCallId,
               turnId: this.resultTurnId,
+              ...(this.resultSourceSeq === null ? {} : { sourceSeq: this.resultSourceSeq }),
             },
       ...(this.codexUsageBaseline ? { codexUsageBaseline: structuredClone(this.codexUsageBaseline) } : {}),
-      terminalTurns: [...this.terminalTurns].map(([turnId, fingerprint]) => ({
-        turnId,
-        fingerprint,
-      })),
+      terminalTurns: [...this.terminalTurns].map(([turnId, fingerprint]) => {
+        const sourceSeq = this.terminalTurnSourceSeqs.get(turnId);
+        return { turnId, fingerprint, ...(sourceSeq === undefined ? {} : { sourceSeq }) };
+      }),
       dispositionOnlyRecoveryConsumed: this.dispositionOnlyRecoveryConsumed,
       dispositionOnlyRecoveryTurnId: this.dispositionOnlyRecoveryTurnId,
       pendingRuntimeRequests: this.pendingRuntimeRequests(),

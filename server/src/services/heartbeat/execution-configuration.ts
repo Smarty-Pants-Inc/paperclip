@@ -80,7 +80,7 @@ export interface HeartbeatExecutionConfigurationInput {
     acceptedPlanContinuationWake: boolean;
     acceptedPlanWakeRoutingDecision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>> | null;
     taskProjectContext: Pick<typeof projects.$inferSelect, "id" | "env"> | null;
-    routineEnvContext: Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPreparation>["getRoutineEnvForExecutionIssue"]>>;
+    routineEnvContext: Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPreparation>["getRoutineEnvForExecutionIssueWithFence"]>>;
     /** Resolved from the durable Studio test row by task-context, never wake input. */
     pinnedSkillTest?: { key: string; versionId: string } | null;
     /** Restart recovery is reconnecting to this run's live remote Runner. */

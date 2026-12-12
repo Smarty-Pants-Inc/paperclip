@@ -251,7 +251,6 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableEnvironments: parsed.data.enableEnvironments ?? false,
       enableNativeRunner: parsed.data.enableNativeRunner ?? true,
       enableAiConnectionRouters: parsed.data.enableAiConnectionRouters ?? false,
-      autoFreshSessionOnRecovery: parsed.data.autoFreshSessionOnRecovery ?? false,
       enableManagedSandboxOnly: parsed.data.enableManagedSandboxOnly ?? false,
       enableIsolatedWorkspaces: parsed.data.enableIsolatedWorkspaces ?? false,
       remoteWorkspaceStorageEnabled: parsed.data.remoteWorkspaceStorageEnabled ?? true,
@@ -318,7 +317,6 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableEnvironments: false,
     enableNativeRunner: true,
     enableAiConnectionRouters: false,
-    autoFreshSessionOnRecovery: false,
     enableManagedSandboxOnly: false,
     enableIsolatedWorkspaces: false,
     // An unrelated malformed field must not erase an explicit enrollment opt-out.
@@ -422,15 +420,30 @@ export function applyManagedExperimentalOverlay(
 }
 
 /**
- * Keep self-hosted-only defaults out of Cloud.
+ * Flags whose `cloudDefault: true` elevates instance authority and must stay
+ * opt-in via explicit `PAPERCLIP_MANAGED_CONFIG` rather than being auto-enabled
+ * by `applyCloudCatalogDefaults`.
+ */
+const CLOUD_DEFAULT_OPT_IN_ONLY_KEYS = new Set<string>(["enableOwnerInstanceAdmin"]);
+
+function isGuardedCloudCatalogDefault(
+  key: string,
+  entry: { cloudDefault: boolean; selfHostedDefault: boolean },
+): boolean {
+  return entry.cloudDefault !== entry.selfHostedDefault && !CLOUD_DEFAULT_OPT_IN_ONLY_KEYS.has(key);
+}
+
+/**
+ * Apply catalog-declared Cloud defaults when Cloud and self-hosted diverge.
  *
  * The experimental schema carries one default per flag, and the feature
- * catalog pins it to `selfHostedDefault`. A flag that is on by default for
- * self-hosted but off by default for Cloud (`selfHostedDefault: true`,
- * `cloudDefault: false`) would therefore normalize to "on" for a managed
- * instance whose tenant row and managed overlay both leave it unset. Re-assert
- * the declared Cloud default for exactly those flags. An explicit tenant value
- * or a managed feature value still wins (the overlay is applied afterwards).
+ * catalog pins it to `selfHostedDefault`. A flag whose `cloudDefault` differs
+ * from `selfHostedDefault` would therefore normalize to the self-hosted default
+ * on a managed instance whose tenant row and managed overlay both leave it
+ * unset. Re-assert the declared `cloudDefault` for those flags (except
+ * authority-elevating flags in `CLOUD_DEFAULT_OPT_IN_ONLY_KEYS`, which require
+ * explicit managed config). An explicit tenant value or a managed feature value
+ * still wins (the overlay is applied afterwards).
  */
 export function applyCloudCatalogDefaults(
   experimental: InstanceExperimentalSettings,
@@ -444,10 +457,10 @@ export function applyCloudCatalogDefaults(
       : {};
   const next: InstanceExperimentalSettings = { ...experimental };
   for (const [key, entry] of Object.entries(INSTANCE_FEATURE_CATALOG)) {
-    if (entry.cloudDefault !== false || entry.selfHostedDefault !== true) continue;
+    if (!isGuardedCloudCatalogDefault(key, entry)) continue;
     if (typeof stored[key] === "boolean") continue;
     if (typeof managedConfig.features[key as ManagedExperimentalFeatureKey] === "boolean") continue;
-    (next as unknown as Record<string, unknown>)[key] = false;
+    (next as unknown as Record<string, unknown>)[key] = entry.cloudDefault;
   }
   return next;
 }
@@ -458,9 +471,10 @@ export function applyCloudCatalogDefaults(
  * `updateExperimental` persists the whole normalized object, and the schema
  * normalizes an omitted flag to its self-hosted default. Without this step an
  * unrelated experimental write (say, turning on Cases) would store
- * `enableNativeRunner: true` on a managed instance whose tenant row had never
- * mentioned the flag; every later read would then treat the stored boolean as
- * an explicit tenant choice and stop re-asserting the Cloud default.
+ * `enableNativeRunner: true` or `enableChatConnectors: false` on a managed
+ * instance whose tenant row had never mentioned the flag; every later read
+ * would then treat the stored boolean as an explicit tenant choice and stop
+ * re-asserting the Cloud default.
  *
  * For each guarded flag (see `applyCloudCatalogDefaults`), the stored key is
  * left absent unless the tenant already stored a boolean or this patch sets
@@ -483,7 +497,7 @@ export function stripCloudCatalogDefaultEchoes(
   const patchRecord = patch as Record<string, unknown>;
   const result: Record<string, unknown> = { ...next };
   for (const [key, entry] of Object.entries(INSTANCE_FEATURE_CATALOG)) {
-    if (entry.cloudDefault !== false || entry.selfHostedDefault !== true) continue;
+    if (!isGuardedCloudCatalogDefault(key, entry)) continue;
     if (typeof stored[key] === "boolean") continue;
     if (
       Object.prototype.hasOwnProperty.call(patchRecord, key) &&
@@ -519,26 +533,31 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
     return applyOperatorGeneralDefaults(normalizeGeneralSettings(raw), operatorDefaults);
   }
 
-  function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
+  function projectExperimental(raw: unknown): InstanceExperimentalSettingsWithManaged {
     const stored = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     const defaults = staging ? { ...managedConfig?.features, ...stored } : raw;
     const { experimental, managedKeys } = applyManagedExperimentalOverlay(
       applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
       enforcedManagedConfig,
     );
-    if (!options.runtimeEnv) {
-      setResolvedCloudTrialInferenceEnabled(experimental.enableCloudTrialInference === true);
-    }
     // Self-hosted responses stay byte-identical: no managedKeys field at all.
     return managedConfig ? { ...experimental, managedKeys } : experimental;
   }
 
-  function toInstanceSettings(row: typeof instanceSettings.$inferSelect): InstanceSettings {
+  function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
+    const experimental = projectExperimental(raw);
+    if (!options.runtimeEnv) {
+      setResolvedCloudTrialInferenceEnabled(experimental.enableCloudTrialInference === true);
+    }
+    return experimental;
+  }
+
+  function toInstanceSettings(row: typeof instanceSettings.$inferSelect, experimental = toExperimentalView(row.experimental)): InstanceSettings {
     return {
       id: row.id,
       defaultEnvironmentId: row.defaultEnvironmentId ?? null,
       general: toGeneralView(row.general),
-      experimental: toExperimentalView(row.experimental),
+      experimental,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     } as InstanceSettings;
@@ -697,8 +716,9 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       const current = await getOrCreateRow();
       // Guarded Cloud flags stay absent from the row unless chosen, so the
       // read-time catalog default keeps applying (see stripCloudCatalogDefaultEchoes).
+      const currentView = projectExperimental(current.experimental);
       const nextExperimental = staging
-        ? applyExperimentalSettingsPatch(toExperimentalView(current.experimental), patch, options)
+        ? applyExperimentalSettingsPatch(currentView, patch, options)
         : stripCloudCatalogDefaultEchoes(
           current.experimental,
           patch,
@@ -714,9 +734,10 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         }
       }
       const now = new Date();
+      const nextView = projectExperimental(nextExperimental);
       const [updated] = await db.transaction(async tx => {
         const consumers = Object.hasOwn(patch, "enableManagedSandboxOnly") ||
-          toExperimentalView(current.experimental).enableManagedSandboxOnly !== nextExperimental.enableManagedSandboxOnly
+          currentView.enableManagedSandboxOnly !== nextView.enableManagedSandboxOnly
           ? await lockHeldNativeSettingsConsumers(tx as unknown as Db) : undefined;
         await announceInstanceSettingsChange(tx);
         if (patch.enableStatusCards !== undefined) await notifyStatusCardEvaluation(tx);
@@ -727,7 +748,7 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
-        if (toExperimentalView(current.experimental).enableMuse !== toExperimentalView(nextExperimental).enableMuse || toExperimentalView(current.experimental).enableNativeRunner !== toExperimentalView(nextExperimental).enableNativeRunner) await notifyMuseContactVerification(tx);
+        if (currentView.enableMuse !== nextView.enableMuse || currentView.enableNativeRunner !== nextView.enableNativeRunner) await notifyMuseContactVerification(tx);
         if (patch.enableExternalObjects !== undefined) await notifyExternalObjectRefresh(tx);
         if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
         if (patch.enableWorktreeRunExecution !== undefined) {
@@ -759,9 +780,10 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
           })
           .where(eq(instanceSettings.id, current.id))
           .returning();
-        const settings = toInstanceSettings(rows[0] ?? current);
+        const row = rows[0] ?? current;
+        const settings = toInstanceSettings(row, projectExperimental(row.experimental));
         if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
-          toExperimentalView(current.experimental).enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
+          currentView.enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
           await requestHeldNativeConfigurationEndForSettings(tx as unknown as Db, settings, consumers);
         }
         return rows;

@@ -1,9 +1,12 @@
 import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
+import { ComposerStopButton } from "./ComposerStopButton";
 import { AgentAvatar } from "../AgentAvatar";
 import type { IssueChatComposerHandle } from "@/components/IssueChatThread";
 import {
+  Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useId,
@@ -38,6 +41,8 @@ import {
   saveDraftSubmission,
   clearDraftSubmission,
   settleDraftSubmission,
+  type ChatSendDelivery,
+  type ChatSendMode,
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
@@ -58,6 +63,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
   Attachment,
   AttachmentAction,
@@ -81,7 +87,7 @@ import {
 } from "@/components/InlineEntitySelector";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import type { MentionOption } from "@/components/MarkdownEditor";
-import type { IssueAttachment, IssueWorkMode } from "@paperclipai/shared";
+import type { IssueAttachment, IssueComment, IssueWorkMode } from "@paperclipai/shared";
 import type { RunnerGoalCapability } from "@paperclipai/shared";
 import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
@@ -93,7 +99,7 @@ import { TaskChatPausedTakeover, type TaskComposerPause } from "./TaskChatPaused
 import { ComposerImageAttachments, type ComposerImageAttachment } from "./ComposerImageAttachments";
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
-import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip } from "./ComposerAddMenu";
+import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip, ComposerSandboxChip, type ComposerSandboxSize } from "./ComposerAddMenu";
 import { supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import type { Agent, IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
@@ -111,6 +117,7 @@ export interface TaskChatComposerTakeover {
   content: ReactNode;
   /** Hides the takeover without resolving it; the pending indicator can reopen it. */
   onDismiss: () => void;
+  openRequests?: number;
   onSkip: () => Promise<void> | void;
   onShowNext?: () => void;
   /** Places Skip inside a structured question form's action row. */
@@ -131,7 +138,8 @@ interface TaskChatComposerProps {
     runSettings?: ComposerRunSettings,
     /** A native command the user started with a leading `/name`; only "swarm" exists. */
     nativeCommand?: "swarm",
-  ) => Promise<void> | void;
+    chatDelivery?: ChatSendDelivery,
+  ) => Promise<IssueComment | void> | void;
   /** New tasks share the editor and controls, but retain their draft until creation succeeds. */
   creation?: {
     value: string;
@@ -146,12 +154,14 @@ interface TaskChatComposerProps {
     /** Lock the editor, e.g. while a submitted create waits to resend. */
     readOnly?: boolean;
     privacy?: { private: boolean; inherited?: string; onChange: (value: boolean) => void };
+    sandbox?: ComposerSandboxSize;
     onSelectFiles: (files: File[]) => void;
     images?: ComposerImageAttachment[];
     onRemoveImage?: (id: string) => void;
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
+  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -356,6 +366,7 @@ export function TaskChatComposer({
   onRetainedSubmissionChange,
   onRestoreReady,
   onStop,
+  deliveryRun,
   confirmedStoppedRunIds,
   stopPending = false,
   workMode,
@@ -402,9 +413,11 @@ export function TaskChatComposer({
       draftKey ? loadDraftSubmission(draftKey) : null,
     );
   const mountedTaskKey = useRef(draftKey);
+  const unsavedConfirmedDraft = useRef<{ draftKey: typeof draftKey; attemptId: string } | null>(null);
   useEffect(() => {
     mountedTaskKey.current = draftKey;
-    setUncertainSubmission(draftKey ? loadDraftSubmission(draftKey) : null);
+    if (unsavedConfirmedDraft.current?.draftKey !== draftKey) unsavedConfirmedDraft.current = null;
+    if (!unsavedConfirmedDraft.current) setUncertainSubmission(draftKey ? loadDraftSubmission(draftKey) : null);
     return () => {
       mountedTaskKey.current = undefined;
     };
@@ -424,10 +437,11 @@ export function TaskChatComposer({
   const [pendingAssignee, setPendingAssignee] = useState<string | null>(null);
   const coordinator = useCoordinatorPresentation();
   const [localRunSettings, setLocalRunSettings] = useState<ComposerRunSettings | null>(null);
+  const localRunSettingsRef = useRef(localRunSettings);
   const runSettings = creation ? creation.runSettings : localRunSettings;
-  const setRunSettings = creation ? creation.onRunSettingsChange : setLocalRunSettings;
-  useEffect(() => setLocalRunSettings(null), [draftKey, currentAssigneeValue]);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [interruptNoticeDraftKey, setInterruptNoticeDraftKey] = useState<string | undefined | null>(null);
+  const showInterruptNotice = interruptNoticeDraftKey === draftKey;
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
     () =>
       draftKey
@@ -442,6 +456,31 @@ export function TaskChatComposer({
   // Keep upload receipts durable while the optimistic message owns the preview.
   // A rejected or uncertain send returns these same attachments to the draft.
   const [sendingAttachmentIds, setSendingAttachmentIds] = useState<ReadonlySet<string> | null>(null);
+  type HeldSend = {
+    draftKey: typeof draftKey;
+    owner: string | undefined;
+    body: string;
+    attachments: ComposerAttachment[];
+    sendingIds: ReadonlySet<string> | null;
+    runSettings: ComposerRunSettings | null;
+  };
+  const heldSendRef = useRef<HeldSend | null>(null);
+  const [heldSend, setHeldSend] = useState<HeldSend | null>(null);
+  const changeLocalRunSettings = useCallback((next: ComposerRunSettings | null) => {
+    const current = localRunSettingsRef.current;
+    if (current === next || (current && next && current.model === next.model &&
+        current.effort === next.effort && current.fast === next.fast)) return;
+    heldSendRef.current = null;
+    localRunSettingsRef.current = next;
+    setLocalRunSettings(next);
+  }, []);
+  const setRunSettings = creation ? creation.onRunSettingsChange : changeLocalRunSettings;
+  useEffect(() => changeLocalRunSettings(null), [draftKey, currentAssigneeValue, changeLocalRunSettings]);
+  function stopResponse() {
+    // Stop cancels a pending Enter, not the draft it was meant to send.
+    heldSendRef.current = null;
+    return stopControl.stop();
+  }
   function setAttachments(
     update:
       | ComposerAttachment[]
@@ -449,6 +488,15 @@ export function TaskChatComposer({
   ) {
     const next =
       typeof update === "function" ? update(attachmentsRef.current) : update;
+    const held = heldSendRef.current;
+    if (held) {
+      // Completing the previous send only removes its own files. Any change
+      // to the next draft's files, including a new upload, needs another Enter.
+      const draft = next.filter(item => !held.sendingIds?.has(item.id));
+      if (draft.length !== held.attachments.length || draft.some((item, i) => item !== held.attachments[i])) {
+        heldSendRef.current = null;
+      }
+    }
     attachmentsRef.current = next;
     setAttachmentState(next);
     const pending = pendingDraftRef.current;
@@ -469,6 +517,15 @@ export function TaskChatComposer({
   // Only the account that made a request may replay it.
   const draftOwner = useDraftOwner();
   const isCurrentAccount = useCurrentAccountGuard();
+  useEffect(() => {
+    if (!heldSend) return;
+    setHeldSend(null);
+    if (heldSendRef.current !== heldSend) return;
+    heldSendRef.current = null;
+    if (heldSend.draftKey === draftKey && heldSend.owner === draftOwner && !queuedEdit &&
+        !submittingRef.current && bodyRef.current === heldSend.body &&
+        localRunSettingsRef.current === heldSend.runSettings) void submit();
+  }, [heldSend]);
   const pendingDraftRef = useRef<{
     draftKey: string;
     attemptId: string;
@@ -481,6 +538,7 @@ export function TaskChatComposer({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
   function changeBody(value: string) {
+    if (heldSendRef.current && value !== heldSendRef.current.body) heldSendRef.current = null;
     bodyRef.current = value;
     if (creation) {
       creation.onChange(value);
@@ -505,11 +563,12 @@ export function TaskChatComposer({
   }
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
-    restoreStoppedMessages: (comments) => {
+    restoreStoppedMessages: (comments, orderedIds) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
-      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments);
+      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
       if (!restored) return [];
-      changeBody(restored.body);
+      bodyRef.current = restored.body;
+      setBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
     },
@@ -540,6 +599,7 @@ export function TaskChatComposer({
     setTakeoverError(null);
     setTakeoverCollapsed(false);
   }, [takeover?.id]);
+  useEffect(() => setTakeoverCollapsed(false), [takeover?.openRequests]);
 
   useEffect(() => {
     const previousId = previousQueuedEditIdRef.current;
@@ -584,7 +644,9 @@ export function TaskChatComposer({
   }, [draftKey, pendingModeOverride, queuedEdit]);
 
   useEffect(() => {
-    if (!draftKey || queuedEdit) return;
+    // A receipt can settle in the layout effect on mount. If its write failed,
+    // the fenced storage copy still contains sent text; the editor has only the suffix.
+    if (!draftKey || queuedEdit || unsavedConfirmedDraft.current?.draftKey === draftKey) return;
     bodyRef.current = loadDraft(draftKey);
     setBody(bodyRef.current);
   }, [draftKey, queuedEdit]);
@@ -895,11 +957,12 @@ export function TaskChatComposer({
   // Sending mid-upload would silently drop the pending file from the comment;
   // sending past a failed chip would discard the file the user selected and
   // clear its error state, so both hold submission until resolved or removed.
-  const showStop =
+  const canShowStop =
     !queuedEdit &&
-    body.trim().length === 0 &&
-    draftAttachments.length === 0 &&
-    Boolean(onStop);
+    Boolean(onStop || stopControl.stopping);
+  const hasDraftContent = body.trim().length > 0 || draftAttachments.length > 0;
+  const showStop = canShowStop && !submitting && !hasDraftContent;
+  const showSecondaryStop = canShowStop && !showStop;
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
@@ -920,7 +983,20 @@ export function TaskChatComposer({
 
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
-  async function submit() {
+  const offerDelivery = deliveryRun && !showStop && !queuedEdit && !pause && body.trim() !== "/new" && !parseSwarmCommand(body) && (body.trim() || attachedRefs.length) ? deliveryRun : undefined;
+  const isMac = /^Mac/.test(navigator.platform);
+  const defaultKey = submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter";
+  const queueKey = isMac ? "Ctrl+⌘+Enter" : "Ctrl+Alt+Enter";
+  const interruptKey = isMac ? "Shift+⌘+Enter" : "Ctrl+Shift+Enter";
+  const noteOnly = !conversationMode && !creation && !queuedEdit && issueStatus === "cancelled";
+  const offerReopen = noteOnly && !showStop && assigneeValue.startsWith("agent:");
+  const splitSend = Boolean(offerDelivery || offerReopen);
+  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.waitsForReply ? "Send, after this reply" : "Send";
+  const SendControlGroup = splitSend ? "div" : Fragment;
+  const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
+    uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
+
+  async function submit(mode?: ChatSendMode, reopenTask = false) {
     if (disabled || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
@@ -962,6 +1038,7 @@ export function TaskChatComposer({
     const submittedBody = bodyRef.current;
     const submittedAttachments = attachmentsRef.current;
     const submittedAssignee = pendingAssigneeRef.current;
+    const submittedRunSettings = localRunSettingsRef.current;
     const submittedModeGeneration = modeChoiceGeneration.current;
     // Plan mode belongs to tasks; a queued edit keeps its exact text.
     const planCommand = queuedEdit || conversationMode || !onWorkModeChange
@@ -986,7 +1063,7 @@ export function TaskChatComposer({
       setActionError(`This swarm request is too long. Keep what follows /swarm under ${SWARM_REQUEST_MAX_CHARS.toLocaleString("en-US")} characters.`);
       return;
     }
-    const swarmSettingsRefusal = swarmCommand ? swarmRunSettingsRefusal(runSettings) : null;
+    const swarmSettingsRefusal = swarmCommand ? swarmRunSettingsRefusal(submittedRunSettings) : null;
     if (swarmSettingsRefusal) {
       setActionError(swarmSettingsRefusal);
       return;
@@ -1062,11 +1139,21 @@ export function TaskChatComposer({
       (!trimmed && attachedRefs.length === 0) ||
       uploadPending ||
       uploadFailed ||
-      submittingRef.current ||
       uncertainSubmission ||
       disabled
     )
       return;
+    if (submittingRef.current) {
+      if (!queuedEdit) {
+        // Only hold what was in the next draft at this Enter, not files still
+        // displayed optimistically on the previous message.
+        const files = submittedAttachments.filter(item => !sendingAttachmentIds?.has(item.id));
+        if (trimmed || files.some(item => item.status === "attached" && item.contentPath && !item.inline)) {
+          heldSendRef.current = { draftKey, owner: draftOwner, body: submittedBody, attachments: files, sendingIds: sendingAttachmentIds, runSettings: submittedRunSettings };
+        }
+      }
+      return;
+    }
 
     const refLines = attachedRefs
       .map((item) => `${isImage(item) ? "!" : ""}[${escapeMarkdownLabel(item.name)}](${item.contentPath})`)
@@ -1081,7 +1168,7 @@ export function TaskChatComposer({
     const reassignment = hasReassignment
       ? parseAssigneeValue(assigneeValue)
       : undefined;
-    const reopen = shouldImplicitlyReopenComment(issueStatus, assigneeValue)
+    const reopen = (noteOnly ? reopenTask : shouldImplicitlyReopenComment(issueStatus, assigneeValue))
       ? true
       : undefined;
 
@@ -1105,11 +1192,11 @@ export function TaskChatComposer({
     setBody("");
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setActionError(null);
+    if (!queuedEdit) setInterruptNoticeDraftKey(null);
     submittingRef.current = true;
     setSubmitting(true);
-    // A new send replaces the previous refusal.
-    setActionError(null);
     let attemptId: string | null = null;
+    let saved = false;
     let request: ComposerSendRequest | null = null;
     const requestOwner = draftOwner;
     try {
@@ -1156,13 +1243,15 @@ export function TaskChatComposer({
       ];
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
+      const deliveryMode = mode ?? (offerDelivery?.canSteer ? "steer" : undefined);
       request = {
         body: fullBody,
         ...(reopen === undefined ? {} : { reopen }),
         ...(reassignment ? { reassignment } : {}),
         ...(attachmentIds.length ? { attachmentIds } : {}),
-        ...(runSettings ? { runSettings: runSettings as unknown as Record<string, unknown> } : {}),
+        ...(submittedRunSettings ? { runSettings: submittedRunSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
+        ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id } } : {}),
       };
       if (draftKey) {
         saveDraft(draftKey, submittedBody);
@@ -1171,13 +1260,16 @@ export function TaskChatComposer({
         changeBody(bodyRef.current);
       }
       sentModeChoice.current = { attemptId, generation: submittedModeGeneration };
+      let savedComment: IssueComment | void = undefined;
       try {
         if (swarmCommand) {
-          await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, undefined, "swarm");
-        } else if (runSettings) {
-          await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings);
+          savedComment = await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, undefined, "swarm");
+        } else if (request.chatDelivery) {
+          savedComment = await onAdd(fullBody, reopen, reassignment, request.attachmentIds, attemptId, submittedRunSettings ?? undefined, undefined, request.chatDelivery);
+        } else if (submittedRunSettings) {
+          savedComment = await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, submittedRunSettings);
         } else {
-          await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId);
+          savedComment = await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId);
         }
       } catch (error) {
         // The queue/history receipt can beat a lost POST response. Use that
@@ -1186,11 +1278,16 @@ export function TaskChatComposer({
           settledSubmissionIds.current.has(JSON.stringify([draftKey, attemptId]));
         if (!confirmed) throw error;
       }
+      saved = true;
       // Navigation does not invalidate the server receipt. Settle the captured
       // task before checking whether this composer is still on screen.
-      if (draftKey) settleDraftSubmission(draftKey, attemptId,
-        mountedTaskKey.current === draftKey ? bodyRef.current : undefined);
+      if (draftKey && !settleDraftSubmission(draftKey, attemptId,
+        mountedTaskKey.current === draftKey ? bodyRef.current : undefined) && mountedTaskKey.current === draftKey) {
+        const retained = loadDraftSubmission(draftKey);
+        if (retained?.attemptId === attemptId) keepConfirmedDraft(retained, bodyRef.current);
+      }
       if (mountedTaskKey.current !== draftKey) return;
+      if (savedComment?.chatInterrupt?.status === "not_applied" && isCurrentAccount()) setInterruptNoticeDraftKey(draftKey);
       settleSentMode(attemptId);
       const submittedIds = new Set(submittedAttachments.map((item) => item.id));
       setAttachments((current) =>
@@ -1199,7 +1296,11 @@ export function TaskChatComposer({
       if (pendingAssigneeRef.current === submittedAssignee) {
         updatePendingAssignee(null);
       }
-      setRunSettings(null);
+      // A receipt only clears the choice that send used, not a newer choice
+      // or one the next draft explicitly confirmed with a held Enter.
+      if (localRunSettingsRef.current === submittedRunSettings && !heldSendRef.current) {
+        changeLocalRunSettings(null);
+      }
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
       if (!queuedEdit && classifySendFailure(error) === "rejected")
@@ -1244,6 +1345,9 @@ export function TaskChatComposer({
       setSendingAttachmentIds(null);
       submittingRef.current = false;
       setSubmitting(false);
+      const held = heldSendRef.current;
+      if (held && saved && held.draftKey === draftKey && mountedTaskKey.current === draftKey) setHeldSend(held);
+      else heldSendRef.current = null;
     }
   }
 
@@ -1251,14 +1355,33 @@ export function TaskChatComposer({
   const settledSubmissionIds = useRef(new Set<string>());
   const confirmedSubmissionIdsRef = useRef(confirmedSubmissionIds);
   confirmedSubmissionIdsRef.current = confirmedSubmissionIds;
+  function hasUnsavedConfirmation(attemptId: string) {
+    const unsaved = unsavedConfirmedDraft.current;
+    return unsaved?.attemptId === attemptId && unsaved.draftKey === draftKey;
+  }
+  function keepConfirmedDraft(submission: ComposerDraftSubmission, nextDraft: string) {
+    unsavedConfirmedDraft.current = { draftKey, attemptId: submission.attemptId };
+    bodyRef.current = nextDraft;
+    setBody(nextDraft);
+    setUncertainSubmission(submission);
+    setActionError("Message sent, but the next draft could not be saved. Copy it before leaving this task.");
+  }
   function settleUncertainSubmission(submission: ComposerDraftSubmission) {
     const settlementKey = JSON.stringify([draftKey, submission.attemptId]);
     if (settledSubmissionIds.current.has(settlementKey)) return;
+    const retrying = hasUnsavedConfirmation(submission.attemptId);
+    let nextDraft = retrying ? bodyRef.current
+      : submission.nextDraftOffset === undefined ? "" : bodyRef.current.slice(submission.nextDraftOffset);
+    if (draftKey && loadDraftSubmission(draftKey)?.attemptId === submission.attemptId) {
+      if (!settleDraftSubmission(draftKey, submission.attemptId, nextDraft)) {
+        keepConfirmedDraft(submission, nextDraft);
+        return;
+      }
+      nextDraft = loadDraft(draftKey);
+    }
+    if (retrying) unsavedConfirmedDraft.current = null;
     settledSubmissionIds.current.add(settlementKey);
     settleSentMode(submission.attemptId);
-    const nextDraft = submission.nextDraftOffset === undefined
-      ? "" : bodyRef.current.slice(submission.nextDraftOffset);
-    if (draftKey) settleDraftSubmission(draftKey, submission.attemptId, nextDraft);
     setUncertainSubmission(null);
     setActionError(null);
     bodyRef.current = nextDraft;
@@ -1269,13 +1392,15 @@ export function TaskChatComposer({
       : []);
   }
 
+  const retainedSendConfirmed = Boolean(uncertainSubmission && (confirmedSubmissionIds?.has(uncertainSubmission.attemptId) ||
+    hasUnsavedConfirmation(uncertainSubmission.attemptId)));
   useLayoutEffect(() => {
     const confirmed = uncertainSubmission && confirmedSubmissionIds?.has(uncertainSubmission.attemptId);
-    onRetainedSubmissionChange?.(confirmed ? null : uncertainSubmission?.attemptId ?? null);
+    onRetainedSubmissionChange?.(retainedSendConfirmed ? null : uncertainSubmission?.attemptId ?? null);
     // The receipt can arrive via the queue poll before the POST response.
     // Transfer box -> thread before paint, never through a second tray row.
     if (confirmed) settleUncertainSubmission(uncertainSubmission);
-  }, [confirmedSubmissionIds, draftKey, uncertainSubmission, onRetainedSubmissionChange]);
+  }, [confirmedSubmissionIds, draftKey, uncertainSubmission, onRetainedSubmissionChange, retainedSendConfirmed]);
 
   async function resendUncertainSubmission(): Promise<SendOutcome> {
     if (!isCurrentAccount()) return "pending";
@@ -1290,10 +1415,17 @@ export function TaskChatComposer({
       request.attachmentIds,
       submission.attemptId,
     ] as const;
+    // Only Interrupt depends on the reply still being live. Keep the saved
+    // payload and key; this choice affects delivery only if it hasn't saved yet.
+    const chatDelivery: ChatSendDelivery | undefined = request.chatDelivery?.mode === "interrupt"
+      ? deliveryRun ? { mode: "interrupt", runId: deliveryRun.id } : undefined
+      : request.chatDelivery;
+    let savedComment: IssueComment | void;
     try {
-      if (request.nativeCommand === "swarm") await onAdd(...args, undefined, "swarm");
-      else if (request.runSettings) await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
-      else await onAdd(...args);
+      if (chatDelivery) savedComment = await onAdd(...args, request.runSettings as ComposerRunSettings | undefined, undefined, chatDelivery);
+      else if (request.nativeCommand === "swarm") savedComment = await onAdd(...args, undefined, "swarm");
+      else if (request.runSettings) savedComment = await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
+      else savedComment = await onAdd(...args);
     } catch (error) {
       if (!isCurrentAccount()) return "pending";
       const failure = classifySendFailure(error);
@@ -1308,15 +1440,17 @@ export function TaskChatComposer({
       }
       return failure;
     }
-    if (mountedTaskKey.current === taskKey) settleUncertainSubmission(submission);
-    else if (taskKey) settleDraftSubmission(taskKey, submission.attemptId);
+    if (mountedTaskKey.current === taskKey) {
+      settleUncertainSubmission(submission);
+      if (savedComment?.chatInterrupt?.status === "not_applied" && isCurrentAccount()) setInterruptNoticeDraftKey(taskKey);
+    } else if (taskKey) settleDraftSubmission(taskKey, submission.attemptId);
     return "sent";
   }
 
   const resendSourceId = useId();
   const autoResend = useAutoResend({
     sourceId: `task-chat-composer:${resendSourceId}`,
-    active: Boolean(replayableRequest(uncertainSubmission, draftOwner)) && !submitting,
+    active: !retainedSendConfirmed && Boolean(replayableRequest(uncertainSubmission, draftOwner)) && !submitting,
     resend: resendUncertainSubmission,
   });
 
@@ -1527,6 +1661,19 @@ export function TaskChatComposer({
         // editor is focused and win over Lexical/browser bindings. Match the
         // period by key and code because hardware keyboards on iOS can omit
         // `code` for Cmd+Period.
+        if (conversationMode && e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 &&
+          !e.getModifierState("AltGraph") && e.target instanceof HTMLElement &&
+          e.target.closest('[contenteditable="true"], textarea')) {
+          const queue = !e.shiftKey && e.ctrlKey && (isMac ? e.metaKey && !e.altKey : e.altKey && !e.metaKey);
+          const interrupt = e.shiftKey && !e.altKey && (isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
+          if (queue || interrupt) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (offerDelivery && !sendDisabled && !e.repeat &&
+              !document.querySelector('[data-testid="mention-autocomplete-menu"]')) void submit(interrupt ? "interrupt" : "queue");
+            return;
+          }
+        }
         if (disabled || queuedEdit) return;
         // Lexical otherwise inserts a tab into the draft. In the phone row,
         // forward Tab leaves the field for the selector (or the send/stop
@@ -1559,7 +1706,7 @@ export function TaskChatComposer({
         onPasteCapture={handlePasteCapture}
       >
         {creation?.header}
-        {uncertainSubmission ? (
+        {uncertainSubmission && !retainedSendConfirmed ? (
           <PendingSendNotice
             className="mb-3"
             noun="message"
@@ -1630,6 +1777,12 @@ export function TaskChatComposer({
           ) : showSwarmHint ? (
             <p className="px-1 text-xs text-muted-foreground" data-testid="task-chat-swarm-hint">
               Sends as a swarm: helpers work on this together in the task folder.
+            </p>
+          ) : null}
+
+          {conversationMode ? (
+            <p role="status" className={showInterruptNotice ? "px-1 text-xs text-muted-foreground" : "sr-only"}>
+              {showInterruptNotice ? "Message saved. It’s waiting for the current reply to finish." : null}
             </p>
           ) : null}
 
@@ -1716,6 +1869,7 @@ export function TaskChatComposer({
             ) : null}
             <ComposerAddMenu
               privacy={creation?.privacy}
+              sandbox={creation?.sandbox}
               mode={pendingMode}
               onModeChange={!queuedEdit && onWorkModeChange ? changeMode : undefined}
               onAttachFile={canAcceptFiles ? () => fileInputRef.current?.click() : undefined}
@@ -1728,6 +1882,7 @@ export function TaskChatComposer({
               menuTestId="task-chat-composer-add-menu"
             />
             {creation?.privacy?.private ? <ComposerPrivacyChip inherited={creation.privacy.inherited} onRemove={() => creation.privacy!.onChange(false)} disabled={disabled} /> : null}
+            {creation?.sandbox?.value ? <ComposerSandboxChip size={creation.sandbox.value} refused={creation.sandbox.refused} onRemove={() => creation.sandbox!.onChange(undefined)} disabled={disabled} /> : null}
             {queuedEdit ? (
               <span className="px-1 text-xs font-medium text-muted-foreground">
                 {queuedEdit.stale
@@ -1831,40 +1986,20 @@ export function TaskChatComposer({
                 Cancel
               </button>
             ) : null}
-            {!showStop && !queuedEdit && onStop ? (
-              <button
-                type="button"
-                onClick={() => void stopControl.stop()}
-                disabled={disabled || stopControl.stopping}
-                title={stopControl.stopping ? "Stopping…" : "Stop response"}
-                aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
-                aria-busy={stopControl.stopping}
-                className="flex size-8 min-h-8 min-w-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                data-testid="task-chat-composer-stop"
-                data-slot="icon-button"
-              >
-                {stopControl.stopping ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                ) : (
-                  <Square className="h-4 w-4 fill-current" aria-hidden />
-                )}
-              </button>
+            {showSecondaryStop ? (
+              <ComposerStopButton
+                stopping={stopControl.stopping}
+                disabled={disabled}
+                onStop={() => void stopResponse()}
+                variant="secondary"
+                testId="task-chat-composer-stop"
+              />
             ) : null}
+            <SendControlGroup {...(splitSend ? { className: "flex shrink-0 items-center" } : {})}>
             <button
               type="button"
-              onClick={() => void (showStop ? stopControl.stop() : submit())}
-              disabled={
-                showStop
-                  ? disabled || stopControl.stopping
-                  : disabled ||
-                    (Boolean(pause) && !canResetPausedConversation) ||
-                    submitting ||
-                    !!uncertainSubmission ||
-                    uploadPending ||
-                    uploadFailed ||
-                    Boolean(creation?.submitDisabled) ||
-                    (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody)
-              }
+              onClick={() => void (showStop ? stopResponse() : submit())}
+              disabled={showStop ? disabled || stopControl.stopping : sendDisabled}
               title={
                 showStop
                   ? stopControl.stopping
@@ -1878,7 +2013,7 @@ export function TaskChatComposer({
                       ? "Waiting for upload to finish"
                       : uploadFailed
                         ? "Remove the failed attachment to send"
-                        : `${creation?.submitLabel ?? "Send"} (${submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter"})`
+                        : `${creation?.submitLabel ?? defaultSendLabel} (${defaultKey})`
               }
               aria-label={
                 showStop
@@ -1889,11 +2024,12 @@ export function TaskChatComposer({
                     ? queuedEdit.stale
                       ? "Queue as new message"
                       : "Save queued message"
-                    : creation?.submitLabel ?? "Send"
+                    : creation?.submitLabel ?? defaultSendLabel
               }
               aria-busy={submitting}
               className={cn(
-                "flex size-8 min-h-8 min-w-8 shrink-0 aspect-square items-center justify-center rounded-full transition-transform hover:scale-105 disabled:scale-100",
+                "flex h-8 min-w-8 shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                splitSend || noteOnly ? cn(splitSend && "rounded-r-none", "px-2.5 text-xs font-medium", mobile && "h-11") : "aspect-square transition-transform hover:scale-105 disabled:scale-100",
                 streamlined
                   ? "bg-foreground text-background disabled:bg-foreground disabled:text-background disabled:opacity-100"
                   : "bg-primary text-primary-foreground disabled:bg-muted disabled:text-muted-foreground",
@@ -1907,10 +2043,35 @@ export function TaskChatComposer({
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
               ) : showStop ? (
                 <Square className="h-4 w-4 fill-current" aria-hidden />
-              ) : (
+              ) : noteOnly ? "Add note" : offerDelivery ? "Send" : (
                 <ArrowUp className="h-4 w-4" aria-hidden />
               )}
             </button>
+            {splitSend ? <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button type="button" variant={streamlined ? "cta" : "default"} size="icon" className={cn("rounded-l-none rounded-r-full", mobile ? "size-11" : "size-8")}
+                  aria-label="Send options" disabled={sendDisabled} data-testid="task-chat-composer-send-menu">
+                  <ChevronDown className="size-4" aria-hidden />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {offerReopen ? (
+                  <DropdownMenuItem onSelect={() => void submit(undefined, true)}>Reopen and send</DropdownMenuItem>
+                ) : null}
+                {offerDelivery ? [
+                  ...(offerDelivery.canSteer ? [["steer", "Steer", "After the current tool calls", defaultKey]] : []),
+                  ["queue", "Queue", "After this reply finishes", queueKey],
+                  ["interrupt", offerDelivery.hasBacklog ? "Interrupt and send waiting messages in order" : "Interrupt", "Stop this reply and send now", interruptKey],
+                ]
+                  .map(([choice, label, description, shortcut]) => (
+                    <DropdownMenuItem key={choice} onSelect={() => void submit(choice as ChatSendMode)} data-testid={`task-chat-send-mode-${choice}`}>
+                      <span><span className="block">{label}</span><span className="block text-xs text-muted-foreground">{description}</span></span>
+                      {shortcut ? <kbd className="ml-auto whitespace-nowrap text-xs">{shortcut}</kbd> : null}
+                    </DropdownMenuItem>
+                  )) : null}
+              </DropdownMenuContent>
+            </DropdownMenu> : null}
+            </SendControlGroup>
             </div>
             </div>
           </div>

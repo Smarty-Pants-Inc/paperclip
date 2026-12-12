@@ -1,3 +1,4 @@
+import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { useState, type ReactNode } from "react";
@@ -6,13 +7,12 @@ import { cn } from "@/lib/utils";
 import { TaskChatRunHealthBanner } from "./TaskChatRunHealthBanner";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { Check, ChevronRight, X } from "lucide-react";
-import { MarkdownBody } from "@/components/MarkdownBody";
 import type {
   TaskChatTurnItem,
   TaskChatTurnChildItem,
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
-import { TaskChatAgentIdentity } from "./TaskChatBubble";
+import { TaskChatAgentIdentity, TaskChatMessageBody } from "./TaskChatBubble";
 import { useReportTaskStatus } from "./TaskChatStatusContext";
 import { TaskChatAnswerFooter, answerEndState, answerCopyText } from "./TaskChatAnswerFooter";
 import { TaskChatRunStatusScope, taskChatRunHasContent, useTaskChatSessionRun } from "./TaskChatSessionLog";
@@ -55,7 +55,7 @@ export function turnSummaryMetrics(
 /** "✓ Worked · 38s · 3 tools · +34 −3 · 12.3k tokens" (parts omitted when unknown). */
 export function turnSummaryText(summary: TaskChatTurnItem["summary"]): string {
   const metrics = turnSummaryMetrics(summary);
-  const label = summary.personStopped ? "Stopped" : summary.failed ? "Couldn't finish" : "Worked";
+  const label = answerEndState(summary);
   return metrics ? `${label} · ${metrics}` : label;
 }
 
@@ -85,6 +85,17 @@ export function TaskChatTurn(props: TaskChatTurnProps) {
   </TaskChatRunStatusScope>;
 }
 
+function SavedWork({ item, completed }: { item: TaskChatTurnItem; completed: boolean }) {
+  const rows = useTaskChatCompactWork(item.workHistory, item.settled && completed);
+  const history = item.workHistory;
+  if (!history) return null;
+  if (!rows) return history.label ? <TaskChatRunnerTimeline turnId={item.id} rows={[]} completed={completed}
+    history={history} renderChild={() => null} /> : null;
+  return rows.length ? <div className="flex min-w-0 flex-col gap-2">
+    {rows.map(row => <TaskChatCompactWorkRow key={row.id} row={row} turnId={item.id} history={history} />)}
+  </div> : null;
+}
+
 function TaskChatTurnContent({
   item,
   renderChild,
@@ -96,10 +107,11 @@ function TaskChatTurnContent({
   const streamlined = useStreamlinedTaskChatPresentation();
   const currentRunId = useTaskChatSessionRun();
   const dockRunId = item.summary.failed || item.summary.personStopped ? null : currentRunId;
-  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim());
+  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim()) || item.hasSavedReply;
   const readRef = useAgentChatRead(item.finalResponse?.id ?? "", item.finalResponse?.createdAtIso,
     Boolean(item.standaloneHeader && item.finalResponse?.author === "agent" && !item.finalResponse.optimistic));
-  const settledLabel = item.summary.personStopped ? "Stopped" : item.summary.failed ? "Couldn't finish" : "Worked";
+  const settledLabel = item.awaitingRunFinish && !item.summary.failed && !item.summary.cancelled && !item.summary.personStopped
+    ? "Finishing" : answerEndState(item.summary);
   const parentRow = !item.settled && item.liveStatus != null;
   const summaryCopy = item.standaloneHeader
     ? item.historical ? item.agentName ?? "" : `${item.agentName ?? ""}. ${item.continuedAfterSteering ? "Continued after steering · " : ""}${item.summary.durationLabel
@@ -107,12 +119,9 @@ function TaskChatTurnContent({
     : item.settled && (!item.historical || item.items.length > 0)
       ? item.historical ? "Activity" : turnSummaryText(item.summary) : "";
   useReportTaskStatus(summaryCopy, "footer");
-  // The new Paperclip Runner task surface owns one durable chronological
-  // timeline. The Worked/Stopped row is its stable header, so it stays directly
-  // below the preceding human bubble and above commentary, activity phases,
-  // request receipts, and plan artifacts. The classic task interface continues
-  // to use the run-wide fold below.
+  // Keep chronological phases and one ending; legacy turns keep the run-wide fold below.
   if (item.standaloneHeader) {
+    const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
     return (
       <RunnerReasoningDisplay><div
         data-testid="task-chat-turn"
@@ -131,6 +140,7 @@ function TaskChatTurnContent({
           ) : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
+        {item.workHistory && <SavedWork item={item} completed={completed} />}
         {item.items.length > 0 ? (
           <div
             className="flex min-w-0 flex-col gap-2 py-1"
@@ -151,20 +161,12 @@ function TaskChatTurnContent({
         ) : null}
         {item.finalResponse ? (
           <div ref={readRef} className="w-full" data-testid="task-chat-final-response">
-            <div
-              className="break-words px-1 py-2 text-sm text-foreground"
-              data-reply-run={item.finalResponse.sourceRunId}
-              data-testid="task-chat-agent-bubble"
-            >
-              <MarkdownBody softBreaks linkIssueReferences>
-                {item.finalResponse.text}
-              </MarkdownBody>
-            </div>
+            <TaskChatMessageBody item={item.finalResponse} />
           </div>
         ) : null}
-        {item.settled && !hideFooter && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} waiting={Boolean(item.waitingLabel)}
+        {item.settled && !hideFooter && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} cancelled={item.summary.cancelled} waiting={Boolean(item.waitingLabel)}
           duration={item.summary.durationLabel}
-          state={answerEndState({ duration: item.summary.durationLabel, failed: item.summary.failed, personStopped: item.summary.personStopped, waitingLabel: item.waitingLabel })}
+          state={item.awaitingRunFinish ? settledLabel : answerEndState({ ...item.summary, duration: item.summary.durationLabel, waitingLabel: item.waitingLabel })}
           at={item.finishedAtMs ?? item.finalResponse?.createdAtIso ?? item.finalResponse?.atMs}
           timestamp={timestampPrefix ?? item.finalResponse?.timestamp} copyText={item.finalResponse?.text || answerCopyText(item.items)}
           actions={leading} notice={item.footerNotice} retry={footerRetry} /> : null}

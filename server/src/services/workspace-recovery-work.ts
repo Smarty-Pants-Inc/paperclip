@@ -25,7 +25,7 @@ export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<ty
       if (sweep.restart && !sweep.complete && sweep.cursor !== cursor && !stopped) worker.wake();
       for (const job of work ?? []) {
         pending.add(job);
-        const settled = () => { pending.delete(job); };
+        const settled = () => { const full = pending.size >= 2; pending.delete(job); if (full && !stopped) worker.wake(); };
         void job.then(settled, settled);
       }
     })(),

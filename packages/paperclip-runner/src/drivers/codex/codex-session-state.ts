@@ -24,7 +24,8 @@ import {
   type PrpEvent,
   type PrpStructuredRunResult,
 } from "../../protocol/replay-contract.js";
-import type { CodexAppServerTransport } from "./app-server-transport.js";
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { CodexAppServerTransport, CodexRunnerDelivery } from "./app-server-transport.js";
 import { redactCodexDiagnostic } from "./app-server-transport.js";
 import { safeCodexRequestResponse as safeRequestResponse } from "./codex-thread-normalization.js";
 import type {
@@ -35,6 +36,25 @@ import type {
   PendingRuntimeRequest,
 } from "./codex-driver-types.js";
 import { canonicalJson, record } from "./codex-driver-values.js";
+
+/** The Runner event whose notification or request the driver is mapping. */
+const runnerDeliveryScope = new AsyncLocalStorage<CodexRunnerDelivery>();
+/** How many canonical events the driver has made of each Runner event so far. */
+const runnerDeliveryOrdinals = new WeakMap<CodexRunnerDelivery, number>();
+/** The latest Runner event each session has begun mapping. */
+const runnerDeliveryFloors = new WeakMap<object, number>();
+
+/**
+ * Map one notification or request of a Runner event for a session. The
+ * canonical events it emits name that event, until the session begins mapping
+ * a later one.
+ */
+export function withinRunnerDelivery<T>(session: object, delivery: CodexRunnerDelivery | undefined,
+  map: () => Promise<T>): Promise<T> {
+  if (delivery === undefined) return map();
+  runnerDeliveryFloors.set(session, Math.max(runnerDeliveryFloors.get(session) ?? 0, delivery.sourceSeq));
+  return runnerDeliveryScope.run(delivery, map);
+}
 
 class AsyncQueue<T> implements AsyncIterable<T> {
   #values: T[] = [];
@@ -168,6 +188,10 @@ export abstract class CodexSessionState {
   awaitingProviderTurn = false;
   turnStarted = false;
   readonly terminalTurns = new Map<string, string>();
+  /** Source sequence of the terminal event this driver emitted for each turn. */
+  readonly terminalTurnSourceSeqs = new Map<string, number>();
+  /** Source sequence of the proposal event this driver emitted for the result. */
+  resultSourceSeq: number | null = null;
   /**
    * Turns already terminal in the checkpoint this session was restored from.
    * A replacement runner can re-deliver their committed history as live
@@ -298,6 +322,7 @@ export abstract class CodexSessionState {
       this.resultFingerprint = input.semanticResult.fingerprint;
       this.resultCallId = input.semanticResult.callId ?? null;
       this.resultTurnId = input.semanticResult.turnId;
+      this.resultSourceSeq = input.semanticResult.sourceSeq ?? null;
     }
     for (const terminal of input.terminalTurns ?? []) {
       if (
@@ -310,6 +335,7 @@ export abstract class CodexSessionState {
         );
       }
       this.terminalTurns.set(terminal.turnId, terminal.fingerprint);
+      if (terminal.sourceSeq !== undefined) this.terminalTurnSourceSeqs.set(terminal.turnId, terminal.sourceSeq);
       this.restoredTerminalTurns.add(terminal.turnId);
     }
     if (this.activeTurnId && this.terminalTurns.has(this.activeTurnId)) {
@@ -519,6 +545,7 @@ export abstract class CodexSessionState {
     this.result = null;
     this.resultFingerprint = null;
     this.resultCallId = null;
+    this.resultSourceSeq = null;
     this.resultTurnId = null;
     // Fail the stream before settling pending local RPCs: a synthetic input
     // expiration or terminal event must not turn corruption into a safe wait.
@@ -558,11 +585,43 @@ export abstract class CodexSessionState {
     void this.transport.close(`protocol_failure:${code}`).catch(() => undefined);
   }
 
+  /**
+   * The Runner event this canonical event comes from, or null when it is one
+   * the run's transcript already holds from mapping that event before: the
+   * same event type, turn and item, or, for an item id this driver numbered
+   * itself, the same event type and turn in the same position. Diagnostics
+   * describe this controller, not the Runner event, so they name none and are
+   * never withheld.
+   */
+  #runnerDelivery(
+    eventType: PrpEvent["eventType"],
+    turnId: string | undefined,
+    itemId: string | undefined,
+  ): { sourceEventId: string; sourceSeq: number; ordinal: number } | undefined | null {
+    const delivery = runnerDeliveryScope.getStore();
+    if (delivery === undefined || delivery.sourceSeq < (runnerDeliveryFloors.get(this) ?? 0)
+      || eventType === "harness.diagnostic") return undefined;
+    const ordinal = runnerDeliveryOrdinals.get(delivery) ?? 0;
+    runnerDeliveryOrdinals.set(delivery, ordinal + 1);
+    const committed = delivery.committed ?? [];
+    let held = committed.findIndex(output => output.eventType === eventType
+      && output.turnId === turnId && output.itemId === itemId);
+    if (held < 0) held = committed.findIndex(output => output.ordinal === ordinal
+      && output.eventType === eventType && output.turnId === turnId);
+    if (held >= 0) {
+      committed.splice(held, 1);
+      return null;
+    }
+    return { sourceEventId: delivery.sourceEventId, sourceSeq: delivery.sourceSeq, ordinal };
+  }
+
   emit(
     eventType: PrpEvent["eventType"],
     payload: Record<string, unknown>,
     refs: { turnId?: string; itemId?: string } = {},
   ): void {
+    const runnerDelivery = this.#runnerDelivery(eventType, refs.turnId || undefined, refs.itemId || undefined);
+    if (runnerDelivery === null) return;
     const sourceSeq = ++this.sourceSequence;
     this.eventQueue.push({
       schema: "paperclip.prp.event.v1",
@@ -579,6 +638,7 @@ export abstract class CodexSessionState {
       priority: eventType === "run.result.proposed" || eventType === "auth.credentials.updated" ? 0 : 1,
       emittedAt: this.now().toISOString(),
       payload,
+      ...(runnerDelivery ? { runnerDelivery } : {}),
     });
   }
 
@@ -657,6 +717,8 @@ export abstract class CodexSessionState {
       | "session.goal.cleared",
     payload: Record<string, unknown>,
   ): void {
+    const runnerDelivery = this.#runnerDelivery(eventType, this.activeTurnId || undefined, undefined);
+    if (runnerDelivery === null) return;
     const sourceSeq = ++this.sourceSequence;
     this.eventQueue.push({
       schema: "paperclip.prp.event.v2",
@@ -672,6 +734,7 @@ export abstract class CodexSessionState {
       priority: 0,
       emittedAt: this.now().toISOString(),
       payload,
+      ...(runnerDelivery ? { runnerDelivery } : {}),
     } as PrpEvent);
   }
 }

@@ -3,8 +3,14 @@ import { api, type RequestOptions } from "./client";
 
 export type { RunLivenessState } from "@paperclipai/shared";
 
+export type RunWorkMark = { at: string } & (
+  | { kind: "tool" | "check" | "progress"; name: string | null; eventSeq?: number }
+  | { kind: "reasoning"; name: null }
+);
+
 export interface RunForIssue {
   runId: string;
+  workPreview?: RunWorkMark[];
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
@@ -94,7 +100,8 @@ export const activityApi = {
     const batches: Promise<ActivityEvent[]>[] = [];
     for (let start = 0; start < commentIds.length; start += 100) {
       const params = new URLSearchParams({ view: "comment-inputs", commentIds: commentIds.slice(start, start + 100).join(",") });
-      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`));
+      // A steer can replace an in-flight batch. The new query must read the committed receipt.
+      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`, { fresh: true }));
     }
     return (await Promise.all(batches)).flat();
   },
@@ -103,8 +110,9 @@ export const activityApi = {
   runsForIssue: (issueId: string) => api.get<RunForIssue[]>(`/issues/${issueId}/runs`),
   runsByIdsForIssue: (issueId: string, runIds: string[]) => {
     const ids = [...new Set(runIds)];
+    // A Stop can replace an in-flight read of these runs. The new read must see the committed receipt.
     return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>
-      api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`),
+      api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`, { fresh: true }),
     )).then(pages => pages.flat());
   },
   issuesForRun: (runId: string) => api.get<IssueForRun[]>(`/heartbeat-runs/${runId}/issues`),

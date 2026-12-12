@@ -126,12 +126,18 @@ function isRetainedExport(action: IssueRecoveryAction, issueId: string, companyI
 }
 
 /** Saved-work recovery ended on a deterministic workspace state requiring user action before Retry. */
-function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | null {
+function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "unsupported_git_setting" | null {
   const system = asObject(action.evidence.systemRecovery);
   const failure = asObject(system.failure);
   if (system.state !== "exhausted" || failure.retryClass !== "user_action_required") return null;
   const label = asObject(failure.cause).label;
-  return label === "sandbox_disk_full" || label === "git_operation_in_progress" ? label : null;
+  return label === "sandbox_disk_full" || label === "git_operation_in_progress" || label === "unsupported_git_setting" ? label : null;
+}
+
+/** The server-checked text of a refused Git setting: the repository's path and the setting's key or file. */
+function refusedGitSetting(action: IssueRecoveryAction): string | null {
+  const refusal = asObject(asObject(action.evidence.systemRecovery).failure).refusal;
+  return typeof refusal === "string" && refusal.startsWith("remote_workspace_archive_unsupported_git_setting") ? refusal : null;
 }
 
 function isControllerStopRequired(action: IssueRecoveryAction, issueId: string, companyId: string) {
@@ -367,9 +373,13 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
     <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
     <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."
       : userActionSaveRest === "sandbox_disk_full" && !waiting
-        ? "The sandbox disk was full when Paperclip saved the files. Free space, then use Retry to save them and finish the task."
+        ? "The sandbox disk filled up while Paperclip was saving the files. Use Retry to reclaim caches and save them without repeating the agent’s work."
       : userActionSaveRest === "git_operation_in_progress" && !waiting
         ? "A Git operation was still in progress when Paperclip saved the files. Finish or abort it, then use Retry to save them and finish the task."
+      : userActionSaveRest === "unsupported_git_setting" && !waiting
+        ? "A Git repository in the workspace has a setting or file that Paperclip does not save"
+          + (refusedGitSetting(current ?? action) ? ` (${refusedGitSetting(current ?? action)})` : "")
+          + ". Correct or remove it, then use Retry to save the files and finish the task."
       : failedReceipt ? "File recovery has not finished. The saved source remains protected."
       : restoring ? "Recovering saved files. Work remains paused until recovery is verified."
         : waiting ? "File recovery is queued. Waiting for verified saved files."
@@ -395,6 +405,6 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       {sourceReady && !current ? <p role="alert">This file recovery was replaced. Check its status to show the task’s current recovery.</p> : null}
     </> : accessView.kind === "error" ? <p role="alert" className="text-sm text-destructive">Task access could not be checked. Refresh before requesting file recovery.</p>
       : accessView.kind === "loading" || accessView.kind === "reconnecting" || !owner ? <p role="status" className="text-xs text-muted-foreground">Checking file recovery access…</p>
-        : <p className="text-xs text-muted-foreground">A board member with task access can request file recovery.</p>}
+        : <p className="text-xs text-muted-foreground">A user with task access can request file recovery.</p>}
   </div>;
 }

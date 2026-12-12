@@ -7,6 +7,15 @@ import type {
 } from "@paperclipai/shared";
 import type { RunForIssue } from "../api/activity";
 
+// Only filtered GETs stamp a row. The stamp survives row spreads, not JSON or a mutation reply.
+const issueRead = Symbol("issue comment read");
+export function markIssueReadComment(comment: IssueComment): IssueComment {
+  return Object.assign(comment, { bodySource: issueRead });
+}
+export function hasIssueReadBody(comment: IssueComment) {
+  return "bodySource" in comment && comment.bodySource === issueRead;
+}
+
 /** Presentation only. Admission has accepted these inputs, but has not consumed them. */
 export function startingQueuedCommentIds(
   queue: IssueQueuedCommentQueue | null | undefined,
@@ -37,6 +46,13 @@ export function startingQueuedCommentIds(
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** A queued edit can withdraw a saved Interrupt without removing the message. */
+export function queuedInterruptUnavailableReason(intent: unknown): string | null {
+  return record(intent)?.state === "withdrawn"
+    ? "Interrupt was withdrawn when you edited this message."
     : null;
 }
 
@@ -82,6 +98,7 @@ export function normalizeIssueQueuedCommentQueue(
             } } : {}),
           canEdit: entry?.canEdit === true,
           canDiscard: entry?.canDiscard === true,
+          ...(entry?.steeringPending === true ? { steeringPending: true as const } : {}),
         },
       ];
     })

@@ -94,7 +94,7 @@ export function caseHandoffDeliveryService(db: Db, options: { heartbeat: Heartbe
       if (!row.sourceRunId || issue.assigneeAgentId !== row.fromAgentId || issue.statusVersion !== row.expectedIssueStatusVersion) {
         await settle(row, "cancelled"); return;
       }
-      if (!(await isCaseHandoffSourceReleased(db, { runId: row.sourceRunId, issueId: row.issueId }))) {
+      if (!(await isCaseHandoffSourceReleased(db, { runId: row.sourceRunId, issueId: row.issueId, toAgentId: row.toAgentId }))) {
         const yieldError = await requestSourceYield(row);
         await retry(row, "awaiting_source_release", yieldError ?? "Waiting for the outgoing execution and workspace to settle"); return;
       }

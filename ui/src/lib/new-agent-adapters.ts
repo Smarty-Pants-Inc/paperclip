@@ -24,6 +24,6 @@ export function isNewAgentAdapterAllowed(
   if (type === "muse" || (type === "paperclip_runner" && runnerProvider === "muse")) return museEnabled && nativeRunnerEnabled;
   if (type === "paperclip_runner" && runnerProvider === "antigravity") return PAPERCLIP_RUNNER_ACPX_PROFILES.some(profile => profile.value === "antigravity" && profile.qualified)
     || Boolean(candidateHarnesses?.some(candidate => candidate.agent === "antigravity" && candidate.model));
-  if (type === "paperclip_runner") return runnerProvider === "copilot" || nativeRunnerEnabled;
+  if (type === "paperclip_runner") return runnerProvider === "copilot" || runnerProvider === "pi_rpc" || nativeRunnerEnabled;
   return true;
 }

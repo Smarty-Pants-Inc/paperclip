@@ -1,4 +1,5 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./run-terminal-statuses.js";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
@@ -12,7 +13,6 @@ import { noteReattachRunsClaimed, notifyReattachHandOver } from "./reattach-phas
 import { NATIVE_RETAINED_OWNER_WAIT } from "../native-runtime/native-controller-recovery.js";
 import { nativeEnvironmentSettlementDisposition, nativeEnvironmentSettlementWork } from "../native-runtime/native-environment-settlement-work.js";
 import { nativeWorkspaceFinalizationWork } from "../native-runtime/native-workspace-finalization-work.js";
-import { attemptNativeWorkspaceFinalization } from "../native-runtime/native-workspace-finalizer.js";
 import { retainedNativeSessionCleanupWork } from "../native-runtime/retained-native-session-cleanup-work.js";
 import { reconcileRetainedNativeSessionCleanups } from "../native-runtime/retained-native-session-cleanup.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
@@ -92,6 +92,7 @@ import { logger } from "../../middleware/logger.js";
 import {
   claimNativeRestartRecoveries,
   closeIdleWarmNativeSessionsForRestart,
+  warnIdleWarmNativeSessionsLeftAtShutdown,
   currentNativeControllerIdentity,
   dispatchNativeSessionResumptions,
   detachNativeSessionsForRestart,
@@ -113,6 +114,9 @@ import { performance } from "node:perf_hooks";
 import { buildProcessLossDiagnostic } from "../process-loss-diagnostics.js";
 import { logActivity, persistActivity } from "../activity-log.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { RunEventOwnerLostError } from "../heartbeat-run-events.js";
+import { runAsRunAttemptOwner } from "../run-attempt-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { releaseRuntimeServicesForRun } from "../workspace-runtime.js";
 import { isProcessGroupAlive } from "../local-service-supervisor.js";
@@ -293,13 +297,7 @@ export const CANCELLABLE_HEARTBEAT_RUN_STATUSES = [
 
 const NATIVE_QUESTION_CANCELLATION_CONTEXT_KEY = "nativeQuestionCancellation";
 
-export const HEARTBEAT_RUN_TERMINAL_STATUSES = [
-  "succeeded",
-  "interrupted",
-  "failed",
-  "cancelled",
-  "timed_out",
-] as const;
+export { HEARTBEAT_RUN_TERMINAL_STATUSES };
 
 const SESSIONED_LOCAL_ADAPTERS = new Set([
   "claude_local",
@@ -399,6 +397,18 @@ function readNonEmptyString(value: unknown): string | null {
 /** Restart recovery shares the service lifecycle callbacks and execution ownership. */
 export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryDependencies) {
   const runsHandedOffByThisController = new Set<string>();
+  /** Cross-process work only: the wait reason this process last recorded for each run it still waits on. */
+  let recordedNativeWaits: Map<string, string> | undefined;
+  /** A peer's run is rechecked for as long as the peer works on it: record its wait once, and again only on a change. */
+  const repeatsRecordedNativeWait = (disposition: { kind: string; runId: string; reason?: string }) => {
+    // A locked row made no ownership decision.
+    if (disposition.kind === "awaiting_evidence" && disposition.reason === "recovery_rows_busy") return false;
+    const waits = recordedNativeWaits ??= new Map();
+    if (disposition.kind !== "awaiting_evidence") { waits.delete(disposition.runId); return false; }
+    if (waits.get(disposition.runId) === disposition.reason) return true;
+    waits.set(disposition.runId, disposition.reason!);
+    return false;
+  };
   const markHandedOffByThisController = (runId: string) => {
     runsHandedOffByThisController.add(runId);
     markRunHandedOffForShutdown(runId);
@@ -508,16 +518,24 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     );
   }
 
-  async function prepareHotRestartShutdown(
-    signal: "SIGINT" | "SIGTERM",
-    now = new Date(),
-    abort?: AbortSignal,
-  ) {
+  /** Closes idle warm sessions with their saves. Shutdown runs it even when no hot-restart snapshot is taken. */
+  async function closeIdleWarmSessionsForShutdown(abort?: AbortSignal) {
     enterShutdown();
     const idleSessions = await closeIdleWarmNativeSessionsForRestart({ abort });
     if (idleSessions.failed > 0) {
       logger.warn({ idleSessions }, "idle native session cleanup failed before controller shutdown");
     }
+    // A sweep cut by its deadline already named the owners it did not reach.
+    if (!abort?.aborted) warnIdleWarmNativeSessionsLeftAtShutdown();
+    return idleSessions;
+  }
+
+  async function prepareHotRestartShutdown(
+    signal: "SIGINT" | "SIGTERM",
+    now = new Date(),
+    abort?: AbortSignal,
+  ) {
+    await closeIdleWarmSessionsForShutdown(abort);
     abort?.throwIfAborted();
     let intent: Awaited<ReturnType<typeof readHotRestartIntent>>;
     try {
@@ -1045,7 +1063,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           preparationRenewals.set(claim.runId, startNativeSessionExecutionLeaseRenewal({
             db, ...scope, runId: claim.runId, leaseOwner: claim.leaseOwner,
             attempt: claim.providerAttempt,
-            onLost: () => detachNativeSessionsForRestart([claim.runId], claim.leaseOwner),
+            // A lost lease is a lost owner: detach at once, as the executor's own loss handler does.
+            onLost: () => detachNativeSessionsForRestart([claim.runId], claim.leaseOwner, { ownerLost: true }),
           }));
         },
         db,
@@ -1079,6 +1098,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if ((disposition.kind === "awaiting_evidence" || disposition.kind === "blocked") && disposition.retryAt) {
           scheduleNativeSessionResumeDispatch(disposition.runId, disposition.retryAt, "restart");
         }
+        if (crossProcessWorkEnabled() && repeatsRecordedNativeWait(disposition)) continue;
         // No ownership decision was made for a locked row. Writing an event
         // would wait on that same row and defeat the non-blocking startup scan.
         if (disposition.kind === "awaiting_evidence" && disposition.reason === "recovery_rows_busy") continue;
@@ -1087,6 +1107,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         // audit write cannot stop the rest of the batch.
         const auditFailed = (error: unknown) => {
           logger.warn({ err: error, runId: disposition.runId }, "failed to record native restart recovery transition");
+          // Not recorded: the next recheck records it again.
+          if (crossProcessWorkEnabled()) recordedNativeWaits?.delete(disposition.runId);
           return null;
         };
         const run = await getRun(disposition.runId).catch(auditFailed);
@@ -1139,6 +1161,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                 : {}),
             },
           }).catch(auditFailed);
+        }
+      }
+      if (crossProcessWorkEnabled() && recordedNativeWaits) {
+        // A run this pass found nothing for has left recovery: this process no longer waits on it.
+        const decided = new Set(dispositions.map(entry => entry.runId));
+        for (const runId of runIds ?? [...recordedNativeWaits.keys()]) {
+          if (!decided.has(runId)) recordedNativeWaits.delete(runId);
         }
       }
       for (const claim of claims) {
@@ -1204,7 +1233,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   async function suspendNativeRunForShutdown(run: typeof heartbeatRuns.$inferSelect, signal: "SIGINT" | "SIGTERM",
     now: Date, controllerBootId: string, timing?: { detachMs: number; transactionMs: number }) {
-    const [owner] = await db.select({ bootId: nativeRunFinalizations.controllerBootId })
+    const [owner] = await db.select({ bootId: nativeRunFinalizations.controllerBootId,
+      generation: nativeRunFinalizations.controllerGeneration })
       .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
     if (owner?.bootId && owner.bootId !== controllerBootId) return false;
     // A graceful shutdown relinquishes controller authority just like a
@@ -1265,7 +1295,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     if (timing) timing.transactionMs = Math.round(performance.now() - transactionStartedAt);
     const resultAccepted = Boolean(released[0]?.resultId);
     const finalizerHeld = resultAccepted && Boolean(released[0]?.leaseOwner?.startsWith("native-finalizer:"));
-    await appendRunEvent(run, {
+    const suspension = () => appendRunEvent(run, {
       eventType: "native.recovery.transition",
       stream: "system",
       level: "info",
@@ -1285,6 +1315,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         retryRunCreated: false,
       },
     });
+    // The released lease lets another controller claim the run before this event commits. With cross-process
+    // work the event commits only while the coordinator still names the boot (or no boot) and the generation
+    // read above; otherwise the run is another controller's, and this boot writes nothing more to it.
+    if (!crossProcessWorkEnabled() || !owner) await suspension();
+    else {
+      try {
+        await runAsRunAttemptOwner({ authorityRunId: run.id, bootId: owner.bootId, generation: owner.generation }, suspension);
+      } catch (error) {
+        if (error instanceof RunEventOwnerLostError) return false;
+        throw error;
+      }
+    }
     return true;
   }
 
@@ -1760,8 +1802,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (scoped.length < ORPHANED_RUN_LEASE_PAGE_SIZE) orphanRunLeaseCursors.delete(cursorKey);
       else orphanRunLeaseCursors.set(cursorKey, scoped[scoped.length - 1]!.lease.id);
     }
+    const LOCAL_EXECUTION_LEASE_RETRY_MS = 5_000;
     for (const { lease } of scoped) {
-      if (lease.heartbeatRunId && !localRuns.has(lease.heartbeatRunId)
+      if (lease.heartbeatRunId && localRuns.has(lease.heartbeatRunId)) {
+        // The run is already terminal, but this process's executor is still
+        // unwinding. Schedule a short re-check so any lease that survives
+        // teardown is settled once the executor leaves `localRuns`.
+        opts.onDeferredDeadline?.(Date.now() + LOCAL_EXECUTION_LEASE_RETRY_MS);
+        continue;
+      }
+      if (lease.heartbeatRunId
         && await nativeWorkspaceExportPendingForLease(db, lease)
         && await preserveOrphanedNativeWorkspace(db, lease, { onDeferredDeadline: opts.onDeferredDeadline })) recovered += 1;
     }
@@ -2027,7 +2077,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             environment,
             lease,
           });
-          const released = hasStopOnlyCleanup(lease)
+          const stopOnly = hasStopOnlyCleanup(lease);
+          const released = stopOnly
             ? await settleStopOnlyCleanup(db, lease, { attemptId: claimed, receipt })
             : await environmentsSvc.releaseLease(lease.id, "expired", {
             expectedPendingCleanupAttemptId: claimed,
@@ -2035,7 +2086,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             failureReason: "pending_cleanup_retry",
             remoteExecutionTermination: remoteTerminationReceipt(lease, receipt),
           });
-          if (released) {
+          // A destroy the unsaved-session guard turned into a stop kept the sandbox and
+          // its files: count and report a removal for it only on a destroyed receipt.
+          const guardStop = stopOnly && (lease.metadata?.sandboxStopAndRetain as { warmSessionBackupOwed?: unknown } | undefined)
+            ?.warmSessionBackupOwed === true;
+          const terminationState = (released?.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state;
+          if (released && (!guardStop || terminationState === "destroyed")) {
             destroyed += 1;
             await recordAbandonedWorkspaceFilesRemoved(db, row);
           }
@@ -2044,6 +2100,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             environment,
             lease,
             failureReason: "pending_cleanup_retry",
+            ownedCleanupAttemptId: claimed,
+            // Only the consented environment-delete retry discards an unsaved sandbox.
+            operatorDiscard: Boolean(opts?.environmentRetry),
           });
           if (result && result.status !== "pending_cleanup") {
             destroyed += 1;
@@ -2265,12 +2324,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   const nativeWorkspaceFinalization = nativeWorkspaceFinalizationWork(db, {
     environmentRuntime, pluginWorkerManager: dependencies.pluginWorkerManager,
     onWorkspaceSettled: settleRecoveredNativeWorkspace,
-    attempt: input => {
-      const operation = attemptNativeWorkspaceFinalization(input);
-      const tracked = operation.then(() => undefined, () => undefined);
+    // The shutdown drain waits for each attempt with its failure record and run settlement, not only the attempt.
+    track: work => {
+      const tracked = work.then(() => undefined, () => undefined);
       activeRunExecutionPromises.add(tracked);
       void tracked.then(() => activeRunExecutionPromises.delete(tracked));
-      return operation;
     },
   });
 
@@ -3251,6 +3309,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     sweepPendingCleanupLeases,
     markNativeOwnershipUnverified,
     prepareHotRestartShutdown,
+    closeIdleWarmSessionsForShutdown,
     reconcileHotRestartAdoption,
     recoverNativeRunsAfterRestart,
     reapOrphanedRuns,

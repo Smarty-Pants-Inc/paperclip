@@ -15,12 +15,14 @@ import {
 } from "./run-state.js";
 import {
   buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams,
-  readConfiguredModelFromAdapterConfig, resolveTaskSessionConfigFreshness,
+  readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
   stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
+import { canSwitchPiSessionModel, isQualifiedPiSessionModel } from "./session-fingerprint-inputs.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
+import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON } from "./session-continuity.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -88,7 +90,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     agent.companyId,
     agent.id,
   );
+  const piSession = agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc";
+  const piModelSelection = piSession && agent.adapterConfig.provider === "pi_rpc";
   const sessionConfigMetadataInput = {
+      retainPiModel: !piModelSelection,
       agentIdentityKeyId: agentIdentity?.keyId,
       adapterType: agent.adapterType,
       effectiveAdapterConfig: runtimeConfig,
@@ -156,8 +161,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         : null,
     };
   const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
-  const storedFingerprint = taskSession ? readConfigFingerprintFromSessionParams(taskSession.sessionParamsJson)?.fingerprint : undefined;
-  const storedFingerprintDiffers = Boolean(taskSession) && storedFingerprint !== sessionConfigMetadata.fingerprint;
+  const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
+  const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
+  const storedFingerprintDiffers = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
   const compatibleInputs: SessionMetadataInput[] = [];
   const importedManagedInstructions = Boolean(storedFingerprintDiffers && sessionConfigMetadataInput.managedInstructions?.contentHash);
   if (importedManagedInstructions) {
@@ -183,8 +189,17 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
+  const previousPiInputs = piSession && storedConfig && storedFingerprintDiffers && storedConfig.version === sessionConfigMetadata.version
+    ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({
+        ...candidate,
+        previousPiFingerprint: {
+          fingerprint: storedConfig.fingerprint,
+          agentConfig: agent.adapterConfig,
+          configuredModel: piModelSelection ? storedModel : null,
+        },
+      })) : [];
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
-    [...compatibleInputs, ...legacyInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
+    [...compatibleInputs, ...legacyInputs, ...previousPiInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
@@ -194,9 +209,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (!canRefresh) context.forceFreshSession = true;
   }
   const wakeSessionResetReason = describeSessionResetReason(context);
+  const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
+    && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
+    && canSwitchPiSessionModel(runtimeConfig, issueAssigneeOverrides);
   const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
     hasTaskSession: taskSession != null,
-    configuredModel,
+    // The complete fingerprint still gates continuation. Keep the exact model for the writer.
+    configuredModel: piModelMaySwitch ? null : configuredModel,
     taskSessionParams:
       taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
     configMetadata: sessionConfigMetadata,
@@ -205,12 +224,21 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     preserveLegacySessionWithoutConfigMetadata:
       acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
   });
-  let resetTaskSession =
-    context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
+  const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
+  const resetForWake = shouldResetTaskSessionForWake(context);
+  let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset;
+  const sessionResetReasons = [...sessionConfigFreshness.reasons];
+  if (workspaceSelectionChanged) sessionResetReasons.push(WORKSPACE_SELECTION_RESET_REASON);
+  // The fingerprint check omits wake reasons when there is no saved task session.
+  if (resetForWake && wakeSessionResetReason && !sessionResetReasons.includes(wakeSessionResetReason)) {
+    sessionResetReasons.push(wakeSessionResetReason);
+  }
   // Upstream (run content deletion): a run whose content was deleted never hands its session on, for any provider.
-  if (!resetTaskSession && await runContentDeleted(db, agent.companyId, taskSession?.lastRunId)) resetTaskSession = true;
-  const sessionResetReason =
-    sessionConfigFreshness.reasons.join("; ") || null;
+  if (!resetTaskSession && await runContentDeleted(db, agent.companyId, taskSession?.lastRunId)) {
+    resetTaskSession = true;
+    sessionResetReasons.push(DELETED_RUN_CONTENT_RESET_REASON);
+  }
+  const sessionResetReason = sessionResetReasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
   const taskSessionCredentialCompatible = !managedAiRuntime || managedAiSessionIdentityCompatible(
     taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
@@ -252,7 +280,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const handoff = await getFreshSessionHandoff();
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
-  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, taskSessionForRun,
+  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
     taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
@@ -386,7 +414,7 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
       // This identity-only reset is independent of configuration freshness.
       // Bind its authority to this run; a matching start receipt is still required.
       credentialIdentityResetRunId: prepared.credentialIdentityResetRunId,
-      resetReasons: sessionConfigFreshness.reasons,
+      resetReasons: prepared.sessionResetReasons,
       changedCategories: sessionConfigFreshness.changedCategories,
       taskSessionAvailable: taskSession != null,
       taskSessionReused: taskSessionForRun != null,

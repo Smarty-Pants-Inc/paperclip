@@ -1514,6 +1514,7 @@ return result};`);
   it.each([
     ["socket hang up", "transport_closed", true],
     ["503 service unavailable", "provider_unavailable", true],
+    ["request timed out", "transport_timeout", true],
     ["synthetic transfer unavailable", "provider_error", false],
   ] as const)("keeps a full disk only when the read-only fallback did not just lose its connection (%s)", async (thrown, label, transient) => {
     await fs.writeFile(path.join(workspace, "saved.txt"), "retained work\n");
@@ -1531,6 +1532,30 @@ return result};`);
       expect(remoteWorkspaceFailureCause(failure)).toBe(fallback);
     } else expect(failure).toMatchObject({ message: REMOTE_WORKSPACE_SANDBOX_DISK_FULL, cause: { message: fallback } });
     expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained work\n");
+  });
+
+  it("treats a read-only verify command timeout as transient instead of collapsing back to disk full", async () => {
+    await fs.writeFile(path.join(workspace, "saved.txt"), "retained work\n");
+    const { remote, execute } = target();
+    const realExecute = execute.getMockImplementation()!;
+    let call = 0;
+    execute.mockImplementation(async input => {
+      call += 1;
+      if (call === 1) {
+        return { exitCode: 1, stdout: "", stderr: REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
+          timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
+      }
+      // Call 2 is the initial read-only inspect; call 3 is the post-transfer verify inspect.
+      if (call === 3) {
+        return { exitCode: null as unknown as number, stdout: "", stderr: "",
+          timedOut: true, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
+      }
+      return realExecute(input);
+    });
+    const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
+      .then(() => { throw new Error("expected the capture to fail"); }, (error: Error) => error);
+    expect(failure.message).toBe("remote_workspace_readonly_capture_failed: stage=verify reason=timed_out transport=transport_timeout");
+    expect(remoteWorkspaceFailureCause(failure)).toBe(failure.message);
   });
 
   it.each(["source changed", "copy changed", "extra file"])("rejects a read-only fallback when %s", async fault => {
@@ -1789,6 +1814,8 @@ return result};`);
     { label: "unrelated helper diagnostic", stdout: "remote_workspace_capture_failed", stderr: "" },
     { label: "diagnostic split between streams", stdout: "remote_workspace_sandbox_", stderr: "disk_full: the sandbox disk is full; free space in the sandbox before saving the workspace" },
     { label: "suffixed capture validation", stdout: "", stderr: "remote_workspace_archive_unsafe_symlink\nSYNTHETIC_PRIVATE_FILENAME" },
+    { label: "changed guard with raw path", stdout: "", stderr: "remote_workspace_archive_changed: check=file_read key=mtimeNs pathHash=/private/path" },
+    { label: "changed guard with trailing text", stdout: "", stderr: "remote_workspace_archive_changed: check=file_read key=mtimeNs pathHash=0123456789ab\nSYNTHETIC_PRIVATE_FILENAME" },
     { label: "prefixed capture filesystem failure", stdout: "SYNTHETIC_PRIVATE_PATH\nremote_workspace_archive_fs_enoent", stderr: "" },
     { label: "unknown capture filesystem code", stdout: "remote_workspace_archive_fs_eintr", stderr: "" },
     { label: "unknown capture validation", stdout: "", stderr: "remote_workspace_archive_Synthetic_PRIVATE" },
@@ -2063,6 +2090,32 @@ return result};`);
       .rejects.toThrow(fault === "object-symlink" ? /^remote_workspace_archive_unsafe_git_link$/ : /^remote_workspace_archive_unsupported_git_setting$/);
     expect(await fs.readFile(path.join(repo, "saved.txt"), "utf8")).toBe("retained accepted work\n");
     expect(await fs.readFile(outside, "utf8")).toBe("outside sentinel\n");
+  });
+
+  it("names the repository and the key when a promisor remote named by its URL has no url key", async () => {
+    // The scratch repository an agent makes with `git init` and
+    // `git fetch --depth 1 --filter=blob:none <URL> <commit>`: Git records
+    // remote.<URL>.promisor and remote.<URL>.partialclonefilter, and no url key.
+    const origin = await repository(); await git(origin, "config", "uploadpack.allowFilter", "true");
+    await git(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
+    const commit = (await git(origin, "rev-parse", "HEAD")).stdout.trim();
+    const repo = path.join(workspace, "work", "fork");
+    await fs.mkdir(repo, { recursive: true });
+    await git(repo, "init", "-q");
+    await git(repo, "fetch", "-q", "--depth", "1", "--filter=blob:none", pathToFileURL(origin).href, commit);
+    // Name the promisor by a made-up URL with a credential. The refusal must name
+    // the key, never the URL. A file URL is not portable, so the save refuses it
+    // even where it keeps a promisor named by its own portable URL.
+    const url = "file://SYNTHETIC_PRIVATE_USER:SYNTHETIC_PRIVATE_TOKEN@example.invalid/source.git";
+    await git(repo, "config", "--rename-section", `remote.${pathToFileURL(origin).href}`, `remote.${url}`);
+    const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
+    const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
+      .then(() => null, (error: Error) => error);
+    // The message keeps the stable code. Neither the cause nor the run's cause
+    // shows the remote's URL, its credential or a setting's value.
+    expect(failure?.message).toBe("remote_workspace_archive_unsupported_git_setting");
+    expect((failure?.cause as Error | undefined)?.message).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
+    expect(remoteWorkspaceFailureCause(failure)).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
   });
 
   it("identifies a timed-out preparation without exposing transport output or retrying it", async () => {

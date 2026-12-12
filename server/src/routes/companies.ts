@@ -34,7 +34,7 @@ import {
   type CompanyImportTransferPartUploadResult,
   type CompanyImportTransferStatus,
 } from "@paperclipai/shared/company-import-transfer";
-import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
 import { PORTABLE_ZIP_UPLOAD_LIMIT_BYTES } from "../http/body-limits.js";
 import { logger } from "../middleware/logger.js";
@@ -49,6 +49,7 @@ import {
   resolveDefaultImportTransferSpoolRoot,
   writeImportTransferPart,
 } from "../services/company-import-transfers.js";
+import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { companyTransferRunService } from "../services/company-transfer-runs.js";
 import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
 import { resolvePortableExportAgentSelection } from "../services/company-portability-agent-selection.js";
@@ -797,13 +798,30 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const idempotencyKey = createHash("sha256")
       .update(JSON.stringify([declared.zipSha256, declared.parts.map((part) => part.sha256)]))
       .digest("hex");
-    const { run, alreadyCompleted } = await companyTransferRunService.resumeOrCreate(db, {
+    const declaration = await companyTransferRunService.resumeOrCreate(db, {
       direction: "import",
       actorKey: importJobActorKey(req),
       idempotencyKey,
       containerRef: { kind: "chunked_zip_upload" },
     });
-    if (alreadyCompleted) {
+    let { run } = declaration;
+    const refresh = declaration.resumed && crossProcessWorkEnabled();
+    if (!declaration.alreadyCompleted) {
+      if (run.manifest === null || run.manifest === undefined) {
+        const manifestSha256 = createHash("sha256").update(JSON.stringify(declared)).digest("hex");
+        await companyTransferRunService.recordManifest(db, run.id, declared, manifestSha256, {
+          chunkCount: declared.parts.length,
+          blobCount: 0,
+        });
+      }
+      await companyTransferRunService.start(db, run.id);
+      if (refresh) {
+        const current = await companyTransferRunService.getRunForActor(db, run.id, importJobActorKey(req));
+        if (!current) throw notFound("Import transfer not found");
+        run = current;
+      }
+    }
+    if (declaration.alreadyCompleted || (refresh && run.status === "completed")) {
       // Tell the caller WHERE the prior apply landed. companyId on the run is
       // written best-effort after apply and the company may have been deleted
       // since, so this lookup is null-safe and the field stays optional. The
@@ -826,17 +844,9 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       } satisfies CompanyImportTransferCreated);
       return;
     }
-    if (run.manifest === null || run.manifest === undefined) {
-      const manifestSha256 = createHash("sha256").update(JSON.stringify(declared)).digest("hex");
-      await companyTransferRunService.recordManifest(db, run.id, declared, manifestSha256, {
-        chunkCount: declared.parts.length,
-        blobCount: 0,
-      });
-    }
-    await companyTransferRunService.start(db, run.id);
     res.json({
       transferId: run.id,
-      status: "running",
+      status: refresh ? run.status : "running",
       alreadyCompleted: false,
       totalParts: declared.parts.length,
       missingParts: await importTransferMissingParts(run, declared),
@@ -976,20 +986,20 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       });
       return null;
     }
-    if (options.claimApply && !(await companyTransferRunService.claimApply(db, run.id))) {
-      throw conflict("Import transfer apply is already in progress");
-    }
+    const claim = options.claimApply && await companyTransferRunService.claimApply(db, run.id);
+    if (options.claimApply && !claim) throw conflict("Import transfer apply is already in progress");
+    const claimId = typeof claim === "string" ? claim : undefined;
     try {
       const zipBytes = await assembleImportTransferZip(importTransferSpoolRoot, run.id, manifest.parts.length);
       const zipSha256 = createHash("sha256").update(zipBytes).digest("hex");
       if (zipBytes.length !== manifest.totalBytes || zipSha256 !== manifest.zipSha256) {
-        await companyTransferRunService.fail(db, run.id, "Assembled import package failed whole-file verification");
-        await removeImportTransferSpool(importTransferSpoolRoot, run.id);
+        const failed = await companyTransferRunService.fail(db, run.id, "Assembled import package failed whole-file verification", claimId);
+        if (failed !== false) await removeImportTransferSpool(importTransferSpoolRoot, run.id);
         throw unprocessable("Assembled import package failed verification; upload the transfer again");
       }
       const archive = await readImportZipArchive(zipBytes);
       return {
-        run,
+        run, ...(claimId ? { claimId } : undefined),
         rawBody: {
           ...importTransferApplyMeta(req.body),
           source: { type: "inline", rootPath: archive.rootPath, files: archive.files },
@@ -1002,7 +1012,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       // is guarded on "applying", so the verification path that already
       // failed the run keeps its more specific terminal state.
       if (options.claimApply) {
-        await companyTransferRunService.releaseApplyClaim(db, run.id, errorMessage(error));
+        await companyTransferRunService.releaseApplyClaim(db, run.id, errorMessage(error), claimId);
         throw error;
       }
       // Unclaimed (preview) path: assembly read the spool without freezing
@@ -1048,7 +1058,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     assertBoard(req);
     const resolved = await resolveImportTransferBody(req, res, { claimApply: true });
     if (!resolved) return;
-    const { run, rawBody: rawImportBody } = resolved;
+    const { run, claimId, rawBody: rawImportBody } = resolved;
     try {
       await executeImportRequest(req, res, rawImportBody, {
         onSuccess: async (result) => {
@@ -1060,10 +1070,10 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
           // no duplicate import) and logged for the operator; a restart's
           // stranded-run recovery then makes it inspectable as failed.
           try {
-            await companyTransferRunService.complete(db, run.id);
+            await companyTransferRunService.complete(db, run.id, claimId);
           } catch {
             try {
-              await companyTransferRunService.complete(db, run.id);
+              await companyTransferRunService.complete(db, run.id, claimId);
             } catch (settleError) {
               logger.error(
                 { err: settleError, transferId: run.id },
@@ -1100,7 +1110,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
           // Guarded release, not a blind fail: this hook also fires when an
           // error escapes onSuccess above, i.e. possibly after complete(),
           // and a completed run must never be flipped back to claimable.
-          await companyTransferRunService.releaseApplyClaim(db, run.id, message);
+          await companyTransferRunService.releaseApplyClaim(db, run.id, message, claimId);
         },
         onConflict: async () => {
           // The request was refused before any import work (another import is
@@ -1109,7 +1119,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
           await companyTransferRunService.releaseApplyClaim(
             db,
             run.id,
-            "another import is already running for this actor",
+            "another import is already running for this actor", claimId,
           );
         },
       });
@@ -1119,7 +1129,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       // claim, which keeps the run retryable. The release is guarded on
       // "applying", so a run that already settled — failed by onFailure, or
       // completed before a late error — keeps its terminal state.
-      await companyTransferRunService.releaseApplyClaim(db, run.id, errorMessage(error));
+      await companyTransferRunService.releaseApplyClaim(db, run.id, errorMessage(error), claimId);
       throw error;
     }
   });
@@ -1180,7 +1190,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       // like the hire routes: the CEO role does not override a denial.
       ...(req.actor.type === "agent" ? { assertCanCreateAgents: async () => {
         const decision = await access.decide({ actor: req.actor, action: "agents:create", resource: { type: "company", companyId } });
-        if (!decision.allowed) throw forbidden(`${decision.explanation} Importing new agents is hiring; a board user can import them instead.`, authorizationDeniedDetails(decision));
+        if (!decision.allowed) throw forbidden(`${decision.explanation} Importing new agents is hiring; a user can import them instead.`, authorizationDeniedDetails(decision));
       } } : {}),
     });
     try {
@@ -1332,7 +1342,12 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       transitionsArchivedToActive ||
       transitionsPausedToActiveWithArchivePausedAgents;
 
-    const company = await svc.update(companyId, body, actor);
+    let company: Awaited<ReturnType<typeof svc.update>>;
+    try {
+      company = await svc.update(companyId, body, actor);
+    } catch (error) {
+      throw companyUpdateDatabaseFailure(error) ?? error;
+    }
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;
@@ -1348,7 +1363,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         action: "company.updated",
         entityType: "company",
         entityId: companyId,
-        details: body,
+        details: companyUpdateActivityDetails(body, existingCompany.instructionsPrefix),
       });
     }
     res.json(company);
@@ -1656,4 +1671,48 @@ function cleanupTerminalImportJobs(importJobs: Map<string, ImportJobRecord>, ter
 
 function errorMessage(error: unknown) {
   return error instanceof Error && error.message.trim() ? error.message : String(error);
+}
+
+/** The company.updated activity details: the request as sent, except the instructions prefix. Its text is never
+ * recorded, only whether it was set, changed, cleared or left as it was, with its byte length and a short sha256. */
+function companyUpdateActivityDetails(body: Record<string, unknown>, previousPrefix: string | null | undefined): Record<string, unknown> {
+  if (!Object.prototype.hasOwnProperty.call(body, "instructionsPrefix")) return body;
+  const { instructionsPrefix, ...rest } = body;
+  const next = typeof instructionsPrefix === "string" && instructionsPrefix.trim() ? instructionsPrefix : null;
+  const before = previousPrefix?.trim() ? previousPrefix : null;
+  const change = next === null ? (before === null ? "unchanged" : "cleared") : before === null ? "set" : before === next ? "unchanged" : "changed";
+  return {
+    ...rest,
+    instructionsPrefix: change,
+    ...(next === null ? {} : {
+      instructionsPrefixBytes: Buffer.byteLength(next, "utf8"),
+      instructionsPrefixSha256: createHash("sha256").update(next, "utf8").digest("hex").slice(0, 12),
+    }),
+  };
+}
+
+/** A database rejection of a company settings update, with a fixed shape: the SQLSTATE and constraint name only.
+ * The raw error's message and query parameters can carry the submitted settings (an instructions prefix draft),
+ * and the error handler forwards the error it gets to the failure log and the crash reporter. */
+class CompanyUpdateDatabaseError extends Error {
+  constructor(readonly sqlState: string | null, readonly constraint: string | null) {
+    super(`The company update was rejected by the database${sqlState ? ` (SQLSTATE ${sqlState}${constraint ? `, constraint ${constraint}` : ""})` : ""}`);
+    this.name = "CompanyUpdateDatabaseError";
+  }
+}
+
+/** The fixed-shape error for a database error on the error or its causes (depth 4), or null for any other error. */
+function companyUpdateDatabaseFailure(error: unknown): CompanyUpdateDatabaseError | null {
+  if (error instanceof HttpError) return null;  // the service's own answers (404, 409, 422, ...) pass unchanged
+  for (let cause: unknown = error, depth = 0; cause && typeof cause === "object" && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
+    const record = cause as { name?: unknown; code?: unknown; constraint_name?: unknown; constraint?: unknown };
+    const sqlState = typeof record.code === "string" && /^[0-9A-Z]{5}$/.test(record.code) ? record.code : null;
+    if (sqlState || record.name === "DrizzleQueryError" || record.name === "PostgresError") {
+      if (!sqlState && record.name === "DrizzleQueryError") continue;  // read its cause for the SQLSTATE
+      const constraint = typeof record.constraint_name === "string" ? record.constraint_name
+        : typeof record.constraint === "string" ? record.constraint : null;
+      return new CompanyUpdateDatabaseError(sqlState, constraint && /^[\w.$-]{1,128}$/.test(constraint) ? constraint : null);
+    }
+  }
+  return (error as { name?: unknown } | null)?.name === "DrizzleQueryError" ? new CompanyUpdateDatabaseError(null, null) : null;
 }

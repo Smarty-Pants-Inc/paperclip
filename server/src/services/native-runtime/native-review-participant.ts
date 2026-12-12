@@ -55,6 +55,7 @@ export type NativeReviewAssignmentFacts = {
     contextSnapshot: Record<string, unknown> | null;
   };
   allowResolvedByRunId?: string;
+  recoveringOwnRetry?: boolean;
 };
 
 export type NativeReviewAssignment = {
@@ -107,9 +108,12 @@ export function validateNativeReviewAssignmentFacts(input: NativeReviewAssignmen
       input.actingRun.id.length === 0 ||
       input.actingRun.companyId !== input.companyId ||
       input.actingRun.agentId !== input.agentId ||
-      input.actingRun.status !== "running" ||
+      !(input.actingRun.status === "running" ||
+        (input.recoveringOwnRetry === true && input.actingRun.status === "failed")) ||
       input.actingRun.nativeIssueId !== input.issueId ||
       (input.issueExecutionRunId !== undefined &&
+        input.issueExecutionRunId !== input.actingRun.id) ||
+      (input.recoveringOwnRetry === true &&
         input.issueExecutionRunId !== input.actingRun.id) ||
       !actingContext ||
       actingContext.nativeReviewInteractionId !== interaction.id ||
@@ -151,6 +155,7 @@ export async function getNativeReviewAssignment(
     actingRunId?: string;
     issueExecutionRunId?: string | null;
     allowResolvedByRunId?: string;
+    recoveringOwnRetry?: boolean;
   },
 ): Promise<NativeReviewAssignment | null> {
   const context = readNativeReviewAssignmentContext(input.contextSnapshot);
@@ -173,6 +178,7 @@ export async function getNativeReviewAssignment(
     eq(statusDecisions.issueId, input.issueId),
   )).limit(1).then((rows) => rows[0] ?? null);
   if (!interaction || !decision) return null;
+  if (interaction.dismissedAt) return null; // a reviewer a person dismissed has left the round: its card takes no verdict
   const sourceRun = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, decision.runId),
     eq(heartbeatRuns.companyId, input.companyId),
@@ -213,6 +219,7 @@ export async function getNativeReviewAssignment(
       : undefined,
     issueExecutionRunId: input.issueExecutionRunId,
     allowResolvedByRunId: input.allowResolvedByRunId,
+    recoveringOwnRetry: input.recoveringOwnRetry === true && actingRun !== undefined,
   });
   return valid ? { interaction, sourceDecision: decision, sourceRun } : null;
 }
@@ -227,6 +234,8 @@ export async function claimNativeReviewExecutionLock(db: Db, input: {
   contextSnapshot: unknown;
   agentNameKey: string | null;
   claimedAt: Date;
+  /** Runs after the checks and before the issue write, like the admission check of an ordinary claim. */
+  beforeIssueWrite?: (tx: Db) => Promise<void>;
 }): Promise<boolean> {
   return db.transaction(async (tx) => {
     const issue = await tx.select({ id: issues.id }).from(issues).where(and(
@@ -242,6 +251,7 @@ export async function claimNativeReviewExecutionLock(db: Db, input: {
     if (!run || !["queued", "running"].includes(run.status) || !admitted || !expected
       || admitted.nativeReviewInteractionId !== expected.nativeReviewInteractionId
       || admitted.nativeReviewDecisionId !== expected.nativeReviewDecisionId) return false;
+    await input.beforeIssueWrite?.(tx as unknown as Db);
     await notifyStatusCardIssueChange(tx, input.companyId);
     await notifyIssueAttentionRetentionWork(tx, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
     const claimed = await tx.update(issues).set({

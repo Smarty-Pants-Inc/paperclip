@@ -12,6 +12,7 @@ import {
   agents,
   agentWakeupRequests,
   activityLog,
+  heartbeatRunEvents,
   heartbeatRunWatchdogDecisions,
   heartbeatRuns,
   environmentLeases,
@@ -24,6 +25,7 @@ import { logActivity } from "../../../services/activity-log.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { settledHeartbeat } from "../../../services/heartbeat/agent-status.js";
+import { activeRunOwnerLiveUntil, legacyRunFoldableBy, runProcessSignalAllowed } from "../../../services/heartbeat/recovery-run-ownership.js";
 import {
   executeIssuePostCommitActions,
   issueService,
@@ -32,12 +34,13 @@ import {
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { RECOVERY_ORIGIN_KINDS } from "../../../services/recovery/origins.js";
 import { isTerminalIssueStatus } from "../domain/policy.js";
-import type { FindLatestDecisionResult, WatchdogRunReader, WatchdogWriter } from "../application/ports.js";
+import type { FindCandidateSilentRunsInput, FindLatestDecisionResult, WatchdogRunReader, WatchdogWriter } from "../application/ports.js";
 import type {
   EvaluationIssueSnapshot,
   FoldOutcome,
   FoldSourceResolvedRunInput,
   RecordDecisionInput,
+  RunProcessCleanupOutcome,
   RunSnapshot,
   SourceIssueSnapshot,
   WatchdogDecisionRecord,
@@ -73,6 +76,7 @@ function toRunSnapshot(row: typeof heartbeatRuns.$inferSelect): RunSnapshot {
     wakeupRequestId: row.wakeupRequestId,
     processPid: row.processPid,
     processGroupId: row.processGroupId,
+    controllerBootId: row.controllerBootId,
   };
 }
 
@@ -101,25 +105,26 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
   const issuesSvc = issueService(db);
   const recoveryActionsSvc = issueRecoveryActionService(db);
 
-  async function findCandidateSilentRuns(input: {
-    companyId?: string;
-    runId?: string;
-    suspicionBefore: Date;
-    issueCreatedAtGte?: Date | null;
-  }): Promise<RunSnapshot[]> {
-    const rows = await db
-      .select()
-      .from(heartbeatRuns)
-      .where(
-        and(
-          input.companyId ? eq(heartbeatRuns.companyId, input.companyId) : undefined,
-          input.runId ? eq(heartbeatRuns.id, input.runId) : undefined,
-          eq(heartbeatRuns.status, "running"),
-          sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.processStartedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${input.suspicionBefore.toISOString()}::timestamptz`,
-        ),
-      )
-      .orderBy(asc(heartbeatRuns.createdAt))
-      .limit(100);
+  async function findCandidateSilentRuns(input: FindCandidateSilentRunsInput): Promise<RunSnapshot[]> {
+    const where = and(
+      input.companyId ? eq(heartbeatRuns.companyId, input.companyId) : undefined,
+      input.runId ? eq(heartbeatRuns.id, input.runId) : undefined,
+      input.controllerBootId ? sql`${activeRunOwnerLiveUntil(input.controllerBootId)} is null` : undefined,
+      eq(heartbeatRuns.status, "running"),
+      sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.processStartedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${input.suspicionBefore.toISOString()}::timestamptz`,
+    );
+    // With cross-process work, a controller watching a run no live controller owns signals
+    // its recorded process only when that process is in this controller's PID space.
+    const rows = input.controllerBootId
+      ? (await db.select({ run: heartbeatRuns, signal: runProcessSignalAllowed(input.controllerBootId) })
+        .from(heartbeatRuns).where(where).orderBy(asc(heartbeatRuns.createdAt)).limit(100))
+        .map(({ run, signal }) => signal ? run : { ...run, processPid: null, processGroupId: null })
+      : await db
+        .select()
+        .from(heartbeatRuns)
+        .where(where)
+        .orderBy(asc(heartbeatRuns.createdAt))
+        .limit(100);
 
     let candidates = rows.map(toRunSnapshot);
 
@@ -144,11 +149,12 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     return candidates;
   }
 
-  async function findRunForCompany(companyId: string, runId: string): Promise<RunSnapshot | null> {
+  async function findRunForCompany(companyId: string, runId: string, controllerBootId?: string): Promise<RunSnapshot | null> {
     const [row] = await db
       .select()
       .from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)))
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+        controllerBootId ? sql`${activeRunOwnerLiveUntil(controllerBootId)} is null` : undefined))
       .limit(1);
     return row ? toRunSnapshot(row) : null;
   }
@@ -359,8 +365,8 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
   async function foldSourceResolvedRun(companyId: string, input: FoldSourceResolvedRunInput): Promise<FoldOutcome> {
     const finalRunStatus = input.sourceIssue.status === "cancelled" ? "cancelled" : "succeeded";
     const postCommitIssueActions: IssuePostCommitAction[] = [];
-    const resultJson = {
-      ...parseObject(input.run.resultJson),
+    const foldResult = (savedResult: unknown, cleanup: RunProcessCleanupOutcome) => ({
+      ...parseObject(savedResult),
       sourceResolvedWatchdogFold: {
         sourceIssueId: input.sourceIssue.id,
         sourceIssueIdentifier: input.sourceIssue.identifier,
@@ -372,11 +378,35 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
         silenceAgeMs: input.silenceAgeMs,
         evaluationIssueId: input.existingEvaluation?.id ?? null,
         evaluationIssueIdentifier: input.existingEvaluation?.identifier ?? null,
-        cleanup: input.cleanup,
+        cleanup,
       },
-    };
+    });
+    const expectedOwner = input.admission
+      ? sql`${heartbeatRuns.controllerBootId} is not distinct from ${input.admission.expectedOwnerBootId}::uuid` : undefined;
 
+    // The fold's lifecycle event and activity entry, which carry its cleanup as the run does.
+    const foldRecords: { eventId?: number; activityId?: string } = {};
     const transactionResult = await db.transaction(async (tx) => {
+      let resultJson: ReturnType<typeof foldResult>;
+      if (input.admission) {
+        // Lock the run first, then decide on the locked row by the database clock:
+        // the owner and process the scan saw are unchanged and the owner is away
+        // (or is this controller), and the run is still quiet. The process cleanup
+        // is sent only after this fold commits, so no lock is held across it.
+        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, companyId))).for("update");
+        const [current] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running"),
+          expectedOwner, legacyRunFoldableBy(input.admission.controllerBootId),
+          input.run.processPid === null ? undefined : eq(heartbeatRuns.processPid, input.run.processPid),
+          sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.processStartedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})
+            <= clock_timestamp() - make_interval(secs => ${input.admission.quietMs / 1000})`,
+        ));
+        if (!current) return null;
+        resultJson = foldResult(current.resultJson, { attempted: false, outcome: "after_fold", adapterType: input.admission.adapterType });
+      } else {
+        resultJson = foldResult(input.run.resultJson, input.cleanup);
+      }
       await notifyLiveRunRecovery(tx, input.run);
       await notifyLiveResourceRecovery(tx, input.run);
       await notifyInstructionCollection(tx, { companyId, runId: input.run.id });
@@ -400,6 +430,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.status, "running"),
           sql`not ${runtimeSettlementPending(companyId, input.run.id)}`,
+          expectedOwner,
         ))
         .returning();
       if (!updatedRun) return null;
@@ -485,18 +516,18 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
         })
         .returning();
 
-      await appendHeartbeatRunEvent(tx as unknown as Db, {
+      foldRecords.eventId = (await appendHeartbeatRunEvent(tx as unknown as Db, {
         companyId,
         runId: input.run.id,
         agentId: input.run.agentId,
         eventType: "lifecycle",
         stream: "system",
-        level: input.cleanup.outcome === "failed" ? "warn" : "info",
+        level: resultJson.sourceResolvedWatchdogFold.cleanup.outcome === "failed" ? "warn" : "info",
         message: "Source-resolved watchdog fold finalized stale active run",
         payload: resultJson.sourceResolvedWatchdogFold,
-      });
+      })).row.id;
 
-      await logActivity(tx as unknown as Db, {
+      foldRecords.activityId = (await logActivity(tx as unknown as Db, {
         companyId,
         actorType: "system",
         actorId: "system",
@@ -515,9 +546,9 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
           sameRunEvidenceKind: input.evidence.kind,
           sameRunEvidenceId: input.evidence.id,
           sameRunEvidenceAt: input.evidence.createdAt.toISOString(),
-          cleanup: input.cleanup,
+          cleanup: resultJson.sourceResolvedWatchdogFold.cleanup,
         },
-      });
+      }))?.id;
 
       const [runningCountRow] = await tx
         .select({ count: sql<number>`count(*)::int` })
@@ -546,6 +577,31 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
 
     if (!transactionResult) return { kind: "stale" };
     const finalizedRun = transactionResult;
+    if (input.admission) {
+      // The fold is committed: send the cleanup for that decided run, then, in one
+      // step guarded by the run's pending marker, replace that marker with the
+      // receipt on the run, its lifecycle event and its activity entry.
+      const cleanup = await input.admission.cleanup();
+      const receipt = sql`${JSON.stringify(cleanup)}::jsonb`;
+      await db.transaction(async tx => {
+        const [settled] = await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+          '{sourceResolvedWatchdogFold,cleanup}', ${receipt})` })
+          .where(and(eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, companyId),
+            eq(heartbeatRuns.status, finalRunStatus),
+            sql`${heartbeatRuns.resultJson} #>> '{sourceResolvedWatchdogFold,cleanup,outcome}' = 'after_fold'`))
+          .returning({ id: heartbeatRuns.id });
+        if (!settled) return;
+        if (foldRecords.eventId !== undefined) await tx.update(heartbeatRunEvents).set({
+          level: cleanup.outcome === "failed" ? "warn" : "info",
+          payload: sql`jsonb_set(${heartbeatRunEvents.payload}, '{cleanup}', ${receipt})` })
+          .where(and(eq(heartbeatRunEvents.id, foldRecords.eventId), eq(heartbeatRunEvents.runId, input.run.id),
+            sql`${heartbeatRunEvents.payload} #>> '{cleanup,outcome}' = 'after_fold'`));
+        if (foldRecords.activityId !== undefined) await tx.update(activityLog).set({
+          details: sql`jsonb_set(${activityLog.details}, '{cleanup}', ${receipt})` })
+          .where(and(eq(activityLog.id, foldRecords.activityId), eq(activityLog.runId, input.run.id),
+            sql`${activityLog.details} #>> '{cleanup,outcome}' = 'after_fold'`));
+      });
+    }
 
     await executeIssuePostCommitActions(db, postCommitIssueActions);
 

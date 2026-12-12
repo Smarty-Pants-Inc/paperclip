@@ -139,10 +139,13 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
       scheduleAgentLifecycle(db, id);
       return agent;
     },
-    async updateAndTransition(id: string, command: "pause" | "resume" | "terminate", data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
+    /** `beforeLock` runs first in the transaction, before any agent row lock; it may throw to refuse. */
+    async updateAndTransition(id: string, command: "pause" | "resume" | "terminate", data: AgentConfigurationPatch, options?: UpdateAgentOptions,
+      beforeLock?: (tx: Db) => Promise<void>) {
       const existing = await records.getById(id);
       if (!existing) return null;
       const agent = await effects.transaction(db, existing.companyId, async (tx, publications) => {
+        await beforeLock?.(tx);
         await updateAgentConfiguration(tx, effects, id, data, options, publications);
         await createLifecycleStore(tx, effects).change(id, command, { reason: command === "resume" ? "user" : "manual" });
         return agentRecords(tx, effects).getById(id);
@@ -235,3 +238,4 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
 }
 
 export { lifecycleFailureCode, lifecycleFailureReason, lifecycleSetupFailure } from "./application/failure.js";
+export { detachDeletedSecretFromAgentConfig } from "./adapters/configuration.js";

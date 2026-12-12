@@ -407,7 +407,7 @@ export async function readNativeBoardResponseWaitSource(
     summary: result.summary.trim(),
     // The final carries the answer; a question asked only in the summary must not be lost.
     replyText: !finalAgentMessage ? result.summary.trim() : flat(finalAgentMessage.text).includes(flat(result.summary))
-      ? finalAgentMessage.text : `${result.summary.trim()}\n\n${finalAgentMessage.text}`,
+      ? finalAgentMessage.text : `${finalAgentMessage.text}\n\n${result.summary.trim()}`,
   };
 }
 

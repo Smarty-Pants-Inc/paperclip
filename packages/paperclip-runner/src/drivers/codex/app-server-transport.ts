@@ -19,6 +19,48 @@ export interface CodexRpcNotification {
   };
 }
 
+/** The canonical identity of one event the run's transcript holds. */
+export interface CodexCommittedOutput {
+  eventType: string;
+  turnId?: string;
+  itemId?: string;
+  /** Its position among the canonical events the driver made of its Runner event. */
+  ordinal: number;
+}
+
+/**
+ * One Runner event as delivered to the driver. Every notification and request
+ * rehydrated from that event shares this object, and each canonical event the
+ * driver emits while mapping them names it, so the run's transcript records
+ * how far it has applied the Runner's events.
+ */
+export interface CodexRunnerDelivery {
+  sourceEventId: string;
+  sourceSeq: number;
+  /**
+   * Delivered again after a reattach: the canonical events the transcript
+   * already holds for it. Mapping it again emits only the others.
+   */
+  committed?: CodexCommittedOutput[];
+}
+
+const runnerDeliveries = new WeakMap<object, CodexRunnerDelivery>();
+
+/**
+ * Name the Runner event a notification or request was rehydrated from. The
+ * name is kept beside the message, not in it, so the message keeps its
+ * provider shape.
+ */
+export function withRunnerDelivery<T extends object>(message: T, delivery: CodexRunnerDelivery | undefined): T {
+  if (delivery !== undefined) runnerDeliveries.set(message, delivery);
+  return message;
+}
+
+/** The Runner event a notification or request was rehydrated from, if it names one. */
+export function runnerDeliveryOf(message: object): CodexRunnerDelivery | undefined {
+  return runnerDeliveries.get(message);
+}
+
 export interface CodexTraceInterpretation {
   sourceEventId: string;
   sourceEventType: string;
@@ -51,6 +93,12 @@ export interface CodexAppServerTransport {
   setServerRequestHandler(handler: CodexServerRequestHandler): void;
   /** Establish a fresh owned provider lifetime before reading a retained conversation. */
   prepareConversationResume?(params: Record<string, unknown>): Promise<void>;
+  /**
+   * An exact reattachment that delivers the acknowledged Runner events again
+   * from the run transcript's frontier, so a driver may restore itself to the
+   * transcript and have what it lacks written again.
+   */
+  redeliversAcknowledgedEvents?(): boolean;
   /** One-shot requests authenticated by an adopted live provider, never a saved checkpoint alone. */
   takeRestoredRuntimeRequests?(): CodexRpcServerRequest[];
   /**

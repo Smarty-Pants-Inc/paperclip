@@ -28,6 +28,8 @@ Approval collaboration:
 
 ## `POST /api/companies/:companyId/agent-hires`
 
+Native Pi hires (`paperclip_runner`, `provider: "pi_rpc"`) require `model` and `piRpcThinkingLevel` (off, minimal, low, medium, high, xhigh, max), otherwise 422. Board users can open Company settings → Connections (`/company/settings/connections`) or query `GET /api/companies/{companyId}/ai-connections`. Agents: read the company skill `hiring-models`; if unavailable, copy a working Pi agent's model and level via `GET /api/agents/{id}` where you have access, or ask your manager.
+
 Request body matches agent create shape:
 
 ```json

@@ -24,6 +24,7 @@ import { clearPrimaryAgent } from "./primary-agent.js";
 import { deleteAgentDependencies } from "./agent-deletion.js";
 import { lockAgentConfigurationInteractions, prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
 import { prepareAgentHire, initializeAgentHire, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
+import { resolveApprovedHireRunner } from "./hire-proposal.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { fenceActiveCompanyAgentStopsInTransaction as fenceActiveCompanyStops } from "../modules/agent-lifecycle/index.js";
 import { applyAgentPolicyHoldsInTransaction } from "../modules/agent-lifecycle/index.js";
@@ -77,6 +78,8 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
         await notifyChatInboundWakeNotices(tx, { companyId });
         await notifyBudgetResumeAgentReady(tx, agentId);
         await readmitAgentContinuations(tx, { companyId, agentId });
+        // Checks held while the agent was paused become due again.
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         await notifyDeliveryWork(
           tx,
           DELIVERY_QUEUES.managedChannelPools,
@@ -102,6 +105,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     lockConfigurationInteractions: lockAgentConfigurationInteractions,
     prepareConfiguration: prepareAgentConfiguration,
     completeConfiguration: completeAgentConfiguration,
+    resolveApprovedHireRunner,
     prepareHire: prepareAgentHire,
     initializeHire: initializeAgentHire,
     prepareHireApproval: prepareAgentHireApproval,

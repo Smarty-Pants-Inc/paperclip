@@ -18,7 +18,6 @@ type Owner = { companyId: string; id: string; createdAt: Date };
 type Head = typeof agentFileRoots.$inferSelect;
 const where = (owner: Pick<Owner, "companyId" | "id">) => and(eq(agentFileRoots.companyId, owner.companyId), eq(agentFileRoots.agentId, owner.id));
 const marker = (root: string) => path.join(path.dirname(root), "file-sync", "durable-generation");
-const writeEpoch = (root: string) => path.join(path.dirname(root), "file-sync", "managed-write-epoch");
 const adoptionReceipt = (root: string) => path.join(path.dirname(root), "file-sync", "durable-adoption.json");
 export const durableAgentFilesEnabled = () => process.env.PAPERCLIP_DURABLE_AGENT_FILES === "true";
 
@@ -37,26 +36,9 @@ function storage() {
   return service;
 }
 
-/** Call before changing a managed projection, including on restore. */
+/** Call before changing a projection: a failed write must not leave a valid cache marker. */
 export async function invalidateAgentFileProjection(root: string) {
-  await fs.rm(writeEpoch(root), { force: true });
   await fs.rm(marker(root), { force: true });
-}
-
-/** Under the agent row lock, after adoption. Only the first read may create an epoch. */
-export async function readManagedAgentFileWriteEpoch(root: string, { createIfMissing = false } = {}): Promise<string | null> {
-  const filename = writeEpoch(root);
-  try {
-    const epoch = await fs.readFile(filename, "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
-    if (epoch !== null) return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(epoch) ? epoch : null;
-    if (!createIfMissing) return null;
-    const next = randomUUID();
-    await atomicPrivateWrite(filename, next);
-    return next;
-  } catch { return null; }
 }
 async function mark(root: string, generation: string) {
   await atomicPrivateWrite(marker(root), generation);

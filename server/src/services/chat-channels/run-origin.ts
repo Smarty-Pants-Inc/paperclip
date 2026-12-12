@@ -1,4 +1,4 @@
-import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { chatConversations, chatEndpoints, chatMessageLinks, heartbeatRuns, issueComments, runIdentityContexts, type Db } from "@paperclipai/db";
 import type { ChatProvider } from "@paperclipai/shared";
 import { forbidden, HttpError } from "../../errors.js";
@@ -21,7 +21,7 @@ const contextColumns = {
 const readColumns = {
   context: contextColumns,
   link: { issueId: chatConversations.issueId, provider: chatEndpoints.provider },
-  boardMessage: { authorUserId: issueComments.authorUserId },
+  boardMessage: { authorUserId: issueComments.authorUserId, authorType: issueComments.authorType, authorAgentId: issueComments.authorAgentId },
   parent: contextColumns,
   sourceRun: {
     issueId: boundRunIssueIdSql().as("bound_issue_id"),
@@ -53,7 +53,8 @@ const provenanceReads = {
     .from(issueComments).where(and(
       eq(issueComments.id, of.messageId), eq(issueComments.companyId, of.companyId),
       eq(issueComments.issueId, of.issueId),
-      or(eq(issueComments.authorType, "user"), and(isNull(issueComments.authorType), isNull(issueComments.authorAgentId))),
+      or(eq(issueComments.authorType, "user"), and(isNull(issueComments.authorType), isNull(issueComments.authorAgentId)),
+        and(eq(issueComments.authorType, "agent"), isNotNull(issueComments.authorAgentId))),
       isNull(issueComments.deletedAt),
     )).limit(1),
   /** The identity context that the current context continues. */
@@ -108,7 +109,6 @@ function* sourceMessageWalk(run: Run, options: Options & { context?: Row<"contex
   let acceptedMessageSeen = false;
   while (true) {
     if (origin.messageId) {
-      acceptedMessageSeen = true;
       if (!options.provider) return origin.messageId;
       const link = yield* read("link", { messageId: origin.messageId, companyId: run.companyId });
       if (link) {
@@ -119,10 +119,16 @@ function* sourceMessageWalk(run: Run, options: Options & { context?: Row<"contex
       const message = yield* read("boardMessage", {
         messageId: origin.messageId, companyId: run.companyId, issueId: boundRunIssueId(run) ?? NO_TASK,
       });
-      if (!run.responsibleUserId || message?.authorUserId !== run.responsibleUserId) throw forbidden("Chat requester provenance changed");
-      // This verified board message may continue its same-user channel history,
-      // but its own wake metadata is not the earlier channel request.
-      legacyMessageId = null;
+      // An agent's comment steered into the run is input, not a requester: its
+      // context keeps the run's person (prepareSteeredIdentity), so the walk
+      // continues to the request that the context continues.
+      if (message?.authorType !== "agent" || !message.authorAgentId) {
+        acceptedMessageSeen = true;
+        if (!run.responsibleUserId || message?.authorUserId !== run.responsibleUserId) throw forbidden("Chat requester provenance changed");
+        // This verified board message may continue its same-user channel history,
+        // but its own wake metadata is not the earlier channel request.
+        legacyMessageId = null;
+      }
     }
     if (!origin.parentContextId) return legacyMessageId;
     if (seen.has(origin.id)) throw forbidden("Chat source provenance could not be verified");
@@ -249,21 +255,25 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
       left join lateral (
         select
           ic.author_user_id,
-          true as found
+          true as found,
+          (ic.author_type = 'agent' and ic.author_agent_id is not null) as agent_input
         from ${issueComments} ic
         where w.message_id is not null
           and link.provider is null
           and ic.id = w.message_id
           and ic.company_id = w.company_id
           and ic.issue_id = w.board_issue_id
-          and (ic.author_type = 'user' or (ic.author_type is null and ic.author_agent_id is null))
+          and (ic.author_type = 'user' or (ic.author_type is null and ic.author_agent_id is null)
+            or (ic.author_type = 'agent' and ic.author_agent_id is not null))
           and ic.deleted_at is null
         limit 1
       ) board_msg on true
       cross join lateral (
         select
-          (w.accepted_message_seen or w.message_id is not null) as next_accepted_message_seen,
-          case when w.message_id is not null then null else w.legacy_message_id end as cleared_legacy_message_id,
+          (w.accepted_message_seen or (w.message_id is not null and not coalesce(board_msg.agent_input, false)))
+            as next_accepted_message_seen,
+          case when w.message_id is not null and not coalesce(board_msg.agent_input, false) then null
+            else w.legacy_message_id end as cleared_legacy_message_id,
           case
             when w.message_id is not null and link.provider is not null then
               case
@@ -271,7 +281,7 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
                 when link.provider <> ${provider} then 'none'
                 else 'found'
               end
-            when w.message_id is not null and (
+            when w.message_id is not null and not coalesce(board_msg.agent_input, false) and (
               w.responsible_user_id is null
               or w.responsible_user_id = ''
               or board_msg.found is null

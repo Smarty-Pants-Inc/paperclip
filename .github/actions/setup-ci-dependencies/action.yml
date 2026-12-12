@@ -20,6 +20,69 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Lockfile matches package.json overrides
+      if: >-
+        github.repository == 'Smarty-Pants-Inc/paperclip' &&
+        github.event_name == 'pull_request' &&
+        github.base_ref == 'fix-line' &&
+        env.PAPERCLIP_CI_PROFILE_JOB == 'Build'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        refuse() {
+          printf '::error::Runner lockfile compatibility: %s\n' "$1"
+          exit 1
+        }
+
+        # Extract the install before Docker's log redirection. Check the tail
+        # too: arguments after a redirection would still reach pnpm in Docker.
+        recipe=$(awk '
+          /^[[:blank:]]*(#|$)/ { next }
+          {
+            continued = more
+            more = /\\[[:blank:]]*$/
+          }
+          pending {
+            if (/^[[:blank:]]*\|\|[[:blank:]]/) print prefix
+            pending = 0
+          }
+          !continued && toupper($1) == "FROM" {
+            stage = NF >= 4 && toupper($(NF-1)) == "AS" && tolower($NF) == "runner-lockfile"
+            stages += stage
+          }
+          stage && !continued && toupper($1) == "RUN" {
+            runs++
+            if (sub(/^[[:blank:]]*[Rr][Uu][Nn][[:blank:]]+/, "") &&
+                sub(/[[:blank:]]+> \/tmp\/runner-lockfile\.log 2>&1 \\[[:blank:]]*$/, "")) {
+              prefix = $0
+              pending = 1
+            }
+          }
+          END { if (stages != 1 || runs != 1) exit 1 }
+        ' Dockerfile) || refuse 'Expected exactly one RUN in the Dockerfile runner-lockfile stage.'
+
+        # Validate all tokens and execute as argv, never as shell code.
+        read -r -a argv <<< "$recipe" || refuse 'Could not read the runner-lockfile recipe.'
+        [[ ${#argv[@]} == 8 && "${argv[0]} ${argv[1]}" == 'pnpm install' &&
+           "${argv[6]} ${argv[7]}" == "--filter '@paperclipai/paperclip-runner...'" ]] ||
+          refuse 'Unexpected runner-lockfile pnpm install recipe.'
+        for required in --frozen-lockfile --lockfile-only --offline --ignore-scripts; do
+          [[ " ${argv[*]:2:4} " == *" $required "* ]] || refuse "The runner-lockfile recipe must include $required."
+        done
+        argv[7]=${argv[7]//\'/}
+
+        # Mirror the stage's COPY inputs; other workspace manifests and the
+        # dependency restore/refresh must not affect this check.
+        context=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/runner-lockfile.XXXXXX") ||
+          refuse 'Could not create the temporary runner-lockfile context.'
+        trap 'rm -rf -- "$context" || refuse "Could not remove the temporary runner-lockfile context."' EXIT
+        cp -R --parents -- package.json pnpm-workspace.yaml pnpm-lock.yaml .npmrc \
+          packages/{paperclip-eval-kernel,paperclip-runner}/package.json patches/ "$context" ||
+          refuse 'Could not copy the Dockerfile runner-lockfile inputs.'
+        (cd "$context" && COREPACK_ENABLE_NETWORK=0 npm_config_manage_package_manager_versions=false \
+          npm_config_store_dir="$context/.pnpm-store" "${argv[@]}") ||
+          refuse 'The committed pnpm-lock.yaml failed the Dockerfile runner-lockfile check; see pnpm output above.'
+
     - name: Compute dependency inputs
       id: inputs
       shell: bash

@@ -29,6 +29,7 @@ import { companySkillService } from "./company-skills.js";
 import { routineService } from "./routines.js";
 import { accessService } from "./access.js";
 import { listAdapterModels } from "../adapters/registry.js";
+import { hasHireModelChoice } from "../adapters/adapter-hire-model-selection.js";
 import {
   resourceStatus,
   stableJson,
@@ -314,9 +315,9 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
     key: "briefs",
     displayName: "Briefs Agent",
     featureKeys: ["briefs"],
-    shortPurpose: "Prepares concise operational briefs for the board and agent company.",
+    shortPurpose: "Prepares concise operational briefs for users and agents in the organization.",
     defaultInstructions:
-      "You are Paperclip's built-in Briefs agent. Produce concise, sourced operational briefs that help the board understand current company work, risks, and next actions.",
+      "You are Paperclip's built-in Briefs agent. Produce concise, sourced operational briefs that help users understand current company work, risks, and next actions.",
     defaultRole: "general",
     allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "process"],
     defaultBudgetMonthlyCents: 0,
@@ -427,6 +428,11 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
       model: "claude-haiku-4-5",
     },
     defaultBudgetMonthlyCents: 0,
+    defaultRuntimeConfig: {
+      heartbeat: {
+        maxConcurrentRuns: 1,
+      },
+    },
     bundle: {
       stockVersion: "2026-08-02",
       instructions: {
@@ -1836,6 +1842,7 @@ export function builtInAgentService(db: Db) {
         spentMonthlyCents: 0,
         lastHeartbeatAt: null,
       }, { allowBuiltInAgentMetadata: true, createdByUserId: options.createdByUserId ?? null,
+        systemModelDefaults: !hasHireModelChoice(input.adapterConfig),
         ...(options.createdByUserId && resolvedInput.budgetMonthlyCents ? { initialBudgetPolicyUserId: options.createdByUserId } : {}) }) as Agent;
     } catch (error) {
       // Lost the provisioning race: a concurrent writer inserted the row first
@@ -1883,7 +1890,7 @@ export function builtInAgentService(db: Db) {
     if (existing) {
       if (existing.status === "pending_approval") {
         if (hasProvisionSetupInput(input)) {
-          throw conflict("Built-in agent setup is already pending board approval.", {
+          throw conflict("Built-in agent setup is already pending approval.", {
             code: "built_in_agent_pending_approval",
             key: definition.key,
             agentId: existing.id,
@@ -1913,7 +1920,7 @@ export function builtInAgentService(db: Db) {
       // Changing the adapter of an already-configured (`ready`/`paused`)
       // built-in agent is a genuine reconfiguration and stays gated.
       if (providesAdapterSetup) {
-        throw conflict("Built-in agent adapter changes require board approval before they can be applied.", {
+        throw conflict("Built-in agent adapter changes require approval before they can be applied.", {
           code: "built_in_agent_reconfiguration_requires_approval",
           key: definition.key,
           agentId: existing.id,
@@ -1926,6 +1933,7 @@ export function builtInAgentService(db: Db) {
     const reportsTo = definition.defaultManager === "single_root_agent"
       ? await findSingleRootManager(companyId)
       : null;
+    const systemModelDefaults = !hasHireModelChoice(input.adapterConfig);
     let pending: Agent;
     try {
       pending = await agentSvcLifecycle().requestHire(companyId, {
@@ -1943,7 +1951,7 @@ export function builtInAgentService(db: Db) {
         permissions: definition.defaultPermissions ?? {},
         spentMonthlyCents: 0,
         lastHeartbeatAt: null,
-      }, { allowBuiltInAgentMetadata: true, createdByUserId: actor.requestedByUserId ?? null }) as Agent;
+      }, { allowBuiltInAgentMetadata: true, createdByUserId: actor.requestedByUserId ?? null, systemModelDefaults }) as Agent;
     } catch (error) {
       // Lost the provisioning race: a concurrent writer inserted the row (and
       // its own hire approval) first, and the partial unique index rejected
@@ -1982,6 +1990,7 @@ export function builtInAgentService(db: Db) {
         agentId: pending.id,
         sourceBuiltInAgentKey: definition.key,
         featureKeys: definition.featureKeys,
+        ...(systemModelDefaults ? { systemModelDefaults } : {}),
       },
       decisionNote: null,
       decidedByUserId: null,

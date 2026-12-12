@@ -7,7 +7,7 @@ import { harnessRuntimeRequestOutcome } from "../../contracts/harness-driver.js"
 import { isNativeRestartInterruption, NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
 import { isPrpAuthCredentialsUpdated, validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
 import type { CodexRpcNotification, CodexTraceInterpretation } from "./app-server-transport.js";
-import { redactCodexDiagnostic } from "./app-server-transport.js";
+import { redactCodexDiagnostic, runnerDeliveryOf } from "./app-server-transport.js";
 import { boundedCodexPayload as boundedPayload, boundedCodexValue, isRetainableCodexPayload, redactCodexValue } from "./codex-boundaries.js";
 import { runtimeRequestProtocolPayload, runtimeRequestResponse } from "./codex-question-adapter.js";
 import {
@@ -17,7 +17,7 @@ import {
   parseCodexThreadGoal as parseThreadGoal,
   safeCodexRequestResponse as safeRequestResponse,
 } from "./codex-thread-normalization.js";
-import type { CodexSessionState } from "./codex-session-state.js";
+import { withinRunnerDelivery, type CodexSessionState } from "./codex-session-state.js";
 import {
   admitResult,
   captureResultFromItem,
@@ -32,6 +32,7 @@ import {
 import {
   RUNNERD_RUN_TERMINAL,
   RUNNERD_RUNTIME_ACTIVITY,
+  RUNNERD_SYNTHESIZED_FALLBACK,
   boundedText,
   differingJsonPaths,
   itemFromParams,
@@ -131,7 +132,7 @@ async function mapNotification(state: CodexSessionState, notification: CodexRpcN
     const sourceSequenceBefore = state.sourceSequence;
     let rejected = false;
     try {
-      await mapNotificationBody(state, notification);
+      await withinRunnerDelivery(state, runnerDeliveryOf(notification), () => mapNotificationBody(state, notification));
     } catch (error) {
       rejected = true;
       throw error;
@@ -549,6 +550,29 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         ? []
         : differingJsonPaths(state.result, validation.result);
       if (admitResult(state, validation.result, itemId, turnId) === "conflict") {
+        if (
+          (params as Record<PropertyKey, unknown>)[RUNNERD_SYNTHESIZED_FALLBACK] === true
+          && state.result !== null
+          && state.resultTurnId === turnId
+        ) {
+          // Runnerd synthesizes a terminal fallback run.result.proposed when a
+          // provider turn completes before semantic_tool.result reaches runnerd
+          // (for example, after command_journal_full or a disconnect race).
+          // Keep the already-committed authoritative result instead of failing
+          // closed with conflicting_semantic_result.
+          state.emit(
+            "harness.diagnostic",
+            {
+              code: "runner_fallback_result_ignored",
+              turnId,
+              itemId: itemId || null,
+              committedCallId: state.resultCallId,
+              differingFields,
+            },
+            { turnId, itemId: itemId || undefined },
+          );
+          return;
+        }
         state.failProtocol(
           "conflicting_semantic_result",
           `Provider supplied a different schema-valid semantic result after one was committed. Differing fields: ${differingFields.join(", ") || "unknown"}.`,

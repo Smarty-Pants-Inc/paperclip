@@ -20,6 +20,12 @@ import {
   githubBotRepositoryClient,
   githubBotRequest,
 } from "./chat-github-client.js";
+import {
+  githubReviewAllowsBoardMetadata,
+  githubReviewCheckTarget,
+  type GitHubReviewCheckRun,
+  type GitHubReviewPullHead,
+} from "./chat-github-review-check-target.js";
 
 export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
@@ -122,8 +128,11 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             ...source.configuration.repositories[event.repositoryId],
           };
           const conclusion = policy.ratingThreshold === null ? "neutral" : "action_required";
-          const title =
-            state === "manual_required"
+          // A fork head starts no work, so no mention can bring a review for it.
+          const forkHead = state === "manual_required" && fresh.payload.reason === "fork_head";
+          const title = forkHead
+            ? "Not reviewed: the head is in another repository"
+            : state === "manual_required"
               ? "Authorized manual review required"
               : state === "incomplete"
                 ? "Agent finished without a complete assessment"
@@ -144,7 +153,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             path: string,
             options?: Parameters<typeof githubBotRequest>[3],
           ) => github<T>(`${prefix}${path}`, options);
-          const current = await request<{ head: { sha: string } }>(
+          const current = await request<GitHubReviewPullHead>(
             `/pulls/${event.pullNumber}`,
           );
           if (current.head.sha !== event.headSha) {
@@ -174,29 +183,27 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             return;
           }
           if (fresh.result?.state !== state) {
-            const origin = runtimePublicOrigin();
-            const detailsPath = review
-              ? `issues/${review.issueId}`
-              : `apps/chat/${source.endpoint.id}/reviews`;
-            const detailsUrl = origin
-              ? `${origin}/${encodeURIComponent(source.companyPrefix)}/${detailsPath}`
-              : null;
-            const externalId = `${action.endpointId}:${event.pullNumber}:${event.headSha}`;
-            const checks = await request<{
-              check_runs: Array<{
-                id: number;
-                status?: string;
-                external_id?: string;
-                app?: { id?: number };
-              }>;
-            }>(
+            const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
               `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
             );
-            const check = checks.check_runs.find(
-              (check) =>
-                check.external_id === externalId &&
-                String(check.app?.id) === source.endpoint.botExternalId,
-            );
+            const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
+            const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
+              repositoryId: event.repositoryId,
+              endpointId: action.endpointId,
+              number: event.pullNumber,
+              headSha: event.headSha,
+              appId: source.endpoint.botExternalId,
+            }, allowBoardMetadata, checks.check_runs);
+            let detailsUrl: string | null = nonPrivateDetailsUrl;
+            if (allowBoardMetadata) {
+              const origin = runtimePublicOrigin();
+              const detailsPath = review
+                ? `issues/${review.issueId}`
+                : `apps/chat/${source.endpoint.id}/reviews`;
+              detailsUrl = origin
+                ? `${origin}/${encodeURIComponent(source.companyPrefix)}/${detailsPath}`
+                : null;
+            }
             // GitHub retains a completed check's conclusion when PATCHed back to
             // queued/in_progress. A fresh attempt needs a new check run with the
             // same stable name; otherwise a prior success still looks passing.
@@ -218,7 +225,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     : {}),
                   output: {
                     title,
-                    summary: `${title}. ${state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
+                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
                   },
                 },
               },

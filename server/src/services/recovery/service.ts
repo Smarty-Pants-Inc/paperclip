@@ -2,6 +2,7 @@ import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-s
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
@@ -14,6 +15,7 @@ import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
+import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
@@ -31,6 +33,11 @@ import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
+import {
+  CLAUDE_CODE_VERSION_FAILURE,
+  describeClaudeCodeVersionFailure,
+  isClaudeCodeVersionFailure,
+} from "../claude-code-version-failure.js";
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "../workspace-source-restriction.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
@@ -44,12 +51,24 @@ import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
-import { assignedWorkSweep, type AssignedWorkDeps } from "./assigned-work-sweep.js";
+import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
+import { continuationAllowance, SETTLING_MAX_MS } from "./assigned-work-invariant.js";
+import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
   LEGACY_DISPOSITION_REPAIR_INSTRUCTION, type LegacyDispositionEpisode,
 } from "./legacy-continuation.js";
+import {
+  automaticRunCreationHeldUntil,
+  reserveAutomaticRunCreation,
+} from "./automatic-run-brake.js";
+import {
+  decideStrandedSucceededInProgressRecovery,
+  readStrandedSucceededMaxPerSweep,
+  STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE,
+} from "./stranded-succeeded-in-progress.js";
+import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyControllerBootId, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
@@ -113,8 +132,9 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
+import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
-import { hasUnchangedNativeInputRefusal, isNativeInputSizeRefusal } from "../native-input-refusal.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -123,9 +143,12 @@ import {
   nativeRunnerOwnershipNotHeldCondition,
 } from "../native-runtime/native-runner-ownership.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
+import { projectGitAuthorizationService } from "../project-git-authorization.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -518,6 +541,7 @@ function resolveStrandedRecoveryCause(
   explicitCause?: StrandedRecoveryCause,
 ): StrandedRecoveryCause {
   if (explicitCause) return explicitCause;
+  if (isClaudeCodeVersionFailure(latestRun)) return "configuration_incomplete";
   if (isProviderQuotaRecovery(latestRun)) return "provider_quota";
   if (isPreDispatchEnvironmentProviderFailure(latestRun)) return ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
   if (latestRun?.errorCode === "process_lost") return "process_lost";
@@ -643,6 +667,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "provider_tool_definition_invalid",
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",
+  CLAUDE_CODE_VERSION_FAILURE,
   "agent_not_invokable",
   "agent_not_found",
   "budget_blocked",
@@ -674,6 +699,10 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  // A low-trust secret binding denial repeats until a person changes the
+  // agent's secrets or its trust preset.
+  "binding_not_allowed",
+  ...TRUST_PRESET_DENY_REASONS,
 ]);
 
 // A continuation cancelled with this code is a *deliberate wait* (the latest run
@@ -719,7 +748,8 @@ export function classifyAdapterFailureForRecovery(
   if (isProviderQuotaActionRequired(latestRun, now)) return null;
   // An engine prerequisite cannot be repaired by asking the same unavailable
   // engine to retry. Use the existing configuration-blocker path.
-  if (latestRun.errorCode === "adapter_engine_unavailable" || latestRun.errorCode === "provider_tool_definition_invalid" || latestRun.errorCode === "native_provider_model_rejected") {
+  if (latestRun.errorCode === "adapter_engine_unavailable" || latestRun.errorCode === "provider_tool_definition_invalid"
+      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE) {
     return { kind: "configuration_incomplete" };
   }
   if (
@@ -956,6 +986,13 @@ function isStrandedIssueRecoveryIssue(
   return isStrandedIssueRecoveryOriginKind(issue.originKind);
 }
 
+function isManualPauseStop(latestRun: NonNullable<LatestIssueRun>): boolean {
+  const evidence = parseObject(parseObject(latestRun.resultJson).pauseStopEvidence);
+  const holds = parseObject(evidence.pauseStop).holds;
+  return isGovernancePauseStop({ status: latestRun.status, resultJson: evidence })
+    && Array.isArray(holds) && holds.includes("manual");
+}
+
 /**
  * True when the issue's latest run was cancelled by a board operator (the
  * board cancel route stamps the attribution; interrupt-by-comment uses the
@@ -974,6 +1011,13 @@ function isOperatorCancelledRun(
       CHAT_CONTROL_RECOVERY_STOP_CODE,
       CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
     ].includes(latestRun.errorCode ?? "")
+  )
+    return true;
+  // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
+  if (
+    latestRun?.agentId === currentAgentId &&
+    latestRun.status === "succeeded" &&
+    personStopOutcome(latestRun.resultJson) === "confirmed"
   )
     return true;
   if (!latestRun || latestRun.status !== "cancelled") return false;
@@ -1015,7 +1059,6 @@ function isProductiveContinuationRun(latestRun: LatestIssueRun) {
     latestRun?.status === "succeeded" &&
     (latestRun.livenessState === "advanced" ||
       latestRun.livenessState === "completed" ||
-      latestRun.livenessState === "blocked" ||
       latestRun.livenessState === "needs_followup")
   );
 }
@@ -1094,6 +1137,10 @@ export function recoveryService(
   const issuesSvc = issueService(db);
   const recoveryActionsSvc = issueRecoveryActionService(db);
   const treeControlSvc = issueTreeControlService(db);
+  // Process-wide sliding window (60s) for stranded-succeeded recoveries so the
+  // per-sweep cap is enforced both in batch calls and in production where
+  // work.ts calls reconcileStrandedAssignedIssues one issueId at a time.
+  const strandedSucceededRecoveryTimes: number[] = [];
   const budgets = budgetService(db);
   let resolvedDependencyWakeBackstopCandidateCursor: string | null = null;
 
@@ -1692,6 +1739,32 @@ export function recoveryService(
       if (activeConversation) return true;
     }
 
+    if (issue.status !== "in_review") {
+      const rawExecutionState = parseObject(issue.executionState);
+      if (
+        parseIssueExecutionState(issue.executionState)?.status === "pending" ||
+        rawExecutionState.status === "pending" ||
+        Boolean(rawExecutionState.reviewRequest)
+      ) {
+        return true;
+      }
+      const pendingApproval = await db
+        .select({ id: approvals.id })
+        .from(issueApprovals)
+        .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+        .where(
+          and(
+            eq(issueApprovals.companyId, issue.companyId),
+            eq(issueApprovals.issueId, issue.id),
+            eq(approvals.companyId, issue.companyId),
+            inArray(approvals.status, ["pending", "revision_requested"]),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (pendingApproval) return true;
+    }
+
     return db
       .select({ id: issueRelations.issueId })
       .from(issueRelations)
@@ -2284,7 +2357,8 @@ export function recoveryService(
     }
     if (
       input.retryOfRunId &&
-      input.source === "issue.productive_terminal_continuation_recovery"
+      (input.source === "issue.productive_terminal_continuation_recovery" ||
+        input.source === STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE)
     ) {
       const [source] = await db
         .select({
@@ -2321,7 +2395,9 @@ export function recoveryService(
               assigneeAgentId: input.agentId,
             },
           }
-        : input.source === EXTERNAL_CHAT_WAIT_RECOVERY_SOURCE && input.retryOfRunId
+        : (input.source === EXTERNAL_CHAT_WAIT_RECOVERY_SOURCE ||
+              input.source === STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE) &&
+            input.retryOfRunId
           ? {
               // One continuation per settled turn, even across overlapping sweeps.
               issueStateGuard: {
@@ -2356,15 +2432,21 @@ export function recoveryService(
     });
 
     if (queued && input.retryOfRunId) {
-      return db
-        .update(heartbeatRuns)
-        .set({
-          retryOfRunId: input.retryOfRunId,
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, queued.id))
-        .returning()
-        .then((rows) => rows[0] ?? queued);
+      const sourceRunId = input.retryOfRunId;
+      return db.transaction(async (tx) => {
+        // The source run's recorded finalization error waits for a new action
+        // path. This run is that path: have the source's finalizer look again.
+        await notifyNativeResultCommit(tx, { companyId: queued.companyId, issueId: input.issueId, runId: sourceRunId });
+        return tx
+          .update(heartbeatRuns)
+          .set({
+            retryOfRunId: sourceRunId,
+            updatedAt: new Date(),
+          })
+          .where(eq(heartbeatRuns.id, queued.id))
+          .returning()
+          .then((rows) => rows[0] ?? queued);
+      });
     }
 
     return queued;
@@ -2861,7 +2943,9 @@ export function recoveryService(
         ? {}
         : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction:
-        recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
+        isClaudeCodeVersionFailure(input.latestRun)
+          ? describeClaudeCodeVersionFailure(input.latestRun)
+          : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work."
           : recoveryCause === "process_lost"
             ? RETRY_FROM_SAVED_WORK_NEXT_ACTION
@@ -4025,7 +4109,7 @@ export function recoveryService(
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
-        "- Recovery owner: board",
+        "- Recovery requires user input",
         "- Source ownership: unchanged; reassignment requires an explicit decision or a policy-defined serious failure.",
         "",
         "Next action: mark the task done if it is, or press Retry to let the agent continue from the saved work.",
@@ -4364,6 +4448,9 @@ export function recoveryService(
         return null;
       }
 
+      if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
+        current.companyId, current.id, input.latestRun)) return null;
+
       if (input.recoveryCause === "configuration_incomplete" && input.latestRun) {
         const [restored] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, current.companyId),
@@ -4512,8 +4599,11 @@ export function recoveryService(
     const deliveryOwned = await hasCommittedIssueDeliveryOwner(tx, input.issue.companyId, input.issue.id);
     const failureStage = input.latestRun?.errorCode === "native_session_interrupted"
       ? await readRunFailureStage(tx, input.issue.companyId, input.latestRun.id) : undefined;
+    const versionFailure = isClaudeCodeVersionFailure(input.latestRun) ? describeClaudeCodeVersionFailure(input.latestRun) : null;
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
-      seed: input.notice,
+      seed: versionFailure
+        ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
+        : input.notice,
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
@@ -4726,7 +4816,7 @@ export function recoveryService(
             providerQuotaRetryNotBefore: classification.retryAt.toISOString(),
           }
         : { errorFamily: "configuration_incomplete" };
-    const errorCode = classification.kind;
+    const errorCode = isClaudeCodeVersionFailure(latestRun) ? latestRun.errorCode : classification.kind;
 
     return {
       ...latestRun,
@@ -4734,7 +4824,7 @@ export function recoveryService(
       resultJson: {
         ...resultJson,
         ...providerQuotaMetadata,
-        recoveryClassification: errorCode,
+        recoveryClassification: classification.kind,
       },
     };
   }
@@ -4928,6 +5018,9 @@ export function recoveryService(
     skipExternalConversationSettlement?: boolean;
     skipRelatedRecovery?: boolean;
     pass?: RecoveryPassReads;
+    succeededInProgressIdleMs?: number;
+    succeededInProgressMaxPerSweep?: number;
+    succeededInProgressMaxAttempts?: number;
   }) {
     const candidates = await db
       .select(recoveryIssueFields)
@@ -4954,7 +5047,12 @@ export function recoveryService(
             inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]),
           ))),
         ),
-      );
+      )
+      .orderBy(asc(issues.updatedAt), asc(issues.id));
+
+    const strandedSucceededMaxPerSweep = readStrandedSucceededMaxPerSweep(
+      opts?.succeededInProgressMaxPerSweep,
+    );
 
     const result = {
       assignmentDispatched: 0,
@@ -5007,6 +5105,12 @@ export function recoveryService(
 
     for (const issue of candidates) {
       if (handledIssueIds.has(issue.id)) continue;
+      const [company] = await db.select({ status: companies.status, lastResumedAt: companies.lastResumedAt })
+        .from(companies).where(eq(companies.id, issue.companyId));
+      if (company?.status === "paused") {
+        result.skipped += 1;
+        continue;
+      }
       if (issue.originKind === "chat_channel") {
         if (opts?.skipExternalConversationSettlement) {
 
@@ -5077,13 +5181,6 @@ export function recoveryService(
       }
 
       let latestRun = await getLatestIssueRun(issue.companyId, issue.id);
-      // Waiting for the input owner, not a continuation-exhaustion escalation.
-      // In particular, never write a Press Retry notice for this refusal.
-      if (isNativeInputSizeRefusal(latestRun?.errorCode)
-        && await hasUnchangedNativeInputRefusal(db, { companyId: issue.companyId, issueId: issue.id })) {
-        result.skipped += 1;
-        continue;
-      }
       await deps.afterStrandedLatestRunRead?.({ issueId: issue.id, runId: latestRun?.id ?? null });
       // The run's own executor still settles it: it schedules the bounded retry
       // and releases the claim itself. Escalating in that window clears the
@@ -5160,6 +5257,18 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // The company can be active before lifecycle clears its holds from the agent.
+      // Give lifecycle time to settle instead of making the board own the task.
+      if (!agentInvokable && agent?.companyId === issue.companyId && company?.status === "active" && company.lastResumedAt &&
+        (agent.lifecycleState === "pausing" || (agent.lifecycleState === "paused" && agent.lifecycleHolds.length > 0)) &&
+        agent.lifecycleHolds.every(hold => hold === "company_paused" || hold === "company_archived")) {
+        const until = company.lastResumedAt.getTime() + SETTLING_MAX_MS;
+        if (Date.now() < until) {
+          opts?.onDeferredDeadline?.(until);
+          result.skipped += 1;
+          continue;
+        }
+      }
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
@@ -5176,7 +5285,8 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         latestRun?.agentId === agentId &&
         latestRun.status === "cancelled" &&
-        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
+        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId)
+          || (agent.lifecycleHolds.includes("manual") && isManualPauseStop(latestRun)))
       ) {
         result.skipped += 1;
         continue;
@@ -5186,7 +5296,12 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         agent.lifecycleHolds.includes("manual") &&
         (issue.status === "todo" || issue.status === "in_progress") &&
-        !latestRun
+        (!latestRun ||
+          // A task waiting on its own durable path (a check its agent scheduled,
+          // a committed wait) is not stranded by a person's pause either: it
+          // keeps waiting, and the resumed agent's pass handles it as before.
+          (latestRun.agentId === agentId && latestRun.status === "succeeded" &&
+            await hasPersistedDurableWaitPath(issue, latestRun, pass)))
       ) {
         result.skipped += 1;
         continue;
@@ -5330,6 +5445,9 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // Seam 0260: a person's Stop still settling (0233) is neither the person's move nor stranding yet; look again next pass.
+      if (executionRecoverySource?.agentId === agentId && executionRecoverySource.status === "succeeded" &&
+        personStopOutcome(executionRecoverySource.resultJson) === "pending") { result.skipped += 1; continue; }
       if (isOperatorCancelledRun(executionRecoverySource, agentId)) {
         result.operatorCancelExempted += 1;
         continue;
@@ -5363,6 +5481,10 @@ export function recoveryService(
         }
       }
       const budgetBlock = await readInvocationBudgetBlock(issue, agentId);
+      if (budgetBlock?.cause === "company_paused") {
+        result.skipped += 1;
+        continue;
+      }
       // A temporary hold (accounting still settling) only delays the task's
       // start or continuation; it is not a reason to escalate. Leave the task
       // as it is: settling accounting wakes this recovery again, which then
@@ -5396,7 +5518,7 @@ export function recoveryService(
             // Name the actual gate: unpriced or unrecorded usage is not spend over the limit.
             comment:
               `Paperclip cannot safely continue automatic recovery because the budget does not allow new work: ${budgetBlock.reason} ` +
-              "The source assignment is unchanged and the board must choose the next action.",
+              "The source assignment is unchanged and a user must choose the next action.",
           });
           if (updated) {
             result.escalated += 1;
@@ -6075,6 +6197,11 @@ export function recoveryService(
       if (isSuccessfulInProgressContinuationRun(latestRun)) {
         const successfulRun = latestRun;
 
+        if (successfulRun.livenessState === "blocked") {
+          result.skipped += 1;
+          continue;
+        }
+
         // A child with a live or durable waiting path must get a chance to use
         // the shared workspace. Repeated automatic parent continuations can
         // otherwise reacquire it before the child's resource retry is due.
@@ -6087,8 +6214,193 @@ export function recoveryService(
         }
 
         if (!isProductiveContinuationRun(successfulRun)) {
-          result.successfulContinuationObserved += 1;
-          result.skipped += 1;
+          if (
+            activeRecoveryAction ||
+            isPluginManagedIssueLifecycle(issue) ||
+            Boolean(issue.conversationAgentId)
+          ) {
+            result.skipped += 1;
+            continue;
+          }
+          const [activeRoutine, openChildren, queuedWake, pendingInteraction, recentRuns, automaticAttempts] = await Promise.all([
+            db
+              .select({ id: routines.id })
+              .from(routines)
+              .where(
+                and(
+                  eq(routines.companyId, issue.companyId),
+                  eq(routines.parentIssueId, issue.id),
+                  eq(routines.status, "active"),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows[0] ?? null),
+            openChildIssues(issue),
+            hasQueuedIssueWake(issue.companyId, issue.id, agentId),
+            db
+              .select({ id: issueThreadInteractions.id })
+              .from(issueThreadInteractions)
+              .where(
+                and(
+                  eq(issueThreadInteractions.companyId, issue.companyId),
+                  eq(issueThreadInteractions.issueId, issue.id),
+                  eq(issueThreadInteractions.status, "pending"),
+                  activeIssueInteractionCondition(),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows[0] ?? null),
+            db
+              .select({
+                source: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'source'`,
+              })
+              .from(heartbeatRuns)
+              .where(
+                and(
+                  eq(heartbeatRuns.companyId, issue.companyId),
+                  eq(heartbeatRuns.agentId, agentId),
+                  sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
+                ),
+              )
+              .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+              .limit(10),
+            taskAutomaticAttempts(db, issue.companyId, issue.id, recoveryNow),
+          ]);
+          if (activeRoutine || openChildren.length > 0 || queuedWake || pendingInteraction) {
+            result.skipped += 1;
+            continue;
+          }
+
+          let durableAttemptCount = 0;
+          for (const row of recentRuns) {
+            if (
+              row.source === STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE ||
+              row.source === ASSIGNED_WORK_CONTINUATION_SOURCE ||
+              row.source === "issue.productive_terminal_continuation_recovery"
+            ) {
+              durableAttemptCount += 1;
+            } else {
+              break;
+            }
+          }
+
+          const decision = decideStrandedSucceededInProgressRecovery({
+            issueUpdatedAt: issue.updatedAt,
+            runId: successfulRun.id,
+            runFinishedAt: successfulRun.finishedAt ?? null,
+            runCreatedAt: successfulRun.createdAt,
+            runLivenessState: successfulRun.livenessState,
+            runContextSnapshot: successfulRun.contextSnapshot,
+            durableAttemptCount,
+            now: recoveryNow,
+            idleMs: opts?.succeededInProgressIdleMs,
+            maxAttempts: opts?.succeededInProgressMaxAttempts,
+          });
+          if (decision.kind === "skip") {
+            result.skipped += 1;
+            continue;
+          }
+          if (decision.kind === "defer") {
+            opts?.onDeferredDeadline?.(decision.deferUntilMs);
+            result.successfulContinuationObserved += 1;
+            result.skipped += 1;
+            continue;
+          }
+          if (decision.kind === "escalate") {
+            const updated = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: "in_progress",
+              latestRun: successfulRun,
+              notice: buildNoRunningExecutionNoticeSeed({
+                status: "in_progress",
+                attempts: decision.attempt,
+              }),
+            });
+            if (updated) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              result.skipped += 1;
+            }
+            continue;
+          }
+
+          const sharedAllowance = continuationAllowance(
+            automaticAttempts.started,
+            recoveryNow,
+            automaticAttempts.all,
+          );
+          if (!sharedAllowance.allowed) {
+            opts?.onDeferredDeadline?.(sharedAllowance.retryAt.getTime());
+            result.skipped += 1;
+            continue;
+          }
+
+          const sweepWindowCutoff = recoveryNow.getTime() - 60_000;
+          while (
+            strandedSucceededRecoveryTimes.length > 0 &&
+            strandedSucceededRecoveryTimes[0]! <= sweepWindowCutoff
+          ) {
+            strandedSucceededRecoveryTimes.shift();
+          }
+          if (strandedSucceededRecoveryTimes.length >= strandedSucceededMaxPerSweep) {
+            opts?.onDeferredDeadline?.(strandedSucceededRecoveryTimes[0]! + 60_000);
+            result.skipped += 1;
+            continue;
+          }
+
+          const heldUntil = await automaticRunCreationHeldUntil(db, issue.companyId, {
+            issueId: issue.id,
+            sourceRunId: successfulRun.id,
+          });
+          if (heldUntil) {
+            opts?.onDeferredDeadline?.(heldUntil.getTime());
+            result.skipped += 1;
+            continue;
+          }
+
+          if (await isInvocationBudgetBlocked(issue, agentId)) {
+            result.skipped += 1;
+            continue;
+          }
+
+          const brakeSlot = await reserveAutomaticRunCreation(db, issue.companyId, {
+            issueId: issue.id,
+            sourceRunId: successfulRun.id,
+          });
+          if (brakeSlot.heldUntil) {
+            opts?.onDeferredDeadline?.(brakeSlot.heldUntil.getTime());
+            result.skipped += 1;
+            continue;
+          }
+
+          let queued: Awaited<ReturnType<typeof enqueueStrandedIssueRecovery>> = null;
+          try {
+            queued = await enqueueStrandedIssueRecovery({
+              issueId: issue.id,
+              agentId,
+              reason: "issue_continuation_needed",
+              retryReason: "issue_continuation_needed",
+              source: STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE,
+              retryOfRunId: successfulRun.id,
+              extraContext: {
+                strandedSucceededAttempt: decision.nextAttempt,
+                strandedSucceededMaxAttempts: decision.maxAttempts,
+                strandedSucceededSourceRunId: decision.episodeSourceRunId,
+              },
+            });
+          } catch (error) {
+            await brakeSlot.release();
+            throw error;
+          }
+          if (queued) {
+            strandedSucceededRecoveryTimes.push(recoveryNow.getTime());
+            result.continuationRequeued += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            await brakeSlot.release();
+            result.skipped += 1;
+          }
           continue;
         }
 
@@ -6815,6 +7127,13 @@ export function recoveryService(
       return { terminalized: false, status: run.status };
     }
 
+    const protectPreparation = crossProcessWorkEnabled() && run.runtimeMode === "native";
+    const preparationDeadline = protectPreparation ? await nativePreparationRetryAt(db, run) : null;
+    if (preparationDeadline) {
+      options?.onDeferredDeadline?.(preparationDeadline.getTime());
+      return { terminalized: false, status: run.status };
+    }
+
     const authority = issueTerminalStatus ? "issue_terminal" : "process_gone";
     const terminalStatus = issueTerminalStatus ?? "interrupted";
     const errorCode = issueTerminalStatus
@@ -6833,6 +7152,9 @@ export function recoveryService(
         eq(heartbeatRuns.status, "running"),
         eq(heartbeatRuns.runtimeMode, run.runtimeMode),
         nativeRunnerOwnershipNotHeldCondition(),
+        protectPreparation
+          ? notExists(selectUnreleasedNativePreparation(tx, run, sql`${heartbeatRuns.controllerProcess}->>'bootId'`))
+          : undefined,
         // Provider exit is expected while the native coordinator resumes a
         // session or copies its completed workspace back. The coordinator
         // owns those retries, including expired leases and future attempts.
@@ -6850,6 +7172,7 @@ export function recoveryService(
                     inArray(nativeRunFinalizations.phase, [
                       "observed", "workspace_finalizing", "ready_for_assessment",
                       "arbitrating", "retryable_failure",
+                      ...(crossProcessWorkEnabled() ? ["committed"] : []),
                     ]),
                   ),
                   and(

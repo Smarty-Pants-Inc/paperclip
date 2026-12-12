@@ -208,7 +208,7 @@ export function continuousReplyQuestionIds(result: Record<string, unknown>): Set
 
 export async function readHeldNativeTurnWork(db: Db, scope: { companyId: string; agentId: string; issueId: string; runId: string },
   options: { checkConfiguration?: boolean; settingsFingerprint?: string } = {}): Promise<{
-    endRequested: boolean; answered: Set<string>; unanswered: boolean; publishedItems?: string[]; settingsFingerprint?: string;
+    endRequested: boolean; answered: Set<string>; unanswered: boolean; settingsFingerprint?: string;
   } | null> {
   const [run] = await db.select({ resultJson: heartbeatRuns.resultJson, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId),
@@ -249,6 +249,5 @@ export async function readHeldNativeTurnWork(db: Db, scope: { companyId: string;
   const answered = continuousReplyQuestionIds(result);
   const unanswered = Object.entries(parseObject(result.queuedSteeringAcknowledgements))
     .some(([id, receipt]) => parseObject(receipt).status === "acknowledged" && !answered.has(id));
-  return { endRequested: result.heldNativeConfigurationEnd === true, answered, unanswered,
-    publishedItems: Object.keys(parseObject(result.continuousReplies)), settingsFingerprint };
+  return { endRequested: result.heldNativeConfigurationEnd === true, answered, unanswered, settingsFingerprint };
 }

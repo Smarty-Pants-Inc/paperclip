@@ -42,14 +42,16 @@ and write activity records. Required provider configuration lives in
 
 ## UI convention
 
-The editor appears only when explicit template metadata exists. Setup (including
-inline setup and OAuth) uses the current flow, without another wizard step. The
-Permissions page places **Agent instructions** after agent access and before
-Actions. It shows **Tell agents to use {provider}**, visible text, editing,
-**Reset to default** after changes, and an amber notice when off. Failed saves
-retain the draft. Agent Instructions includes a read-only **From connections**
-section with source links and an explanation of task-dependent availability.
-Disabled instructions remain inspectable there with an amber notice.
+The editor appears only when explicit template metadata exists, and lives on
+the connection's Permissions/settings page rather than during initial connection
+setup (new connections persist the catalog default automatically, and reconnect
+or OAuth return preserves saved settings). The Permissions page places **Agent
+instructions** after agent access and before Actions. It shows **Tell agents to
+use {provider}**, visible text, editing, **Reset to default** after changes, and
+an amber notice when off. Failed saves retain the draft. Agent Instructions
+includes a read-only **From connections** section with source links and an
+explanation of task-dependent availability. Disabled instructions remain
+inspectable there with an amber notice.
 
 ## Runtime delivery and compatibility
 
@@ -63,6 +65,10 @@ Prompt assembly checks access to candidate connections’ cached tools directly,
 using the same task restrictions and policy decisions as discovery. It does not
 enter the discovery queue, so queue saturation neither drops guidance nor replaces
 an otherwise compatible session. Revocation is still checked on every turn.
+If an otherwise visible GitHub connection cannot use the run’s managed GitHub
+identity, the prompt names the connection and explains why its instructions were
+omitted. The server logs the connection ID, run ID, and reason code. The notice
+does not include the omitted guidance or grant any access.
 
 Eligible blocks are sorted by connection ID. Each block identifies its
 connection, selected grant, optional template provenance, and declared public

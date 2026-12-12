@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { ActivityEvent, Issue, IssueComment, IssueRecentComments } from "@paperclipai/shared";
 import { activityApi, type RunForIssue } from "@/api/activity";
+import { detachInflightGet } from "@/api/client";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { prefetchIssueIdBatches } from "@/hooks/useIssueIdBatches";
@@ -16,6 +17,7 @@ export interface RecentIssueRunWindow {
   runs: RunForIssue[];
   hasEarlierRuns: boolean;
   earlierRun?: Pick<RunForIssue, "runId" | "status" | "resultJson"> | null;
+  earlierNativeFailedRunId?: string;
 }
 
 export function recentIssueActivityQueryKey(issueRef: string) {
@@ -26,9 +28,40 @@ export function recentIssueRunWindowQueryKey(issueRef: string) {
   return [...queryKeys.issues.runs(issueRef), "recent-window"] as const;
 }
 
+/** A Stop changed the run's row on the server. Read both history shapes again, from requests sent after it. */
+export function rereadRunHistory(client: QueryClient, ref: string) {
+  // The next history read must not join a request sent before the Stop.
+  detachInflightGet(`/issues/${ref}/runs?view=recent`);
+  detachInflightGet(`/issues/${ref}/runs`);
+  const recent = recentIssueRunWindowQueryKey(ref);
+  // A first read in flight was sent before the Stop, and invalidation only joins it. Let it land, then read again;
+  // a read already started by then was sent after the Stop, so join it rather than end it.
+  const afterFirstReads = [queryKeys.issues.runs(ref), recent].flatMap((queryKey) => {
+    const query = client.getQueryCache().find({ queryKey, exact: true });
+    return query && query.state.data === undefined && query.state.fetchStatus === "fetching" && query.promise
+      ? [query.promise.catch(() => undefined).then(() => client.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false }))]
+      : [];
+  });
+  // More messages open: nobody watches the recent window, but the thread still falls back to its rows.
+  void client.refetchQueries({ queryKey: recent, exact: true, type: "inactive" });
+  return Promise.all([client.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }), ...afterFirstReads]);
+}
+
 /** Base key of the batched input facts for the comments in the chat window. */
 export function issueCommentInputFactsQueryKey(issueRef: string) {
-  return [...queryKeys.issues.activity(issueRef), "comment-inputs"] as const;
+  return ["issues", "comment-inputs", issueRef] as const;
+}
+
+/** New IDs get their first read from useIssueIdBatches. A later receipt refreshes its existing batch. */
+export function invalidateCommentInputFacts(client: QueryClient, ref: string, commentId: string | null) {
+  const key = issueCommentInputFactsQueryKey(ref);
+  const batches = client.getQueryData<string[][]>([...key, "batch-ids"]);
+  const batch = commentId && batches?.find(ids => ids.includes(commentId));
+  if (commentId && !batch) return;
+  const filters = batch ? { queryKey: [...key, "batch", batch], exact: true } : { queryKey: [...key, "batch"] };
+  // An initial read already in flight can predate this receipt. Invalidation alone would join it.
+  void client.cancelQueries(filters);
+  void client.invalidateQueries(filters);
 }
 
 /** The saved (not optimistic) comment ids whose input facts the chat reads, sorted. */
@@ -118,6 +151,9 @@ export function buildRecentIssueRunWindow(
     hasEarlierRuns: !!omitted || retained,
   };
   const earlierRun = omitted ? { runId: omitted.runId, status: omitted.status, resultJson: omitted.resultJson } : retained ? previousEarlierRun : undefined;
+  if (omitted && omitted === recent[1] && omitted.runtimeMode === "native" && omitted.status === "failed") {
+    window.earlierNativeFailedRunId = omitted.runId;
+  }
   if (earlierRun) window.earlierRun = earlierRun;
   return window;
 }

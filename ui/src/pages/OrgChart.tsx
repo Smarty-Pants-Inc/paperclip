@@ -3,6 +3,7 @@ import { models as claudeModels } from "@paperclipai/adapter-claude-local";
 import { models as codexModels } from "@paperclipai/adapter-codex-local";
 import { composerDefaultModel, EFFORT_LABELS, readComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { OrgChartControls, type OrgChartActions } from "@/components/OrgChartControls";
+import { agentDisplayStatus } from "@/lib/agent-status-presentation";
 import { AgentCharacter } from "@/components/AgentCharacter";
 import { StarToggle } from "@/components/StarToggle";
 import { useResourceMemberships, useResourceMembershipMutation } from "@/hooks/useResourceMemberships";
@@ -589,8 +590,8 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
             const model = composerDefaultModel(agent);
             const modelLabel = (modelLabels.get(model) ?? model.split("/").pop() ?? model)
               .replace(/^(?:Claude|Codex)\s+/i, "");
-            const effort = agent ? readComposerRunSettings({ adapterConfig: agent.adapterConfig }, agent.adapterType, agent.adapterConfig).effort : null;
-            const status = (agent?.status ?? node.status).replace(/_/g, " ");
+            const effort = agent ? readComposerRunSettings({ adapterConfig: agent.adapterConfig }, agent.adapterType, agent.adapterConfig, true).effort : null;
+            const status = (agent ? agentDisplayStatus(agent) : node.status).replace(/_/g, " ");
             const statusLabel = status === "active" ? "Idle" : status.charAt(0).toUpperCase() + status.slice(1);
             const starPending = membershipMutation.isPending && membershipMutation.variables?.resourceId === node.id;
             const openAgent = () => navigate(agent ? agentUrl(agent) : `/agents/${node.id}`);
@@ -641,7 +642,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
                   <div className="org-card-title line-clamp-2 text-muted-foreground" title={agent?.title || roleLabel(node.role)}>
                     {agent?.title || roleLabel(node.role)}
                   </div>
-                  {node.leader && <div className="org-card-status truncate text-muted-foreground">{statusLabel}</div>}
+                  {(node.leader || status === "verifying") && <div className="org-card-status truncate text-muted-foreground">{statusLabel}</div>}
                 </div>
                 <div className="org-card-character flex min-h-0 items-center justify-center">
                   {node.leader ? (

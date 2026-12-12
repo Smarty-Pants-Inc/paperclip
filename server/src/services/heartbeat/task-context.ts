@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { nativeInputRevision } from "../native-runtime/native-turn-budget.js";
-import { and, eq, isNull } from "drizzle-orm";
-import { companies, issueThreadInteractions } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { companies } from "@paperclipai/db";
+import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
-import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
+import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
@@ -60,7 +60,6 @@ function readNonEmptyString(value: unknown): string | null {
 /** Rebuilds task prompt fields on the run's context; acquires no execution resources. */
 export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskContextInput) {
   const { run, agent } = input;
-  const adapterConfig = parseObject(agent.adapterConfig);
   const { issueRef, issueContext, context, taskSession } = input.task;
   const { trustPreset, experimentalInstanceSettings } = input.policy;
   const { issuesSvc, getPinnedSkillTestContext } = input.services;
@@ -160,10 +159,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         })
       : null;
   context.executionContinuation = executionContinuation;
-  // Server-owned canonical revisions, before provider/review projections.
-  // Always replace caller context; no message body goes into the fingerprint.
-  context.nativeInputRevision = agent.adapterType === "paperclip_runner" && issueRef && executionContinuation
-    ? nativeInputRevision(issueRef, executionContinuation.messages) : undefined;
+  let parkedWithheld: string[] = [];
   const paperclipWakePayload = await buildPaperclipWakePayload({
     db,
     companyId: agent.companyId,
@@ -171,6 +167,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     runId: run.id,
     contextSnapshot: context,
     wakeCommentRows,
+    onParkedInputOpening: ({ withheldCommentIds, ...opening }) => {
+      context.parkedInputOpening = { runId: run.id, ...opening };
+      parkedWithheld = withheldCommentIds;
+    },
     continuationSummary,
     issueSummary: issueRef
       ? {
@@ -274,22 +274,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     : [];
   const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
   const interactionId = readNonEmptyString(context.interactionId);
-  const [welcome] = onboardingChat && issueRef && interactionId
+  const welcome = onboardingChat && issueRef && interactionId
     && context.interactionKind === "ask_user_questions" && context.interactionStatus === "answered"
-    ? await db.select({ result: issueThreadInteractions.result }).from(issueThreadInteractions).where(and(
-        eq(issueThreadInteractions.id, interactionId),
-        eq(issueThreadInteractions.companyId, agent.companyId),
-        eq(issueThreadInteractions.issueId, issueRef.id),
-        eq(issueThreadInteractions.idempotencyKey, `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issueRef.id}`),
-        eq(issueThreadInteractions.kind, "ask_user_questions"),
-        eq(issueThreadInteractions.status, "answered"),
-        isNull(issueThreadInteractions.createdByAgentId),
-        isNull(issueThreadInteractions.createdByUserId),
-      ))
-    : [];
-  const startingPoint = welcome?.result && "answers" in welcome.result
-    ? welcome.result.answers.find(answer => answer.questionId === "what_next")?.optionIds[0]
-    : undefined;
+    ? await readOnboardingWelcomeAnswer(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, interactionId })
+    : null;
   const taskMarkdownInput = {
     companyPrefix: chatCompany?.issuePrefix,
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
@@ -382,7 +370,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       ? await getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : null,
     onboardingChat,
-    onboardingStartingPoint: startingPoint,
+    onboardingStartingPoint: welcome?.startingPoint,
+    interviewLookup: welcome?.workLookup,
     onboardingGreeting: context.wakeReason === "onboarding_chat_greeting",
     issue: issueRef
       ? {
@@ -398,6 +387,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       : null,
     ancestors: issueAncestors,
     wakeComment: safeWakeCommentContext,
+    ...(parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? { wakeComment: null } : {}),
     wakeComments: safeWakeComments,
     attachmentOmissions: paperclipWakePayload?.attachmentOmissions,
     addressedInteraction: paperclipWakePayload?.addressedInteraction ?? null,
@@ -489,6 +479,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   } else {
     delete context.paperclipWakeComment;
   }
+  if (parkedWithheld.includes(String(safeWakeCommentContext?.id))) delete context.paperclipWakeComment;
   if (taskMarkdown) {
     context.paperclipTaskMarkdown = taskMarkdown;
   } else {
@@ -577,5 +568,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
+  if (parkedWithheld.includes(String(safeWakeCommentContext?.id)))
+    return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext: null, pinnedSkillTest };
   return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
 }

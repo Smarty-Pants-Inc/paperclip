@@ -1,9 +1,12 @@
+import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
+import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
+import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
-import { notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
+import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { notifyExternalConversationSettlement } from "../../../services/external-conversation-settlement-notifications.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
@@ -19,6 +22,7 @@ import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
+import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
@@ -27,6 +31,7 @@ import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
+import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -59,10 +64,11 @@ import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } fr
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
-import { issueService } from "../../../services/issues.js";
+import { issueService, resolveChatOriginPublicationBindings } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation, undeliveredLegacyUserCommentIds } from "../../../services/explicit-native-continuation.js";
+import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
@@ -298,7 +304,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
-          .orderBy(asc(agentWakeupRequests.requestedAt))
+          .orderBy(...wakeDispatchOrder)
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
@@ -309,6 +315,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         if (conversationId && candidate.queuedCommentIds.length > 0 && await splitOtherConversationMessages(tx, row, {
           companyId, issueId, conversationId, queuedCommentIds: candidate.queuedCommentIds, payload: candidate.payload,
         })) continue;
+        if (await retireStoppedNativeStatusRetry(tx, row)) continue;
         try {
           const authorizedFailedChatRetry = await authorizeFailedChatRunRetryWake(
             db,
@@ -634,6 +641,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async finalizePromotedWake(input) {
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
+      await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
+        wakeId: input.wakeId, context: input.contextSnapshot });
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -913,6 +922,33 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
   };
 }
 
+const RETRYABLE_FAILED_STATUSES = ["failed", "timed_out", "interrupted"];
+const RUN_STOP_RESULT_KEYS = ["personStop", "cancellation", "startupCancellation", "nativeCancellation", "executionCancellation"];
+async function ownRetryTheDrainPromotes(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
+  issue: IssueRow, isolationPending: boolean): Promise<string | null> {
+  if (run.runtimeMode !== "native" || !RETRYABLE_FAILED_STATUSES.includes(run.status) || isolationPending
+    || issue.assigneeAgentId !== run.agentId || ["done", "cancelled"].includes(issue.status)
+    || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run) || isGovernancePauseStop(run)
+    || RUN_STOP_RESULT_KEYS.some(key => run.resultJson?.[key] !== undefined)) return null;
+  const own = await unstartedNativeStatusRetryWhere(tx, { companyId: run.companyId, issueId: issue.id, agentId: run.agentId,
+    sourceRunIds: [run.id] });
+  const parked = own ? await tx.select({ id: agentWakeupRequests.id, own: sql<boolean>`coalesce(${own}, false)`,
+    actor: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(2) : [];
+  const w = parked.length === 1 && parked[0]!.own && parked[0]!.actor?.startsWith("native-status-wake-dispatch:") ? parked[0]! : null;
+  if (!w) return null;
+  const [held] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+    or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`))).limit(1);
+  if (held || await getExecutionBlocker(tx, issue.companyId, issue.id)) return null;
+  const agent = await buildTransaction(tx, deps, db, run).findInvokableAgent({ companyId: run.companyId, agentId: run.agentId });
+  if (agent?.invokable !== true || await issueTreeControlService(tx).getActivePauseHoldGate(run.companyId, issue.id)) return null;
+  if ((await resolveChatOriginPublicationBindings(tx, run.companyId, issue.id, run.id)).length) return null;
+  return await personStoppedRun(tx, run) ? null : w.id;
+}
+
 async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
   const applies =
     run.runtimeMode === "native" &&
@@ -995,9 +1031,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       cause: "native_continuation_requires_reconciliation",
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}) },
-      // The fresh-continuation fallback settles this hold unless its cause is
-      // the person's; the text never asks anyone to repair the run.
-      nextAction: "The run stopped before it finished. Paperclip continues the task from its last saved work.",
+      nextAction: "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,
@@ -1110,7 +1144,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
               : []),
           ),
         )
-        .orderBy(asc(agentWakeupRequests.requestedAt))
+        .orderBy(...wakeDispatchOrder)
         .limit(1)
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
@@ -1137,14 +1171,26 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       )).limit(1);
       if (!candidate) throw new Error("wake-queue: the coalesce target run was not found for this company");
       if (candidate.agentId !== input.agentId) return null;
-      const [primary] = candidate.wakeupRequestId ? await tx.select().from(agentWakeupRequests).where(and(
+      const lockPrimary = async () => candidate.wakeupRequestId ? await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.id, candidate.wakeupRequestId), eq(agentWakeupRequests.companyId, input.companyId),
         eq(agentWakeupRequests.agentId, input.agentId),
       )).for("update").limit(1) : [];
-      const [current] = await tx.select().from(heartbeatRuns).where(and(
+      const lockRun = () => tx.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, candidate.id), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, input.agentId),
       )).for("update").limit(1);
+      // A started run's own bound wake is locked after the run, as terminal projection takes them (with no
+      // task lock); a still-queued (or scheduled) run's wake before it, as every queue route does. Under
+      // this issue lock a queued run cannot start, and a running one can only end.
+      let primary: typeof agentWakeupRequests.$inferSelect | undefined;
+      let current: typeof heartbeatRuns.$inferSelect | undefined;
+      if (candidate.status === "running") {
+        [current] = await lockRun();
+        [primary] = await lockPrimary();
+      } else {
+        [primary] = await lockPrimary();
+        [current] = await lockRun();
+      }
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message
@@ -1574,11 +1620,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
           run.processPid === null && run.processGroupId === null &&
           cancellation?.source === "operator" && cancellation.expected;
+        runSnapshot.configurationRestored = Boolean(issueRow && await projectGitAuthorizationService(tx as unknown as Db)
+          .hasAcceptedPreparationAuthorization(input.companyId, issueRow.id, run));
         const preDrainFacts: PreDrainFacts = {
           issueRowPresent: issueRow !== null,
           executionRunIdMatchesRun: !issueRow || !issueRow.executionRunId || issueRow.executionRunId === run.id,
           isWorkspaceValidationFailedRun: isWorkspaceValidationFailedRun(run),
-          isConfigurationIncompleteFailedRun: isConfigurationIncompleteFailedRun(run),
+          isConfigurationIncompleteFailedRun: !runSnapshot.configurationRestored && isConfigurationIncompleteFailedRun(run),
           issueStatus: issueRow?.status ?? "",
           hasAssigneeUser: Boolean(issueRow?.assigneeUserId),
           assigneeAgentMatchesRunAgent: issueRow?.assigneeAgentId === run.agentId,
@@ -1666,14 +1714,16 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // A native run blocked for a rejected model or incomplete configuration waits for that
         // change and a retry. The provider refused the request, so there is no execution to
         // reconcile; a reconciliation incident would also hide the run's Retry.
-        if (!handoffAssigneeAgentId && run.runtimeMode === "native" && isConfigurationIncompleteFailedRun(run)
+        if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && run.runtimeMode === "native" && isConfigurationIncompleteFailedRun(run)
           && issueRow.status === "blocked" && issueRow.assigneeAgentId === run.agentId) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
-        if (!handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
-          && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
+        const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run);
+        const ownRetryId = holdBranch ? await ownRetryTheDrainPromotes(tx, deps, db, run, issueRow,
+          Boolean(isolatedReplacement && isolatedReplacement.continuationPending)) : null;
+        if (holdBranch && !ownRetryId && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
@@ -1700,6 +1750,9 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
           recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}) };
         const result = await fn(locked, { host: buildHost(tx, deps), transaction: buildTransaction(tx, deps, db, run) });
+        if (ownRetryId && (result.outcome.kind !== "promoted" || result.outcome.run.wakeupRequestId !== ownRetryId)) {
+          await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now);
+        }
         // Explicit retry admission requires the exact source's task claim.
         // Preserve it only when the existing queue-first recovery policy
         // requests that retry. The clear/restore stays inside this task lock.
@@ -1732,7 +1785,7 @@ export function createFreshIssueRunStore(
         return receipt;
       }
       const [receipt] = await tx.update(agentWakeupRequests).set({
-        payload: input.payload, status: "queued", error: null, finishedAt: null, updatedAt: new Date(),
+        payload: preserveWakeDispatchSlot(input.payload), status: "queued", error: null, finishedAt: null, updatedAt: new Date(),
       }).where(and(
         eq(agentWakeupRequests.id, input.wakeId),
         eq(agentWakeupRequests.companyId, companyId),
@@ -1762,7 +1815,7 @@ export function createFreshIssueRunStore(
             eq(agentWakeupRequests.status, "deferred_issue_execution"),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
             receiptScope.kind === "exact" ? eq(agentWakeupRequests.id, receiptScope.wakeId) : undefined,
-          )).orderBy(asc(agentWakeupRequests.requestedAt))
+          )).orderBy(...wakeDispatchOrder)
         : [];
       const blocked = candidates.length > 0 && checkExecutionBlocker && await (
         conversationResetCommentId
@@ -1778,6 +1831,7 @@ export function createFreshIssueRunStore(
       return notifyChatRunMilestones(tx, { companyId, issueId });
     },
     async insertQueuedRun(seed) {
+      await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
       const [run] = await tx.insert(heartbeatRuns).values({
         ...seed, companyId, status: "queued",
       }).returning();
@@ -1798,9 +1852,23 @@ export function createFreshIssueRunStore(
         await tx.update(agentWakeupRequests).set({
           status: "coalesced", runId, finishedAt: new Date(), updatedAt: new Date(),
         }).where(and(inCompany, inArray(agentWakeupRequests.id, adopted.wakeIds)));
-        await tx.update(agentWakeupRequests).set({ payload: adopted.payload }).where(primaryReceipt);
+        await tx.update(agentWakeupRequests).set({ payload: preserveWakeDispatchSlot(adopted.payload) }).where(primaryReceipt);
       }
       if (primary?.issueId) await upsertParkedAgentMessageNotice(tx, { companyId, issueId: primary.issueId });
+    },
+    orderCommentIds(issueId, commentIds) {
+      return inSavedOrder(tx, companyId, issueId, commentIds);
+    },
+    async bindCarriedReceipt(wakeId, runId) {
+      const [run] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "queued")));
+      if (!run || !queuedCommentIdsFromRunContext({ wakeCommentIds: run.context?.carriedQuestionCommentIds }).length) return;
+      const [receipt] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wakeId)));
+      const ids = queuedCommentIdsFromRunContext(run.context);
+      if (!receipt || !queuedCommentIdsFromWakePayload(receipt.payload).length || !ids.length) return;
+      await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(receipt.payload, ids), updatedAt: new Date() })
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wakeId)));
     },
   };
 }

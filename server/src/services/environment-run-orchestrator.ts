@@ -18,10 +18,13 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  * and transport logic.
  */
 
-import { environmentLeases, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
+import { setTimeout as delay } from "node:timers/promises";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
-import { remoteRecoveryLeaseMismatch, type RemoteRecoveryLeaseMismatchField } from "./native-runtime/remote-recovery-lease-mismatch.js";
+import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
+  type RemoteRecoveryLeaseMismatchField, type TerminatedRemoteAllocation } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
@@ -43,11 +46,13 @@ import {
   resolveWarmRunnerIdleTimeoutMsForRun,
 } from "./runner-environment-lifecycle.js";
 import { assertEnvironmentCompanyBinding, environmentService, toEnvironmentLease } from "./environments.js";
+import { withLeaseReadState, type LeaseReadState } from "./lease-metadata-read-state.js";
 import {
   environmentRuntimeService,
   buildEnvironmentLeaseContext,
   type EnvironmentRuntimeLeaseRecord,
   type EnvironmentRuntimeService,
+  type PredecessorStopArbitration,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
 import { REUSABLE_SANDBOX_RESUME_BUDGET_MS, retryTransientResumeCall } from "./reusable-sandbox-resume-replacement.js";
@@ -170,9 +175,84 @@ function formatProvisionFailureDetail(result: {
   return detail ? `${status}: ${detail}` : status;
 }
 
+/**
+ * A finished run in the same scope can end with a stop its provider confirms
+ * only after the stop call's deadline. Its lease then stays `pending_cleanup`
+ * until the cleanup sweep's next attempt, minutes later, and the next run in
+ * that scope gets a new sandbox and refuses the session's backup
+ * (`backup_without_reusable_lease`). When the scope's newest reusable lease is
+ * such a stop, the acquisition defers its choice of box, never under the
+ * workspace source fence: preparation returns a plan, the stop attempt in
+ * flight is observed outside the fence, and on a miss the caller claims at
+ * most one targeted stop-only attempt in a short fresh fence and makes it
+ * outside, clipped to the one deadline. An older pending stop is left to the
+ * sweep: the sandbox of the scope's last run is the one to resume.
+ */
+const PREDECESSOR_STOP_ARBITRATION_MS = 65_000;
+
+export type PredecessorStopPlan = {
+  companyId: string; environmentId: string; heartbeatRunId: string; agentId: string;
+  issueId: string | null; executionWorkspaceId: string | null;
+  leaseId: string; predecessorRunId: string;
+  /** One deadline for the whole arbitration, `performance.now()` milliseconds. */
+  deadlineAt: number; enteredAt: number;
+};
+type PredecessorStopScope = Pick<PredecessorStopPlan, "companyId" | "environmentId" | "heartbeatRunId" | "agentId"
+  | "issueId" | "executionWorkspaceId">;
+
+async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
+  const [newest] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata,
+    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
+      eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+    .where(and(
+      eq(environmentLeases.companyId, scope.companyId),
+      eq(environmentLeases.environmentId, scope.environmentId),
+      eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+      ne(environmentLeases.heartbeatRunId, scope.heartbeatRunId),
+      scope.executionWorkspaceId
+        ? eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId)
+        : and(isNull(environmentLeases.executionWorkspaceId), eq(environmentLeases.issueId, scope.issueId!)),
+      sql`${environmentLeases.metadata}->>'agentId' = ${scope.agentId}`,
+    ))
+    .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.createdAt))
+    .limit(1);
+  const pendingStop = Boolean(newest && newest.runId && newest.status === "pending_cleanup"
+    && Object.hasOwn(newest.metadata ?? {}, SANDBOX_STOP_AND_RETAIN_KEY)
+    && ["succeeded", "failed", "cancelled", "timed_out"].includes(newest.runStatus));
+  return newest ? { ...newest, pendingStop, inFlight: newest.metadata?.pendingCleanupInFlight === true } : null;
+}
+
+/** Outside any fence: the predecessor stop's state as its owner leaves it. `owned` is an attempt in flight, or a
+ * run that still holds another active lease (its run-end release is still to come). */
+async function observePredecessorStop(db: Db, plan: PredecessorStopPlan) {
+  const newest = await newestScopedReusableLease(db, plan);
+  if (newest?.id !== plan.leaseId) return "superseded" as const;
+  if (!newest.pendingStop) return "settled" as const;
+  if (newest.inFlight) return "owned" as const;
+  const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, plan.companyId), eq(environmentLeases.heartbeatRunId, plan.predecessorRunId),
+    eq(environmentLeases.status, "active"))).limit(1);
+  return active ? "owned" as const : "missed" as const;
+}
+
 // ---------------------------------------------------------------------------
 // Service factory
 // ---------------------------------------------------------------------------
+
+/** The lease state a whole-metadata write from this copy may replace: status, cleanup attempt and lease controller. */
+function readLeaseState(lease: EnvironmentLease): LeaseReadState {
+  const attempt = lease.metadata?.pendingCleanupAttemptId;
+  return { status: lease.status, pendingCleanupAttemptId: typeof attempt === "string" && attempt.length > 0 ? attempt : null,
+    leaseController: lease.metadata?.leaseController ?? null };
+}
+
+/** The provider attests on the lease that it renews this run's box while the run holds it. */
+function providerRenewsLeaseForRun(metadata: Record<string, unknown> | null | undefined, runId: string | null | undefined) {
+  const renewal = metadata?.runLeaseRenewal as { runId?: unknown; until?: unknown } | undefined;
+  return typeof runId === "string" && renewal?.runId === runId
+    && typeof renewal.until === "number" && Number.isFinite(renewal.until) && renewal.until > Date.now();
+}
 
 export function environmentRunOrchestrator(
   db: Db,
@@ -240,6 +320,7 @@ export function environmentRunOrchestrator(
     adapterType: string | null;
     warmRunnerIdleTimeoutMs?: number;
     runnerReconnectGraceMs?: number;
+    predecessorStopArbitration?: PredecessorStopArbitration;
   }): Promise<EnvironmentRuntimeLeaseRecord> {
     try {
       // Restart-chaos EP1 only; disarmed (always in production) this is one null check.
@@ -302,6 +383,113 @@ export function environmentRunOrchestrator(
     }
   }
 
+  async function resolveRunEnvironment(input: Parameters<typeof acquireForRun>[0]) {
+    const selectedEnvironment = await resolveEnvironment({
+      companyId: input.companyId,
+      selectedEnvironmentId: input.selectedEnvironmentId,
+      localEnvironmentId: input.localEnvironmentId,
+    });
+
+    // The remote-sandbox warm default needs a provider that keeps reusable
+    // leases. Probe it only for a run the default can apply to; every other
+    // run resolves without it, exactly as before.
+    const reusableLeaseSupported = runnerLifecycleDefaultNeedsLeaseProbe(
+      selectedEnvironment, input.adapterType, input.adapterConfig, input.admittedLifecycleMode, input.managedAiCredentialIdentity,
+    ) && await Promise.resolve(environmentRuntime.providerSupportsReusableLeases?.(selectedEnvironment)).then(
+      (supported) => supported === true, () => false);
+    const lifecycleDefaultContext = { reusableLeaseSupported, managedAiCredentialIdentity: input.managedAiCredentialIdentity };
+    const environment = resolveRunnerEnvironmentForRun(
+      selectedEnvironment, input.adapterType, input.adapterConfig, input.admittedLifecycleMode, input.managedAiCredentialIdentity,
+      lifecycleDefaultContext,
+    );
+    return { selectedEnvironment, environment, lifecycleDefaultContext };
+  }
+
+  /**
+   * A plan when this ordinary reusable sandbox acquisition would choose its box
+   * while the scope's newest lease is a finished predecessor's pending stop.
+   * Read under the caller's fence; the caller then leaves the fence and calls
+   * `arbitratePredecessorStop`. Any failure here means no plan.
+   */
+  async function planPredecessorStop(input: Parameters<typeof acquireForRun>[0]): Promise<PredecessorStopPlan | null> {
+    if (input.reattachRemoteLease || input.recoverPluginTask || (!input.persistedExecutionWorkspace && !input.issueId)) return null;
+    const enteredAt = performance.now();
+    try {
+      const { environment } = await resolveRunEnvironment(input);
+      if (environment.driver !== "sandbox" || environment.config.reuseLease !== true) return null;
+      const scope = { companyId: input.companyId, environmentId: environment.id, heartbeatRunId: input.heartbeatRunId,
+        agentId: input.agentId, issueId: input.issueId, executionWorkspaceId: input.persistedExecutionWorkspace?.id ?? null };
+      const newest = await newestScopedReusableLease(db, scope);
+      if (!newest?.pendingStop || !newest.runId) return null;
+      return { ...scope, leaseId: newest.id, predecessorRunId: newest.runId,
+        enteredAt, deadlineAt: enteredAt + PREDECESSOR_STOP_ARBITRATION_MS };
+    } catch (error) {
+      logger.warn({ err: error, runId: input.heartbeatRunId }, "predecessor sandbox stop check failed; acquiring as before");
+      return null;
+    }
+  }
+
+  /**
+   * Outside the source fence. The attempt in flight belongs to its owner and is
+   * only observed; if it confirms, no second stop is made. On a miss, with time
+   * left, `claimFence` re-enters a short fresh fence (and rechecks the caller's
+   * authority) for one targeted claim, which commits before the provider call.
+   * The call is clipped to the deadline and settled only by its attempt id: a
+   * late reply grants nothing, and the lease stays pending for the sweep.
+   */
+  async function arbitratePredecessorStop(plan: PredecessorStopPlan, options: {
+    signal?: AbortSignal; claimFence: <T>(claim: () => Promise<T>) => Promise<T>;
+  }): Promise<PredecessorStopArbitration> {
+    const elapsed = () => Math.round(performance.now() - plan.enteredAt);
+    const log = { runId: plan.heartbeatRunId, predecessorRunId: plan.predecessorRunId, leaseId: plan.leaseId };
+    // One loop, outside any fence, until the stop settles, is superseded, our one attempt ends, or D passes.
+    // A declined claim is not a decision: the owner is observed again, and a new claim waits for a change.
+    let last: string | null = null;
+    let declined = false;
+    for (;;) {
+      options.signal?.throwIfAborted();
+      const observed = await observePredecessorStop(db, plan);
+      const remaining = plan.deadlineAt - performance.now();
+      if (observed !== last) logger.info({ ...log, observed, atMs: elapsed() }, "predecessor sandbox stop observed");
+      if (observed === "owned") declined = false;
+      last = observed;
+      if (observed === "superseded" || observed === "settled" || remaining <= 0) break;
+      if (observed === "missed" && !declined) {
+        const claim = await options.claimFence(async () => {
+          const newest = await newestScopedReusableLease(db, plan);
+          if (newest?.id !== plan.leaseId || !newest.pendingStop || newest.inFlight || plan.deadlineAt <= performance.now()) return null;
+          // The run-end release acts on the run's leases; a run with an active lease is left to it.
+          const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+            eq(environmentLeases.companyId, plan.companyId), eq(environmentLeases.heartbeatRunId, plan.predecessorRunId),
+            eq(environmentLeases.status, "active"))).limit(1);
+          return active ? null : environmentRuntime.claimPredecessorStopOnly({ companyId: plan.companyId, leaseId: plan.leaseId,
+            heartbeatRunId: plan.predecessorRunId });
+        });
+        logger.info({ ...log, claimed: Boolean(claim), atMs: elapsed() }, "predecessor sandbox stop claim");
+        if (!claim) { declined = true; continue; }
+        if (options.signal?.aborted || plan.deadlineAt <= performance.now()) {
+          // The owned attempt is settled without a receipt before any exit: no call after abort or the deadline.
+          await environmentRuntime.abandonClaimedStopOnly(claim);
+          logger.info({ ...log, atMs: elapsed() }, "predecessor sandbox stop claim settled without a call");
+        } else {
+          logger.info({ ...log, remainingMs: Math.floor(plan.deadlineAt - performance.now()), atMs: elapsed() },
+            "predecessor sandbox stop dispatching");
+          const confirmed = await environmentRuntime.confirmClaimedStopOnly(claim, { deadlineAt: plan.deadlineAt,
+            ...(options.signal ? { signal: options.signal } : {}) }).catch((error: unknown) => {
+            logger.info({ ...log, err: error }, "predecessor sandbox stop is still unconfirmed; acquiring as before");
+            return false;
+          });
+          logger.info({ ...log, confirmed, atMs: elapsed() }, "predecessor sandbox stop settled");
+        }
+        break;
+      }
+      await delay(Math.min(500, remaining), undefined, options.signal ? { signal: options.signal } : undefined);
+    }
+    options.signal?.throwIfAborted();
+    // Selection rechecks that this lease is still the scope's newest before the arbitration counts.
+    return { deadlineAt: plan.deadlineAt, leaseId: plan.leaseId };
+  }
+
   /**
    * Full acquisition flow: resolve environment, acquire lease, resolve transport.
    * This is the primary entry point for heartbeat run setup.
@@ -322,31 +510,18 @@ export function environmentRunOrchestrator(
     runnerTaskProjectIds?: readonly string[];
     runnerTaskResumeSessionId?: string | null;
     /** Existing live runner recovery must use its original active lease, including ephemeral leases. */
-    reattachRemoteLease?: { kind?: "sandbox"; leaseId: string; providerLeaseId: string; remoteCwd: string }
+    reattachRemoteLease?: { kind?: "sandbox"; leaseId: string; providerLeaseId: string; remoteCwd: string;
+      /** A retired Runner's exit is owed: on an absence reply, ask the provider whether this allocation terminated. */
+      observeTermination?: true }
       | { kind: "plugin_task"; leaseId: string; preparation?: true };
     /** A new controller must stop the previous plugin task before allocating a replacement. */
     recoverPluginTask?: boolean;
     replacementWorkspaceCreation?: string;
+    /** Set after `arbitratePredecessorStop`: its result is final, and the settling wait shares its deadline. */
+    predecessorStopArbitration?: PredecessorStopArbitration;
   }): Promise<EnvironmentAcquisitionResult> {
     // Step 1: Resolve environment
-    const selectedEnvironment = await resolveEnvironment({
-      companyId: input.companyId,
-      selectedEnvironmentId: input.selectedEnvironmentId,
-      localEnvironmentId: input.localEnvironmentId,
-    });
-
-    // The remote-sandbox warm default needs a provider that keeps reusable
-    // leases. Probe it only for a run the default can apply to; every other
-    // run resolves without it, exactly as before.
-    const reusableLeaseSupported = runnerLifecycleDefaultNeedsLeaseProbe(
-      selectedEnvironment, input.adapterType, input.adapterConfig, input.admittedLifecycleMode, input.managedAiCredentialIdentity,
-    ) && await Promise.resolve(environmentRuntime.providerSupportsReusableLeases?.(selectedEnvironment)).then(
-      (supported) => supported === true, () => false);
-    const lifecycleDefaultContext = { reusableLeaseSupported, managedAiCredentialIdentity: input.managedAiCredentialIdentity };
-    const environment = resolveRunnerEnvironmentForRun(
-      selectedEnvironment, input.adapterType, input.adapterConfig, input.admittedLifecycleMode, input.managedAiCredentialIdentity,
-      lifecycleDefaultContext,
-    );
+    const { selectedEnvironment, environment, lifecycleDefaultContext } = await resolveRunEnvironment(input);
 
     if (input.recoverPluginTask && environment.driver === "plugin" && input.adapterType === "paperclip_runner") {
       const prior = await db.select().from(environmentLeases).where(and(
@@ -396,6 +571,7 @@ export function environmentRunOrchestrator(
       adapterType: input.adapterType ?? null,
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
+      ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;
     let sandboxLeaseAcquisition: SandboxLeaseAcquisition | undefined;
@@ -415,7 +591,16 @@ export function environmentRunOrchestrator(
           lease.executionWorkspaceId !== (input.persistedExecutionWorkspace?.id ?? null) ||
           lease.metadata?.agentId !== input.agentId ? "lease_scope"
         : lease.status !== "active" || lease.releasedAt !== null || lease.cleanupStatus !== null ? "lease_status"
-        : lease.expiresAt !== null && new Date(lease.expiresAt).getTime() <= Date.now() ? "lease_expired"
+        // The stored expiry is the provider's deadline at acquire. A provider that
+        // renews the box while this run holds it says so on the lease
+        // (`runLeaseRenewal` naming this run, within its cap) and does not write
+        // the renewed deadline back, so a long turn outlives the stored value.
+        // For that lease only, the exact resume below proves the allocation; its
+        // confirmed absence is still the named `lease_expired`. Every other lease,
+        // including a plugin task's requested deadline, keeps the stored expiry.
+        : lease.expiresAt !== null && new Date(lease.expiresAt).getTime() <= Date.now()
+          && !(expected.kind !== "plugin_task" && providerRenewsLeaseForRun(lease.metadata, input.heartbeatRunId))
+          ? "lease_expired"
         : expected.kind === "plugin_task"
           ? environment.driver !== "plugin" ? "environment_driver"
             : input.adapterType !== "paperclip_runner" ? "adapter_type"
@@ -435,22 +620,30 @@ export function environmentRunOrchestrator(
         // controller was offline. Ready the exact lease under its lifecycle
         // budget before short preparation commands (such as project-auth
         // checks) can run. This API cannot acquire a replacement.
+        // An absence reply does not prove the allocation ended: a provider can
+        // send it while the box still exists. Only the provider's observation of
+        // this exact allocation as stopped or destroyed is attached as that proof.
+        const absent = async () => withTerminatedRemoteAllocation(remoteRecoveryLeaseMismatch("environment_resume", "lease_expired"),
+          !expected.observeTermination ? null : await Promise.resolve(environmentRuntime.inspectRunLeaseAllocation?.({ environment, lease }))
+            .then((observed): TerminatedRemoteAllocation | null => observed && observed.providerLeaseId === expected.providerLeaseId
+              && (observed.state === "stopped" || observed.state === "destroyed")
+              ? { providerLeaseId: observed.providerLeaseId, state: observed.state } : null, () => null));
         const resumed = await retryTransientResumeCall({ budgetMs: reattachResumeRetryBudgetMs, scope: "known_host",
           call: timeoutMs => environmentRuntime.resumeRunLease({
             environment, lease, requestedCwd: expected.remoteCwd, ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             ...(warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs } : {}),
             ...(runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs } : {}),
-          }) }).catch((error: unknown) => {
+          }) }).catch(async (error: unknown) => {
           // Confirmed provider absence is a named lease mismatch; other
           // failures (for example a transient refusal) keep their own error.
-          if (error instanceof RetainedSandboxAbsentError) throw remoteRecoveryLeaseMismatch("environment_resume", "lease_expired");
+          if (error instanceof RetainedSandboxAbsentError) throw await absent();
           throw error;
         });
         if (!resumed) throw remoteRecoveryLeaseMismatch("environment_resume", "lease");
         if (resumed.providerLeaseId !== expected.providerLeaseId) {
           throw remoteRecoveryLeaseMismatch("environment_resume", "provider_lease_id");
         }
-        if (resumed.metadata?.expired === true) throw remoteRecoveryLeaseMismatch("environment_resume", "lease_expired");
+        if (resumed.metadata?.expired === true) throw await absent();
         // Resume confirms allocation readiness. Its optional metadata may
         // describe the allocation root; keep the validated lease's workspace.
         const restartMetadata = sandboxRestartMetadata(lease, resumed);
@@ -606,9 +799,9 @@ export function environmentRunOrchestrator(
             projectId: repository.projectId ?? null, projectWorkspaceId: repository.projectWorkspaceId ?? null,
             repoUrl: repository.repoUrl, repoRef: repository.ref })),
       };
-      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, {
+      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, withLeaseReadState({
         ...lease.metadata, remoteCwd: prepared.remoteRoot, workspaceRealization,
-      });
+      }, readLeaseState(lease)));
       if (!updatedLease) throw new Error("Remote workspace lease disappeared during preparation");
       lease = updatedLease;
       persistedExecutionWorkspace = await executionWorkspacesSvc.getStoredById(companyId, prepared.workspace.id);
@@ -629,14 +822,16 @@ export function environmentRunOrchestrator(
       if (environment.driver !== "plugin" || adapterType !== "paperclip_runner" || lease.metadata?.pluginId !== binding.pluginId || !await environmentRuntime.supportsTasks({ lease })) {
         throw new EnvironmentRunError("workspace_realization_failed", "The execution plugin cannot access this managed workspace.", { environmentId: environment.id });
       }
-      const updated = await environmentsSvc.updateLeaseMetadata(lease.id, { ...lease.metadata, workspaceProvider: binding });
+      const updated = await environmentsSvc.updateLeaseMetadata(lease.id,
+        withLeaseReadState({ ...lease.metadata, workspaceProvider: binding }, readLeaseState(lease)));
       if (!updated) throw new Error("Workspace execution lease disappeared");
       lease = updated;
     }
     const freshWorkspace = freshWorkspaceSchema.safeParse(persistedExecutionWorkspace?.metadata?.workspaceProviderFresh ??
       persistedExecutionWorkspace?.metadata?.runnerTaskFreshWorkspace);
     if (environment.driver === "plugin" && freshWorkspace.success) {
-      const updated = await environmentsSvc.updateLeaseMetadata(lease.id, { ...lease.metadata, freshWorkspace: freshWorkspace.data });
+      const updated = await environmentsSvc.updateLeaseMetadata(lease.id,
+        withLeaseReadState({ ...lease.metadata, freshWorkspace: freshWorkspace.data }, readLeaseState(lease)));
       if (!updated) throw new Error("Workspace execution lease disappeared");
       lease = updated;
     }
@@ -766,7 +961,9 @@ export function environmentRunOrchestrator(
         ...(lease.metadata ?? {}),
         workspaceRealization,
       };
-      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, nextLeaseMetadata);
+      // Writes only while the lease is still in the state this copy was read in. If another controller
+      // moved it on (a destroy claim, a reacquisition), nothing is written over that claim.
+      const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, withLeaseReadState(nextLeaseMetadata, readLeaseState(lease)));
       if (updatedLease) {
         lease = updatedLease;
       }
@@ -946,6 +1143,8 @@ export function environmentRunOrchestrator(
     acquireLease,
     resolveTransport,
     acquireForRun,
+    planPredecessorStop,
+    arbitratePredecessorStop,
     confirmWorkspaceTaskPlacement,
     realizeForRun,
     releaseForRun,

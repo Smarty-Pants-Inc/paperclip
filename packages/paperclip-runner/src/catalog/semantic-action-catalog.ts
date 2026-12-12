@@ -1,6 +1,7 @@
 import { getTaskHistoryAction } from "../protocol-actions/get-task-history.js";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
 import { getWorkspaceAction } from "../protocol-actions/get-workspace.js";
+import { hireAgentDescription, piHireChoices, piTaskChoices } from "../protocol-actions/hire-agent.js";
 import { handoffCaseAction } from "../protocol-actions/handoff-case.js";
 import { createCaseAction, readCaseAction, updateCaseAction } from "../protocol-actions/case-data.js";
 import { createWorkflowAction, listWorkflowsAction, readWorkflowAction, updateWorkflowAction } from "../protocol-actions/workflows.js";
@@ -29,6 +30,7 @@ import type {
 import { createSkillAction } from "../protocol-actions/create-skill.js";
 import { searchApiAction } from "../protocol-actions/search-api.js";
 import { callApiAction } from "../protocol-actions/call-api.js";
+import { getTaskContextAction } from "../protocol-actions/get-task-context.js";
 import { projectIconSchema, projectRepositoryUrlSchema } from "../protocol-actions/create-project.js";
 import {
   REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH,
@@ -150,8 +152,8 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "get_task_context",
     title: "Get active task context",
-    description:
-      "Read the active task, actor, wake context, ancestors, and budget summary.",
+    description: getTaskContextAction.live.descriptor.description,
+    inputSchema: getTaskContextAction.live.descriptor.inputSchema,
   }),
   descriptor({
     operationId: "get_task_history",
@@ -395,8 +397,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "hire_agent",
     title: "Hire a native agent",
-    description:
-      "Create one native Paperclip Runner teammate for the current company and task. The new agent reports to you, inherits your native runtime, and receives no provider, adapter, environment, or credential configuration from the tool. Reuse an existing teammate when appropriate and follow any approval returned by the API.",
+    description: hireAgentDescription,
     placement: "optional",
     effect: "write",
     requiredClaims: ["delegation:agents:create"],
@@ -404,6 +405,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     inputSchema: object(
       {
         name: text("Name for the new teammate.", 200),
+        ...piHireChoices,
         role: {
           enum: ["ceo", "cto", "cmo", "cfo", "security", "engineer", "designer", "pm", "qa", "devops", "researcher", "general"],
           default: "general",
@@ -627,6 +629,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         }, ["version", "deliverables"]),
         assigneeActorId: nullableText("Existing company agent ID from list_agents. Set the requested teammate here during creation. Omit or use null to assign the current agent; a todo task can start that agent before a later reassignment. Mutually exclusive with assigneeUserId.", 200),
         assigneeUserId: nullableText("Company person ID from list_people. Mutually exclusive with assigneeActorId.", 200),
+        ...piTaskChoices,
         status: { enum: ["backlog", "todo"], description: "Initial status. Use backlog to save work without execution. Defaults to todo (blocked when dependencies are unresolved)." },
         priority: { enum: ["critical", "high", "medium", "low"] },
         blockedByTaskIds: stringArray("Initial blocker task identifiers."),

@@ -6,6 +6,7 @@ import type {
   SandboxEnvironmentConfig,
   SandboxEnvironmentProvider,
 } from "@paperclipai/shared";
+import { LEASE_READ_STATE_KEY } from "./lease-metadata-read-state.js";
 
 export interface SandboxProviderValidationResult {
   ok: boolean;
@@ -338,6 +339,9 @@ function metadataMatchesPluginSandboxConfig(
   if (metadata.reuseLease !== true) return false;
   for (const [key, value] of Object.entries(config)) {
     if (key === "provider" || key === "reuseLease") continue;
+    // The lease metadata never stores this key (updateLeaseMetadata strips it), so a config that
+    // carries it must still match the lease it created.
+    if (key === LEASE_READ_STATE_KEY) continue;
     // Null is the normalized form of an unspecified optional provider setting.
     // The provider may report the concrete default it realized (for example,
     // Daytona resolves a null target to "us"), which remains compatible with

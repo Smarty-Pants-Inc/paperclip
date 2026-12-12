@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { hasUnchangedNativeInputRefusal, isNativeInputSizeRefusal } from "../native-input-refusal.js";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
@@ -16,11 +15,12 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
+  LONG_PREPARED_SELECT_HINT,
   nativeRunFinalizations,
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -48,6 +48,7 @@ import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomati
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
+import { personStopOutcome } from "../person-stop-result.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -65,6 +66,12 @@ import {
   CONTINUATION_REVIEW_MESSAGE,
   CONTINUATION_CAP_WINDOW_MS,
   evaluateAssignedWork,
+  heldForBoard,
+  liftablePause,
+  type PauseWait,
+  failedBySystem,
+  verdictWithConversationLifted,
+  verdictWithPauseLifted,
   STALE_BLOCK_MS,
   NATIVE_STALL_MS,
   type AssignedWorkFacts,
@@ -175,9 +182,35 @@ function createPassLog() {
   };
 }
 
+/** The lifecycle holds a pause writes: the company's pause, and an agent's
+ * own pause by a person. Setup, budget and every other hold still hold. */
+const PAUSE_LIFECYCLE_HOLDS: ReadonlySet<string> = new Set(["company_paused", "manual"]);
+
+/** The invariant's view of a task's interruption presentation. */
+function interruptionFact(presentation: TaskInterruptionPresentation | null | undefined): AssignedWorkFacts["interruption"] {
+  return presentation ? { responsibility: presentation.responsibility, state: presentation.state,
+    userAction: presentation.userAction, nextRetryAt: presentation.nextRetryAt, canRetry: presentation.canRetry } : null;
+}
+
 function leftToWorkspaceWriterHold(status: string, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
   return status !== "blocked" && facts.workspaceWriterRefused === true && verdict.kind === "violation"
     && (verdict.reason === "retry_offered" || verdict.reason === "no_pending_path");
+}
+
+function agentConfigDigest(agent: typeof agents.$inferSelect): string {
+  return createHash("sha256").update(JSON.stringify({
+    adapterType: agent.adapterType,
+    adapterConfig: agent.adapterConfig,
+    runtimeConfig: agent.runtimeConfig,
+    defaultEnvironmentId: agent.defaultEnvironmentId,
+    lifecycleState: agent.lifecycleState,
+    lifecycleHolds: agent.lifecycleHolds,
+    lifecycleRequiredPluginIds: agent.lifecycleRequiredPluginIds,
+    harnessVerifiedDigest: agent.harnessVerifiedDigest,
+    pauseReason: agent.pauseReason,
+    budgetMonthlyCents: agent.budgetMonthlyCents,
+    permissions: agent.permissions,
+  })).digest("hex").slice(0, 16);
 }
 
 export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
@@ -369,14 +402,25 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           await readRemoteWorkspaceWriterHold(database, { companyId, authority }), at.getTime())) writerRefusedIssueIds.add(row.issueId);
       }
     }
-    const agentsById = new Map<string, typeof agents.$inferSelect & { invokable: boolean }>();
+    const agentsById = new Map<string, typeof agents.$inferSelect & { invokable: boolean; invokableUnpaused?: boolean }>();
     const companyAgents = agentRows.length ? await database.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
       reportsTo: agents.reportsTo, status: agents.status }).from(agents).where(eq(agents.companyId, companyId)) : [];
     for (const agent of agentRows as Array<typeof agents.$inferSelect>) {
       // An agent still being set up, or held by a lifecycle hold, takes no work
       // yet; its setup or release is the next move, not a continuation.
-      const ready = !isAgentAwaitingSetup(agent) && (agent.lifecycleHolds ?? []).length === 0;
-      agentsById.set(agent.id, { ...agent, invokable: ready && evaluateAgentInvokability(agent, companyAgents).invokable });
+      const holds = agent.lifecycleHolds ?? [];
+      const ready = !isAgentAwaitingSetup(agent) && holds.length === 0;
+      // Only the report reads this: what an agent held by a pause could do with
+      // the pause lifted. A pause writes its own hold, so lift those holds too.
+      // Lifted, a pause resumes the agent to the state it saved: one paused
+      // while still being set up goes back to its setup, not to work.
+      const otherHolds = holds.filter(hold => !PAUSE_LIFECYCLE_HOLDS.has(hold));
+      const pausedBy = agent.status === "paused" || otherHolds.length < holds.length;
+      const unpausedState = agent.lifecycleState === "paused" || agent.lifecycleState === "pausing"
+        ? agent.lifecycleOperation?.resumeState ?? "ready" : agent.lifecycleState;
+      agentsById.set(agent.id, { ...agent, invokable: ready && evaluateAgentInvokability(agent, companyAgents).invokable,
+        ...(pausedBy ? { invokableUnpaused: !isAgentAwaitingSetup({ lifecycleState: unpausedState, lifecycleHolds: otherHolds }) && otherHolds.length === 0
+          && evaluateAgentInvokability({ ...agent, status: agent.status === "paused" ? "idle" : agent.status }, companyAgents).invokable } : {}) });
     }
     const company = companyRows[0];
     const companyBudget = company?.pauseReason === "budget" || company?.pauseReason === "budget_exceeded";
@@ -490,7 +534,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         },
         activeRuns: ownedRuns,
         latestRun: latest ? {
-          id: latest.id, status: latest.status, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
+          id: latest.id, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
           boardResponseWaiting: boardWaitRunIds.has(latest.id) && issue.status === "in_progress" && latest.status === "succeeded"
             && latest.agentId === issue.assigneeAgentId && (await hasCommittedNativeBoardResponseWait(database, {
               companyId, issueId: issue.id, runId: latest.id, agentId: latest.agentId,
@@ -498,23 +542,22 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               companyId, issueId: issue.id, runId: latest.id, agentId: latest.agentId,
             })),
           settlingUntil: latest.runtimeMode === "legacy" && latest.controllerBootId && leaseUntil
-            && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil : null,
+            && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil
+            // Seam 0260: a person's Stop still settling (0233) defers this pass, up to the invariant's settling bound.
+            : latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "pending" ? new Date(8.64e15) : null,
           operatorStopped: latest.agentId === issue.assigneeAgentId && (
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))
             // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
-            || (latest.status === "succeeded" && json(latest.resultJson).personStop != null)),
+            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed")),
         } : null,
-        inputChangeRequired: isNativeInputSizeRefusal(latest?.errorCode)
-          && await hasUnchangedNativeInputRefusal(database, { companyId, issueId: issue.id }),
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),
         pendingHandoff: handoffIds.has(issue.id),
         // Only a goal that is running and still wanted running starts turns by
         // itself; a paused, blocked or stopped goal waits for its person.
         sessionGoal: goal ? (goal.goalStatus === "active" && goal.goalDesiredState !== "paused" ? "active" : "paused") : null,
-        interruption: interruption ? { responsibility: interruption.responsibility, state: interruption.state,
-          userAction: interruption.userAction, nextRetryAt: interruption.nextRetryAt, canRetry: interruption.canRetry } : null,
+        interruption: interruptionFact(interruption),
         pendingInteractions: interactionCounts.get(issue.id) ?? 0,
         pendingApprovals: approvalCounts.get(issue.id) ?? 0,
         openBlockers: blockerCounts.get(issue.id) ?? 0,
@@ -525,7 +568,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           resumeAt: PROVIDER_LIMIT_CAUSES.includes(action.cause) && interruption?.nextRetryAt ? new Date(interruption.nextRetryAt) : null,
           continuedBySweep: !writerRefusedIssueIds.has(issue.id) && strandedHoldContinuesAutomatically(action,
             strandedRuns.get(String(action.evidence?.latestRunId ?? "")) ?? null, issue.assigneeAgentId, at) } : null,
-        agent: agent ? { status: agent.status, invokable: agent.invokable, updatedAt: agent.updatedAt } : null,
+        agent: agent ? { status: agent.status, invokable: agent.invokable, updatedAt: agent.updatedAt, configDigest: agentConfigDigest(agent),
+          ...(agent.invokableUnpaused === undefined ? {} : { invokableUnpaused: agent.invokableUnpaused }) } : null,
         companyPaused: company?.status === "paused",
         pauseHold,
         budgetStop: companyBudget || agent?.pauseReason === "budget" || agent?.pauseReason === "budget_exceeded",
@@ -601,7 +645,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
           and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz)
         and not ${queuedRunStalledSql(aliasedRun("r"), at)})`;
-    return db.select({ id: issues.id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
+    // Reserve the long-plan slot for the measured point lookup, not the paged or variable-shape scans.
+    const id = scope.companyId && scope.issueId && !scope.issueIds && !scope.createdAfter && !scope.changed && !cursor
+      ? sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`
+      : issues.id;
+    return db.select({ id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
       scope.companyId ? eq(issues.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issues.id, scope.issueId) : undefined,
       scope.issueIds ? inArray(issues.id, scope.issueIds) : undefined,
@@ -676,7 +724,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const at = now();
     const verdict = evaluateAssignedWork(facts, at);
     const check = await act(issue, facts, verdict, at);
-    if (check.retryAt) scope.onDeferredDeadline?.(check.retryAt.getTime(), { unchanged: check.outcome === "waiting_unchanged" });
+    if (check.retryAt) scope.onDeferredDeadline?.(check.retryAt.getTime(), {
+      unchanged: check.outcome === "waiting_unchanged" || check.outcome === "enqueue_refused",
+    });
     passLog.record(check);
     return check;
   }
@@ -712,6 +762,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // A stalled native run is ended by native recovery, not here: the sweep
     // builds no second ender. It stays a counted violation in the report.
     if (leftToWorkspaceWriterHold(issue.status, facts, verdict)) return { verdict, outcome: "left_to_hold_owner", retryAt: null };
+    // A succeeded native run on an in_progress task is owned by the stranded
+    // sweep's idle-window and bounded-attempt continuation path, so the
+    // invariant sweep does not race its backoff or bypass its attempt limit.
+    if (issue.status === "in_progress" && facts.latestRun?.status === "succeeded"
+      && facts.latestRun.runtimeMode === "native" && verdict.reason === "no_pending_path") {
+      return { verdict, outcome: "left_to_hold_owner", retryAt: null };
+    }
     if (verdict.reason === "native_run_stalled") return { verdict, outcome: "left_to_native_recovery", retryAt: null };
     if (verdict.reason === "run_owner_gone") {
       // Hand the run to heartbeat's lost-process settle path; its own failure
@@ -746,7 +803,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (claimed.kind !== "claimed") return { verdict, outcome: claimed.kind === "capped" ? "deferred_cap" : claimed.kind === "changed" ? "changed" : "deferred_rate_limit",
       retryAt: claimed.kind === "changed" ? null : claimed.retryAt };
     repairTimes.push(at.getTime());
-    if (claimed.reason === "queued_run_stalled") return replaceStalledRun(issue, claimed, claimed.verdict.runId!, refusal);
+    if (claimed.reason === "queued_run_stalled") return replaceStalledRun(issue, claimed, claimed.verdict.runId!, refusal, refusals.count, at);
     // A block that interrupted a review goes back to review; the review's own
     // recovery wakes its participant. No agent work starts from here.
     if (claimed.restoredTo === "in_review") {
@@ -793,12 +850,21 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     await settleContinuationActivity(claimed, claimed.reason, run || continued ? "queued" : "not_started", continued
       ? { continuedFromSavedWork: "true" }
       : { ...(fresh?.kind === "person_owned" ? { waitingFor: fresh.reason } : {}), ...(run ? {} : refusal) });
-    return { verdict: claimed.verdict, outcome: run || continued ? "repaired" : "enqueue_refused", retryAt: claimed.nextCheckAt };
+    const nextRefusalRetryAt = at.getTime() + Math.min(UNCHANGED_REFUSAL_MAX_WAIT_MS, CONTINUATION_BASE_BACKOFF_MS * 2 ** refusals.count);
+    const retryAt = run || continued ? claimed.nextCheckAt
+      : new Date(Math.max(claimed.nextCheckAt.getTime(), nextRefusalRetryAt));
+    return { verdict: claimed.verdict, outcome: run || continued ? "repaired" : "enqueue_refused", retryAt };
   }
 
   function stateKey(facts: AssignedWorkFacts, verdict: Extract<AssignedWorkVerdict, { kind: "violation" }>) {
-    const { updatedAt: _updatedAt, ...issue } = facts.issue;
-    return createHash("sha256").update(JSON.stringify({ reason: verdict.reason, ...facts, issue })).digest("hex").slice(0, 32);
+    const { updatedAt: _updatedAt, blockedTransitionAt: _blockedTransitionAt, ...issue } = facts.issue;
+    const blockedAt = facts.issue.status === "blocked" ? (facts.issue.blockedTransitionAt ?? facts.issue.updatedAt).toISOString() : null;
+    const agent = facts.agent ? {
+      invokable: facts.agent.invokable,
+      status: facts.agent.status === "idle" || facts.agent.status === "running" ? "active" : facts.agent.status,
+      configDigest: facts.agent.configDigest ?? null,
+    } : null;
+    return createHash("sha256").update(JSON.stringify({ reason: verdict.reason, ...facts, issue: { ...issue, blockedAt }, agent })).digest("hex").slice(0, 32);
   }
 
   async function refusalsInState(issue: IssueRow, key: string, at: Date) {
@@ -834,7 +900,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     "queued run its agent keeps passing over was left in place");
   }
 
-  async function replaceStalledRun(issue: IssueRow, claimed: Claimed, runId: string, refusal: Record<string, string>): Promise<AssignedWorkCheck> {
+  async function replaceStalledRun(issue: IssueRow, claimed: Claimed, runId: string, refusal: Record<string, string>,
+    priorRefusalCount: number, at: Date): Promise<AssignedWorkCheck> {
     const slot = await reserveAutomaticRunCreation(db, issue.companyId, { issueId: issue.id, sourceRunId: runId });
     if (slot.heldUntil) {
       await settleContinuationActivity(claimed, claimed.reason, "not_started",
@@ -863,7 +930,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     });
     if (!run) await slot.release();
     await settleContinuationActivity(claimed, claimed.reason, run ? "queued" : "not_started", run ? {} : refusal);
-    return { verdict: claimed.verdict, outcome: run ? "replaced_stalled_run" : "enqueue_refused", retryAt: claimed.nextCheckAt };
+    const nextRefusalRetryAt = at.getTime() + Math.min(UNCHANGED_REFUSAL_MAX_WAIT_MS, CONTINUATION_BASE_BACKOFF_MS * 2 ** priorRefusalCount);
+    const retryAt = run ? claimed.nextCheckAt : new Date(Math.max(claimed.nextCheckAt.getTime(), nextRefusalRetryAt));
+    return { verdict: claimed.verdict, outcome: run ? "replaced_stalled_run" : "enqueue_refused", retryAt };
   }
 
   function continueFromSavedWork(issue: IssueRow, facts: AssignedWorkFacts, at: Date, claim?: { activityId: string; reason: ViolationReason }) {
@@ -890,10 +959,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     return { verdict, outcome: started === "started" ? "started_saved_work_recovery" : "saved_work_recovery_busy", retryAt };
   }
 
+  type ResolvedHoldSnapshot = Pick<typeof issueRecoveryActions.$inferSelect,
+    "id" | "status" | "outcome" | "resolvedAt" | "updatedAt" | "ownerType" | "ownerAgentId" | "ownerUserId"
+    | "returnOwnerAgentId" | "resolutionNote" | "nextAction" | "wakePolicy" | "monitorPolicy">;
+
   type Claimed = { kind: "claimed"; nextCheckAt: Date; activityId: string; publications: ActivityPublication[];
     verdict: Extract<AssignedWorkVerdict, { kind: "violation" }>; reason: ViolationReason;
     restoredTo: "todo" | "in_progress" | "in_review" | null; restoredStatusVersion: number | null;
-    blockedTransitionAt: Date | null; unblockDescriptor: IssueRow["unblockDescriptor"]; blockedOwnerNotifiedAt: Date | null;
+    blockedTransitionAt: Date | null; originalUpdatedAt: Date; unblockDescriptor: IssueRow["unblockDescriptor"];
+    blockedOwnerNotifiedAt: Date | null; resolvedHold: ResolvedHoldSnapshot | null;
     stalledFence: { version: string; attachedWakes: number } | null };
 
   /**
@@ -936,6 +1010,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       if (!allowance.allowed) return { kind: allowance.capped ? "capped" as const : "spaced" as const, retryAt: allowance.retryAt };
       let restoredTo: Claimed["restoredTo"] = null;
       let restoredStatusVersion: number | null = null;
+      let resolvedHold: ResolvedHoldSnapshot | null = null;
       if (current.status === "blocked") {
         // A recovery outcome with no hold left: nothing names a person's
         // move. Put the task back where the block found it.
@@ -946,11 +1021,26 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         restoredTo = recordedPreviousStatus(blocking?.details);
         const hold = fresh.activeRecoveryAction;
         if (hold?.continuedBySweep && hold.id) {
-          await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: at, updatedAt: at,
-            ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
-            resolutionNote: STRANDED_TRANSIENT_CONTINUED_OUTCOME, nextAction: CONTINUATION_PENDING_MESSAGE, wakePolicy: null, monitorPolicy: null })
-            .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, hold.id),
-              inArray(issueRecoveryActions.status, ["active", "escalated"])));
+          const [holdSnapshot] = await tx.select({
+            id: issueRecoveryActions.id, status: issueRecoveryActions.status, outcome: issueRecoveryActions.outcome,
+            resolvedAt: issueRecoveryActions.resolvedAt, updatedAt: issueRecoveryActions.updatedAt,
+            ownerType: issueRecoveryActions.ownerType, ownerAgentId: issueRecoveryActions.ownerAgentId,
+            ownerUserId: issueRecoveryActions.ownerUserId, returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
+            resolutionNote: issueRecoveryActions.resolutionNote, nextAction: issueRecoveryActions.nextAction,
+            wakePolicy: issueRecoveryActions.wakePolicy, monitorPolicy: issueRecoveryActions.monitorPolicy,
+          }).from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, hold.id),
+            inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          )).for("update");
+          if (holdSnapshot) {
+            const updatedHold = await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: at, updatedAt: at,
+              ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
+              resolutionNote: STRANDED_TRANSIENT_CONTINUED_OUTCOME, nextAction: CONTINUATION_PENDING_MESSAGE, wakePolicy: null, monitorPolicy: null })
+              .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, hold.id),
+                inArray(issueRecoveryActions.status, ["active", "escalated"])))
+              .returning({ id: issueRecoveryActions.id });
+            if (updatedHold.length > 0) resolvedHold = holdSnapshot;
+          }
         }
         await issueService(tx as unknown as Db).update(issue.id, { status: restoredTo }, tx);
         const [restored] = await tx.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issue.id));
@@ -965,8 +1055,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       }, publications);
       const next = continuationAllowance([at, ...attempts.started], at, [at, ...attempts.all]);
       return { kind: "claimed" as const, activityId: activity.id, publications, verdict, reason: verdict.reason, stalledFence,
-        restoredTo, restoredStatusVersion, blockedTransitionAt: current.blockedTransitionAt,
-        unblockDescriptor: current.unblockDescriptor, blockedOwnerNotifiedAt: current.blockedOwnerNotifiedAt,
+        restoredTo, restoredStatusVersion, blockedTransitionAt: current.blockedTransitionAt, originalUpdatedAt: current.updatedAt,
+        unblockDescriptor: current.unblockDescriptor, blockedOwnerNotifiedAt: current.blockedOwnerNotifiedAt, resolvedHold,
         nextCheckAt: next.allowed ? new Date(at.getTime() + 90_000) : next.retryAt };
     });
   }
@@ -1010,10 +1100,38 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`)).limit(1);
       if (pendingWake || activeRun) return;
       await issueService(tx as unknown as Db).update(issue.id, { status: "blocked" }, tx);
-      // Keep the original block record: its time (the stale window counts
-      // from it), its declared unblock action, and that its owner was told.
-      await tx.update(issues).set({ blockedTransitionAt: claimed.blockedTransitionAt, unblockDescriptor: claimed.unblockDescriptor,
-        blockedOwnerNotifiedAt: claimed.blockedOwnerNotifiedAt }).where(eq(issues.id, issue.id));
+      // Keep the original block record: its time (pinning originalUpdatedAt when
+      // blockedTransitionAt was null so the 7-day stale window never resets), its
+      // updatedAt, its declared unblock action, that its owner was told, and any
+      // continuedBySweep recovery hold resolved for the refused claim.
+      await tx.update(issues).set({
+        blockedTransitionAt: claimed.blockedTransitionAt ?? claimed.originalUpdatedAt,
+        updatedAt: claimed.originalUpdatedAt,
+        unblockDescriptor: claimed.unblockDescriptor,
+        blockedOwnerNotifiedAt: claimed.blockedOwnerNotifiedAt,
+      }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+      if (claimed.resolvedHold) {
+        const hold = claimed.resolvedHold;
+        await tx.update(issueRecoveryActions).set({
+          status: hold.status,
+          outcome: hold.outcome,
+          resolvedAt: hold.resolvedAt,
+          updatedAt: hold.updatedAt,
+          ownerType: hold.ownerType,
+          ownerAgentId: hold.ownerAgentId,
+          ownerUserId: hold.ownerUserId,
+          returnOwnerAgentId: hold.returnOwnerAgentId,
+          resolutionNote: hold.resolutionNote,
+          nextAction: hold.nextAction,
+          wakePolicy: hold.wakePolicy,
+          monitorPolicy: hold.monitorPolicy,
+        }).where(and(
+          eq(issueRecoveryActions.companyId, issue.companyId),
+          eq(issueRecoveryActions.id, hold.id),
+          eq(issueRecoveryActions.status, "resolved"),
+          eq(issueRecoveryActions.resolutionNote, STRANDED_TRANSIENT_CONTINUED_OUTCOME),
+        ));
+      }
     });
   }
 
@@ -1029,7 +1147,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       .where(eq(activityLog.id, claimed.activityId));
     for (const publication of claimed.publications) {
       const details = json(publication.payload.details);
-      publishActivity({ ...publication, payload: { ...publication.payload, details: { ...details, ...update } } });
+      publishActivity({ companyId: publication.companyId, pluginEvent: publication.pluginEvent,
+        payload: { ...publication.payload, details: { ...details, ...update } } });
     }
   }
 
@@ -1050,21 +1169,103 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const summary = { checked: rows.length, openTasks: Number(total?.count ?? rows.length), truncated,
       violationCountIsLowerBound: truncated, ok: {} as Record<string, number>,
       violations: {} as Record<string, number>, violationCount: 0, heldByRecoveryOwner: 0, staleBlocked: 0, settling: 0,
-      sample: [] as Array<{ identifier: string | null; status: string; reason: string }> };
+      sample: [] as Array<{ identifier: string | null; status: string; reason: string }>,
+      violationsBehindPause: 0, violationsBehindPauseByReason: {} as Record<string, number>, heldByRecoveryOwnerBehindPause: 0,
+      heldForBoardWaits: 0, heldForBoardWaitsByReason: {} as Record<string, number>, heldForBoardInViolations: 0,
+      violationsBehindPauseSample: [] as Array<{ identifier: string | null; status: string; reason: string; behindPause: PauseWait }>,
+      heldForBoardPending: 0, heldForBoardPendingByIntent: {} as Record<string, number>,
+      violationsBehindChatFailure: 0, violationsBehindChatFailureByReason: {} as Record<string, number>, heldBehindChatFailure: 0,
+      heldTasks: [] as Array<{ id: string; identifier: string | null; term: string }> };
+    const held = (issue: IssueRow, term: string) => summary.heldTasks.push({ id: issue.id, identifier: issue.identifier, term });
     for (let index = 0; index < rows.length; index += 200) {
       const batch = rows.slice(index, index + 200);
       const facts = await loadFacts(companyId, batch);
+      const verdicts = new Map(batch.map(issue => [issue.id, evaluateAssignedWork(facts.get(issue.id)!, at)]));
+      // A task stuck behind a pause stays a pause wait (the sweep leaves it,
+      // so no paused agent is woken) and is counted apart here. The pause also
+      // shows on the task as a Resume, so project those tasks again unpaused.
+      const paused = batch.filter(issue => liftablePause(facts.get(issue.id)!, verdicts.get(issue.id)!));
+      const unpaused = paused.length ? await taskInterruptionPresentations(db, companyId, paused.map(issue => ({ id: issue.id,
+        companyId: issue.companyId, status: issue.status, assigneeAgentId: issue.assigneeAgentId, projectId: issue.projectId })),
+      { liftPause: true }) : new Map<string, TaskInterruptionPresentation | null>();
       for (const issue of batch) {
-        const verdict = evaluateAssignedWork(facts.get(issue.id)!, at);
+        const verdict = verdicts.get(issue.id)!;
         if (verdict.kind === "ok") {
           const key = verdict.clause === "live_run" ? "live_run" : verdict.clause === "pending_intent" ? `pending:${verdict.intent}` : `waiting:${verdict.reason}`;
           summary.ok[key] = (summary.ok[key] ?? 0) + 1;
+          const taskFacts = facts.get(issue.id)!;
+          const lifted = unpaused.has(issue.id)
+            ? verdictWithPauseLifted(taskFacts, verdict, at, interruptionFact(unpaused.get(issue.id) ?? null)) : null;
+          const behind = lifted && lifted.verdict.kind === "violation" && !lifted.verdict.stale
+            ? { pause: lifted.pause, verdict: lifted.verdict } : null;
+          // A wait the board holds (its recovery hold, or its move), read with
+          // any pause lifted, so a pause changes neither count.
+          const judged = lifted?.verdict ?? verdict;
+          // A blocked chat task reads as a conversation before its block is
+          // read. Read with the conversation lifted: when its last run failed
+          // it is stranded (held or not), and a block the board holds is the
+          // board's wait.
+          const base = lifted?.facts ?? taskFacts;
+          // A wait the board already holds stays a board wait (its hold is the board's move).
+          const boardWait = !behind && judged.kind === "ok" && judged.clause === "waiting" && heldForBoard(taskFacts, judged);
+          const chat = behind || boardWait ? null : verdictWithConversationLifted(base, judged, at);
+          const chatStranded = chat && chat.kind === "violation" && !chat.stale && failedBySystem(base) ? chat : null;
+          const chatWait = chat && chat.kind === "ok" ? chat : null;
+          if (chatStranded) {
+            summary.violationsBehindChatFailure += 1;
+            summary.violationsBehindChatFailureByReason[chatStranded.reason] = (summary.violationsBehindChatFailureByReason[chatStranded.reason] ?? 0) + 1;
+            const hold = taskFacts.activeRecoveryAction;
+            if ((issue.status === "blocked" && hold && !hold.continuedBySweep) || heldForBoard(taskFacts, chatStranded)) {
+              summary.heldBehindChatFailure += 1;
+              held(issue, "heldBehindChatFailure");
+            }
+          } else if (chatWait && chatWait.clause === "waiting" && heldForBoard(taskFacts, chatWait)) {
+            summary.heldForBoardWaits += 1;
+            summary.heldForBoardWaitsByReason[chatWait.reason] = (summary.heldForBoardWaitsByReason[chatWait.reason] ?? 0) + 1;
+            held(issue, `heldForBoardWaits:${chatWait.reason}`);
+          } else if (boardWait && judged.kind === "ok" && judged.clause === "waiting") {
+            summary.heldForBoardWaits += 1;
+            summary.heldForBoardWaitsByReason[judged.reason] = (summary.heldForBoardWaitsByReason[judged.reason] ?? 0) + 1;
+            held(issue, `heldForBoardWaits:${judged.reason}`);
+          } else if (judged.kind === "ok" && judged.clause === "pending_intent" && heldForBoard(taskFacts, judged)) {
+            // A pending intent (a scheduled retry, for one) under a hold the
+            // board owns: the task still waits on the board.
+            summary.heldForBoardPending += 1;
+            summary.heldForBoardPendingByIntent[judged.intent] = (summary.heldForBoardPendingByIntent[judged.intent] ?? 0) + 1;
+            held(issue, `heldForBoardPending:${judged.intent}`);
+          }
+          if (behind) {
+            summary.violationsBehindPause += 1;
+            const reason = behind.verdict.reason;
+            summary.violationsBehindPauseByReason[reason] = (summary.violationsBehindPauseByReason[reason] ?? 0) + 1;
+            // A pause changes neither count: a block the hold's owner keeps is
+            // still held, as in heldByRecoveryOwner.
+            const hold = taskFacts.activeRecoveryAction;
+            if (issue.status === "blocked" && hold && !hold.continuedBySweep) {
+              summary.heldByRecoveryOwnerBehindPause += 1;
+              held(issue, "heldByRecoveryOwnerBehindPause");
+            } else if (heldForBoard(taskFacts, behind.verdict)) {
+              summary.heldForBoardInViolations += 1;
+              held(issue, "heldForBoardInViolations");
+            }
+            if (summary.violationsBehindPauseSample.length < 20) {
+              summary.violationsBehindPauseSample.push({ identifier: issue.identifier, status: issue.status, reason, behindPause: behind.pause });
+            }
+          }
         } else if (verdict.kind === "settling") summary.settling += 1;
         else if (verdict.kind === "violation") {
           if (verdict.stale) { summary.staleBlocked += 1; continue; }
           summary.violationCount += 1;
           const hold = facts.get(issue.id)!.activeRecoveryAction;
-          if (issue.status === "blocked" && hold && !hold.continuedBySweep) summary.heldByRecoveryOwner += 1;
+          if (issue.status === "blocked" && hold && !hold.continuedBySweep) {
+            summary.heldByRecoveryOwner += 1;
+            held(issue, "heldByRecoveryOwner");
+          // A violation the board holds that heldByRecoveryOwner leaves out,
+          // such as an in_progress task under a board-owned hold.
+          } else if (heldForBoard(facts.get(issue.id)!, verdict)) {
+            summary.heldForBoardInViolations += 1;
+            held(issue, "heldForBoardInViolations");
+          }
           summary.violations[verdict.reason] = (summary.violations[verdict.reason] ?? 0) + 1;
           if (summary.sample.length < 20) summary.sample.push({ identifier: issue.identifier, status: issue.status, reason: verdict.reason });
         }

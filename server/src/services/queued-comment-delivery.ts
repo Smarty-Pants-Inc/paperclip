@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -14,10 +14,11 @@ export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
  * consumed it when it received the comment as its own wake input, or when it
  * was a retry of an interrupted turn whose task history included the comment
  * (the retry re-reads the whole thread). Task history alone does not consume
- * a message saved for its own turn, and a run that was already running never
- * counts: its context can be refreshed after the fact, and an edit made after
- * it started is still unread. Every path that replays a saved message reads
- * this before delivering it.
+ * a message saved for its own turn. A run that was already running does not
+ * count through those branches: its context can be refreshed after the fact,
+ * and an edit made after it started is still unread. Its sourced `userMessage`
+ * item for a steered comment is a separate receiver receipt. Every path that
+ * replays a saved message reads this before delivering it.
  *
  * A run that took the message into its first provider turn
  * (`firstTurnQueuedInput`, sealed by that run before `turn.start`) consumed
@@ -42,9 +43,23 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
         and (coalesce(delivered_run.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${issueComments.id}::text
           or (delivered_run.retry_of_run_id is not null and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text))
+            /* A native turn bounds its history and keeps the complete envelope
+               on the run. Only a message its sent prompt delivered whole counts. */
+            and (jsonb_typeof(delivered_run.runner_profile_json->'nativeDeliveredContinuationMessages') is distinct from 'object'
+              or delivered_run.runner_profile_json->'nativeDeliveredContinuationMessages' ? ${issueComments.id}::text
+              /* A failed resume submits the bootstrap envelope instead of the compact delta. */
+              or (delivered_run.runner_profile_json->'nativeBootstrapDeliveredContinuationMessages' ? ${issueComments.id}::text
+                and exists (select 1 from ${heartbeatRunEvents} submitted
+                  where submitted.company_id = ${companyId} and submitted.run_id = delivered_run.id
+                    and submitted.event_type = 'turn.submitted'
+                    and position('"schema":"paperclip.native-continuation.v1"' in left(coalesce(submitted.payload #>> '{prpEvent,payload,text}', ''), 200)) = 0
+                    /* Recovery turns replace the task prompt with short instructions; only a
+                       turn that carries the continuation section delivered the bootstrap history. */
+                    and position('## Current request and continuation context' in coalesce(submitted.payload #>> '{prpEvent,payload,text}', '')) > 0)))
           or jsonb_path_exists(delivered_run.context_snapshot, '$.paperclipWake.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text)))))
     or ${firstTurnDeliveredSql(companyId, issueId, input.agentId)}
+    or ${steeredInputDeliveredSql(companyId, issueId, input.agentId)}
     or ${historyReadDeliveredSql(companyId, issueId, input.agentId)}
     or ${replacedSwarmRequestSql(companyId)})`,
   ));
@@ -90,6 +105,48 @@ function replacedSwarmRequestSql(companyId: string) {
         and ${recordedSwarmRequestSql(companyId, newer)}))`;
 }
 
+export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; commentIds: string[]; conversationSessionGeneration?: number | null;
+  commentCondition?: SQL;
+}): Promise<Array<{ id: string; runId: string; turnId: string | null }>> {
+  if (input.commentIds.length === 0) return [];
+  return tx.select({ id: issueComments.id, runId: heartbeatRuns.id,
+    turnId: sql<string | null>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'` })
+    .from(heartbeatRuns).innerJoin(heartbeatRunEvents, and(
+      eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId), eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+    )).innerJoin(issueComments, and(
+      eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+      inArray(issueComments.id, input.commentIds), eq(issueComments.authorType, "user"),
+      isNotNull(issueComments.authorUserId), sql`${issueComments.authorAgentId} is null`,
+      isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+      isNull(issueComments.conversationSessionGeneration), sql`btrim(${issueComments.body}) <> '/new'`, input.commentCondition,
+    )).where(and(
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
+      eq(heartbeatRuns.status, "succeeded"),
+      sql`${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
+      input.conversationSessionGeneration != null
+        ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${input.conversationSessionGeneration}::integer)` : undefined,
+      eq(heartbeatRunEvents.eventType, "item.started"), isNotNull(heartbeatRunEvents.sourceEventId),
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'userMessage'`,
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' like '%:input:' || ${issueComments.id}::text`,
+      sql`${heartbeatRunEvents.createdAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
+    )).orderBy(issueComments.id, heartbeatRunEvents.createdAt, heartbeatRuns.id);
+}
+
+function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string) {
+  return sql`exists (select 1 from ${heartbeatRuns} steered_run
+    join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id
+    where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
+      and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
+      and steered_run.status = 'succeeded'
+      and steered_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
+      and entered.event_type = 'item.started' and entered.source_event_id is not null
+      and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'
+      and entered.payload->'prpEvent'->>'itemId' like '%:input:' || ${issueComments.id}::text
+      and entered.created_at >= date_trunc('milliseconds', ${issueComments.updatedAt}))`;
+}
+
 export const TASK_HISTORY_READ_EVENT = "task_history.read";
 
 export async function recordTaskHistoryRead(db: Db, input: {
@@ -99,6 +156,30 @@ export async function recordTaskHistoryRead(db: Db, input: {
   await appendHeartbeatRunEvent(db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: TASK_HISTORY_READ_EVENT, stream: "system", level: "info",
     payload: { comments: Object.fromEntries(input.comments.map(comment => [comment.id, comment.updatedAt.toISOString()])) } });
+}
+
+const FULL_CONTEXT_PROGRESS_EVENT = "task_context.full_read_progress";
+
+/** Saves how far a run has read its full context in order, so a restart can continue it. */
+export async function recordFullContextProgress(db: Db, input: {
+  companyId: string; agentId: string; runId: string; contextDigest: string; nextOffset: number;
+}): Promise<void> {
+  await appendHeartbeatRunEvent(db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
+    eventType: FULL_CONTEXT_PROGRESS_EVENT, stream: "system", level: "info",
+    payload: { contextDigest: input.contextDigest, nextOffset: input.nextOffset } });
+}
+
+/** The next unread offset a run reached for this context digest, or null. */
+export async function readFullContextProgress(db: Pick<Db, "select">, input: {
+  companyId: string; runId: string; contextDigest: string;
+}): Promise<number | null> {
+  const [row] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, input.runId),
+      eq(heartbeatRunEvents.eventType, FULL_CONTEXT_PROGRESS_EVENT),
+      sql`${heartbeatRunEvents.payload}->>'contextDigest' = ${input.contextDigest}`))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const nextOffset = row?.payload?.nextOffset;
+  return typeof nextOffset === "number" && Number.isSafeInteger(nextOffset) ? nextOffset : null;
 }
 
 export async function taskHistoryReadsForRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<Array<{
@@ -132,14 +213,33 @@ export async function historyReadDeliveredCommentIds(tx: Pick<Db, "select">, inp
 
 export const COMMENT_EVIDENCE_REF_PREFIX = "comment:";
 
-function historyReadDeliveredSql(companyId: string, issueId: string, agentId: string) {
-  const handled = sql`exists (select 1 from ${heartbeatRunEvents} handled
-        where handled.company_id = ${companyId} and handled.run_id = reading_run.id
+function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
+  return sql`exists (select 1 from ${heartbeatRunEvents} handled
+        where handled.company_id = ${companyId} and handled.run_id = ${runId}
           and handled.event_type = 'run.result.accepted'
           and (jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.evidence[*].ref ? (@ starts with $ref)',
               jsonb_build_object('ref', ${COMMENT_EVIDENCE_REF_PREFIX} || ${issueComments.id}::text))
             or jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.completionClaim.criteria[*].evidenceRefs[*] ? (@ starts with $ref)',
               jsonb_build_object('ref', ${COMMENT_EVIDENCE_REF_PREFIX} || ${issueComments.id}::text))))`;
+}
+
+function taskHistoryReadRevisionSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
+  return sql`history_read.company_id = ${companyId} and history_read.run_id = ${runId}
+    and history_read.event_type = ${TASK_HISTORY_READ_EVENT}
+    and (history_read.payload->'comments'->>${issueComments.id}::text)::timestamptz
+      >= date_trunc('milliseconds', ${issueComments.updatedAt})`;
+}
+
+/** The same run read the current comment revision and its accepted result cited it. */
+export function readAndCitedCommentSql(run: Pick<typeof heartbeatRuns, "id" | "companyId" | "finishedAt">) {
+  return sql`(${run.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})
+    and exists (select 1 from ${heartbeatRunEvents} history_read
+      where ${taskHistoryReadRevisionSql(run.companyId, run.id)})
+    and ${acceptedResultCitesCommentSql(run.companyId, run.id)})`;
+}
+
+function historyReadDeliveredSql(companyId: string, issueId: string, agentId: string) {
+  const handled = acceptedResultCitesCommentSql(companyId, sql`reading_run.id`);
   return sql`(${historyReadSql(companyId, agentId, sql`reading_run.native_issue_id = ${issueId}`, sql`and reading_run.status = 'succeeded' and ${handled}`)}
     or ${historyReadSql(companyId, agentId, sql`reading_run.context_snapshot->>'issueId' = ${issueId}`, sql`and reading_run.status = 'succeeded' and ${handled}`)})`;
 }
@@ -147,10 +247,7 @@ function historyReadDeliveredSql(companyId: string, issueId: string, agentId: st
 function historyReadSql(companyId: string, agentId: string, binding: SQL, condition: SQL, generationCondition: SQL = sql``) {
   return sql`exists (select 1 from ${heartbeatRuns} reading_run
       cross join lateral (select 1 from ${heartbeatRunEvents} history_read
-        where history_read.company_id = ${companyId} and history_read.run_id = reading_run.id
-          and history_read.event_type = ${TASK_HISTORY_READ_EVENT} ${generationCondition}
-          and (history_read.payload->'comments'->>${issueComments.id}::text)::timestamptz
-            >= date_trunc('milliseconds', ${issueComments.updatedAt})
+        where ${taskHistoryReadRevisionSql(companyId, sql`reading_run.id`)} ${generationCondition}
         limit 1) read_revision
       where reading_run.company_id = ${companyId} and ${binding}
         and reading_run.agent_id = ${agentId} ${condition}
@@ -181,8 +278,7 @@ export async function readByEarlierTurnCommentIds(tx: Pick<Db, "select">, input:
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     inArray(issueComments.id, input.commentIds),
     sql`(${historyReadSql(companyId, agentId, sql`reading_run.native_issue_id = ${issueId}`, notCurrent, generationCondition)}
-      or ${historyReadSql(companyId, agentId, sql`reading_run.context_snapshot->>'issueId' = ${issueId}`, notCurrent, generationCondition)}
-      or ${firstTurnDeliveredSql(companyId, issueId, agentId, input.currentRunId, generation)})`));
+      or ${historyReadSql(companyId, agentId, sql`reading_run.context_snapshot->>'issueId' = ${issueId}`, notCurrent, generationCondition)})`));
   return new Set(rows.map(row => row.id));
 }
 
@@ -210,11 +306,9 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * The comment row was taken into an accepted first provider turn of a run of
  * this agent on this task, and not edited after that run sealed its input.
  */
-function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: string, currentRunId?: string | null,
-  generation?: { nativeSessionId: string | null; providerSessionId: string | null }) {
+function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: string) {
   return sql`exists (select 1 from ${heartbeatRuns} first_turn_run
       where first_turn_run.company_id = ${companyId} and first_turn_run.agent_id = ${agentId}
-        ${currentRunId ? sql`and first_turn_run.id <> ${currentRunId}` : sql``}
         and (first_turn_run.native_issue_id = ${issueId} or first_turn_run.context_snapshot->>'issueId' = ${issueId})
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'schema' = 'paperclip.first-turn-queued-input.v1'
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'runId' = first_turn_run.id::text
@@ -222,15 +316,7 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
         and (first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'claimedAt')::timestamptz >= date_trunc('milliseconds', ${issueComments.updatedAt})
         and exists (select 1 from ${heartbeatRunEvents} accepted
           where accepted.company_id = ${companyId} and accepted.run_id = first_turn_run.id
-            and accepted.event_type in ('turn.accepted', 'turn.started')
-            ${generation ? sql`and coalesce(first_turn_run.native_session_id::text,
-                first_turn_run.runner_profile_json->'sessionCheckpoint'->>'sessionId') = ${generation.nativeSessionId}
-              and (select generation_event.payload->'prpEvent'->'payload'->>'providerSessionId'
-                from ${heartbeatRunEvents} generation_event
-                where generation_event.company_id = ${companyId} and generation_event.run_id = first_turn_run.id
-                  and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-                  and generation_event.seq <= accepted.seq
-                order by generation_event.seq desc limit 1) = ${generation.providerSessionId}` : sql``}))`;
+            and accepted.event_type in ('turn.accepted', 'turn.started')))`;
 }
 
 /**

@@ -10,7 +10,7 @@ import { Link } from "@/lib/router";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlacement } from "./TaskChatAnswerPlacement";
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
-import { taskChatAnswerElapsed } from "./answer-clock";
+import { formatAnswerDuration, taskChatAnswerElapsed } from "./answer-clock";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
@@ -24,22 +24,14 @@ export function TaskChatAnswerFooterScope({ questionId, children }: { questionId
   return <FooterQuestion.Provider value={questionId}>{children}</FooterQuestion.Provider>;
 }
 
-export function formatAnswerDuration(ms: number | null): string | null {
-  if (ms == null || !Number.isFinite(ms)) return null;
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const minutes = Math.floor(totalSeconds / 60);
-  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-  const seconds = totalSeconds % 60;
-  return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
-}
+export { formatAnswerDuration };
 
-export function answerEndState({ duration, failed, personStopped, waitingLabel }: {
-  duration?: string | null; failed?: boolean; personStopped?: boolean; waitingLabel?: string | null;
+export function answerEndState({ duration, failed, cancelled, personStopped, waitingLabel }: {
+  duration?: string | null; failed?: boolean; cancelled?: boolean; personStopped?: boolean; waitingLabel?: string | null;
 }) {
-  if (!failed && !personStopped && waitingLabel != null) return waitingLabel;
-  const label = personStopped ? "Stopped" : failed ? "Couldn't finish" : "Worked";
-  return duration ? `${label} ${personStopped || failed ? "after" : "for"} ${duration}` : label;
+  if (!failed && !cancelled && !personStopped && waitingLabel != null) return waitingLabel;
+  const label = personStopped ? "Stopped" : cancelled ? "Run cancelled" : failed ? "Couldn't finish" : "Worked";
+  return duration ? `${label} ${personStopped || cancelled || failed ? "after" : "for"} ${duration}` : label;
 }
 
 /** Authored reply/progress text is copyable; tools and reasoning are not prose. */
@@ -50,10 +42,11 @@ export function answerCopyText(items: readonly TaskChatItem[]): string {
 }
 
 /** A sealed answer or a recovery notice owns its complete ending line. */
-export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
+export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelled, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
   runId?: string | null;
   answerId?: string;
   failed?: boolean;
+  cancelled?: boolean;
   waiting?: boolean;
   state: string;
   duration?: string | null;
@@ -66,7 +59,7 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting 
   placedWithAnswer?: boolean;
 }) {
   // A pending question survives independently; it cannot repaint a failed run.
-  if (failed && waiting) state = answerEndState({ failed, duration });
+  if (failed && waiting && !cancelled) state = answerEndState({ failed, duration });
   waiting = waiting && !failed;
   const placeAt = useTaskChatRunItemPlacement(runId, true);
   const recordedAtMs = at == null ? undefined : typeof at === "number" ? at : Date.parse(at);
@@ -88,7 +81,8 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting 
   const expandable = Boolean(detail || sections.length || marker?.runHref || marker?.planHref);
   const recordedAt = at == null ? null : typeof at === "number" ? new Date(at).toISOString() : at;
   const wrap = failed || waiting;
-  const errorTone = waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failed);
+  const failedTone = failed && (!cancelled || noticeLabel != null || override !== undefined);
+  const errorTone = waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failedTone);
   const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
   const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
   // No padding-only ending or detached time line while the seal/time is absent.
@@ -120,23 +114,28 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting 
     parts={[{ key: "answer-footer", placement, identity: false, content: footer }]} /> : footer;
 }
 
+export type TaskChatRunClock = { startedAtMs: number; finishedAtMs: number | null };
+
 /** The saved/native final's own seal, never the newest answer in its run. */
-export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, endingOwnedByRun = false }: {
+export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false }: {
   answer: TaskChatMessageItem;
   runId?: string | null;
   startedAtMs: number | null;
+  runClock?: TaskChatRunClock;
   endingOwnedByRun?: boolean;
 }) {
-  // A terminal run is not this answer's seal. Only its own completion or
-  // durable saved final releases the line; an unknown start gives no number.
+  // The answer owns the seal and timestamp, but neither ends the run clock.
+  // Until the run's own finish is known the footer shows no number.
   const currentRunId = useTaskChatSessionRun();
   const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
-  const duration = end == null ? null : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: end }));
-  const sealed = duration != null && end != null && Number.isFinite(end);
+  const finishing = runClock?.finishedAtMs === null;
+  const duration = end == null || finishing ? null
+    : formatAnswerDuration(taskChatAnswerElapsed(runClock ?? { startedAtMs, finishedAtMs: end }));
+  const sealed = end != null && Number.isFinite(end) && (duration != null || finishing);
   return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot"
     data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
-      placedWithAnswer state={answerEndState({ duration })} duration={duration}
+      placedWithAnswer state={finishing ? "Finishing" : answerEndState({ duration })} duration={duration}
       at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
   </div>;
 }

@@ -270,11 +270,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:requesting-board-approval:385",
+      "id": "skill:skills/paperclip/SKILL.md:requesting-approval:385",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/SKILL.md:385",
-      "title": "Requesting Board Approval",
-      "expectedSemantics": "Skill guidance headed “Requesting Board Approval”.",
+      "title": "Requesting Approval",
+      "expectedSemantics": "Skill guidance headed “Requesting Approval”.",
       "primaryDisposition": "optional_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [
@@ -885,11 +885,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:worked-example-report-a-board-user-s-mine-inbox:501",
+      "id": "skill:skills/paperclip/references/api-reference.md:worked-example-report-a-user-s-mine-inbox:501",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:501",
-      "title": "Worked Example: Report A Board User's Mine Inbox",
-      "expectedSemantics": "Skill guidance headed “Worked Example: Report A Board User's Mine Inbox”.",
+      "title": "Worked Example: Report a User's Mine Inbox",
+      "expectedSemantics": "Skill guidance headed “Worked Example: Report a User's Mine Inbox”.",
       "primaryDisposition": "control_plane_owned",
       "requiredGrants": [],
       "assertionClasses": [
@@ -900,11 +900,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:board-user-created-the-requesting-issue:506",
+      "id": "skill:skills/paperclip/references/api-reference.md:the-user-created-the-requesting-issue:506",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:506",
-      "title": "Board user created the requesting issue.",
-      "expectedSemantics": "Skill guidance headed “Board user created the requesting issue.”.",
+      "title": "The user created the requesting issue.",
+      "expectedSemantics": "Skill guidance headed “The user created the requesting issue.”.",
       "primaryDisposition": "optional_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [
@@ -915,11 +915,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:fetch-the-board-user-s-mine-inbox-issues:510",
+      "id": "skill:skills/paperclip/references/api-reference.md:fetch-the-requesting-user-s-mine-inbox-issues:510",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:510",
-      "title": "Fetch the board user's Mine inbox issues.",
-      "expectedSemantics": "Skill guidance headed “Fetch the board user's Mine inbox issues.”.",
+      "title": "Fetch the requesting user's Mine inbox issues.",
+      "expectedSemantics": "Skill guidance headed “Fetch the requesting user's Mine inbox issues.”.",
       "primaryDisposition": "control_plane_owned",
       "requiredGrants": [],
       "assertionClasses": [
@@ -930,11 +930,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:summarize-it-back-to-the-board-in-a-comment-or-document:524",
+      "id": "skill:skills/paperclip/references/api-reference.md:summarize-it-for-the-requester-in-a-comment-or-document:524",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:524",
-      "title": "Summarize it back to the board in a comment or document.",
-      "expectedSemantics": "Skill guidance headed “Summarize it back to the board in a comment or document.”.",
+      "title": "Summarize it for the requester in a comment or document.",
+      "expectedSemantics": "Skill guidance headed “Summarize it for the requester in a comment or document.”.",
       "primaryDisposition": "always_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [
@@ -1230,11 +1230,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:company-branding-ceo-board:705",
+      "id": "skill:skills/paperclip/references/api-reference.md:company-branding-ceo-users:705",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:705",
-      "title": "Company Branding (CEO / Board)",
-      "expectedSemantics": "Skill guidance headed “Company Branding (CEO / Board)”.",
+      "title": "Company Branding (CEO / Users)",
+      "expectedSemantics": "Skill guidance headed “Company Branding (CEO / Users)”.",
       "primaryDisposition": "optional_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [
@@ -1350,9 +1350,9 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:ceo-strategy-approval:918",
+      "id": "skill:skills/paperclip/references/api-reference.md:ceo-strategy-approval:919",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:918",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:919",
       "title": "CEO strategy approval",
       "expectedSemantics": "Skill guidance headed “CEO strategy approval”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1361,13 +1361,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:918"
+        "skill:skills/paperclip/references/api-reference.md:919"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:questions-and-waiting-for-human-input:927",
+      "id": "skill:skills/paperclip/references/api-reference.md:questions-and-waiting-for-human-input:928",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:927",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:928",
       "title": "Questions and waiting for human input",
       "expectedSemantics": "Skill guidance headed “Questions and waiting for human input”.",
       "primaryDisposition": "always_agent_tool",
@@ -1376,13 +1376,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:927"
+        "skill:skills/paperclip/references/api-reference.md:928"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:issue-thread-confirmations:1031",
+      "id": "skill:skills/paperclip/references/api-reference.md:issue-thread-confirmations:1032",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1031",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1032",
       "title": "Issue-thread confirmations",
       "expectedSemantics": "Skill guidance headed “Issue-thread confirmations”.",
       "primaryDisposition": "always_agent_tool",
@@ -1391,13 +1391,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1031"
+        "skill:skills/paperclip/references/api-reference.md:1032"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:conversational-confirmation-answers:1089",
+      "id": "skill:skills/paperclip/references/api-reference.md:conversational-confirmation-answers:1090",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1089",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1090",
       "title": "Conversational confirmation answers",
       "expectedSemantics": "Skill guidance headed “Conversational confirmation answers”.",
       "primaryDisposition": "always_agent_tool",
@@ -1406,13 +1406,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1089"
+        "skill:skills/paperclip/references/api-reference.md:1090"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:checkbox-confirmations:1095",
+      "id": "skill:skills/paperclip/references/api-reference.md:checkbox-confirmations:1096",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1095",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1096",
       "title": "Checkbox confirmations",
       "expectedSemantics": "Skill guidance headed “Checkbox confirmations”.",
       "primaryDisposition": "always_agent_tool",
@@ -1421,13 +1421,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1095"
+        "skill:skills/paperclip/references/api-reference.md:1096"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:item-verdict-requests:1210",
+      "id": "skill:skills/paperclip/references/api-reference.md:item-verdict-requests:1211",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1210",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1211",
       "title": "Item verdict requests",
       "expectedSemantics": "Skill guidance headed “Item verdict requests”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1436,13 +1436,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1210"
+        "skill:skills/paperclip/references/api-reference.md:1211"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:checking-approval-status:1320",
+      "id": "skill:skills/paperclip/references/api-reference.md:checking-approval-status:1321",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1320",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1321",
       "title": "Checking approval status",
       "expectedSemantics": "Skill guidance headed “Checking approval status”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1451,13 +1451,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1320"
+        "skill:skills/paperclip/references/api-reference.md:1321"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:approval-follow-up-requesting-agent:1326",
+      "id": "skill:skills/paperclip/references/api-reference.md:approval-follow-up-requesting-agent:1327",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1326",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1327",
       "title": "Approval follow-up (requesting agent)",
       "expectedSemantics": "Skill guidance headed “Approval follow-up (requesting agent)”.",
       "primaryDisposition": "always_agent_tool",
@@ -1466,13 +1466,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1326"
+        "skill:skills/paperclip/references/api-reference.md:1327"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:issue-lifecycle:1344",
+      "id": "skill:skills/paperclip/references/api-reference.md:issue-lifecycle:1345",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1344",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1345",
       "title": "Issue Lifecycle",
       "expectedSemantics": "Skill guidance headed “Issue Lifecycle”.",
       "primaryDisposition": "always_agent_tool",
@@ -1481,13 +1481,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1344"
+        "skill:skills/paperclip/references/api-reference.md:1345"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:error-handling:1376",
+      "id": "skill:skills/paperclip/references/api-reference.md:error-handling:1377",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1376",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1377",
       "title": "Error Handling",
       "expectedSemantics": "Skill guidance headed “Error Handling”.",
       "primaryDisposition": "control_plane_owned",
@@ -1496,13 +1496,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1376"
+        "skill:skills/paperclip/references/api-reference.md:1377"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:full-api-reference:1390",
+      "id": "skill:skills/paperclip/references/api-reference.md:full-api-reference:1391",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1390",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1391",
       "title": "Full API Reference",
       "expectedSemantics": "Skill guidance headed “Full API Reference”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1511,13 +1511,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1390"
+        "skill:skills/paperclip/references/api-reference.md:1391"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:agents:1392",
+      "id": "skill:skills/paperclip/references/api-reference.md:agents:1393",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1392",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1393",
       "title": "Agents",
       "expectedSemantics": "Skill guidance headed “Agents”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1526,13 +1526,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1392"
+        "skill:skills/paperclip/references/api-reference.md:1393"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:issues-tasks:1413",
+      "id": "skill:skills/paperclip/references/api-reference.md:issues-tasks:1414",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1413",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1414",
       "title": "Issues (Tasks)",
       "expectedSemantics": "Skill guidance headed “Issues (Tasks)”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1541,13 +1541,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1413"
+        "skill:skills/paperclip/references/api-reference.md:1414"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:companies-projects-goals:1454",
+      "id": "skill:skills/paperclip/references/api-reference.md:companies-projects-goals:1455",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1454",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1455",
       "title": "Companies, Projects, Goals",
       "expectedSemantics": "Skill guidance headed “Companies, Projects, Goals”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1556,13 +1556,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1454"
+        "skill:skills/paperclip/references/api-reference.md:1455"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:routines:1478",
+      "id": "skill:skills/paperclip/references/api-reference.md:routines:1479",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1478",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1479",
       "title": "Routines",
       "expectedSemantics": "Skill guidance headed “Routines”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1571,13 +1571,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1478"
+        "skill:skills/paperclip/references/api-reference.md:1479"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:areas-and-responsibilities:1502",
+      "id": "skill:skills/paperclip/references/api-reference.md:areas-and-responsibilities:1503",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1502",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1503",
       "title": "Areas and responsibilities",
       "expectedSemantics": "Skill guidance headed “Areas and responsibilities”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1586,13 +1586,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1502"
+        "skill:skills/paperclip/references/api-reference.md:1503"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:responsibility-bars:1523",
+      "id": "skill:skills/paperclip/references/api-reference.md:responsibility-bars:1524",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1523",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1524",
       "title": "Responsibility bars",
       "expectedSemantics": "Skill guidance headed “Responsibility bars”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1601,13 +1601,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1523"
+        "skill:skills/paperclip/references/api-reference.md:1524"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:automation-conversations-and-standing-checks:1546",
+      "id": "skill:skills/paperclip/references/api-reference.md:automation-conversations-and-standing-checks:1547",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1546",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1547",
       "title": "Automation conversations and standing checks",
       "expectedSemantics": "Skill guidance headed “Automation conversations and standing checks”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1616,13 +1616,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1546"
+        "skill:skills/paperclip/references/api-reference.md:1547"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:dashboard-conversations:1562",
+      "id": "skill:skills/paperclip/references/api-reference.md:dashboard-conversations:1563",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1562",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1563",
       "title": "Dashboard conversations",
       "expectedSemantics": "Skill guidance headed “Dashboard conversations”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1631,13 +1631,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1562"
+        "skill:skills/paperclip/references/api-reference.md:1563"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:responsibility-status:1577",
+      "id": "skill:skills/paperclip/references/api-reference.md:responsibility-status:1578",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1577",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1578",
       "title": "Responsibility status",
       "expectedSemantics": "Skill guidance headed “Responsibility status”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1646,13 +1646,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1577"
+        "skill:skills/paperclip/references/api-reference.md:1578"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:approvals-costs-activity-dashboard:1593",
+      "id": "skill:skills/paperclip/references/api-reference.md:approvals-costs-activity-dashboard:1594",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1593",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1594",
       "title": "Approvals, Costs, Activity, Dashboard",
       "expectedSemantics": "Skill guidance headed “Approvals, Costs, Activity, Dashboard”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1661,13 +1661,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1593"
+        "skill:skills/paperclip/references/api-reference.md:1594"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:secrets:1615",
+      "id": "skill:skills/paperclip/references/api-reference.md:secrets:1616",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1615",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1616",
       "title": "Secrets",
       "expectedSemantics": "Skill guidance headed “Secrets”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1676,13 +1676,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1615"
+        "skill:skills/paperclip/references/api-reference.md:1616"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-proposals:1628",
+      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-proposals:1629",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1628",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1629",
       "title": "Agent secret proposals",
       "expectedSemantics": "Skill guidance headed “Agent secret proposals”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1691,13 +1691,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1628"
+        "skill:skills/paperclip/references/api-reference.md:1629"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-access:1728",
+      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-access:1729",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1728",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1729",
       "title": "Agent secret access",
       "expectedSemantics": "Skill guidance headed “Agent secret access”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1706,13 +1706,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1728"
+        "skill:skills/paperclip/references/api-reference.md:1729"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:common-mistakes:1768",
+      "id": "skill:skills/paperclip/references/api-reference.md:common-mistakes:1769",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1768",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1769",
       "title": "Common Mistakes",
       "expectedSemantics": "Skill guidance headed “Common Mistakes”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1721,7 +1721,7 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1768"
+        "skill:skills/paperclip/references/api-reference.md:1769"
       ]
     },
     {

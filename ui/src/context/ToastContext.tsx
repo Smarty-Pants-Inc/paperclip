@@ -34,6 +34,7 @@ export interface ToastInput {
   dedupeKey?: string;
   title: string;
   body?: string;
+  preserveWhitespace?: boolean;
   tone?: ToastTone;
   ttlMs?: number;
   action?: ToastAction;
@@ -44,6 +45,7 @@ export interface ToastItem {
   id: string;
   title: string;
   body?: string;
+  preserveWhitespace?: boolean;
   tone: ToastTone;
   ttlMs: number;
   action?: ToastAction;
@@ -150,6 +152,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           id,
           title: input.title,
           body: input.body,
+          preserveWhitespace: input.preserveWhitespace,
           tone,
           ttlMs,
           action: input.action,

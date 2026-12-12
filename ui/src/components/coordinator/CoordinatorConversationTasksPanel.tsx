@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 export function CoordinatorConversationTasksPanel({ conversationIssueId }: { conversationIssueId: string }) {
   const tasks = useCoordinatorChatTaskHandoffs(conversationIssueId);
   const tasksView = useQueryView(tasks);
-  const waiting = ["loading", "reconnecting"].includes(tasksView.kind);
+  const waiting = tasks.enabled && ["loading", "reconnecting"].includes(tasksView.kind);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("");
   const [sort, setSort] = useState("newest");

@@ -11,11 +11,9 @@ import {
   type IssueWakeContinuationInput,
   type IssueWakeContinuationResult,
 } from "./adapters/postgres.js";
-import { createQueuedCommentIssueLockWriter } from "./adapters/queued-comment-postgres.js";
-import { createQueuedCommentSteeringAdapter, lockBoardQueuedComments, readBoardQueuedComments } from "./adapters/queued-comment-board-postgres.js";
-import { closeConversationResetHold } from "./adapters/queued-comment-board-postgres.js";
-export { closeConversationResetHold };
-export { steerCommittedQueuedComment } from "./adapters/automatic-comment-steering.js";
+import { createQueuedCommentIssueLockWriter, reorderChatDispatchGroup } from "./adapters/queued-comment-postgres.js";
+import { isChatDispatchRevision } from "./adapters/chat-dispatch-group.js";
+import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments } from "./adapters/queued-comment-board-postgres.js";
 import { logger } from "../../middleware/logger.js";
 import type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 import { createFreshIssueRunAdmission } from "./application/fresh-issue-run.js";
@@ -27,7 +25,6 @@ import {
   createDiscardQueuedComment,
   createEditQueuedComment,
   createReorderQueuedComments,
-  createSteerQueuedComment,
 } from "./application/queued-comment-use-cases.js";
 import type {
   IssueSnapshot,
@@ -47,8 +44,11 @@ export { createAutomaticGoalCommentSteering } from "./application/automatic-goal
 export { WakeQueueApplicationError } from "./application/types.js";
 export { hasRetainedExternalChatRetry } from "./domain/context.js";
 export { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringComment, isAutomaticSteeringWake } from "./domain/policy.js";
-export { createQueuedCommentSteeringAdapter, createSteerQueuedComment, readBoardQueuedComments };
+export { closeConversationResetHold, readBoardQueuedComments };
+export { createQueuedCommentSteeringAdapter, registerBoardQueuedCommentSteering } from "./adapters/queued-comment-board-postgres.js";
+export { reconsiderQueuedCommentSteering, steerCommittedQueuedComment } from "./adapters/automatic-comment-steering.js";
 export { QUEUED_MESSAGE_DISCARD_REASON } from "./domain/values.js";
+export { WAKE_DISPATCH_SLOT, wakeDispatchOrder, wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt } from "./dispatch-order.js";
 export type {
   IssueSnapshot,
   RunSnapshot,
@@ -75,6 +75,7 @@ export type {
   QueuedCommentActor,
   QueuedCommentIssueContext,
   QueuedCommentQueueSnapshot,
+  SteerQueuedCommentInput,
 } from "./application/queued-comment-ports.js";
 export type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 
@@ -172,12 +173,14 @@ export type WakeQueue = ReturnType<typeof createWakeQueue>;
  */
 export function createQueuedCommentQueue(db: Db, deps: QueuedCommentQueuePostgresAdapterDeps) {
   const issueLock = createQueuedCommentIssueLockWriter(db, deps);
+  const reorder = createReorderQueuedComments({ issueLock });
   return {
     readBoardQueue: readBoardQueuedComments,
     lockBoardQueue: lockBoardQueuedComments,
-    steerQueuedComment: createSteerQueuedComment(createQueuedCommentSteeringAdapter(db)),
+    steerQueuedComment: createBoardQueuedCommentSteering(db, { requireQueueHead: true }),
     editQueuedComment: createEditQueuedComment({ issueLock }),
-    reorderQueuedComments: createReorderQueuedComments({ issueLock }),
+    reorderQueuedComments: (input: Parameters<typeof reorder>[0]) => isChatDispatchRevision(input.revision)
+      ? reorderChatDispatchGroup(db, deps, input) : reorder(input),
     discardQueuedComment: createDiscardQueuedComment({ issueLock }),
   };
 }

@@ -276,6 +276,11 @@ function combineMetadata(
   };
 }
 
+/** A recorder guard refused the write: this writer no longer holds the operation. */
+export class WorkspaceOperationRefused extends Error {
+  constructor(reason: string) { super(`workspace_operation_refused:${reason}`); }
+}
+
 export interface WorkspaceOperationRecorder {
   attachExecutionWorkspaceId(executionWorkspaceId: string | null): Promise<void>;
   recordOperation(input: {
@@ -290,6 +295,16 @@ export interface WorkspaceOperationRecorder {
     timeoutMs?: number | null;
     /** Publish the running row under a caller-owned admission fence before run starts. */
     admit?: (publish: () => Promise<void>) => Promise<void>;
+    /**
+     * Confirms that this attempt may still write, first in the transaction that inserts the
+     * running row ("start") and first in the one that writes its outcome ("finish"), so it takes
+     * its locks before the write takes any. It throws WorkspaceOperationRefused to refuse; the
+     * transaction then rolls back. With a guard the outcome is written only while the row is
+     * still running, and a refused outcome is never replaced by a failure. Only a
+     * workspace_finalize operation bound to a run writes in a transaction, so only it may carry
+     * a guard.
+     */
+    guard?: (tx: Db, step: "start" | "finish") => Promise<void>;
     run: (reportProgress: (input: {
       metadata?: Record<string, unknown> | null;
       system?: string | null;
@@ -682,6 +697,9 @@ export function workspaceOperationService(db: Db) {
                     JSON.stringify({ companyId: input.companyId, operationId: id }));
                   await insertRunning(tx as unknown as Db);
                 });
+              } else if (recordInput.guard) {
+                const guard = recordInput.guard;
+                await writeState(async database => { await guard(database, "start"); await insertRunning(database); });
               } else {
                 await writeState(insertRunning);
               }
@@ -773,6 +791,13 @@ export function workspaceOperationService(db: Db) {
             return await Promise.race([runWithActivity(), timeout]);
           };
 
+          // A guarded outcome lands only on this attempt while it is still running.
+          const settled = recordInput.guard
+            ? and(eq(workspaceOperations.id, id), eq(workspaceOperations.status, "running"))! : eq(workspaceOperations.id, id);
+          const finish = async <T>(database: Db, write: () => PromiseLike<T>) => {
+            if (recordInput.guard) await recordInput.guard(database, "finish");
+            return await write();
+          };
           try {
             const result = await settle();
             if (recordInput.phase === "workspace_finalize") crashPoint("workspace.finalize.after_copyback_before_done");
@@ -781,7 +806,7 @@ export function workspaceOperationService(db: Db) {
             await append("stderr", result.stderr ?? null);
             const finalized = await logStore.finalize(handle);
             const finishedAt = new Date();
-            const row = await writeState(database => database
+            const row = await writeState(database => finish(database, () => database
               .update(workspaceOperations)
               .set({
                 executionWorkspaceId,
@@ -799,9 +824,9 @@ export function workspaceOperationService(db: Db) {
                 finishedAt,
                 updatedAt: finishedAt,
               })
-              .where(eq(workspaceOperations.id, id))
+              .where(settled)
               .returning()
-              .then((rows) => rows[0] ?? null));
+              .then((rows) => rows[0] ?? null)));
             if (!row) throw notFound("Workspace operation not found");
             return toWorkspaceOperation(row);
           } catch (error) {
@@ -810,8 +835,10 @@ export function workspaceOperationService(db: Db) {
             // the operation's own error. The excerpt still records the message.
             await append("stderr", error instanceof Error ? error.message : String(error)).catch(() => undefined);
             const finalized = await logStore.finalize(handle).catch(() => null);
+            // A refused writer writes nothing more; the operation's current owner settles it.
+            if (error instanceof WorkspaceOperationRefused) throw error;
             const finishedAt = new Date();
-            await writeState(database => database
+            await writeState(database => finish(database, () => database
               .update(workspaceOperations)
               .set({
                 executionWorkspaceId,
@@ -838,7 +865,9 @@ export function workspaceOperationService(db: Db) {
                 finishedAt,
                 updatedAt: finishedAt,
               })
-              .where(eq(workspaceOperations.id, id)));
+              .where(settled))).catch(refused => {
+                if (!(refused instanceof WorkspaceOperationRefused)) throw refused;
+              });
             throw error;
           } finally {
             // Releasing the in-process claim before the request unwinds is what lets the very

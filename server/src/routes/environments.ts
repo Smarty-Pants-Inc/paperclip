@@ -64,6 +64,8 @@ import { listPluginLoginTargets } from "../services/login-environment.js";
 import { assertBoard, assertBoardOrgAccess, boardAccessRequired, getActorInfo } from "./authz.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
+import { sandboxProviderForAssignee } from "../services/agent-runner-selection.js";
+import { z } from "zod";
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "../services/environment-custom-image-runtime.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
@@ -393,7 +395,7 @@ export function environmentRoutes(
   function assertCanAccessInstanceEnvironments(req: Request) {
     if (req.actor.type === "agent") throw boardAccessRequired(req);
     if (req.actor.type !== "board") {
-      throw forbidden("Instance environment management is restricted to board operators");
+      throw forbidden("Instance environment management is restricted to users");
     }
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
     throw forbidden("Instance admin access required");
@@ -822,13 +824,13 @@ export function environmentRoutes(
         ])),
       },
     );
-    let pluginLoginTargets;
-    if (loginDrivers.some(driver => driver.loginDriverPreference)) {
-      const companyId = req.params.companyId as string;
-      assertEnvironmentCompanyAccess(req, companyId);
-      pluginLoginTargets = await listPluginLoginTargets(db, companyId, loginDrivers);
-    }
-    res.json({ ...capabilities, ...(pluginLoginTargets && { pluginLoginTargets }), loginPtyDrivers: Object.fromEntries(loginDrivers.map(driver => [
+    const companyId = req.params.companyId as string;
+    const assignee = z.string().guid().safeParse(req.query.assigneeId);
+    const includeLoginTargets = loginDrivers.some(driver => driver.loginDriverPreference);
+    if (includeLoginTargets || assignee.success) assertEnvironmentCompanyAccess(req, companyId);
+    const pluginLoginTargets = includeLoginTargets ? await listPluginLoginTargets(db, companyId, loginDrivers) : undefined;
+    const sandboxProvider = assignee.success ? await sandboxProviderForAssignee(db, companyId, assignee.data) : undefined;
+    res.json({ ...capabilities, sandboxProvider, ...(pluginLoginTargets && { pluginLoginTargets }), loginPtyDrivers: Object.fromEntries(loginDrivers.map(driver => [
       `${driver.pluginKey}:${driver.driverKey}`, {
         supportsLoginPty: driver.supportsLoginPty === true,
         loginAdapters: driver.loginAdapters,

@@ -3,7 +3,7 @@ import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
-  agentAppearanceSchema, resolveAgentAppearance, agentAvatarUrl,
+  agentAppearanceSchema, createAgentHireSchema, resolveAgentAppearance, agentAvatarUrl,
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS, agentRuntimeConfigSchema, getAgentWorkEligibility,
   normalizeAgentUrlKey, type AgentEligibilityAgent, type AgentRunnerChoice,
 } from "@paperclipai/shared";
@@ -101,6 +101,8 @@ export interface CreateAgentOptions {
   setupOnly?: boolean;
   setupAgentId?: string;
   runnerResolved?: boolean;
+  /** A server provisioning path supplied stock defaults, not a submitted model or reasoning choice. */
+  systemModelDefaults?: boolean;
   responsibleUserId?: string | null;
   createdByUserId?: string | null;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
@@ -435,18 +437,54 @@ export function agentRecordQueries(db: Db) {
     }));
   }
 
-  async function getById(id: string) {
-    const row = await db
-      .select()
-      .from(agents)
-      .where(eq(agents.id, id))
-      .then((rows) => rows[0] ?? null);
+  async function getById(id: string, lockForCompany?: string) {
+    if (lockForCompany && !createAgentHireSchema.shape.setupAgentId.safeParse(id).success) throw unprocessable("Expected a valid pending agent ID");
+    const query = db.select().from(agents).where(eq(agents.id, id));
+    const [row] = await (lockForCompany ? query.for("no key update") : query);
     if (!row) return null;
+    if (lockForCompany && row.companyId !== lockForCompany) return null;
     const [chainRows, hydrated] = await Promise.all([
       readAgentReportingChain(db, row),
       hydrateAgentSpend([row]).then((rows) => rows[0]!),
     ]);
-    return normalizeAgentRow(hydrated, chainRows);
+    const detail = normalizeAgentRow(hydrated, chainRows);
+    const operation = row.lifecycleOperation;
+    if (row.lifecycleState !== "verifying" || row.pauseReason || !row.lifecycleError || !operation?.retryAt
+      || !("unavailablePasses" in operation) || typeof operation.unavailablePasses !== "number" || operation.unavailablePasses <= 0) {
+      return detail;
+    }
+    // A claim keeps the old retryAt. Expose its presentation state, not the lease or private operation.
+    const now = Date.now();
+    if (operation.leaseUntil && Date.parse(operation.leaseUntil) > now) {
+      return { ...detail, lifecycleEnvironmentRetryStatus: "checking" as const };
+    }
+    if (Date.parse(operation.retryAt) <= now) {
+      return { ...detail, lifecycleEnvironmentRetryStatus: "due" as const };
+    }
+    return { ...detail, lifecycleEnvironmentRetryAt: operation.retryAt };
+  }
+
+  async function getIdentityById(id: string) {
+    const row = await db
+      .select({
+        id: agents.id,
+        name: agents.name,
+        appearance: agents.appearance,
+        adapterType: agents.adapterType,
+      })
+      .from(agents)
+      .where(eq(agents.id, id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!row) return null;
+    const appearance = resolveAgentAppearance(row.appearance, row.id);
+    return {
+      id: row.id,
+      name: row.name,
+      appearance,
+      avatarUrl: agentAvatarUrl(appearance),
+      adapterType: row.adapterType,
+    };
   }
 
   async function ensureManager(companyId: string, managerId: string) {
@@ -511,5 +549,5 @@ export function agentRecordQueries(db: Db) {
   }
 
   return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
-    getById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
+    getById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
 }

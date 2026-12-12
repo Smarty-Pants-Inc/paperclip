@@ -9,12 +9,14 @@ import type {
 } from "./contracts/control-plane-port.js";
 import type {
   NativeExecutionInput,
+  NativeModelEnvelopeV3,
   NativeSessionExecutionResult,
 } from "./contracts/native-execution.js";
 import { readProviderFailure } from "./contracts/provider-failure.generated.js";
 import {
   buildNativeModelEnvelope,
   isNativePiConversation,
+  NATIVE_MODEL_ENVELOPE_SCHEMA,
   parseNativeExecutionInput,
 } from "./contracts/native-execution.js";
 import type {
@@ -28,6 +30,7 @@ import {
   NativeRunnerClosedBeforeAttachmentError,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
+  isEnvironmentTaskRunnerRevisionMismatch,
   providerStartupCrashSignal,
   type HarnessThreadGoal,
 } from "./contracts/harness-driver.js";
@@ -364,6 +367,8 @@ export interface ExecuteNativeSessionOptions {
    */
   getFirstTurnQueuedInput?: () => Promise<string | null>;
   prepareWakeAttachmentPrompt?: () => Promise<string>;
+  /** Server-selected, redacted current wake for a clipped internal Pi Agent Chat turn. Never launch input. */
+  clippedChatWakeComment?: { id: string; body: string };
   /**
    * Steered messages the provider acknowledged but the model never read, read
    * when a restart continuation starts. The provider lost them with the
@@ -471,6 +476,46 @@ export interface ExecuteNativeSessionOptions {
     event: PrpEvent;
   }) => PrpStructuredRunResult | null;
   providerTurnWait?: ProviderTurnWaitOptions;
+}
+
+const OPTIONAL_PI_TURN_PAYLOAD_MAX_BYTES = 400_000;
+
+function withClippedChatWakeComment(
+  envelope: NativeModelEnvelopeV3,
+  originalText: string,
+  wake: NonNullable<ExecuteNativeSessionOptions["clippedChatWakeComment"]>,
+  issueId: string,
+  provider: Extract<NativeExecutionInput["provider"], { kind: "pi_rpc" }>,
+): string {
+  // The built-in Runnerd Pi v3 backend passes this text unchanged, with no
+  // explicit skills or reasoningMode. Constructed or recovered transports
+  // take model/effort from this provider config; retaining a live transport
+  // requires a matching config digest. Only the timing flag, turn/command IDs
+  // and PRP v1 header remain, well inside the 122,240-byte reserve under
+  // queueCommand's 522,240-byte cap.
+  const fits = (text: string) => Buffer.byteLength(JSON.stringify({
+    text, model: provider.model, effort: provider.piRpcThinkingLevel,
+  }), "utf8") <= OPTIONAL_PI_TURN_PAYLOAD_MAX_BYTES;
+  if (!fits(originalText)) return originalText;
+  if (Buffer.byteLength(wake.body, "utf8") <= OPTIONAL_PI_TURN_PAYLOAD_MAX_BYTES) {
+    const fullText = JSON.stringify({
+      ...envelope,
+      currentChatWakeComment: {
+        id: wake.id,
+        body: wake.body,
+        instruction: "The body is the complete user message that triggered this turn. Use it in place of this comment's clipped preview; there is nothing more to fetch for this comment.",
+      },
+    } satisfies NativeModelEnvelopeV3);
+    if (fits(fullText)) return fullText;
+  }
+  const readNoticeText = JSON.stringify({
+    ...envelope,
+    currentChatWakeComment: {
+      id: wake.id,
+      instruction: `The wake preview is incomplete. Before replying, read this exact comment using call_api with operationId "GET /api/issues/{id}/comments/{commentId}" and pathParams ${JSON.stringify({ id: issueId, commentId: wake.id })}, or get_task_history if it returns this ID and the full body. If you cannot read the full body, tell the user you received only part of their message; do not guess the rest.`,
+    },
+  } satisfies NativeModelEnvelopeV3);
+  return fits(readNoticeText) ? readNoticeText : originalText;
 }
 
 function isTurnTerminal(event: PrpEvent): boolean {
@@ -1251,6 +1296,8 @@ async function consumeTurn(
   providerTurnWaitOptions?: ProviderTurnWaitOptions,
   resumedProviderTurnWait?: PrpEvent,
   checkpointProviderTurn?: (signal: AbortSignal, sourceSeq: number) => Promise<unknown>,
+  /** Questions a recovered session holds that a lost controller asked. */
+  restoredInputRequests?: PersistedNativeSession["pendingRuntimeRequests"],
 ) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const providerTurnWait = createProviderTurnWait({
@@ -1298,6 +1345,54 @@ async function consumeTurn(
     if (inputTimer !== undefined) clearTimeout(inputTimer);
     inputTimers.delete(requestId);
   };
+  // A question's live window: when it passes without an answer, the question
+  // is handed off to a durable card and the provider turn is interrupted.
+  const armInputHandoff = (requestId: string, turnId: string) => {
+    clearInputTimer(requestId);
+    const inputTimer = setTimeout(() => {
+      // Clearing a timeout does not revoke a callback that is already
+      // queued. The map entry is the per-request authority token.
+      if (inputTimers.get(requestId) !== inputTimer) return;
+      inputTimers.delete(requestId);
+      // A timer callback can already be queued when teardown clears
+      // its handle. Re-check the live-turn authority inside the
+      // callback before starting or registering durable work.
+      if (stopConsumer || appendAbort.signal.aborted) return;
+      if (session.handoffRuntimeRequest === undefined) {
+        rejectHandoff?.(
+          new Error("native_runtime_request_handoff_unavailable"),
+        );
+        return;
+      }
+      let handoffCleanup: Promise<unknown>;
+      try {
+        const handoff = session.handoffRuntimeRequest({
+          requestId,
+          turnId,
+          reason: "durable_handoff",
+          signal: appendAbort.signal,
+        });
+        // Durable handoff mutation is synchronous. The returned
+        // promise owns provider interruption only, so it can remain
+        // observed without acquiring authority to delay or reverse
+        // a provider terminal fact.
+        handoffCleanup = handoff.cleanup;
+      } catch (error) {
+        rejectHandoff?.(error);
+        return;
+      }
+      handoffCleanupOperations.add(handoffCleanup);
+      void handoffCleanup
+        .catch((error) => {
+          if (!stopConsumer && !appendAbort.signal.aborted) {
+            rejectHandoff?.(error);
+          }
+        })
+        .finally(() => handoffCleanupOperations.delete(handoffCleanup));
+    }, runtimeInputLiveWindowMs);
+    inputTimer.unref?.();
+    inputTimers.set(requestId, inputTimer);
+  };
   // Delta appends the consumer started and that have not settled. The consumer
   // joins them before it settles, whatever way it ends, so their observers
   // never outlive the turn's cleanup.
@@ -1307,6 +1402,17 @@ async function consumeTurn(
     controlPlane.flushStreamingEvents?.();
     await Promise.allSettled([...outstandingDeltas]);
   };
+  // A recovered session can hold questions a lost controller asked. Their
+  // live windows ended with that controller, so they start again here.
+  for (const pending of restoredInputRequests ?? []) {
+    if (pending.input === undefined) continue;
+    try {
+      parsePaperclipQuestionSet(pending.input);
+      armInputHandoff(pending.requestId, pending.turnId);
+    } catch {
+      // Not a durable question.
+    }
+  }
   const consumerBody = (async () => {
     let eventCount = 0;
     let highestContiguousSourceSeq = 0;
@@ -1604,50 +1710,7 @@ async function consumeTurn(
           parsePaperclipQuestionSet(request.input);
           const requestId = request.requestId;
           const turnId = request.turnId;
-          clearInputTimer(requestId);
-          const inputTimer = setTimeout(() => {
-            // Clearing a timeout does not revoke a callback that is already
-            // queued. The map entry is the per-request authority token.
-            if (inputTimers.get(requestId) !== inputTimer) return;
-            inputTimers.delete(requestId);
-            // A timer callback can already be queued when teardown clears
-            // its handle. Re-check the live-turn authority inside the
-            // callback before starting or registering durable work.
-            if (stopConsumer || appendAbort.signal.aborted) return;
-            if (session.handoffRuntimeRequest === undefined) {
-              rejectHandoff?.(
-                new Error("native_runtime_request_handoff_unavailable"),
-              );
-              return;
-            }
-            let handoffCleanup: Promise<unknown>;
-            try {
-              const handoff = session.handoffRuntimeRequest({
-                requestId,
-                turnId,
-                reason: "durable_handoff",
-                signal: appendAbort.signal,
-              });
-              // Durable handoff mutation is synchronous. The returned
-              // promise owns provider interruption only, so it can remain
-              // observed without acquiring authority to delay or reverse
-              // a provider terminal fact.
-              handoffCleanup = handoff.cleanup;
-            } catch (error) {
-              rejectHandoff?.(error);
-              return;
-            }
-            handoffCleanupOperations.add(handoffCleanup);
-            void handoffCleanup
-              .catch((error) => {
-                if (!stopConsumer && !appendAbort.signal.aborted) {
-                  rejectHandoff?.(error);
-                }
-              })
-              .finally(() => handoffCleanupOperations.delete(handoffCleanup));
-          }, runtimeInputLiveWindowMs);
-          inputTimer.unref?.();
-          inputTimers.set(requestId, inputTimer);
+          armInputHandoff(requestId, turnId);
         } catch {
           // Invalid structured inputs remain rejected by the driver and never become durable questions.
         }
@@ -2194,12 +2257,18 @@ async function reconcileRecoveryCheckpoint(input: {
   runId: string;
   sourceInstanceId: string;
   signal: AbortSignal;
+  /** The same run reattaching to its live Runner, which delivers again what the transcript lacks. */
+  exactReattachment?: boolean;
 }): Promise<PersistedNativeSession> {
+  // The transcript's high water is recomputed at every recovery.
+  const { transcriptSourceSeq: _previous, ...checkpoint } = input.checkpoint;
+  input = { ...input, checkpoint };
   const checkpointHighWater = checkpointCursor(input.checkpoint.cursor);
   let afterSourceSeq = checkpointHighWater;
   let persistedHighWater = checkpointHighWater;
   let proposalTurnId = input.checkpoint.activeTurnId ?? null;
   let recoveredResult: PrpStructuredRunResult | null = null;
+  let recoveredResultSourceSeq = 0;
   while (true) {
     const replay = await input.controlPlane.replayEvents(
       {
@@ -2238,6 +2307,7 @@ async function reconcileRecoveryCheckpoint(input: {
           throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict");
         }
         recoveredResult = validation.result;
+        recoveredResultSourceSeq = event.sourceSeq;
       }
     }
     const pageHighWater = replay.events.reduce(
@@ -2250,6 +2320,23 @@ async function reconcileRecoveryCheckpoint(input: {
     persistedHighWater = Math.max(persistedHighWater, pageHighWater);
     afterSourceSeq = pageHighWater;
   }
+  // Only the Codex app-server driver records where it emitted its result and
+  // terminals, and only an exact reattachment has the Runner deliver again
+  // what the transcript lacks; other recoveries keep the checkpoint as saved.
+  if (persistedHighWater === checkpointHighWater && checkpointHighWater > 0
+    && input.exactReattachment === true && input.checkpoint.driverKind === "codex_app_server") {
+    // The driver maps ahead of the transcript, so a checkpoint can be saved
+    // ahead of it: its cursor, and a result or terminal whose event never
+    // committed. Record the transcript's highest event; the driver restores
+    // itself to it only when its transport delivers the acknowledged Runner
+    // events again (one decision), which writes what was never written. An
+    // empty transcript keeps the checkpoint: its cursor is then this run's
+    // only evidence that it advanced past its start.
+    const transcriptHighWater = await transcriptHighWaterAtOrBelow(input, checkpointHighWater);
+    if (transcriptHighWater !== null && transcriptHighWater > 0 && transcriptHighWater < checkpointHighWater) {
+      return { ...input.checkpoint, transcriptSourceSeq: transcriptHighWater };
+    }
+  }
   if (
     persistedHighWater === checkpointHighWater &&
     input.checkpoint.cursor === String(checkpointHighWater) &&
@@ -2260,8 +2347,28 @@ async function reconcileRecoveryCheckpoint(input: {
   return {
     ...input.checkpoint,
     cursor: String(persistedHighWater),
-    ...(recoveredResult === null ? {} : { semanticResult: recoveredResult }),
+    ...(recoveredResult === null ? {} : { semanticResult: recoveredResult, semanticResultSourceSeq: recoveredResultSourceSeq }),
   };
+}
+
+/** The highest source sequence the transcript holds at or below `cursor`, or null when it is not near. */
+async function transcriptHighWaterAtOrBelow(
+  input: { controlPlane: ControlPlanePort; runId: string; sourceInstanceId: string; signal: AbortSignal },
+  cursor: number,
+): Promise<number | null> {
+  for (const span of [64, 1_000]) {
+    const afterSourceSeq = Math.max(0, cursor - span);
+    const replay = await input.controlPlane.replayEvents(
+      { runId: input.runId, sourceInstanceId: input.sourceInstanceId, afterSourceSeq, limit: span },
+      { signal: input.signal },
+    );
+    input.signal.throwIfAborted();
+    const highest = replay.events.reduce(
+      (high, event) => event.sourceSeq <= cursor ? Math.max(high, event.sourceSeq) : high, -1);
+    if (highest >= 0) return highest;
+    if (afterSourceSeq === 0) return 0;
+  }
+  return null;
 }
 
 async function replayCheckpointedTurnTerminal(input: {
@@ -2750,6 +2857,7 @@ export async function executeNativeSession(
           runId: input.binding.runId,
           sourceInstanceId: options.runnerInstanceId,
           signal,
+          exactReattachment: options.retainedRunnerReattachment === true,
         }),
     });
     reconciledRecoveryCheckpoint = persistedSession;
@@ -2796,23 +2904,35 @@ export async function executeNativeSession(
           };
     if (!recovery.recovered || !recovery.session) {
       // The reason hides a typed provider refusal behind "Provider request
-      // failed". Every failure below carries the typed refusal as evidence for
-      // the host's log and failure record. It is named recoveryProviderFailure,
-      // not providerFailure, so no failure classification reads it.
+      // failed". Keep it as evidence for the host's log and failure record,
+      // not as a fresh startup failure discoverable through the cause chain.
       const withProviderFailure = <E extends Error>(failure: E): E => {
         if (recovery.providerFailure) Object.defineProperty(failure, "recoveryProviderFailure", { value: recovery.providerFailure, enumerable: false });
         if (recovery.providerFailedStage) Object.defineProperty(failure, "providerFailedStage", { value: recovery.providerFailedStage, enumerable: false });
         return failure;
       };
+      if (isEnvironmentTaskRunnerRevisionMismatch(recovery.cause)) {
+        const failure = new Error(
+          `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          { cause: recovery.cause },
+        );
+        if (recovery.runnerExitConfirmed === true) {
+          Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });
+        }
+        throw withProviderFailure(failure);
+      }
+      const recoveryErrorOptions = !recovery.providerFailure && recovery.cause !== undefined
+        ? { cause: recovery.cause }
+        : undefined;
       // A deterministic refusal left the saved state unchanged and repeats on
       // every retry. A replacement would archive that state and, with a pending
       // side-effecting call, could repeat or lose the external action. Stop here
       // for an operator regardless of the checkpoint's replacement policy.
       if (recovery.failureClass === PROVIDER_SIDE_EFFECT_PENDING) {
-        throw withProviderFailure(new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown"));
+        throw withProviderFailure(new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown", recoveryErrorOptions));
       }
       if (recovery.failureClass === PROVIDER_ATTACH_REFUSED) {
-        throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown"));
+        throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions));
       }
       // The provider failed to start on the saved session: killed by a signal,
       // no answer inside the startup bound, or ended before it answered (the
@@ -2848,10 +2968,11 @@ export async function executeNativeSession(
         runnerProvedSavedStateGone(providerRecoveryCheckpoint, recovery, Boolean(checkpointedInterruption));
       if (!replacementAllowed && !governedWaitFollowUpLostState && !confirmedStateLoss) {
         if (recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE) {
-          throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown"));
+          throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions));
         }
         const failure = new Error(
           `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          recoveryErrorOptions,
         );
         if (recovery.runnerExitConfirmed === true) {
           Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });
@@ -3409,6 +3530,7 @@ export async function executeNativeSession(
               options.providerTurnWait,
               resumedProviderTurnWait,
               checkpoint,
+              recovered ? recoveredSnapshot.pendingRuntimeRequests : undefined,
             )
           : Promise.resolve({
               event: recoveryTerminal,
@@ -3531,8 +3653,15 @@ export async function executeNativeSession(
           // the fenced checkpoint right before the submit. A new session's
           // normal path adds nothing before turn.start.
           if (recovered) await checkpoint();
+          const originalText = JSON.stringify(modelEnvelope);
+          const turnText = options.clippedChatWakeComment &&
+            descriptor.kind === "runner" && descriptor.name === "pi_rpc" &&
+            input.provider.kind === "pi_rpc" && input.provider.conversationMode === true &&
+            modelEnvelope.schema === NATIVE_MODEL_ENVELOPE_SCHEMA
+            ? withClippedChatWakeComment(modelEnvelope, originalText, options.clippedChatWakeComment, input.binding.issueId, input.provider)
+            : originalText;
           const startedTaskTurn = await session.startTurn({
-            message: { role: "user", text: JSON.stringify(modelEnvelope) },
+            message: { role: "user", text: turnText },
             ...(recovered && modelEnvelope.schema === "paperclip.native-continuation.v1"
               ? { continuation: true as const } : {}),
             requestedCollaborationMode:

@@ -63,6 +63,7 @@ export interface CreateJobRunInput {
   pluginId: string;
   /** What triggered this run. */
   trigger: PluginJobRunTrigger;
+  status?: "pending";
 }
 
 /**
@@ -368,7 +369,7 @@ export function pluginJobStore(db: PluginJobDatabase) {
             jobId: input.jobId,
             pluginId: input.pluginId,
             trigger: input.trigger,
-            status: "queued",
+            status: input.status ?? "queued",
           })
           .returning();
 
@@ -414,6 +415,20 @@ export function pluginJobStore(db: PluginJobDatabase) {
             finishedAt: new Date(),
           })
           .where(eq(pluginJobRuns.id, runId));
+      });
+    },
+
+    /**
+     * Cancel a plugin's runs that no process has started (pending or
+     * queued). Run inside the transaction that takes the plugin out of
+     * `ready`, so the set cancelled is exactly the set at that change.
+     */
+    async cancelUnstartedRuns(pluginId: string, error: string): Promise<void> {
+      return writePluginJobChange(db, async db => {
+        await db
+          .update(pluginJobRuns)
+          .set({ status: "cancelled" as PluginJobRunStatus, error, finishedAt: new Date() })
+          .where(and(eq(pluginJobRuns.pluginId, pluginId), inArray(pluginJobRuns.status, ["pending", "queued"])));
       });
     },
 

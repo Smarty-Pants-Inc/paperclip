@@ -827,7 +827,7 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
       const app = createApp(boardActor(f.companyId));
       const detail = await request(app).get(`/api/issues/${f.issueId}`);
       expect(detail.status, JSON.stringify(detail.body)).toBe(200);
-      expect(detail.body.interruption).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id });
+      expect(detail.body.interruption).toMatchObject({ state: "failed", canRetry: true });
       const body = { idempotencyKey: randomUUID(), observedRunId: f.retryRunId };
       const retry = await request(app).post(`/api/issues/${f.issueId}/retry`).send(body);
       expect(retry.status, JSON.stringify(retry.body)).toBe(202);

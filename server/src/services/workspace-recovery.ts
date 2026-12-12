@@ -10,7 +10,8 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
-import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
+import { isReadOnlyCaptureTimeout, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
+import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
 import { transientDatabaseFailure } from "./environment-provider-unavailable-error.js";
 import { and, asc, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
@@ -28,7 +29,7 @@ import { TRANSIENT_WORKSPACE_PREPARATION_CODES } from "./failed-preparation-retr
 import { hasVerifiedWorkspaceRepair, readWorkspaceRecovery, type WorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd, resumeNativeWorkspaceSync } from "./native-runtime/native-workspace-sync.js";
-import { classifyNativeWorkspaceFailure, workspaceSaveRestCause } from "./native-runtime/native-workspace-failure.js";
+import { classifyNativeWorkspaceFailure, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-runtime/native-workspace-failure.js";
 
 import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
 import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
@@ -50,6 +51,7 @@ const terminal = ["failed", "interrupted", "timed_out", "cancelled", "succeeded"
 const sandboxDiskFull = /No space left on device|Disk quota exceeded/i;
 export const SANDBOX_DISK_FULL_RECOVERY_CAUSE = { label: "sandbox_disk_full", code: "ENOSPC", status: null } as const;
 export const GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE = { label: "git_operation_in_progress", code: null, status: null } as const;
+export const UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE = { label: "unsupported_git_setting", code: null, status: null } as const;
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
 
 type StopEvidenceSource = Omit<Source, "actionId"> & { actionId?: string };
@@ -381,7 +383,12 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             let saved: Awaited<ReturnType<typeof save>>;
             try { saved = await save(); }
             catch (error) {
-              if (workspaceSaveRestCause(error) !== "sandbox_disk_full") throw error;
+              // Read-only capture only runs after normal archive capture already hit
+              // REMOTE_WORKSPACE_SANDBOX_DISK_FULL. Reclaim caches on explicit disk-full
+              // or read-only timeouts (so the retry can use the fast archive path); let
+              // transient transport/provider drops rethrow straight to retry_transient
+              // without deleting caches.
+              if (workspaceSaveRestCause(error) !== "sandbox_disk_full" && !isReadOnlyCaptureTimeout(error)) throw error;
               let reclaimed = false;
               try {
                 const reclaim = await reclaimInactiveNativeProviderCache({ db, companyId: input.companyId,
@@ -392,6 +399,16 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               } catch {
                 cacheReclaimUnconfirmed = true;
                 logger.warn({ runId: input.runId }, "Retained provider cache cleanup could not be confirmed");
+              }
+              if (!reclaimed) {
+                try {
+                  const sandboxReclaim = await reclaimManagedSandboxCaches({ target, assertOwned: ownership.assertHeld, runId: input.runId });
+                  if (sandboxReclaim.changed) reclaimed = true;
+                  if (!sandboxReclaim.confirmed) cacheReclaimUnconfirmed = true;
+                } catch {
+                  cacheReclaimUnconfirmed = true;
+                  logger.warn({ runId: input.runId }, "Managed sandbox cache cleanup could not be confirmed");
+                }
               }
               if (!reclaimed) throw error;
               await ownership.assertHeld();
@@ -493,8 +510,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const saveRestCause = error instanceof SystemRecoveryFailure ? null : workspaceSaveRestCause(error);
       const diskFull = saveRestCause === "sandbox_disk_full" && !cacheReclaimUnconfirmed;
       const gitOperationInProgress = saveRestCause === "git_operation_in_progress";
+      // The same files refuse the same Git setting on every try: rest at once and name it.
+      const gitSettingRefusal = saveRestCause === "unsupported_git_setting" ? workspaceGitSettingRefusal(error) : null;
       const failure = error instanceof SystemRecoveryFailure ? error
-        : diskFull || gitOperationInProgress ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
+        : diskFull || gitOperationInProgress || gitSettingRefusal ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
         : classifyWorkspaceRestoreFailure(error) === "restore_invalid_metadata"
           ? new SystemRecoveryFailure("snapshot_verification_failed", "service_required")
         : classification.code === "workspace_sync_out_unsafe_archive"
@@ -514,6 +533,8 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         ? { ...SANDBOX_DISK_FULL_RECOVERY_CAUSE }
         : gitOperationInProgress
           ? { ...GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE }
+        : gitSettingRefusal
+          ? { ...UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE }
           : generic
             ? sandboxProviderFailureLabel(error)
             : undefined;
@@ -521,6 +542,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         immediate: databaseTransient && current!.retriesUsed === 0,
         ...(typeof retryAfterAt === "number" && Number.isFinite(retryAfterAt) ? { retryAfterAt } : {}),
         ...(cause ? { cause } : {}),
+        ...(gitSettingRefusal ? { refusal: gitSettingRefusal } : {}),
       });
       const recorded = await updateSystemRecovery(db, input, current!, failed);
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;
@@ -538,8 +560,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       logger.warn({ err: error, runId: input.runId, failureCode: failure.code, failureCause: cause?.label, phase: current!.phase }, "Workspace preservation deferred; source retained");
     } finally { clearInterval(observer); await observing; }
   };
+  // A remote save's owner that a restart killed is proven gone by its boot's lease, as on the live path.
+  // A host copyback keeps its child proof or the board confirmation.
   const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
-    retainedRepairActionId: input.actionId }, runAttempt);
+    retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true }, runAttempt);
   if (!owned.acquired && owned.reason === "owner_unverified") {
     await holdForUnverifiedCopybackOwner(db, input);
     await recheckStoppedWorkspaceRecovery(db, input, false);
@@ -551,7 +575,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
  * Retry cannot release its receipt (RC-50). Rechecking that receipt is not a
  * recovery attempt: the bounded recovery window still applies, but no attempt
  * is spent. Record the exact receipt so the board can confirm the stop through
- * `resumeNativeWorkspaceAfterOwnerStop`, and so Retry names this wait.
+ * `resumeNativeWorkspaceAfterOwnerStop`, and so Retry names this wait. For a
+ * remote save the recheck ends the wait by itself once the owner's boot is
+ * stopped, fenced, or past its lease and grace.
  */
 async function holdForUnverifiedCopybackOwner(db: Db, input: Source) {
   const current = await loadSystemRecovery(db, input);

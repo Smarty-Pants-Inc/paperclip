@@ -11,6 +11,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
+import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
@@ -130,12 +131,16 @@ export async function loadLatestInterruptionRuns(
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,
     "nativeTurnPromptRefusalCause" jsonb,
+    "claudeCodeEngine" jsonb,
+    "requiredClaudeCodeVersion" jsonb,
+    "detectedClaudeCodeVersion" jsonb,
     "stopReason" jsonb,
     "timeoutSource" jsonb,
     "timeoutFired" jsonb,
     "projectAccessDenied" jsonb,
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
+    "personStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "providerFailure" jsonb,
@@ -171,8 +176,14 @@ export async function loadLatestInterruptionRuns(
         -- A setup command failure recorded before setupCommandFailure existed: only its fixed message shape.
         or ${heartbeatRuns.errorCode} = 'setup_failed'
           and ${heartbeatRuns.error} ~ '^(Execution workspace provision|Workspace seed|Runtime provision) command "'
-        then ${heartbeatRuns.error} else null end`,
+        then ${heartbeatRuns.error}
+        when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
+          and ${heartbeatRuns.error} like ${`%${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}%`}
+          then ${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}
+        else null end`,
       errorCode: heartbeatRuns.errorCode,
+      claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
+        then ${heartbeatRuns.contextSnapshot}->'executionPolicy' end`,
       livenessState: heartbeatRuns.livenessState,
       scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
       failedStage: failedRunStage(), previousSessionUnconfirmed: previousSessionUnconfirmed(),
@@ -218,12 +229,17 @@ export async function loadLatestInterruptionRuns(
       resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
         'nativeTurnPromptRefusalCause', ${rjCol("nativeTurnPromptRefusalCause")},
+        'claudeCodeEngine', ${boundedJsonString(rjCol("claudeCodeEngine"), 3)},
+        'requiredClaudeCodeVersion', ${boundedJsonString(rjCol("requiredClaudeCodeVersion"), 32)},
+        'detectedClaudeCodeVersion', ${boundedJsonString(rjCol("detectedClaudeCodeVersion"), 32)},
         'stopReason', ${boundedJsonString(rjCol("stopReason"), 80)},
         'timeoutSource', ${boundedJsonString(rjCol("timeoutSource"), 80)},
         'timeoutFired', coalesce(${rjCol("timeoutFired")} = 'true'::jsonb, false),
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},
+        'personStopped', coalesce(${rjCol("personStop")} is not null
+          or (${rjCol("cancellation")}->>'source' = 'operator' and ${rjCol("cancellation")}#>>'{initiator,type}' = 'user'), false),
         'queuedCommentInterruptQueueId', ${boundedJsonString(rjCol("queuedCommentInterruptQueueId"), 160)},
         'nativeCancellation', jsonb_build_object(
           'schema', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'schema'`, 64)},

@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { githubLauncherSource } from "./github-launcher.js";
 import { ACP_PROCESS_TERMINAL_SIGNALS, type ACP_PROCESS_TERMINAL_SOURCES } from "./acpx-engine/constants.js";
 import type { SshRemoteExecutionSpec } from "./ssh.js";
@@ -76,6 +76,7 @@ import {
   type Http2TelemetryEventName,
 } from "./duplex-observability.js";
 import { createSshCommandManagedRuntimeRunner, parseSshRemoteExecutionSpec, runSshCommand, shellQuote } from "./ssh.js";
+import { buildRemotePidLockAcquireScript, buildRemotePidLockCleanupScript } from "./remote-pid-lock.js";
 import {
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
@@ -192,6 +193,12 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
   kind: "remote";
   transport: "sandbox";
   providerKey?: string | null;
+  /** This sandbox environment identity has a verified launcher-template qualification record. */
+  githubLauncherTemplatesQualified?: boolean;
+  /** Best-effort run-log diagnostic when a qualified template cannot be used. */
+  onGitHubLauncherTemplateFallback?: () => Promise<void>;
+  /** This environment opts into the public agent-directory base baked in its exact save. */
+  preparedAgentDirectoryQualified?: boolean;
   /** Host-bound plugin task RPC. expectedTaskId pins an owner to its physical task after startup. */
   runnerTask?: (operation: unknown, context?: { executionContext?: unknown; expectedTaskId?: string }) => Promise<unknown>;
   runnerTaskProjectIds?: readonly string[];
@@ -297,7 +304,10 @@ export interface PreparedAdapterExecutionTargetRuntime {
 
 export interface AdapterExecutionTargetProcessOptions {
   cwd: string;
+  /** Environment from explicit adapter bindings and generated runtime values. */
   env: Record<string, string>;
+  /** A host-merged environment for local execution only. Never serialized. */
+  localEnv?: Record<string, string>;
   stdin?: string;
   timeoutSec: number;
   graceSec: number;
@@ -752,21 +762,24 @@ export async function ensureAdapterExecutionTargetCommandResolvable(
   target: AdapterExecutionTarget | null | undefined,
   cwd: string,
   env: NodeJS.ProcessEnv,
-  options: { installCommand?: string | null; timeoutSec?: number | null } = {},
+  options: {
+    installCommand?: string | null;
+    timeoutSec?: number | null;
+    /** Host-merged values for local command resolution (including the SSH client). */
+    localEnv?: NodeJS.ProcessEnv;
+  } = {},
 ) {
   if (target?.kind === "remote" && target.transport === "sandbox") {
     await ensureSandboxCommandResolvable(
       command,
       target,
-      sanitizeRemoteExecutionEnv(Object.fromEntries(
-        Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-      )),
+      sanitizeRemoteExecutionEnv(env, options.localEnv === undefined ? process.env : {}),
       options.installCommand?.trim() || null,
       options.timeoutSec,
     );
     return;
   }
-  await ensureCommandResolvable(command, cwd, env, {
+  await ensureCommandResolvable(command, cwd, options.localEnv ?? env, {
     remoteExecution: adapterExecutionTargetToRemoteSpec(target),
   });
 }
@@ -938,7 +951,7 @@ export async function runAdapterExecutionTargetProcess(
 ): Promise<RunProcessResult> {
   if (target?.kind === "remote" && target.transport === "sandbox") {
     const runner = requireSandboxRunner(target);
-    const env = sanitizeRemoteExecutionEnv(options.env);
+    const env = sanitizeRemoteExecutionEnv(options.env, options.localEnv === undefined ? process.env : {});
     await options.onRuntimeProgress?.({
       phase: "adapter_startup",
       message: "Starting adapter in environment",
@@ -989,8 +1002,8 @@ export async function runAdapterExecutionTargetProcess(
 
   const env =
     target?.kind === "remote" && target.transport === "ssh"
-      ? sanitizeRemoteExecutionEnv(options.env)
-      : options.env;
+      ? sanitizeRemoteExecutionEnv(options.env, options.localEnv === undefined ? process.env : {})
+      : options.localEnv ?? options.env;
 
   const result = await runChildProcess(runId, command, args, {
     cwd: options.cwd,
@@ -1237,6 +1250,7 @@ export async function ensureAdapterExecutionTargetRuntimeCommandInstalled(input:
   installCommand?: string | null;
   detectCommand?: string | null;
   cwd: string;
+  /** Explicit guest bindings only; the installer runs in the sandbox. */
   env: Record<string, string>;
   timeoutSec?: number;
   graceSec?: number;
@@ -1756,6 +1770,8 @@ export async function prepareGitHubExecutionEnvironment(input: {
   env: Record<string, string>;
   hostCredentials: boolean;
   networkAccess: boolean;
+  /** Managed providers that do not consume these Runner-only roots can skip the remote context probe. */
+  skipExecutionTargetContextProbe?: boolean;
 }): Promise<Record<string, string>> {
   const script = String.raw`
 const fs = require('node:fs');
@@ -1781,7 +1797,9 @@ process.stdout.write("\0" + JSON.stringify(env) + "\0");
   const args = ["-e", script, input.hostCredentials ? "host" : "managed"];
   const remote = input.target?.kind === "remote" ? input.target : null;
   let discovered: Record<string, string>;
-  if (remote?.transport === "sandbox" && remote.runnerTask) {
+  if (input.skipExecutionTargetContextProbe && !input.hostCredentials && remote?.transport === "sandbox") {
+    discovered = {};
+  } else if (remote?.transport === "sandbox" && remote.runnerTask) {
     if (input.hostCredentials) throw new Error("Task-only Runner environments cannot import host GitHub credentials");
     discovered = {};
   } else if (remote) {
@@ -1866,15 +1884,324 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
   };
 }
 
+// Only anonymous assets are retained here: never cache the per-run environment or a broker.
+const anonymousLauncherReceipts = new WeakMap<object, { directory: string; configuredPath?: string; check: string; env: Record<string, string> }>();
+// A staging before its Runner process exists (the run that launches it) waits here, by sandbox lease and
+// working directory, until that run binds the process it launched. Bounded: an unbound entry is only a miss.
+const pendingAnonymousLauncherReceipts = new Map<string, { directory: string; configuredPath?: string; verify: string; env: Record<string, string> }>();
+const MAX_PENDING_ANONYMOUS_LAUNCHER_RECEIPTS = 256;
+function anonymousLauncherLeaseKey(target: AdapterExecutionTarget | null | undefined): string | null {
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask) return null;
+  const leaseId = target.sandboxLeaseAcquisition?.providerLeaseId;
+  return leaseId ? JSON.stringify([target.environmentId ?? null, leaseId, target.remoteCwd]) : null;
+}
+/** Binds the launchers staged by the run that launched this Runner process to that process. */
+export function bindPendingAnonymousLaunchers(target: AdapterExecutionTarget | null | undefined, owner: { check: string }): void {
+  const key = anonymousLauncherLeaseKey(target);
+  const pending = key === null ? undefined : pendingAnonymousLauncherReceipts.get(key);
+  if (key === null || !pending) return;
+  pendingAnonymousLauncherReceipts.delete(key);
+  if (anonymousLauncherReceipts.has(owner)) return;
+  anonymousLauncherReceipts.set(owner, { directory: pending.directory, configuredPath: pending.configuredPath,
+    env: pending.env, check: ["set -eu", owner.check, pending.verify].join("\n") });
+}
+const verifyAnonymousLauncherFiles = String.raw`
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const [dir, files, pathHash] = process.argv.slice(1), entries = JSON.parse(files);
+const ok = v => { if (!v) process.exit(1); };
+ok(!pathHash || crypto.createHash('sha256').update(process.env.PATH || '').digest('hex') === pathHash);
+const dirStamp = fs.lstatSync(dir, {bigint:true}).ctimeNs, config = path.join(dir,'gh-config');
+ok(fs.realpathSync(dir) === dir);
+for (const subdir of [dir, config]) {
+  const s = fs.lstatSync(subdir);
+  ok(s.isDirectory() && s.uid === process.getuid() && (s.mode & 0o7777) === (0o777 & ~process.umask()));
+}
+// A lock, partial upload or unexpected entry belongs to the full staging path.
+ok(fs.readdirSync(dir).length === entries.length + 1 && fs.readdirSync(config).length === 0);
+for (const [name, size, sha, executable] of entries) {
+  const file = path.join(dir,name), s = fs.lstatSync(file);
+  ok(s.isFile() && s.nlink === 1 && s.uid === process.getuid() && s.size === size &&
+     (s.mode & 0o7777) === (executable ? 0o700 : 0o666 & ~process.umask()));
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const before = fs.fstatSync(fd,{bigint:true}), bytes = Buffer.alloc(size);
+    ok(before.isFile() && before.size === BigInt(size) && Number(before.ino) === s.ino && Number(before.mode) === s.mode);
+    ok(fs.readSync(fd,bytes,0,size,0) === size && crypto.createHash('sha256').update(bytes).digest('hex') === sha);
+    ok(fs.fstatSync(fd,{bigint:true}).ctimeNs === before.ctimeNs);
+  } finally { fs.closeSync(fd); }
+}
+ok(fs.lstatSync(dir, {bigint:true}).ctimeNs === dirStamp);
+process.stdout.write('verified');`;
+
+const githubLauncherTemplateInstallProgram = String.raw`
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const fail = () => { throw new Error('invalid prepared GitHub launcher template'); };
+const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const readVerified = (file, expectedMode, expectedHash, expectedUid) => {
+  const entry = fs.lstatSync(file);
+  if (!entry.isFile() || entry.isSymbolicLink() || entry.nlink !== 1 || entry.uid !== expectedUid ||
+      (entry.mode & 0o7777) !== expectedMode || entry.size > 1024 * 1024) fail();
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.dev !== entry.dev || before.ino !== entry.ino || before.size !== entry.size ||
+        before.uid !== expectedUid || (before.mode & 0o7777) !== expectedMode) fail();
+    const bytes = Buffer.alloc(before.size);
+    if (fs.readSync(fd, bytes, 0, before.size, 0) !== before.size || sha256(bytes) !== expectedHash) fail();
+    const after = fs.fstatSync(fd);
+    if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size || after.ctimeMs !== before.ctimeMs) fail();
+    return bytes;
+  } finally { fs.closeSync(fd); }
+};
+const verifyDirectory = (directory, expectedMode, expectedUid, writableMask) => {
+  const entry = fs.lstatSync(directory);
+  if (!entry.isDirectory() || entry.isSymbolicLink() || entry.uid !== expectedUid ||
+      (expectedMode !== null && (entry.mode & 0o7777) !== expectedMode) ||
+      (entry.mode & writableMask) !== 0 || fs.realpathSync(directory) !== directory) fail();
+};
+const isPreparedTemplate = () => {
+  const expectedNames = ['gh', 'git', 'manifest.json', 'package.json'];
+  if (!/^[a-f0-9]{64}$/.test(input.variantSha256) ||
+      input.templateDir !== path.posix.join('/opt/paperclip-runner/github-launcher-templates', input.variantSha256) ||
+      path.posix.resolve(input.templateDir) !== input.templateDir) fail();
+  for (const directory of ['/opt', '/opt/paperclip-runner', '/opt/paperclip-runner/github-launcher-templates', input.templateDir]) {
+    verifyDirectory(directory, directory === input.templateDir ? 0o555 : null, 0, 0o022);
+  }
+  if (fs.readdirSync(input.templateDir).sort().join('\0') !== expectedNames.join('\0')) fail();
+  const manifestBytes = readVerified(path.posix.join(input.templateDir, 'manifest.json'), 0o444,
+    input.manifestSha256, 0);
+  if (manifestBytes.toString('utf8') !== input.manifestBody) fail();
+  const manifest = JSON.parse(manifestBytes.toString('utf8'));
+  if (manifest.schema !== 'paperclip.github-launcher-templates.v1' ||
+      manifest.variantSha256 !== input.variantSha256 || manifest.brokerFile !== input.brokerFile ||
+      manifest.anonymous !== input.anonymous || JSON.stringify(manifest.files) !== JSON.stringify(input.manifest.files) ||
+      Object.keys(manifest).sort().join('\0') !== ['anonymous', 'brokerFile', 'files', 'schema', 'variantSha256'].sort().join('\0')) fail();
+  const entries = Object.fromEntries(manifest.files.map(file => [file.name, file]));
+  if (Object.keys(entries).sort().join('\0') !== ['gh', 'git', 'package.json'].join('\0')) fail();
+  const files = {};
+  for (const name of ['package.json', 'git', 'gh']) {
+    const file = entries[name];
+    if (!file || !Number.isInteger(file.mode) || !/^[a-f0-9]{64}$/.test(file.sha256) ||
+        file.mode !== (name === 'package.json' ? 0o444 : 0o555)) fail();
+    files[name] = readVerified(path.posix.join(input.templateDir, name), file.mode, file.sha256, 0).toString('utf8');
+  }
+  const canonicalJson = value => {
+    if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+    if (value !== null && typeof value === 'object') return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}';
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) fail();
+    return serialized;
+  };
+  const canonical = canonicalJson({ packageJson: files['package.json'], gitSource: files.git, ghSource: files.gh });
+  if (sha256(Buffer.from(canonical, 'utf8')) !== input.variantSha256) fail();
+  return files;
+};
+const install = (files) => {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(input.runId) || !path.posix.isAbsolute(input.remoteCwd) ||
+      input.runDirectory !== path.posix.join(input.remoteCwd, '.paperclip-runtime', 'paperclip-runner', 'github', input.runId) ||
+      input.configDirectory !== path.posix.join(input.runDirectory, 'gh-config')) fail();
+  const expectedDynamic = ['.zshenv', '.zprofile', '.zshrc', '.bash_profile', '.bashrc', '.profile', ...(input.brokerFile ? ['broker.json'] : [])].sort();
+  const actualDynamic = input.dynamicFiles.map(file => file.name).sort();
+  if (actualDynamic.join('\0') !== expectedDynamic.join('\0') || new Set(actualDynamic).size !== actualDynamic.length) fail();
+  const dynamic = new Map();
+  for (const file of input.dynamicFiles) {
+    if (typeof file.body !== 'string' || sha256(Buffer.from(file.body, 'utf8')) !== file.sha256 ||
+        file.private !== (file.name === 'broker.json')) fail();
+    dynamic.set(file.name, Buffer.from(file.body, 'utf8'));
+  }
+  fs.mkdirSync(input.runDirectory, { recursive: true, mode: 0o777 });
+  fs.mkdirSync(input.configDirectory, { recursive: true, mode: 0o777 });
+  for (const directory of [input.runDirectory, input.configDirectory]) {
+    const entry = fs.lstatSync(directory);
+    if (!entry.isDirectory() || entry.isSymbolicLink() || entry.uid !== process.getuid()) fail();
+  }
+  const writeAtomic = (name, bytes, mode) => {
+    const target = path.join(input.runDirectory, name);
+    try { if (fs.lstatSync(target).isSymbolicLink()) fail(); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const temporary = path.join(input.runDirectory, '.' + name + '.' + crypto.randomUUID() + '.partial');
+    let fd = null;
+    try {
+      fd = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, mode);
+      fs.fchmodSync(fd, mode);
+      fs.writeFileSync(fd, bytes);
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      fs.renameSync(temporary, target);
+    } finally {
+      if (fd !== null) fs.closeSync(fd);
+      try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+  };
+  for (const name of ['package.json', 'git', 'gh']) {
+    const mode = name === 'package.json' ? (0o666 & ~process.umask()) : 0o700;
+    writeAtomic(name, Buffer.from(files[name], 'utf8'), mode);
+  }
+  for (const file of input.dynamicFiles) {
+    const mode = file.private ? 0o600 : (0o666 & ~process.umask());
+    writeAtomic(file.name, dynamic.get(file.name), mode);
+  }
+  process.stdout.write('{"installed":true}\n');
+};
+try {
+  let templateFiles;
+  try { templateFiles = isPreparedTemplate(); }
+  catch { process.stdout.write('{"installed":false}\n'); process.exitCode = 0; }
+  if (templateFiles) install(templateFiles);
+} catch {
+  process.stderr.write('Prepared GitHub launcher installation failed.\n');
+  process.exitCode = 1;
+}`;
+
+type GitHubLauncherTemplateManifest = {
+  schema: "paperclip.github-launcher-templates.v1";
+  variantSha256: string;
+  brokerFile: boolean;
+  anonymous: boolean;
+  files: Array<{ name: string; mode: number; sha256: string }>;
+};
+
+function githubLauncherTemplateMetadata(files: Record<string, string>, brokerFile: boolean, anonymous: boolean) {
+  const sources = { ghSource: files.gh!, gitSource: files.git!, packageJson: files["package.json"]! };
+  const variantSha256 = createHash("sha256").update(canonicalLauncherTemplateJson(sources), "utf8").digest("hex");
+  const templateFiles = [
+    { name: "package.json", mode: 0o444, body: sources.packageJson },
+    { name: "git", mode: 0o555, body: sources.gitSource },
+    { name: "gh", mode: 0o555, body: sources.ghSource },
+  ].sort((a, b) => a.name.localeCompare(b.name));
+  const manifest: GitHubLauncherTemplateManifest = {
+    schema: "paperclip.github-launcher-templates.v1", variantSha256, brokerFile, anonymous,
+    files: templateFiles.map(({ name, mode, body }) => ({ name, mode, sha256: createHash("sha256").update(body, "utf8").digest("hex") })),
+  };
+  const manifestBody = `${JSON.stringify(manifest)}\n`;
+  return { variantSha256, manifest, manifestBody, manifestSha256: createHash("sha256").update(manifestBody, "utf8").digest("hex") };
+}
+
+type GitHubLauncherTemplateVariantHashes = {
+  "brokerFile=false,anonymous=false": string;
+  "brokerFile=false,anonymous=true": string;
+  "brokerFile=true,anonymous=false": string;
+  "brokerFile=true,anonymous=true": string;
+};
+
+function canonicalLauncherTemplateJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalLauncherTemplateJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalLauncherTemplateJson(record[key])}`).join(",")}}`;
+  }
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) throw new Error("Cannot canonicalize GitHub launcher template qualification");
+  return serialized;
+}
+
+function githubLauncherTemplateVariantHashes(): GitHubLauncherTemplateVariantHashes {
+  const variants = [
+    ["brokerFile=false,anonymous=false", false, false],
+    ["brokerFile=false,anonymous=true", false, true],
+    ["brokerFile=true,anonymous=false", true, false],
+    ["brokerFile=true,anonymous=true", true, true],
+  ] as const;
+  return Object.fromEntries(variants.map(([key, brokerFile, anonymous]) => {
+    const source = githubLauncherSource({ brokerFile, anonymous });
+    const files = { "package.json": '{"type":"commonjs"}\n', git: source, gh: source };
+    return [key, githubLauncherTemplateMetadata(files, brokerFile, anonymous).variantSha256];
+  })) as GitHubLauncherTemplateVariantHashes;
+}
+
+const githubLauncherTemplateVariantHashSet = githubLauncherTemplateVariantHashes();
+
+/** Validate the config's offline image qualification; no sandbox command is used to choose the path. */
+export function hasQualifiedGitHubLauncherTemplates(environmentConfig: unknown): boolean {
+  if (!environmentConfig || typeof environmentConfig !== "object" || Array.isArray(environmentConfig)) return false;
+  const config = environmentConfig as Record<string, unknown>;
+  const provider = typeof config.provider === "string" ? config.provider.trim() : "";
+  if (!provider) return false;
+  const from = typeof config.from === "string" ? config.from.trim() : "";
+  const image = typeof config.image === "string" ? config.image.trim() : "";
+  const binding = from
+    ? { kind: "snapshot", provider, value: from }
+    : /^\S+@sha256:[a-f0-9]{64}$/.test(image) ? { kind: "image", provider, value: image } : null;
+  if (!binding) return false;
+  try {
+    const qualificationValue = config.githubLauncherTemplateQualification;
+    if (!qualificationValue || typeof qualificationValue !== "object" || Array.isArray(qualificationValue)) return false;
+    const qualification = qualificationValue as Record<string, unknown>;
+    if (Object.keys(qualification).sort().join("\0") !== ["binding", "receiptSha256", "schema", "variants"].sort().join("\0") ||
+        qualification.schema !== "paperclip.github-launcher-template-qualification.v1") return false;
+    const qualificationBinding = qualification.binding;
+    const variants = qualification.variants;
+    if (!qualificationBinding || typeof qualificationBinding !== "object" || Array.isArray(qualificationBinding) ||
+        !variants || typeof variants !== "object" || Array.isArray(variants)) return false;
+    if (canonicalLauncherTemplateJson(qualificationBinding) !== canonicalLauncherTemplateJson(binding) ||
+        Object.keys(variants).sort().join("\0") !== Object.keys(githubLauncherTemplateVariantHashSet).sort().join("\0")) return false;
+    const unsigned = { schema: qualification.schema, binding: qualificationBinding, variants };
+    const receiptSha256 = createHash("sha256").update(canonicalLauncherTemplateJson(unsigned), "utf8").digest("hex");
+    return qualification.receiptSha256 === receiptSha256 &&
+      canonicalLauncherTemplateJson(variants) === canonicalLauncherTemplateJson(githubLauncherTemplateVariantHashSet);
+  } catch {
+    return false;
+  }
+}
+
+async function tryInstallGitHubLauncherTemplates(input: {
+  runId: string; remote: AdapterExecutionTarget & { kind: "remote"; transport: "sandbox" };
+  directory: string; configDirectory: string; files: Record<string, string>;
+  brokerFile: boolean; anonymous: boolean;
+}): Promise<boolean> {
+  const metadata = githubLauncherTemplateMetadata(input.files, input.brokerFile, input.anonymous);
+  const templateDir = path.posix.join("/opt/paperclip-runner/github-launcher-templates", metadata.variantSha256);
+  const dynamicFiles = Object.entries(input.files)
+    .filter(([name]) => name !== "package.json" && name !== "git" && name !== "gh")
+    .map(([name, body]) => ({ name, body, private: name === "broker.json", sha256: createHash("sha256").update(body, "utf8").digest("hex") }));
+  const payload = JSON.stringify({
+    runId: input.runId, remoteCwd: input.remote.remoteCwd, runDirectory: input.directory,
+    configDirectory: input.configDirectory, templateDir, variantSha256: metadata.variantSha256,
+    brokerFile: input.brokerFile, anonymous: input.anonymous,
+    manifest: metadata.manifest, manifestBody: metadata.manifestBody, manifestSha256: metadata.manifestSha256,
+    dynamicFiles,
+  });
+  // Keep the JSON stdin safely below the Runner's inline command-input capsule.
+  if (Buffer.byteLength(payload, "utf8") > 20 * 1024) return false;
+  const lockDir = path.posix.join(path.posix.dirname(input.directory), `.${input.runId}.github-template-install.lock`);
+  const script = [
+    "set -eu",
+    `mkdir -p -- ${shellQuote(path.posix.dirname(input.directory))}`,
+    ...buildRemotePidLockAcquireScript(shellQuote(lockDir), "Timed out acquiring GitHub launcher template lock."),
+    ...buildRemotePidLockCleanupScript(shellQuote(lockDir), []),
+    `node -e ${shellQuote(githubLauncherTemplateInstallProgram)}`,
+  ].join("\n");
+  const result = await runSandboxBridgeControlCommand(adapterExecutionTargetCommandRunner(input.remote), {
+    command: "sh", args: ["-c", script], cwd: input.remote.remoteCwd,
+    env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" }, stdin: payload, timeoutMs: 15_000, bypassSession: true,
+  });
+  if (result.timedOut || result.exitCode !== 0) throw new Error("Could not stage prepared GitHub operation launchers");
+  try { return JSON.parse(result.stdout.trim())?.installed === true; }
+  catch { throw new Error("Prepared GitHub operation launcher install returned invalid status"); }
+}
+
 /** Stage token-free launchers next to the execution, not in shared global Git config. */
 export async function prepareGitHubOperationLaunchers(input: {
   runId: string; target: AdapterExecutionTarget | null | undefined; cwd: string; env: Record<string, string>;
   broker?: { url: string; token: string };
   anonymous?: boolean;
+  /** Controller-owned, read-only process-generation check; never supplied by the runtime environment. */
+  warmProcess?: { check: string };
 }): Promise<Record<string, string>> {
   const remote = input.target?.kind === "remote" ? input.target : null;
   const directory = githubOperationLauncherDirectory(input);
   const configDirectory = path.posix.join(directory, "gh-config");
+  const retainable = input.anonymous && !input.broker && remote?.transport === "sandbox" && !remote.runnerTask;
+  const owner = retainable ? input.warmProcess : undefined;
+  const configuredPath = retainable ? sanitizeRemoteExecutionEnv(input.env).PATH : undefined;
+  const prior = owner && anonymousLauncherReceipts.get(owner);
+  if (remote && prior && prior.directory === directory && prior.configuredPath === configuredPath) {
+    const hit = await adapterExecutionTargetCommandRunner(remote).execute({ command: "sh", args: ["-c", prior.check],
+      cwd: remote.remoteCwd, timeoutMs: 15_000 }).catch(() => null);
+    if (hit?.exitCode === 0 && !hit.timedOut && hit.stdout === "verified") return { ...input.env, ...prior.env };
+  }
   const basePath = await githubOperationLauncherBasePath(remote, input.env);
   const managedPath = basePath ? `${directory}:${basePath}` : directory;
   // Login shells may reorder PATH through /etc/profile or path_helper. Restore
@@ -1896,7 +2223,24 @@ export async function prepareGitHubOperationLaunchers(input: {
   ]);
   if (remote) {
     const runner = adapterExecutionTargetCommandRunner(remote);
-    await syncRemoteTextFilesWithHashSkip({
+    let installedFromTemplate = false;
+    // Unqualified images keep today's staging path without a template-existence probe.
+    if (remote.transport === "sandbox" && remote.githubLauncherTemplatesQualified === true) {
+      try {
+        installedFromTemplate = await tryInstallGitHubLauncherTemplates({
+          runId: input.runId, remote, directory, configDirectory, files,
+          brokerFile: input.broker !== undefined, anonymous: input.anonymous === true,
+        });
+      } catch {
+        // Prepared templates are an optional accelerator; any check or install failure
+        // falls back to the established batch staging path without failing the run.
+      }
+      if (!installedFromTemplate) {
+        try { await remote.onGitHubLauncherTemplateFallback?.(); }
+        catch { /* Diagnostic logging must not prevent the existing batch fallback. */ }
+      }
+    }
+    if (!installedFromTemplate) await syncRemoteTextFilesWithHashSkip({
       runner, remoteCwd: remote.remoteCwd,
       files: Object.entries(files).map(([program, body]) => ({
         remoteDir: directory, remotePath: path.posix.join(directory, program), body,
@@ -1917,8 +2261,25 @@ export async function prepareGitHubOperationLaunchers(input: {
       await fs.rename(partial, path.join(directory, program));
     }
   }
-  return { ...input.env, PATH: managedPath, ZDOTDIR: directory, BASH_ENV: `${directory}/.bashrc`,
+  const env = { PATH: managedPath, ZDOTDIR: directory, BASH_ENV: `${directory}/.bashrc`,
     GH_CONFIG_DIR: configDirectory, PAPERCLIP_GITHUB_LAUNCHER_DIR: directory };
+  if (retainable) {
+    const expected = Object.entries(files).map(([name, body]) => [name, Buffer.byteLength(body),
+      createHash("sha256").update(body).digest("hex"), name === "git" || name === "gh"]);
+    const pathHash = configuredPath === undefined ? createHash("sha256").update(basePath).digest("hex") : "";
+    const verify = "exec node -e " + [verifyAnonymousLauncherFiles, directory, JSON.stringify(expected), pathHash].map(shellQuote).join(" ");
+    const key = anonymousLauncherLeaseKey(remote);
+    if (owner) anonymousLauncherReceipts.set(owner, { directory, configuredPath, check: ["set -eu", owner.check, verify].join("\n"), env });
+    else if (key !== null) {
+      pendingAnonymousLauncherReceipts.delete(key);
+      pendingAnonymousLauncherReceipts.set(key, { directory, configuredPath, verify, env });
+      for (const stale of pendingAnonymousLauncherReceipts.keys()) {
+        if (pendingAnonymousLauncherReceipts.size <= MAX_PENDING_ANONYMOUS_LAUNCHER_RECEIPTS) break;
+        pendingAnonymousLauncherReceipts.delete(stale);
+      }
+    }
+  }
+  return { ...input.env, ...env };
 }
 
 function buildBridgeResponseHeaders(response: Response): Record<string, string> {

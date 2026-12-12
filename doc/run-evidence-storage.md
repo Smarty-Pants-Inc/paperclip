@@ -4,10 +4,10 @@ Instances configured for S3-compatible file storage automatically use the
 `s3_segments` backend for new run logs and opted-in provider traces. Postgres
 retains the existing run/trace references and lifecycle rows.
 It adds no payload table, per-record SQL, or database-to-object compactor.
-Structured `heartbeat_run_events` retain their existing database path. Native
-events already committed there before a Runner ACK also provide the recovery
-source for an interrupted canonical native log export. No additional event copy
-or payload write is introduced.
+Structured events default to the existing `heartbeat_run_events` database path.
+Native events committed there before a Runner ACK still provide the recovery
+source for an interrupted canonical native log export. That path adds no event
+copy or payload write.
 When native object logging uses runtime observability credentials, their log
 redaction values are registered once in the existing encrypted run-secret
 registry. This is bounded redaction metadata, not a transcript copy or a
@@ -20,6 +20,22 @@ No additional storage configuration is required. The existing instance
 The same config-file S3 fields and `PAPERCLIP_STORAGE_S3_*` overrides select the
 bucket, endpoint, region, prefix, and path style used by product files. Credentials
 use the same AWS SDK chain. Local-disk instances keep `local_file` logs and traces.
+
+`PAPERCLIP_RUN_LOG_SPANS_IN_S3=true` opts in to storing regular native run spans
+with outcome `ok` in `s3_segments` logs only. Failed spans and physical launcher
+spans stay in SQL, as do all spans when the flag is off or the run uses another
+backend. Spans are separate diagnostic records, not stdout/stderr or OpenTelemetry
+exports. The option does not change existing log handling, run lifecycle, or
+retention.
+
+`PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3=true` opts in to serving the two run output
+excerpts from the sealed `s3_segments` log of a successful run. Finalization
+compares the existing sanitized excerpts with the result of replaying a
+record-aligned tail of at most 256 KiB for the finishing attempt. Only an exact
+match replaces the database copies with a reference. Local logs, failed runs,
+and runs without a matching sealed tail keep their database excerpts. Turning
+this setting off stops new references; it does not disable reads of existing
+ones or change deletion or retention.
 
 The instance's existing S3 prefix is preserved. The folders underneath it are:
 
@@ -82,19 +98,32 @@ owner's published history. An uncertain response is reconciled against the exact
 head before returning a durability receipt. Committed reads use immutable roots,
 so publication cannot change the bytes behind an already selected snapshot.
 
+For each published object batch containing span diagnostics, Postgres allocates
+one contiguous event sequence range and records the byte ranges in the run's
+index. Object publication failures allocate no event sequences. If a process stops
+after object publication but before it records the ranges, those bytes are not
+listed as events. Readers merge indexed spans with SQL events in sequence order,
+including in feedback bundles and their event counts. Cross-run support search
+and inspection still use SQL only. Turning the flag off affects new writes only;
+indexed history remains readable.
+
 An individual store `append` resolves only after publication. Heartbeat's
 `onLog` diagnostic callback waits for bounded admission without serially
 waiting for each network batch. At capacity it waits for space; admission beyond
 the bounded waiting allowance is rejected without poisoning accepted batches.
 Transient network, 409, 429 and server errors receive bounded retries. A 412
 or a changed head fences the stale writer; a 409 alone does not prove ownership
-loss or conditional-write support. Live log messages and progress are published
-after storage confirmation. Finalization rejects new enqueue calls and drains
-already-started bounded admissions, including calls waiting for capacity, before
-closing and hashing the stream. Logging failure reports incomplete persistence and
-leaves the final size/digest unknown rather than claiming a complete snapshot.
-The original progress projection remains coarsely throttled; concurrent batch
-completions share a single progress write.
+loss or conditional-write support. A claim can lose the head race to the writer
+it supersedes, for example a server that flushes and closes its log while it
+shuts down. That head keeps its generation and owner, so the claim claims again
+from it and keeps its bytes, within the same 60-second claim deadline. A head
+from another claim, or a deletion, still fails the claim. Live log messages and
+progress are published after storage confirmation. Finalization rejects new
+enqueue calls and drains already-started bounded admissions, including calls
+waiting for capacity, before closing and hashing the stream. Logging failure
+reports incomplete persistence and leaves the final size/digest unknown rather
+than claiming a complete snapshot. The original progress projection remains
+coarsely throttled; concurrent batch completions share a single progress write.
 
 Defaults and fixed safeguards:
 
@@ -119,7 +148,10 @@ concurrent runs, and control/API latency to size a deployment. The local S3
 qualification is a synthetic workload, not a production cost forecast.
 
 Finalization streams the committed bytes once to compute the existing complete
-file SHA-256. It does not re-upload the entire log. Range indexes avoid loading
+file SHA-256. It does not re-upload the entire log or make an extra request to
+compare excerpts. An excerpt read verifies the saved range against a seal and
+digest. If the archived excerpts are unavailable, the run detail returns a
+retryable error rather than displaying them as empty. Range indexes avoid loading
 all segment descriptors to read a tail. Historical consumers, UTF-8/NDJSON record
 alignment, issue previews, feedback, and customer-success inspection dispatch
 through the persisted backend. Logical reads retain the existing authorization.

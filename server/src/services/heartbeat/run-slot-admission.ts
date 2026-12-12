@@ -1,6 +1,6 @@
-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 export class AgentRunSlotsFull extends Error {
@@ -10,9 +10,98 @@ export class AgentRunSlotsFull extends Error {
   }
 }
 
+export class ServerRunSlotsFull extends Error {}
+
+export function serverRunLimit(): number | null {
+  const value = process.env.PAPERCLIP_SERVER_MAX_RUNNING_RUNS;
+  if (value === undefined) return null;
+  const limit = Number(value);
+  if (/[^0-9]/.test(value) || !Number.isSafeInteger(limit) || limit < 1)
+    throw new Error("PAPERCLIP_SERVER_MAX_RUNNING_RUNS must be a positive safe decimal integer or unset.");
+  if (process.env.HEARTBEAT_SCHEDULER_ENABLED === "false")
+    throw new Error("PAPERCLIP_SERVER_MAX_RUNNING_RUNS requires the heartbeat scheduler; enable it or unset the limit.");
+  return limit;
+}
+
+export function serverRunHasRoomSql(limit: number) {
+  return sql<boolean>`(select count(*) < ${limit}::bigint from (
+    select 1 from ${companies} cross join lateral (
+      select 1 from ${heartbeatRuns}
+      where ${heartbeatRuns.companyId} = ${companies.id} and ${heartbeatRuns.status} = 'running'
+      limit ${limit}::bigint
+    ) as company_running limit ${limit}::bigint
+  ) as server_running)`;
+}
+
+export async function serverRunAtCapacity(db: Pick<Db, "execute">): Promise<boolean> {
+  const limit = serverRunLimit();
+  if (limit === null) return false;
+  const [row] = await db.execute<{ at_capacity: boolean }>(sql`select not ${serverRunHasRoomSql(limit)} as at_capacity`);
+  return row.at_capacity;
+}
+
+/** The queued-run watchdog's view of the limit, read in one statement: full as
+ * admission counts it, and `contended`: at some moment since `since` at least
+ * `limit` runs were running at once. Each run counts from its start to its
+ * finish (or to its return to queued or retry); a run that ends as another
+ * starts does not overlap it. Not contended means there was room the whole
+ * time. A release that stamps neither time, or clears `started_at`, is not seen. */
+export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
+  const limit = serverRunLimit();
+  if (limit === null) return null;
+  const r = heartbeatRuns, at = sql`${since.toISOString()}::timestamptz`;
+  const [row] = await db.execute<{ at_capacity: boolean; contended: boolean }>(sql`
+    with recent as (select spans.* from ${companies} cross join lateral (
+      (select ${r.startedAt} as began, null::timestamptz as ended from ${r}
+        where ${r.companyId} = ${companies.id} and ${r.status} = 'running')
+      union all (select ${r.startedAt}, ${r.finishedAt} from ${r} where ${r.companyId} = ${companies.id}
+        and ${r.finishedAt} > ${at} and ${r.startedAt} is not null and ${r.status} <> 'running')
+      union all (select ${r.startedAt}, ${r.updatedAt} from ${r} where ${r.companyId} = ${companies.id}
+        and ${r.status} in ('queued', 'scheduled_retry') and ${r.startedAt} is not null
+        and ${r.finishedAt} is null and ${r.updatedAt} > ${at})) as spans)
+    select not ${serverRunHasRoomSql(limit)} as at_capacity,
+      (select coalesce(max(sweep.running), 0) >= ${limit}::bigint from (
+        select sum(edge.delta) over (order by edge.moment, edge.delta) as running from (
+          select greatest(began, ${at}) as moment, 1 as delta from recent
+          union all select ended, -1 from recent where ended is not null) as edge) as sweep) as contended`);
+  return { atCapacity: row.at_capacity, contended: row.contended };
+}
+
+// Correlated to heartbeatRuns. A saved owner message must be proven by this run's own primary receipt.
+export function ownerChatRunSql() {
+  const r = heartbeatRuns, w = agentWakeupRequests, i = issues, c = issueComments;
+  const origin = sql`(${w.payload} -> '_paperclipWakeContext')`;
+  return sql<boolean>`(${r.status} = 'queued' and ${r.startedAt} is null and ${r.retryOfRunId} is null
+    and ${r.processLossRetryCount} = 0 and ${r.continuationAttempt} = 0
+    and ${r.scheduledRetryAttempt} = 0 and ${r.scheduledRetryAt} is null
+    and coalesce(${r.resultJson} -> 'configurationSupersession', 'null'::jsonb) in ('null'::jsonb, '{}'::jsonb)
+    and exists (select 1 from ${w}
+      join ${i} on ${i.companyId} = ${r.companyId} and ${i.conversationAgentId} = ${r.agentId}
+        and ${i.conversationUserId} = ${w.requestedByActorId} and ${i.assigneeAgentId} = ${r.agentId}
+      join ${c} on ${c.companyId} = ${i.companyId} and ${c.issueId} = ${i.id}
+        and ${c.authorUserId} = ${i.conversationUserId} and ${c.authorType} = 'user'
+      where ${w.id} = ${r.wakeupRequestId} and ${w.runId} = ${r.id}
+        and ${w.companyId} = ${r.companyId} and ${w.agentId} = ${r.agentId}
+        and ${w.status} = 'queued' and ${w.claimedAt} is null and ${w.requestedByActorType} = 'user'
+        and ${w.source} = 'on_demand' and ${w.triggerDetail} = 'manual'
+        and ${origin} ->> 'source' = 'issue.comment' and ${origin} ->> 'wakeReason' = 'issue_commented'
+        and (${origin} -> 'wakeCommentIds') @> jsonb_build_array(${c.id}::text)
+        and ${w.payload} ->> 'issueId' = ${i.id}::text and ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text
+        and (${r.issueId} is null or ${r.issueId} = ${i.id})
+        and ${c.deletedAt} is null and ${c.authorAgentId} is null and ${c.createdByRunId} is null
+        and ${c.origin} = 'comment' and btrim(${c.clientRequestId}) <> ''
+        and ${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text))`;
+}
+
+export async function readOwnerChatRunIds(db: Pick<Db, "select">, runIds: string[]) {
+  const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(inArray(heartbeatRuns.id, runIds), ownerChatRunSql()));
+  return new Set(rows.map(({ id }) => id));
+}
+
 type ClaimingRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "retryOfRunId" | "contextSnapshot">;
 
-export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun) {
+export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun): Promise<boolean> {
   const previousRunId = (run.contextSnapshot as Record<string, unknown> | null)?.previousRunId;
   const replaced = [run.id, run.retryOfRunId, typeof previousRunId === "string" ? previousRunId : null]
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
@@ -21,8 +110,21 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
     notInArray(heartbeatRuns.id, replaced)));
   const [agent] = await tx.select({ limit: maxConcurrentRunsSql() }).from(agents)
     .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
-  if (!agent) return;
+  if (!agent) return false;
   const count = Number(running?.count ?? 0);
   const limit = Number(agent.limit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+  return true;
+}
+
+export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun) {
+  if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run);
+}
+
+export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id">) {
+  if (serverRunLimit() === null) return;
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
+  // A separate READ COMMITTED statement sees claims committed while we waited.
+  if (await serverRunAtCapacity(tx) && !(await readOwnerChatRunIds(tx, [run.id])).has(run.id))
+    throw new ServerRunSlotsFull("The server has no free run slots.");
 }

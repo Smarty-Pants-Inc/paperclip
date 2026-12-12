@@ -1,5 +1,5 @@
 import { AgentIdentity } from "./AgentIdentity";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
@@ -33,6 +33,7 @@ import { timeAgo } from "../lib/timeAgo";
 import { cn, formatDateTime } from "../lib/utils";
 import { restoreSubmittedCommentDraft } from "../lib/comment-submit-draft";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { queuedInterruptUnavailableReason } from "../lib/issue-queued-comment-queue";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
 
@@ -193,7 +194,7 @@ function formatTimelineAssigneeLabel(
     return agentMap?.get(assignee.agentId)?.name ?? assignee.agentId.slice(0, 8);
   }
   if (assignee.userId) {
-    return formatAssigneeUserLabel(assignee.userId, currentUserId) ?? "Board";
+    return formatAssigneeUserLabel(assignee.userId, currentUserId) ?? "User";
   }
   return "Unassigned";
 }
@@ -210,7 +211,7 @@ function formatTimelineActorName(
   if (actorType === "system") {
     return "System";
   }
-  return formatAssigneeUserLabel(actorId, currentUserId) ?? "Board";
+  return formatAssigneeUserLabel(actorId, currentUserId) ?? "User";
 }
 
 function initialsForName(name: string) {
@@ -422,7 +423,8 @@ function CommentCard({
         <div className="text-sm italic text-muted-foreground">Comment deleted</div>
       ) : (
         <>
-          <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}>{comment.body}</MarkdownBody>
+          <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}
+            replayContent={chatReplayContent({ sourceChannel: comment.metadata?.sourceChannel })}>{comment.body}</MarkdownBody>
           <StandaloneSchemaBlockList markdown={comment.body} schemaBlocks={comment.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={comment.kvLabels} />
         </>
@@ -1024,7 +1026,7 @@ export function CommentThread({
             <h4 className="text-xs font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-700 dark:text-amber-300">
               Queued Comments ({queuedComments.length})
             </h4>
-            {onInterruptQueued && queuedComments[0]?.queueTargetRunId ? (
+            {onInterruptQueued && queuedComments[0]?.queueTargetRunId && !queuedInterruptUnavailableReason(queuedComments[0].chatDeliveryIntent) ? (
               <Button
                 size="sm"
                 variant="outline"

@@ -8,8 +8,12 @@ import { workSignalDebug } from "./work-signal-debug.js";
 type Listener = (event: "intent" | "settled", hints?: ReadonlySet<string>) => void;
 type Transaction = { topics: Set<string>; hints: Map<string, Set<string>>; unscoped: Set<string>; xid?: Promise<string>; uncertain: boolean };
 type Scope = { key: object; listeners: Map<string, Set<Listener>>; transactions: Set<Transaction>; root: Connection; notificationOrigin: string; notify: boolean;
-  reconnectHints?: Map<string, string> };
-type PendingNotification = { hints: Set<string>; unscoped: boolean };
+  reconnectHints?: Map<string, string>; topics?: Map<string, RegisteredTopic>; receiver?: () => string; commitBoundProducer?: boolean;
+  notificationDefaults?: NotificationDefaults };
+type NotificationDefaults = { publishes: (topic: string) => boolean; accepts: (topic: string, role: string) => boolean };
+type RegisteredTopic = { payload?: "batch"; selfDelivery?: boolean; accepts: (receiver: string) => boolean };
+type Batch = { chunks: string[][]; lastBytes: number; baseBytes: number };
+type PendingNotification = { hints: Set<string>; unscoped: boolean; batch?: Batch };
 type Context = { scope: Scope; transaction?: Transaction; pending?: Map<string, PendingNotification>; settled?: Array<[string, string | undefined]>; ended?: boolean };
 type Connection = { transaction: (...args: any[]) => Promise<any>; execute: (...args: any[]) => Promise<any> };
 const contexts = new WeakMap<object, Context>();
@@ -49,7 +53,7 @@ function install(connection: Connection, context: Context) {
         } finally { current.ended = true; }
       }, ...options);
       if (context.pending && level?.pending) {
-        for (const [topic, notification] of level.pending) mergeNotification(context.pending, topic, notification);
+        for (const [topic, notification] of level.pending) mergeNotification(context.scope, context.pending, topic, notification);
       }
       if (context.transaction) context.settled?.push(...level?.settled ?? []);
       else for (const [topic, hint] of level?.settled ?? []) publish(context.scope, topic, "settled", hint === undefined ? undefined : new Set([hint]));
@@ -76,6 +80,10 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
   const state = context.transaction;
   if (!state) throw new Error("Database work must be registered inside a transaction");
   if (workSignalDebug.enabled) workSignalDebug.signal(topic, hint, signalDatabaseWork);
+  if (context.scope.commitBoundProducer) {
+    publishDatabaseWorkSettled(connection, topic, hint);
+    return;
+  }
   state.topics.add(topic);
   // Broad invalidation dominates scoped hints, regardless of their order or
   // nested savepoint. Settlement and uncertain-outcome reconciliation use the
@@ -97,7 +105,13 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
   // Keep a failed acquisition distinguishable from an uncertain queue write.
   try { await state.xid; }
   catch (error) { state.xid = undefined; throw error; }
-  if (context.scope.notify) notifyAtCommit(context, topic, hint);
+  if (notifies(context.scope, topic)) notifyAtCommit(context, topic, hint);
+}
+
+export function useCommitBoundDatabaseWorkSignals(owner: object): void {
+  const scope = contexts.get(owner)?.scope;
+  if (!scope) throw new Error("Commit-bound work signals require createDb");
+  scope.commitBoundProducer = true;
 }
 
 export function primeDatabaseWorkTransactionId(connection: object, xid: string): void {
@@ -105,26 +119,60 @@ export function primeDatabaseWorkTransactionId(connection: object, xid: string):
   if (state && !state.xid) state.xid = Promise.resolve(xid);
 }
 
-function notifyAtCommit(context: Context, topic: string, hint: string | null | undefined): void {
+function pendingNotification(context: Context, topic: string): PendingNotification {
   if (!validTopic(topic)) throw new Error("Invalid database work topic");
   if (context.ended) throw new Error("Database work was signalled after its transaction or savepoint ended");
   let pending = context.pending!.get(topic);
   if (!pending) context.pending!.set(topic, pending = { hints: new Set(), unscoped: false });
-  if (hint === undefined) pending.unscoped = true;
-  else if (hint !== null) pending.hints.add(hint);
+  return pending;
 }
 
-function mergeNotification(pending: Map<string, PendingNotification>, topic: string, notification: PendingNotification) {
+function markUnscoped(pending: PendingNotification): void {
+  pending.unscoped = true;
+  pending.hints.clear();
+  pending.batch = undefined;
+}
+
+function notifyAtCommit(context: Context, topic: string, hint: string | null | undefined): void {
+  const pending = pendingNotification(context, topic);
+  if (hint === undefined || context.scope.receiver && context.scope.topics?.get(topic)?.payload === "batch") markUnscoped(pending);
+  else if (hint !== null && !pending.unscoped) pending.hints.add(hint);
+}
+
+function appendBatch(scope: Scope, topic: string, pending: PendingNotification, items: Iterable<string>): void {
+  if (pending.unscoped) return;
+  const baseBytes = Buffer.byteLength(hintedNotification(scope, topic, []));
+  const batch = pending.batch ??= { chunks: [[]], lastBytes: baseBytes, baseBytes };
+  for (const item of items) {
+    if (pending.hints.has(item)) continue;
+    const bytes = Buffer.byteLength(JSON.stringify(item));
+    if (bytes > 7000) { markUnscoped(pending); return; }
+    let chunk = batch.chunks.at(-1)!;
+    if (batch.lastBytes + bytes + (chunk.length ? 1 : 0) >= MAX_RECEIVED_NOTIFICATION_LENGTH) {
+      if (batch.chunks.length >= 32) { markUnscoped(pending); return; }
+      batch.chunks.push(chunk = []);
+      batch.lastBytes = batch.baseBytes;
+    }
+    batch.lastBytes += bytes + (chunk.length ? 1 : 0);
+    chunk.push(item);
+    pending.hints.add(item);
+  }
+}
+
+function mergeNotification(scope: Scope, pending: Map<string, PendingNotification>, topic: string, notification: PendingNotification) {
   const existing = pending.get(topic);
-  if (!existing) { pending.set(topic, { hints: new Set(notification.hints), unscoped: notification.unscoped }); return; }
-  existing.unscoped ||= notification.unscoped;
-  for (const hint of notification.hints) existing.hints.add(hint);
+  if (!existing) { pending.set(topic, notification); return; }
+  if (notification.unscoped) markUnscoped(existing);
+  if (existing.unscoped) return;
+  if (notification.batch) appendBatch(scope, topic, existing, notification.hints);
+  else for (const hint of notification.hints) existing.hints.add(hint);
 }
 
 async function flushNotifications(connection: Connection, scope: Scope, pending: Map<string, PendingNotification>): Promise<void> {
   if (pending.size === 0) return;
-  const payloads = [...pending].flatMap(([topic, { hints, unscoped }]) =>
-    unscoped || hints.size === 0 ? [notification(scope, topic)] : hintedNotifications(scope, topic, hints));
+  const payloads = [...pending].flatMap(([topic, { hints, unscoped, batch }]) =>
+    unscoped || hints.size === 0 ? [notification(scope, topic)]
+      : batch ? batch.chunks.map(chunk => hintedNotification(scope, topic, chunk)) : hintedNotifications(scope, topic, hints));
   await connection.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, payload)
     from jsonb_array_elements_text(${JSON.stringify(payloads)}::jsonb) as notification(payload)`);
 }
@@ -134,7 +182,7 @@ export const DATABASE_WORK_TOPIC_NOTIFICATIONS_MAX_BYTES = 7000;
 const MAX_RECEIVED_NOTIFICATION_LENGTH = 8000;
 
 function hintedNotifications(scope: Scope, topic: string, hints: ReadonlySet<string>): string[] {
-  const base = Buffer.byteLength(JSON.stringify({ version: 1, origin: scope.notificationOrigin, topic, hints: [] }));
+  const base = Buffer.byteLength(hintedNotification(scope, topic, []));
   const chunks: string[][] = [];
   let chunk: string[] = [], chunkBytes = base, totalBytes = 0;
   for (const hint of hints) {
@@ -150,7 +198,11 @@ function hintedNotifications(scope: Scope, topic: string, hints: ReadonlySet<str
     }
   }
   chunks.push(chunk);
-  return chunks.map(list => JSON.stringify({ version: 1, origin: scope.notificationOrigin, topic, hints: list }));
+  return chunks.map(list => hintedNotification(scope, topic, list));
+}
+
+function hintedNotification(scope: Scope, topic: string, hints: readonly string[]): string {
+  return JSON.stringify({ version: 1, origin: scope.notificationOrigin, topic, hints });
 }
 
 export const DATABASE_WORK_CHANNEL = "paperclip_work_v1";
@@ -159,10 +211,67 @@ function notification(scope: Scope, topic: string) {
   if (!validTopic(topic)) throw new Error("Invalid database work topic");
   return JSON.stringify({ version: 1, origin: scope.notificationOrigin, topic });
 }
+/**
+ * A second pool for the same database (for example a privileged migration role)
+ * signals through its owner's scope, so work registered on its transactions
+ * reaches the owner's consumers and registered notifications at commit.
+ */
+export function shareDatabaseWorkSignals(connection: object, owner: object): void {
+  const context = contexts.get(connection);
+  const scope = contexts.get(owner)?.scope;
+  if (!context || !scope) throw new Error("Shared database work signals require createDb");
+  context.scope = scope;
+}
+
 export function enableDatabaseWorkNotifications(owner: object): void {
   const scope = contexts.get(owner)?.scope;
   if (!scope) throw new Error("Database work notifications require createDb");
   scope.notify = true;
+}
+
+export function registerDatabaseWorkNotificationTopic(owner: object, topic: string, options: RegisteredTopic): () => void {
+  const scope = contexts.get(owner)?.scope;
+  if (!scope) throw new Error("Database work topics require createDb");
+  if (!validTopic(topic)) throw new Error("Invalid database work topic");
+  const topics = scope.topics ??= new Map();
+  if (topics.has(topic)) throw new Error(`Database work topic already registered: ${topic}`);
+  topics.set(topic, options);
+  return () => { if (topics.get(topic) === options) topics.delete(topic); };
+}
+
+export function enableRegisteredDatabaseWorkNotifications(owner: object, receiver: () => string): () => void {
+  const scope = contexts.get(owner)?.scope;
+  if (!scope) throw new Error("Database work notifications require createDb");
+  if (scope.receiver) throw new Error("Registered database work notifications already enabled");
+  scope.receiver = receiver;
+  return () => { if (scope.receiver === receiver) scope.receiver = undefined; };
+}
+
+export function registerDatabaseWorkNotificationDefaults(owner: object, defaults: NotificationDefaults): () => void {
+  const scope = contexts.get(owner)?.scope;
+  if (!scope) throw new Error("Database work notifications require createDb");
+  if (scope.notificationDefaults) throw new Error("Database work notification defaults already registered");
+  scope.notificationDefaults = defaults;
+  return () => { if (scope.notificationDefaults === defaults) scope.notificationDefaults = undefined; };
+}
+
+function notifies(scope: Scope, topic: string): boolean {
+  if (!scope.receiver) return scope.notify;
+  return scope.topics?.has(topic) === true || scope.notificationDefaults?.publishes(topic) === true;
+}
+
+function accepts(scope: Scope, topic: string): boolean {
+  if (!scope.receiver) return true;
+  const explicit = scope.topics?.get(topic);
+  const role = scope.receiver();
+  return explicit ? explicit.accepts(role) : scope.notificationDefaults?.accepts(topic, role) === true;
+}
+
+export async function batchDatabaseWorkOnCommit(connection: object, topic: string, items: readonly string[]): Promise<void> {
+  const context = contexts.get(connection);
+  if (!context?.scope.receiver || items.length === 0 || context.scope.topics?.get(topic)?.payload !== "batch") return;
+  if (!context.transaction) throw new Error("Database work must be registered inside a transaction");
+  appendBatch(context.scope, topic, pendingNotification(context, topic), items);
 }
 /**
  * A commit-bound hint to other server processes, sent on the transaction's own connection. Unlike
@@ -171,14 +280,14 @@ export function enableDatabaseWorkNotifications(owner: object): void {
  */
 export async function notifyDatabaseWorkOnCommit(connection: object, topic: string): Promise<void> {
   const context = contexts.get(connection);
-  if (!context?.scope.notify) return;
+  if (!context || !notifies(context.scope, topic)) return;
   if (!context.transaction) throw new Error("Database work must be registered inside a transaction");
   notifyAtCommit(context, topic, undefined);
 }
 
 export function databaseWorkCommitNotification(owner: object, topic: string): string | null {
   const scope = contexts.get(owner)?.scope;
-  return scope?.notify ? notification(scope, topic) : null;
+  return scope && notifies(scope, topic) ? notification(scope, topic) : null;
 }
 
 export function publishDatabaseWorkSettled(owner: object, topic: string, hint?: string): void {
@@ -191,13 +300,13 @@ export function publishDatabaseWorkSettled(owner: object, topic: string, hint?: 
   }
   if (context.ended) throw new Error("Database work was signalled after its transaction or savepoint ended");
   context.settled!.push([topic, hint]);
-  if (context.scope.notify) notifyAtCommit(context, topic, hint);
+  if (notifies(context.scope, topic)) notifyAtCommit(context, topic, hint);
 }
 
 /** A post-commit invalidation hint, for already-persisted live UI state. */
 export async function publishDatabaseWorkHint(owner: object, topic: string): Promise<void> {
   const scope = contexts.get(owner)?.scope;
-  if (scope?.notify) await scope.root.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, ${notification(scope, topic)})`);
+  if (scope && notifies(scope, topic)) await scope.root.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, ${notification(scope, topic)})`);
 }
 export function receiveDatabaseWorkNotification(owner: object, payload: string): void {
   const scope = contexts.get(owner)?.scope;
@@ -205,11 +314,15 @@ export function receiveDatabaseWorkNotification(owner: object, payload: string):
   let value: { version?: unknown; origin?: unknown; topic?: unknown; hints?: unknown };
   try { value = JSON.parse(payload); } catch { return; }
   if (!value || typeof value !== "object" || typeof value.version !== "number" || !Number.isInteger(value.version)
-    || value.version < 1 || typeof value.origin !== "string" || value.origin === scope.notificationOrigin
-    || typeof value.topic !== "string" || !validTopic(value.topic)) return;
+    || value.version < 1 || typeof value.origin !== "string"
+    || typeof value.topic !== "string" || !validTopic(value.topic) || !accepts(scope, value.topic)) return;
+  if (value.origin === scope.notificationOrigin && !(scope.receiver && scope.topics?.get(value.topic)?.selfDelivery)) return;
   const hints = value.version === 1 ? receivedHints(value.hints) : undefined;
   if (workSignalDebug.enabled) {
-    workSignalDebug.event(value.topic, "remote_notification", { hints: hints ? JSON.stringify([...hints]) : null });
+    // Batch items are message content, not queue identifiers: describe only their size.
+    workSignalDebug.event(value.topic, "remote_notification", hints && scope.topics?.get(value.topic)?.payload === "batch"
+      ? { items: hints.size, bytes: Buffer.byteLength(payload) }
+      : { hints: hints ? JSON.stringify([...hints]) : null });
   }
   publish(scope, value.topic, "settled", hints);
 }
@@ -221,6 +334,7 @@ function receivedHints(value: unknown): ReadonlySet<string> | undefined {
 export function reconcileDatabaseWorkNotifications(owner: object): void {
   const scope = contexts.get(owner)?.scope;
   if (scope) for (const topic of scope.listeners.keys()) {
+    if (!accepts(scope, topic)) continue;
     if (workSignalDebug.enabled) workSignalDebug.event(topic, "notification_reconnect");
     const hint = scope.reconnectHints?.get(topic);
     publish(scope, topic, "settled", hint === undefined ? undefined : new Set([hint]));

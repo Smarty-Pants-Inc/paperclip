@@ -15,9 +15,10 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { logger } from "../../middleware/logger.js";
 import { getServerProcessStartedAt } from "../../server-info.js";
 import { persistActivity } from "../activity-log.js";
-import { QUEUED_RUN_NOT_DISPATCHED, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
+import { QUEUED_RUN_NOT_DISPATCHED, QUEUED_RUN_REDRIVE_AFTER_MS, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
+import { readOwnerChatRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
 import {
   OWNABLE_KINDS,
@@ -133,12 +134,15 @@ export type OwnershipReportState = {
   queuedRunCursor: UndispatchedQueuedRunCursor | null;
   /** Earliest grace deadline seen in the earlier slices of the current queued-run scan. */
   queuedRunDueAt: Date | null;
+  /** Earliest re-read the earlier slices asked for after a contended sample. It
+   * wakes the next pass and, unlike `queuedRunDueAt`, never restarts the scan. */
+  queuedRunSettleDueAt: Date | null;
 };
 
 export function createOwnershipReportState(): OwnershipReportState {
   return { goneLastPass: new Set(), reported: new Set(), intentCursor: null, unwritten: new Map(), intentBacklog: false,
     admissionWakeCursor: null, admissionRunCursor: null, admissionBacklog: false, queuedRunCursor: null,
-    queuedRunDueAt: null };
+    queuedRunDueAt: null, queuedRunSettleDueAt: null };
 }
 
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
@@ -536,6 +540,10 @@ export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: num
           and steer_event.event_type in ('item.started', 'item.completed')
           and steer_event.created_at >= c.created_at
           and strpos(steer_event.payload::text, c.id::text) > 0 offset 0)`)}
+      -- Seam 0260: the note of a hand-over its source run's person Stop cancelled (0233) is history, not a message owed.
+      and not exists (select 1 from case_handoffs h join heartbeat_runs s on s.id = h.source_run_id and s.company_id = h.company_id
+        where h.company_id = c.company_id and h.issue_id = c.issue_id and h.comment_id = c.id and h.state = 'cancelled'
+          and h.cancelled_at >= (s.result_json#>>'{personStop,requestedAt}')::timestamptz)
     order by c.created_at limit ${Math.min(limit, MAX_RECORDS_PER_KIND)}`);
   // A comment inside the grace may still get its normal wake: check it again
   // when the grace ends (a saved deadline), and report only older ones. This
@@ -655,19 +663,33 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   Promise<{ violations: InvariantViolation[]; nextDueAt: Date | null }> {
   const window = await readQueuedRunExecutionWindow(db);
   if (!window.dispatches) {
-    state.queuedRunCursor = null; state.queuedRunDueAt = null;
+    state.queuedRunCursor = null; state.queuedRunDueAt = null; state.queuedRunSettleDueAt = null;
     return { violations: [], nextDueAt: null };
   }
   if (state.queuedRunDueAt && state.queuedRunDueAt <= now) { state.queuedRunCursor = null; state.queuedRunDueAt = null; }
   const { runs, next } = await readUndispatchedQueuedRuns(db, { pageSize: limit, createdAfter: window.createdAfter,
     after: state.queuedRunCursor, maxRuns: MAX_RECORDS_PER_KIND });
+  const cutoff = now.getTime() - QUEUED_RUN_DISPATCH_GRACE_MS;
+  const aged = runs.filter(run => run.createdAt.getTime() < cutoff);
+  // Under the server limit an ordinary waiter is lost only when the server had room
+  // for the whole re-drive interval: it was never full in it, whatever the turnover.
+  // A finish is stamped shortly before it commits; the margin keeps such a run in the window.
+  const settleMs = QUEUED_RUN_REDRIVE_AFTER_MS + 5_000;
+  const slots = aged.length > 0 ? await readServerRunSlots(db, new Date(now.getTime() - settleMs)) : null;
+  const waiting = slots !== null && (slots.atCapacity || slots.contended);
+  const ownerChatRunIds = waiting ? await readOwnerChatRunIds(db, aged.map(run => run.runId)) : null;
+  // With room now, read again once dispatch has had the interval to use it.
+  let settleDueAt = slots && !slots.atCapacity && slots.contended && aged.some(run => !ownerChatRunIds?.has(run.runId))
+    ? new Date(now.getTime() + settleMs) : null;
+  if (state.queuedRunSettleDueAt && (!settleDueAt || state.queuedRunSettleDueAt < settleDueAt)) settleDueAt = state.queuedRunSettleDueAt;
+  state.queuedRunSettleDueAt = next ? settleDueAt : null;
   state.queuedRunCursor = next;
   const carried = state.queuedRunDueAt;
-  const cutoff = now.getTime() - QUEUED_RUN_DISPATCH_GRACE_MS;
   const violations: InvariantViolation[] = [];
   let nextDueAt: Date | null = null;
   for (const run of runs) {
     if (run.createdAt.getTime() < cutoff) {
+      if (waiting && !ownerChatRunIds?.has(run.runId)) continue;
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {
@@ -676,6 +698,7 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   }
   if (carried && (!nextDueAt || carried < nextDueAt)) nextDueAt = carried;
   state.queuedRunDueAt = next ? nextDueAt : null;
+  if (settleDueAt && (!nextDueAt || settleDueAt < nextDueAt)) nextDueAt = settleDueAt;
   return { violations, nextDueAt };
 }
 

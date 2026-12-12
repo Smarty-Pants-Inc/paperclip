@@ -2,6 +2,7 @@ import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
+import type { QueuedRunAgentScope } from "./run-dispatch-notifications.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
 export const QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS = 15 * 60_000;
@@ -24,11 +25,12 @@ type PageCursor = UndispatchedQueuedRunCursor;
 
 /** One page of undispatched queued runs. Live runs are counted once per agent. */
 export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number) {
+  after: PageCursor | null, limit: number, agentId?: string) {
   const liveRuns = db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     count: sql<number>`count(*)`.as("live_count") }).from(heartbeatRuns)
     .where(and(inArray(heartbeatRuns.status, ["running", "scheduled_retry"]),
-      companyId ? eq(heartbeatRuns.companyId, companyId) : undefined))
+      companyId ? eq(heartbeatRuns.companyId, companyId) : undefined,
+      agentId ? eq(heartbeatRuns.agentId, agentId) : undefined))
     .groupBy(heartbeatRuns.companyId, heartbeatRuns.agentId).as("agent_live_runs");
   return db.select({
     runId: heartbeatRuns.id,
@@ -44,6 +46,7 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     .where(and(
       eq(heartbeatRuns.status, "queued"),
       companyId ? eq(heartbeatRuns.companyId, companyId) : undefined,
+      agentId ? eq(heartbeatRuns.agentId, agentId) : undefined,
       createdAfter ? gte(heartbeatRuns.createdAt, createdAfter) : undefined,
       eq(companies.status, "active"),
       eq(agents.lifecycleState, "ready"),
@@ -59,23 +62,18 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     .limit(limit);
 }
 
-async function listUndispatchedQueuedRunPage(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number): Promise<Array<UndispatchedQueuedRun & { cursorAt: string }>> {
-  return undispatchedQueuedRunPageQuery(db, companyId, createdAfter, after, limit);
-}
-
 /** Every undispatched queued run, read page by page with no cap; one
  * company's runs when `companyId` is given. `createdAfter` is the worktree
  * execution cutoff: dispatch never starts a run created before it. */
 export async function listUndispatchedQueuedRuns(db: Db,
-  options: { companyId?: string; createdAfter?: Date | null; pageSize?: number } = {}):
+  options: { companyId?: string; agentId?: string; createdAfter?: Date | null; pageSize?: number } = {}):
   Promise<UndispatchedQueuedRun[]> {
   return (await readUndispatchedQueuedRuns(db, options)).runs;
 }
 
 /** Reads from `after` until the set ends or `maxRuns` rows were read. `next`
  * is where a later read continues, or null when the set was read to its end. */
-export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: string; createdAfter?: Date | null;
+export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: string; agentId?: string; createdAfter?: Date | null;
   pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number } = {}):
   Promise<{ runs: UndispatchedQueuedRun[]; next: UndispatchedQueuedRunCursor | null }> {
   const pageSize = options.pageSize ?? UNDISPATCHED_PAGE_SIZE;
@@ -84,7 +82,7 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
   let after: PageCursor | null = options.after ?? null;
   for (;;) {
     const want = Math.min(pageSize, maxRuns - runs.length);
-    const page = await listUndispatchedQueuedRunPage(db, options.companyId, options.createdAfter, after, want);
+    const page = await undispatchedQueuedRunPageQuery(db, options.companyId, options.createdAfter, after, want, options.agentId);
     runs.push(...page.map(({ cursorAt: _cursorAt, ...run }) => run));
     if (page.length < want) return { runs, next: null };
     const last = page[page.length - 1]!;
@@ -95,37 +93,54 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
 
 export type QueuedRunRedrivePlan = { companyIds: string[]; nextAt: number | null };
 
+const companyRedrivePlan = (companyIds: string[], nextAt: number | null) => ({ companyIds, nextAt });
+const scopedRedrivePlan = (hints: string[], nextAt: number | null) => ({ hints, nextAt });
+
+export function queuedRunScopeKey({ companyId, agentId }: QueuedRunAgentScope): string {
+  return JSON.stringify(agentId === undefined ? { companyId } : { companyId, agentId });
+}
+
 /** Re-drive deadlines for undispatched queued runs. `refresh` replaces the
  * tracked runs of the companies a dispatch pass just read (or of every company
  * after an instance-wide pass) and keeps the others, so a company-scoped pass
  * never reads another company's queue. */
 export function createQueuedRunRedriveSchedule(now: () => number = Date.now) {
   const tracked = new Map<string, { run: UndispatchedQueuedRun; count: number; dueAt: number }>();
+  function refreshKeys<T>(scope: "all" | ReadonlySet<string>, runs: readonly UndispatchedQueuedRun[], byAgent: boolean,
+    plan: (keys: string[], nextAt: number | null) => T): T {
+    const current = now();
+    const live = new Set(runs.map(run => run.runId));
+    for (const [runId, entry] of tracked) {
+      if (live.has(runId)) continue;
+      if (scope === "all" || (byAgent
+        ? scope.has(queuedRunScopeKey({ companyId: entry.run.companyId })) || scope.has(queuedRunScopeKey(entry.run))
+        : scope.has(entry.run.companyId))) tracked.delete(runId);
+    }
+    for (const run of runs) {
+      const prior = tracked.get(run.runId);
+      tracked.set(run.runId, prior ? { ...prior, run }
+        : { run, count: 0, dueAt: run.createdAt.getTime() + QUEUED_RUN_REDRIVE_AFTER_MS });
+    }
+    const due = new Set<string>();
+    let nextAt: number | null = null;
+    for (const [runId, entry] of tracked) {
+      let dueAt = entry.dueAt;
+      if (entry.dueAt <= current) {
+        due.add(byAgent ? queuedRunScopeKey(entry.run) : entry.run.companyId);
+        tracked.set(runId, { ...entry, count: entry.count + 1,
+          dueAt: current + Math.min(QUEUED_RUN_REDRIVE_AFTER_MS * 2 ** entry.count, QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS) });
+        dueAt = current + QUEUED_RUN_REDRIVE_DELAY_MS;
+      }
+      nextAt = nextAt === null ? dueAt : Math.min(nextAt, dueAt);
+    }
+    return plan([...due], nextAt);
+  }
   return {
     refresh(scope: "all" | ReadonlySet<string>, runs: readonly UndispatchedQueuedRun[]): QueuedRunRedrivePlan {
-      const current = now();
-      const live = new Set(runs.map(run => run.runId));
-      for (const [runId, entry] of tracked) {
-        if ((scope === "all" || scope.has(entry.run.companyId)) && !live.has(runId)) tracked.delete(runId);
-      }
-      for (const run of runs) {
-        const prior = tracked.get(run.runId);
-        tracked.set(run.runId, prior ? { ...prior, run }
-          : { run, count: 0, dueAt: run.createdAt.getTime() + QUEUED_RUN_REDRIVE_AFTER_MS });
-      }
-      const companyIds = new Set<string>();
-      let nextAt: number | null = null;
-      for (const [runId, entry] of tracked) {
-        let dueAt = entry.dueAt;
-        if (entry.dueAt <= current) {
-          companyIds.add(entry.run.companyId);
-          tracked.set(runId, { ...entry, count: entry.count + 1,
-            dueAt: current + Math.min(QUEUED_RUN_REDRIVE_AFTER_MS * 2 ** entry.count, QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS) });
-          dueAt = current + QUEUED_RUN_REDRIVE_DELAY_MS;
-        }
-        nextAt = nextAt === null ? dueAt : Math.min(nextAt, dueAt);
-      }
-      return { companyIds: [...companyIds], nextAt };
+      return refreshKeys(scope, runs, false, companyRedrivePlan);
+    },
+    refreshScoped(scope: "all" | ReadonlySet<string>, runs: readonly UndispatchedQueuedRun[]) {
+      return refreshKeys(scope, runs, true, scopedRedrivePlan);
     },
   };
 }

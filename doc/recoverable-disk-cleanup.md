@@ -347,7 +347,9 @@ server could not finish is finished by a later sweep.
 
 Reopening the workspace restores the directory before anything uses it: a comment or an
 agent update on an issue bound to a closed `isolated_workspace`, or the next run of the
-issue in either mode. The files are written to a `.restoring-<random>` staging directory
+issue in either mode. A note on a Cancelled task does not restore its workspace. Use
+**Reopen and send** to reopen the task and restore its workspace.
+The files are written to a `.restoring-<random>` staging directory
 beside it, whose name is no longer than the original, verified against the saved digest
 and renamed into place. An empty directory in the way is replaced; a non-empty
 one that does not match keeps the workspace closed and fails the reopen instead of

@@ -67,6 +67,12 @@ export interface GitHubReviewEventContext {
   body: string;
   baseSha: string;
   headSha: string;
+  /**
+   * Lowercased full name of the repository that holds the head branch, or null
+   * when GitHub reports none (a deleted fork). Absent only on contexts saved
+   * before this field existed. A head outside `repository` is never admitted.
+   */
+  headRepository?: string | null;
   baseBranch: string;
   author: { id: string; login: string; isBot: boolean };
   sender: { id: string; login: string };

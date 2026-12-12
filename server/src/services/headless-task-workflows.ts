@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import {
   activityLog,
   channels,
@@ -229,6 +230,8 @@ export async function assignTask(
       })
       .where(eq(issues.id, issue.id))
       .returning();
+    // A hiring manager's retirement of the new assignee cannot interleave (see the helper).
+    if (resolvedAgentId && resolvedAgentId !== issue.assigneeAgentId) await assertAssigneesNotRetired(tx, issue.companyId, [resolvedAgentId]);
 
     if (input.comment?.trim()) {
       await tx.insert(issueComments).values({
@@ -526,6 +529,10 @@ export async function handoffTask(
       })
       .where(eq(issues.id, issue.id))
       .returning();
+    // A hiring manager's retirement of the new assignee cannot interleave (see the helper).
+    if (assigneeChanging && nextAssigneeAgentId && nextAssigneeAgentId !== issue.assigneeAgentId) {
+      await assertAssigneesNotRetired(tx, issue.companyId, [nextAssigneeAgentId]);
+    }
 
     if (finalChannel && finalChannel.id !== issue.channelId) {
       await tx

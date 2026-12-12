@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
 import { aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
@@ -21,6 +21,7 @@ import {
   type ComposerRunSettings,
 } from "./composer-run-settings";
 import "./composer-run-settings.css";
+import { ToolDisplayContext } from "./expansion-state";
 import { useReasoningDisplay, type ReasoningDisplay } from "./reasoning-display";
 
 interface Props {
@@ -120,7 +121,8 @@ export function ComposerRunSettingsPicker({
   const mobileViewportStyle = useMobileEntityPickerViewportStyle(open);
   const agentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice(6) : "";
   const agent = agents.get(agentId);
-  const reasoning = useReasoningDisplay(agent?.adapterType);
+  const reasoning = useReasoningDisplay(agent?.adapterType, agentId || null);
+  const toolDisplay = useContext(ToolDisplayContext);
   const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
   const modelSupported = supportsComposerModel(agent) && (!cloud || Boolean(agent && harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig)));
@@ -181,7 +183,7 @@ export function ComposerRunSettingsPicker({
   const effort = selected.effort && choices.includes(selected.effort) ? selected.effort : null;
   const effortIndex = effort ? choices.indexOf(effort) + 1 : 0;
   const piLevel = agent?.adapterType === "pi_local" || provider === "pi_rpc";
-  const defaultEffort = readComposerRunSettings({ adapterConfig: agent?.adapterConfig }, agent?.adapterType, agent?.adapterConfig).effort ?? (provider === "pi_rpc" ? "medium" : null);
+  const defaultEffort = readComposerRunSettings({ adapterConfig: agent?.adapterConfig }, agent?.adapterType, agent?.adapterConfig, true).effort ?? (provider === "pi_rpc" ? "medium" : null);
   const effectiveEffort = piLevel ? selected.effort ?? defaultEffort : effort;
   const effectiveEffortLabel = effectiveEffort ? EFFORT_LABELS[effectiveEffort] ?? effectiveEffort : "Default";
   const effortLabel = effort ? EFFORT_LABELS[effort] ?? effort : piLevel ? `Default (${effectiveEffortLabel})` : "Default";
@@ -341,8 +343,8 @@ export function ComposerRunSettingsPicker({
       </button>
       {choices.length ? <div className="mt-3">
         <div className="flex items-center gap-2">
-          <label htmlFor="composer-run-effort" data-testid="selected-effort" className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm">
-            <span className="text-muted-foreground">Reasoning level</span><strong className="font-semibold">{effortLabel}</strong>
+          <label htmlFor="composer-run-effort" className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm">
+            <span className="text-muted-foreground">Reasoning level</span><strong data-testid="selected-effort" className="font-semibold">{effortLabel}</strong>
           </label>
           {fastAvailable ? <button type="button" aria-label="Fast mode" aria-pressed={selected.fast} title="Fast mode" onClick={() => onSettingsChange({ ...selected, fast: !selected.fast })} className={cn("grid size-8 shrink-0 place-items-center rounded-md hover:bg-accent", selected.fast ? "composer-run-settings-accent bg-accent" : "text-muted-foreground")}><Zap className="size-4" /></button> : null}
           <button type="button" aria-label="Reset to agent default" title="Reset to agent default" disabled={!changed} onClick={reset} className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-40"><RotateCcw className="size-4" /></button>
@@ -374,6 +376,14 @@ export function ComposerRunSettingsPicker({
         onChange={event => reasoning.setDisplay(event.target.value as ReasoningDisplay)}
         className="rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <option value="inline">Inline</option><option value="folded">Folded</option>
+      </select>
+    </label> : null}
+    {toolDisplay ? <label className="mt-3 flex items-center gap-2 px-1 text-sm">
+      <span className="flex-1 text-muted-foreground">Tool display</span>
+      <select aria-label="Tool display" value={toolDisplay.full ? "full" : "condensed"}
+        onChange={event => toolDisplay.setFull(event.target.value === "full")}
+        className="rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <option value="condensed">Condensed</option><option value="full">Full</option>
       </select>
     </label> : null}
   </div> : view === "agents" ? <div className="composer-run-settings-list-view p-2">

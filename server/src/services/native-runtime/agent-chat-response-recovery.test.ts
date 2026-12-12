@@ -19,7 +19,9 @@ import { issueService } from "../issues.js";
 import * as nativeResponseNotifications from "../native-response-presentation-notifications.js";
 import { compactRunLogChunk } from "../heartbeat/run-log.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
-import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { prepareConversationTurn } from "../agent-conversations.js";
+import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 
 const runLogReads = vi.hoisted(() => [] as unknown[]);
 const presentationAuthorization = vi.hoisted(() => ({ override: null as string | null }));
@@ -46,6 +48,33 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     db = createDb(external ?? database!.connectionString);
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+
+  it("checks terminal sources before loading evidence and reuses both prepared reads", async () => {
+    const prepared = createDb(external ?? database!.connectionString, { prepare: true, maxConnections: 1 });
+    try {
+      const f = await fixture(true, { succeed: false });
+      const worker = nativeResponsePresentationWork(prepared);
+      const reads = () => prepared.$client.unsafe<{ evidence: boolean; binds: number; executions: number }[]>(
+        `select position('status_decision_effects' in statement) > 0 as evidence, cardinality(parameter_types) as binds,
+          (generic_plans + custom_plans)::int as executions from pg_prepared_statements
+          where position($1 in statement) > 0 order by evidence`, ["native_run_finalizations"], { prepare: false });
+      expect(await worker.load(f.input)).toEqual([]);
+      expect(await worker.load({ ...f.input, runId: randomUUID() })).toEqual([]);
+      expect(await reads()).toEqual([{ evidence: false, binds: 3, executions: 2 }]);
+
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      const [found] = await worker.load(f.input);
+      expect(found?.id).toBe(f.runId);
+      expect(await worker.check(found)).toBeNull();
+      expect(await worker.load(f.input)).toEqual([]);
+      expect(await reads()).toEqual(expect.arrayContaining([
+        { evidence: false, binds: 3, executions: 4 }, { evidence: true, binds: 5, executions: 2 },
+      ]));
+      expect(await comments(f.runId)).toHaveLength(1);
+    } finally {
+      await prepared.$client.end();
+    }
+  });
 
   async function fixture(conversation = true, options: { succeed?: boolean; failed?: boolean; disposition?: "done" | "needs_review" | "yielded"; channel?: "final" | "unknown";
     beforeFinalize?: (ids: { companyId: string; issueId: string; runId: string; agentId: string }) => Promise<void>;
@@ -155,9 +184,19 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
       nativeIssueId: f.issueId, nativeSessionId: sessionId, runtimeMode: "native", status: "running", responsibleUserId: f.userId,
       contextSnapshot: { issueId: f.issueId, conversationSessionGeneration: 0, wakeCommentId: next.id } });
     await db.update(issues).set({ status: "in_progress", conversationState: "active", executionRunId: nextRunId }).where(eq(issues.id, f.issueId));
-    const input = await claimFirstTurnQueuedInput(db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, runId: nextRunId });
-    for (const id of ids.slice(0, 3)) expect(input).toContain(id);
-    expect(ids.slice(0, 3).map(id => input!.indexOf(id))).toEqual([...ids.slice(0, 3).map(id => input!.indexOf(id))].sort((a, b) => a - b));
+    const [nextRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nextRunId));
+    const { context } = await prepareConversationTurn(db, nextRun);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const { paperclipWakePayload: wake } = await prepareHeartbeatTaskContext(db, { run: nextRun, agent,
+      task: { issueRef: issue as never, issueContext: issue as never, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} as never, recovering: false },
+      services: { issuesSvc: { getAncestors: async () => [] } as never, getPinnedSkillTestContext: async () => null } });
+    expect(wake?.comments.map(comment => comment.id)).toEqual(ids);
+    const prompt = renderPaperclipWakePrompt(wake);
+    const places = [0, 1, 2].map(i => prompt.indexOf(`Outage message ${i}`));
+    for (const i of [0, 1, 2]) expect(prompt.split(`Outage message ${i}`).length - 1).toBe(1);
+    expect([...places, prompt.indexOf("The environment is back")]).toEqual([...places, prompt.indexOf("The environment is back")].sort((a, b) => a - b));
     for (const id of runs) {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
       expect(run.scheduledRetryAttempt).toBe(2);

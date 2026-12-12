@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Worker } from "node:worker_threads";
 
 /**
@@ -224,11 +225,17 @@ function spawn() {
   return worker;
 }
 
+/** A parked worker outlives the job that started it, and a worker keeps the
+ * async context it was created in. Start each one in the context this module
+ * was loaded in, not its first caller's, so a reused worker keeps no caller's
+ * stores (a finished run's, for one) alive. */
+const spawnOutsideCaller = AsyncLocalStorage.bind(spawn);
+
 function dispatch() {
   while (queue.length && (idle.length || running.size < FILE_CRYPTO_WORKER_LIMIT)) {
     const pending = queue.shift()!;
     let worker: Worker;
-    try { worker = idle.pop() ?? spawn(); }
+    try { worker = idle.pop() ?? spawnOutsideCaller(); }
     catch (error) { settle(pending); pending.reject(error); continue; }
     worker.ref();
     running.set(worker, pending);

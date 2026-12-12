@@ -45,6 +45,7 @@ export async function parkConfigurationSupersession(db: Db, original: Run): Prom
     await notifyScheduledRetryDispatch(tx, { companyId: original.companyId, runId: original.id });
     await tx.update(heartbeatRuns).set({ status: "scheduled_retry", errorCode: "configuration_superseded", error: null,
       scheduledRetryReason: "configuration_superseded", scheduledRetryAt: new Date(Date.now() + 30_000), finishedAt: null,
+      updatedAt: new Date(),
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ configurationSupersession: receipt })}::jsonb`,
     }).where(eq(heartbeatRuns.id, original.id));
     return true;

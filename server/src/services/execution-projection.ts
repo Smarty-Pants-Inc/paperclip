@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import {
   agents,
   heartbeatRuns,
@@ -23,6 +24,7 @@ import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
+import { readOwnerChatRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
   executionRunColumns,
@@ -88,7 +90,7 @@ export async function executionProjectionsForRuns(
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.id, uniqueRunIds),
+          inUuidArray(heartbeatRuns.id, uniqueRunIds),
         ),
       ));
   if (!runs.length) return projections;
@@ -147,7 +149,7 @@ export async function executionProjectionsForRuns(
       .where(
         and(
           eq(nativeRunFinalizations.companyId, companyId),
-          inArray(nativeRunFinalizations.runId, uniqueRunIds),
+          inUuidArray(nativeRunFinalizations.runId, uniqueRunIds),
         ),
       )),
     succeededIssueIds.length
@@ -160,7 +162,7 @@ export async function executionProjectionsForRuns(
         .where(
           and(
             eq(issueThreadInteractions.companyId, companyId),
-            inArray(issueThreadInteractions.issueId, succeededIssueIds),
+            inUuidArray(issueThreadInteractions.issueId, succeededIssueIds),
             eq(issueThreadInteractions.status, "pending"),
           ),
         ))
@@ -178,7 +180,7 @@ export async function executionProjectionsForRuns(
         .where(
           and(
             eq(issueRecoveryActions.companyId, companyId),
-            inArray(issueRecoveryActions.sourceIssueId, issueIds),
+            inUuidArray(issueRecoveryActions.sourceIssueId, issueIds),
             inArray(issueRecoveryActions.status, [
               "active",
               "escalated",
@@ -203,7 +205,7 @@ export async function executionProjectionsForRuns(
         ))
         .where(and(
           eq(museRunnerAssignments.companyId, companyId),
-          inArray(museRunnerAssignments.runId, museRunIds),
+          inUuidArray(museRunnerAssignments.runId, museRunIds),
           inArray(museRunnerAssignments.status, ["offered", "claimed"]),
           isNull(museRunnerAssignments.nativeAcceptedAt),
         )))
@@ -221,7 +223,7 @@ export async function executionProjectionsForRuns(
         ))
         .where(and(
           eq(dotRunnerAssignments.companyId, companyId),
-          inArray(dotRunnerAssignments.runId, dotRunIds),
+          inUuidArray(dotRunnerAssignments.runId, dotRunIds),
           eq(dotRunnerAssignments.status, "offered"),
           isNull(dotRunnerAssignments.acceptedAt),
         )))
@@ -230,7 +232,7 @@ export async function executionProjectionsForRuns(
       ? read(async () => db
         .select()
         .from(agents)
-        .where(and(eq(agents.companyId, companyId), inArray(agents.id, unstartedAgentIds))))
+        .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, unstartedAgentIds))))
       : Promise.resolve([]),
     unstartedAgentIds.length
       ? read(async () => db
@@ -238,7 +240,7 @@ export async function executionProjectionsForRuns(
         .from(heartbeatRuns)
         .where(and(
           eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.agentId, unstartedAgentIds),
+          inUuidArray(heartbeatRuns.agentId, unstartedAgentIds),
           eq(heartbeatRuns.status, "running"),
         ))
         .groupBy(heartbeatRuns.agentId))
@@ -262,13 +264,13 @@ export async function executionProjectionsForRuns(
         where waiting.company_id = ${companyId}
           and waiting.origin_kind = 'routine_execution'
           and waiting.origin_id is not null
-          and waiting.id in (${sql.join(unstartedIssueIds.map((id) => sql`${id}::uuid`), sql`, `)})`))
+          and ${inUuidArray(sql`waiting.id`, unstartedIssueIds)}`))
       : Promise.resolve([]),
     queuedIssueIds.length
       ? read(async () => db
         .select({ id: issues.id, executionRunId: issues.executionRunId })
         .from(issues)
-        .where(and(eq(issues.companyId, companyId), inArray(issues.id, queuedIssueIds))))
+        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, queuedIssueIds))))
       : Promise.resolve([]),
     // Split coalesce(native_issue_id::text, context_snapshot->>'issueId') into
     // two disjoint index-backed branches (heartbeat_runs_company_native_issue_id_uq
@@ -282,8 +284,8 @@ export async function executionProjectionsForRuns(
               ${heartbeatRuns.nativeIssueId}::text as "issueId", ${heartbeatRuns.createdAt} as "createdAt"
             from ${heartbeatRuns}
             where ${heartbeatRuns.companyId} = ${companyId}
-              and ${heartbeatRuns.nativeIssueId} in (${sql.join(uuidQueuedIssueIds.map((id) => sql`${id}::uuid`), sql`, `)})
-              and ${heartbeatRuns.agentId} in (${sql.join(queuedAgentIds.map((id) => sql`${id}::uuid`), sql`, `)})
+              and ${inUuidArray(heartbeatRuns.nativeIssueId, uuidQueuedIssueIds)}
+              and ${inUuidArray(heartbeatRuns.agentId, queuedAgentIds)}
               and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out')
           `
           : null;
@@ -293,8 +295,8 @@ export async function executionProjectionsForRuns(
           from ${heartbeatRuns}
           where ${heartbeatRuns.companyId} = ${companyId}
             and ${heartbeatRuns.nativeIssueId} is null
-            and (${heartbeatRuns.contextSnapshot}->>'issueId') in (${sql.join(queuedIssueIds.map((id) => sql`${id}`), sql`, `)})
-            and ${heartbeatRuns.agentId} in (${sql.join(queuedAgentIds.map((id) => sql`${id}::uuid`), sql`, `)})
+            and (${heartbeatRuns.contextSnapshot}->>'issueId') = any(${sql.param(queuedIssueIds)}::text[])
+            and ${inUuidArray(heartbeatRuns.agentId, queuedAgentIds)}
             and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out')
         `;
         const combined = nativeBranch ? sql`${nativeBranch} union all ${contextBranch}` : contextBranch;
@@ -311,7 +313,7 @@ export async function executionProjectionsForRuns(
       ? read(async () => db
         .select({ id: issues.id, status: issues.status, lastStatusDecisionId: issues.lastStatusDecisionId })
         .from(issues)
-        .where(and(eq(issues.companyId, companyId), inArray(issues.id, responseWaitIssueIds))))
+        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, responseWaitIssueIds))))
       : Promise.resolve([]),
   ]));
 
@@ -352,7 +354,7 @@ export async function executionProjectionsForRuns(
   const distinctPredecessors = [...new Set([...candidatesByRun.values()].flat())];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
-  const [agentQueueByRun, pendingPredecessorIds] = await Promise.all([
+  const [agentQueueByRun, pendingPredecessorIds, serverAtCapacity] = await Promise.all([
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
@@ -364,7 +366,10 @@ export async function executionProjectionsForRuns(
     distinctPredecessors.length > 0 && distinctPredecessors.length <= MAX_PREDECESSOR_CLEANUP_CHECKS
       ? timePhase("predecessor_cleanup", () => read(() => pendingRunCleanupRunIds(db, companyId, distinctPredecessors)))
       : Promise.resolve(new Set<string>()),
+    unstartedQueuedRuns.length ? read(() => serverRunAtCapacity(db)) : Promise.resolve(false),
   ]);
+  const ownerChatRunIds = serverAtCapacity
+    ? await read(() => readOwnerChatRunIds(db, unstartedQueuedRuns.map((run) => run.id))) : null;
 
   const settlingPredecessorKeys = new Set<string>();
   for (const [runId, candidates] of candidatesByRun) {
@@ -402,6 +407,7 @@ export async function executionProjectionsForRuns(
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
+        serverAtCapacity && !ownerChatRunIds?.has(run.id),
       ),
     );
   }
@@ -432,6 +438,7 @@ export function projectExecution(
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
+  serverAtCapacity = false,
 ): SetupExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId);
@@ -698,6 +705,10 @@ export function projectExecution(
     projection.agentQueue = agentQueue;
     projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task is ${agentQueue.position} of ${agentQueue.queuedCount} in line and starts automatically when a slot frees.`;
     return set("queued", `Waiting for ${agentQueue.agentName}`);
+  }
+  if (serverAtCapacity && run.status === "queued" && !run.startedAt && !projection.cause && !projection.nextAction) {
+    projection.cause = "server_at_capacity";
+    return set("queued", "Waiting for server capacity");
   }
   return projection;
 }

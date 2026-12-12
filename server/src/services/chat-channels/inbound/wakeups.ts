@@ -14,7 +14,7 @@ import { issueService } from "../../issues.js";
 import { forbidden } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { queueIssueAssignmentWakeup } from "../../issue-assignment-wakeup.js";
-import { isGitHubAutomaticDelivery, acknowledgeGitHubWakeup } from "../github/wake-authority.js";
+import { isGitHubAutomaticDelivery, acknowledgeGitHubWakeup, GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, type GitHubWakeLabelCheck } from "../github/wake-authority.js";
 import { githubInboundWakeAdmission, recoverGitHubSteeredWake, steerGitHubInboundWake } from "../github/inbound-steering.js";
 import { inboundWakeScope, type createInboundWakeAuthority } from "./wakeup-authorization.js";
 import type { createInboundAttachments } from "../inbound-attachments.js";
@@ -26,6 +26,8 @@ type WakeupOptions = Pick<ReturnType<typeof createInboundWakeAuthority>, "author
   redactError: (error: unknown) => string;
   fetchImpl: typeof globalThis.fetch;
   readonly heartbeat: IssueAssignmentWakeupDeps;
+  /** Fork: before a person's message on a pull request wakes the agent, confirm its head is in the base repository. */
+  assertGitHubPullHead?: (context: { endpoint: Pick<EndpointRow, "id" | "companyId">; conversation: { externalThreadId: string }; resource: { metadata: unknown } | null }) => Promise<void>;
 };
 export function createInboundWakeups(db: Db, options: WakeupOptions) {
   const { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl } = options;
@@ -308,6 +310,8 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     let request: ReturnType<typeof createDurableChatWakeupRequest> | null =
       null;
     let githubAdmission: Awaited<ReturnType<typeof githubInboundWakeAdmission>> | undefined;
+    let githubLabels: GitHubWakeLabelCheck = "refresh_if_denied";
+    const authorizeClaimedWake = (tx: DbOrTransaction) => authorizeInboundWorkStart(tx, claimed, githubLabels);
     const receipt = async () => {
       const row = await db
         .select()
@@ -345,7 +349,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         requestedByActorId: String(claimed.payload.requestedByActorId),
         requestedAt: claimed.createdAt,
         authorize: async (tx) => {
-          const current = await authorizeInboundWorkStart(tx, claimed);
+          const current = await authorizeClaimedWake(tx);
           await githubAdmission?.authorize(tx, current.issue);
           if (current.delivery.state !== "processed")
             throw new Error("chat_inbound_wakeup_acceptance_not_committed");
@@ -368,11 +372,17 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         });
         return true;
       }
-      const context = await db.transaction((tx) =>
-        authorizeInboundWorkStart(tx, claimed),
-      );
+      const context = await db.transaction(authorizeClaimedWake).catch(async error => {
+        if (!(error instanceof GitHubWakeLabelRefreshRequired)) throw error;
+        githubLabels = await readCurrentGitHubWakeLabels(db, fetchImpl, error.target);
+        return db.transaction(authorizeClaimedWake);
+      });
       if (context.delivery.state !== "processed")
         throw new Error("chat_inbound_wakeup_acceptance_not_committed");
+      // Automatic events carry the head in their saved context; a person's
+      // message on a pull request is checked against GitHub before work.
+      if (context.endpoint.provider === "github" && !isGitHubAutomaticDelivery(context.delivery))
+        await options.assertGitHubPullHead?.(context);
       if (context.endpoint.provider === "github") githubAdmission = await githubInboundWakeAdmission(db, context.issue);
       await queueIssueAssignmentWakeup({
         heartbeat: options.heartbeat,
@@ -393,7 +403,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         rethrowOnError: true,
       });
       if (context.endpoint.provider === "github")
-        await steerGitHubInboundWake(db, claimed, request, authorizeInboundWorkStart);
+        await steerGitHubInboundWake(db, claimed, request, authorizeClaimedWake);
       const durable = await receipt();
       if (!durable) throw new Error("chat_inbound_wakeup_receipt_missing");
       await settle(receiptDeclined(durable) ? "failed" : "processed", {

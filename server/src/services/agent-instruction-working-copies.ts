@@ -28,6 +28,7 @@ import { remoteExecutionHasStopped } from "./remote-execution-termination.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { logger } from "../middleware/logger.js";
+import { assertRunAttemptOwnerHeld, runAttemptOwner, runAttemptOwnerHeldSql } from "./run-attempt-owner.js";
 
 const execFile = promisify(execFileCallback);
 type Copy = typeof copies.$inferSelect;
@@ -113,11 +114,21 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
     const signalsCollection = collectionCandidate(row) || collectionCandidate(next);
     const signalsCleanup = directoryCleanupEntry(row) !== null || directoryCleanupEntry(next) !== null;
     const signalsCommit = row.state === "pending_commit" || values.state === "pending_commit";
+    // An attempt that claimed this run writes its copy only while it still owns the run.
+    const owner = runAttemptOwner(row.runId);
     const where = and(
       scope(row.companyId, row.runId), eq(copies.state, row.state), eq(copies.attempts, row.attempts), eq(copies.baseHash, row.baseHash), eq(copies.localRoot, row.localRoot),
       sql`${copies.receipt}->>'retainedByRunId' IS NOT DISTINCT FROM ${typeof row.receipt?.retainedByRunId === "string" ? row.receipt.retainedByRunId : null}`,
       requireDue ? or(isNull(copies.nextAttemptAt), lte(copies.nextAttemptAt, new Date())) : undefined, condition,
+      owner ? runAttemptOwnerHeldSql(owner, row.companyId) : undefined,
     );
+    const updated = await tryPatchWhere(row, values, where, signalsCollection, signalsCleanup, signalsCommit);
+    if (!updated && owner) await assertRunAttemptOwnerHeld(db, owner, row.companyId);
+    return updated;
+  }
+  async function tryPatchWhere(row: Copy, values: Partial<typeof copies.$inferInsert>, where: SQL | undefined,
+    signalsCollection: boolean, signalsCleanup: boolean, signalsCommit: boolean) {
+    const next = { ...row, ...values } as Copy;
     if (onlyDefers(row, next)) {
       return db.transaction(async tx => (await tx.update(copies).set({ ...values, updatedAt: new Date() }).where(where).returning())[0]);
     }

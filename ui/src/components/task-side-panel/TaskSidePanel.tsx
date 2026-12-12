@@ -1,5 +1,6 @@
 import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { agentChatOwnerId, useAgentChatViewer } from "@/hooks/useAgentChatOwnership";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
@@ -116,6 +117,7 @@ export interface TaskSidePanelProps {
   issueLinkState?: unknown;
   onAddSubIssue?: () => void;
   onUpdate: (data: Record<string, unknown>) => void;
+  onFocusExecutionDecision?: () => void;
   inline?: boolean;
   mobile?: boolean;
   hasActiveRun?: boolean;
@@ -277,6 +279,7 @@ function TaskSidePanelForScope({
   issueLinkState,
   onAddSubIssue,
   onUpdate,
+  onFocusExecutionDecision,
   inline = false,
   mobile = false,
   hasActiveRun = false,
@@ -310,6 +313,7 @@ function TaskSidePanelForScope({
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
   const conversationAgentId = agentChatEnabled ? issue.conversationAgentId ?? null : null;
+  const canReadConversationDetails = useAgentChatViewer(agentChatOwnerId(issue)) === "owner";
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
@@ -837,6 +841,7 @@ function TaskSidePanelForScope({
         issueLinkState={issueLinkState}
         onAddSubIssue={onAddSubIssue}
         onUpdate={onUpdate}
+        onFocusExecutionDecision={onFocusExecutionDecision}
         inline={inline}
         hasActiveRun={hasActiveRun}
         externalObjects={externalObjects}
@@ -859,7 +864,9 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "agent-tasks") {
     content = conversationAgentId ? (
       coordinatorWorkspaceEnabled
-        ? <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
+        ? canReadConversationDetails
+          ? <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
+          : <p role="status" className="p-4 text-sm text-muted-foreground">Task details are only available to the conversation owner.</p>
         : <AgentTasksPanel companyId={issue.companyId} agentId={conversationAgentId} excludeIssueId={issue.id} />
     ) : null;
   } else if (activeTab.payload.kind === "artifacts" && conversationAgentId) {

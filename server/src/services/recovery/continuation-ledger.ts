@@ -1,5 +1,6 @@
-import { and, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { activityLog, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
 
 export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";
 export const SCHEDULER_TRANSIENT_RETRY_REASON = "transient_failure";
@@ -9,6 +10,13 @@ export const SHARED_CONTINUATION_WINDOW_MS = 60 * 60_000;
 export function startedOrPendingAutomaticRetry() {
   return sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null
     and coalesce(${heartbeatRuns.errorCode}, '') = 'execution_reconciliation_required')`;
+}
+
+/** A run that delivers a recorded fresh continuation is counted once, by that record, while the record is in the window. */
+export function notFreshContinuationRun(issueId: string, since: Date) {
+  return sql`not exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${heartbeatRuns.companyId}
+    and ${issueRecoveryActions.sourceIssueId} = ${issueId} and ${issueRecoveryActions.evidence}->>'continuationRunId' = ${heartbeatRuns.id}::text
+    and ${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}' > ${since.toISOString()})`;
 }
 
 export async function freshContinuationTimes(db: Db, companyId: string, issueId: string, since: Date) {
@@ -30,7 +38,12 @@ export async function sharedContinuationAttempts(db: Db, companyId: string, issu
       sql`coalesce(${activityLog.details}->>'continuedFromSavedWork', '') <> 'true'`)).limit(64),
     db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-      inArray(heartbeatRuns.scheduledRetryReason, AUTOMATIC_RETRY_REASONS), gte(heartbeatRuns.createdAt, since),
+      or(
+        inArray(heartbeatRuns.scheduledRetryReason, AUTOMATIC_RETRY_REASONS),
+        sql`${heartbeatRuns.contextSnapshot}->>'source' = ${STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE}`,
+      ),
+      gte(heartbeatRuns.createdAt, since),
+      notFreshContinuationRun(issueId, since),
       startedOrPendingAutomaticRetry())).limit(64),
     freshContinuationTimes(db, companyId, issueId, since),
   ]);

@@ -66,6 +66,10 @@ existing project/workspace checks. Binary envelopes and inclusive byte ranges
 pass through Cloud; ranges cap at 1 MiB, JSON at 2 MiB, and lists at 100 rows.
 Remote or unsnapshotted resources report unavailable; large content requires
 pagination or download ranges. No storage credentials or bypass URLs are issued.
+Full `runs` reads can resolve archived output excerpts after the database read.
+If an archive is unavailable or the read budget runs out, the excerpts remain
+`null` and the response includes `truncated: true`. Summary and count reads do
+not fetch archived excerpts.
 
 Summary reads keep a fleet-wide refresh cheap:
 

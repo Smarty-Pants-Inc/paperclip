@@ -10,7 +10,7 @@ import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, issueComments, issues } from "@paperclipai/db";
 import { forbidden } from "../../../errors.js";
-import { resolveGitHubWakeAuthority, isGitHubAutomaticDelivery } from "../github/wake-authority.js";
+import { resolveGitHubWakeAuthority, isGitHubAutomaticDelivery, type GitHubWakeLabelCheck } from "../github/wake-authority.js";
 import { assertSlackWakeMention } from "../slack/wake-authority.js";
 import { githubTaskRetryRuntimeFence, githubTaskRetryDestinationMatches, createGitHubTaskRetryBatchAuthority, type TaskRetryWakeAuthority } from "../github/task-retry-authorization.js";
 import type { createChatInboundAuthority } from "./authorization.js";
@@ -45,6 +45,7 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
     action: typeof chatActions.$inferSelect,
     notice?: { nonblocking: true; terminal: boolean; taskRetry?: TaskRetryWakeAuthority;
       onEndpointContention?: () => never },
+    githubLabels?: GitHubWakeLabelCheck,
   ) {
     const payload = action.payload;
     const deny = chatWakeAuthorityDenied;
@@ -171,7 +172,7 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
     );
     if (notice?.taskRetry && !githubTaskRetryDestinationMatches(delivery, conversation, resource)) throw deny("destination_binding");
     if (endpoint.provider === "github") {
-      const automatic = await resolveGitHubWakeAuthority(tx, endpoint, delivery);
+      const automatic = await resolveGitHubWakeAuthority(tx, endpoint, delivery, githubLabels);
       if (automatic.kind === "denied") throw deny("automatic_policy");
       if (automatic.kind === "allowed") authorization.userId = automatic.userId;
     }
@@ -233,8 +234,9 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
   async function authorizeInboundWorkStart(
     tx: DbOrTransaction,
     action: typeof chatActions.$inferSelect,
+    githubLabels?: GitHubWakeLabelCheck,
   ) {
-    const current = await authorizeInboundWakeup(tx, action);
+    const current = await authorizeInboundWakeup(tx, action, undefined, githubLabels);
     if (current.endpoint.provider === "slack") assertSlackWakeMention(current.endpoint, current.conversation, current.delivery);
     return current;
   }

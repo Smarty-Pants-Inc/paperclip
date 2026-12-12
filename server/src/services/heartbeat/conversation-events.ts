@@ -1,4 +1,4 @@
-import { getTableColumns, sql } from "drizzle-orm";
+import { getTableColumns, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents } from "@paperclipai/db";
 
 function planWriteCondition(runId: string) {
@@ -86,6 +86,74 @@ export function conversationEventCondition(runId: string) {
       ))
     )
   )`;
+}
+
+function jsonString(value: SQL) {
+  return sql`(case when jsonb_typeof(${value}) = 'string' then ${value} #>> '{}' end)`;
+}
+
+// Match the native transcript's kind, item ID and text precedence for canonical
+// reasoning. Unlike the full renderer, never use a receipt ID as an item ID or
+// infer a kind/text from another event. Only a completed item can mark a run.
+export function reasoningItemFields(envelope: SQL, payload: SQL, runId: SQL, eventType: SQL) {
+  const item = sql`(case when jsonb_typeof(${payload} -> 'item') = 'object' then ${payload} -> 'item' else ${payload} end)`;
+  const kind = (value: SQL) => sql`lower(replace(${jsonString(value)}, '_', ''))`;
+  const payloadKind = kind(sql`${payload} -> 'kind'`);
+  const itemKind = kind(sql`${item} -> 'kind'`);
+  const itemType = kind(sql`${item} -> 'type'`);
+  const itemId = sql`coalesce(nullif(${jsonString(sql`${envelope} -> 'itemId'`)}, ''),
+    nullif(${jsonString(sql`${payload} -> 'itemId'`)}, ''), nullif(${jsonString(sql`${item} -> 'id'`)}, ''))`;
+  const emittedAt = jsonString(sql`${envelope} -> 'emittedAt'`);
+  const channel = sql`coalesce(nullif(${jsonString(sql`${payload} -> 'channel'`)}, ''),
+    ${jsonString(sql`${item} -> 'channel'`)})`;
+  const directText = sql`nullif(coalesce(${jsonString(sql`${item} -> 'text'`)}, ${jsonString(sql`${payload} -> 'text'`)}), '')`;
+  const parts = sql`jsonb_array_elements(case when jsonb_typeof(${item} -> 'summary') = 'array'
+    then ${item} -> 'summary' else '[]'::jsonb end)`;
+  const partText = sql`case when jsonb_typeof(part) = 'string' then part #>> '{}'
+    when jsonb_typeof(part) = 'object' and (not (part ? 'type') or part ->> 'type' in ('summary_text', 'text'))
+    then ${jsonString(sql`part -> 'text'`)} end`;
+  return {
+    isReasoning: sql`'reasoning' in (${payloadKind}, ${itemKind}, ${itemType})`,
+    condition: sql`${envelope} ->> 'schema' = 'paperclip.prp.event.v1' and ${envelope} -> 'schemaVersion' = '1'::jsonb
+      and ${envelope} ->> 'sourceKind' = 'runner' and ${envelope} ->> 'runId' = ${runId}::text
+      and ${envelope} ->> 'eventType' = ${eventType}
+      and coalesce(nullif(${payloadKind}, ''), nullif(${itemKind}, ''), ${itemType}) = 'reasoning'
+      and coalesce(nullif(${itemKind}, ''), 'reasoning') = 'reasoning'
+      and coalesce(nullif(${itemType}, ''), 'reasoning') = 'reasoning'
+      and length(${itemId}) between 1 and 512 and ${itemId} ~ '[^[:space:]]'
+      and ${emittedAt} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'`,
+    itemId,
+    emittedAt,
+    channel: sql`case when ${channel} in ('summary', 'detail', 'unknown') then ${channel} end`,
+    hasDisplayText: sql`case when ${directText} is not null then ${directText} ~ '[^[:space:]]'
+      else exists (select 1 from ${parts} as parts(part) where (${partText}) ~ '[^[:space:]]') end`,
+    text: sql`coalesce(${directText}, (select string_agg(nullif(${partText}, ''), chr(10) order by ordinal)
+      from ${parts} with ordinality as parts(part, ordinal)))`,
+  };
+}
+
+/** Reasoning is not part of the generic conversation predicate or the full log. */
+export function reasoningEventView() {
+  const { eventType, runId, payload } = heartbeatRunEvents;
+  const envelope = sql`${payload} -> 'prpEvent'`;
+  const item = reasoningItemFields(envelope, sql`${envelope} -> 'payload'`, sql`${runId}`, sql`${eventType}`);
+  const absent = sql<null>`null`;
+  return {
+    // Keep the two event types literal so PostgreSQL can use the work-preview partial index.
+    condition: sql`${eventType} in ('item.started', 'item.completed') and case when ${item.condition}
+      then ${eventType} = 'item.started' or ${item.hasDisplayText} else false end`,
+    columns: {
+      ...getTableColumns(heartbeatRunEvents),
+      stream: absent, level: absent, color: absent, message: absent,
+      sourceEventId: absent, sourceInstanceId: absent, sourceSeq: absent, sourcePayloadSha256: absent, protocolSchemaVersion: absent,
+      payload: sql<Record<string, unknown> | null>`jsonb_build_object('prpEvent', jsonb_build_object(
+        'schema', ${envelope} -> 'schema', 'schemaVersion', ${envelope} -> 'schemaVersion', 'sourceKind', 'runner',
+        'runId', ${runId}, 'eventType', ${eventType}, 'itemId', ${item.itemId}, 'emittedAt', ${item.emittedAt},
+        'payload', case when ${eventType} = 'item.started' then jsonb_build_object('kind', 'reasoning')
+          else jsonb_strip_nulls(jsonb_build_object('kind', 'reasoning', 'channel', ${item.channel}, 'text', ${item.text})) end
+      ))`.mapWith(heartbeatRunEvents.payload),
+    },
+  };
 }
 
 /** Project Plan receipts inside PostgreSQL, before large tool bodies cross the wire. */

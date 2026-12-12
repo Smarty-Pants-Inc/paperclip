@@ -366,12 +366,19 @@ Pin the resolved releases at image build time for reproducibility and refresh
 the runner's qualification versions and binary digests together with those pins.
 The ACP bridges remain separately qualified protocol dependencies.
 
-Native discovery checks `/opt/paperclip-runner/bin`, then `$HOME/.local/bin`,
+On a newly acquired sandbox, native startup tries the fixed
+`/opt/paperclip-runner/bin/paperclip-runnerd` location first. If the file and its
+ancestors are protected from writes by the command user and the file matches the
+controller's runner SHA-256, one sandbox call reads build metadata and installed
+pack inventory and creates the workspace launch link. The workspace launch
+path is unchanged for recovery. If the fixed-path check does not qualify,
+startup falls back to normal discovery and staging.
+
+Normal discovery checks `/opt/paperclip-runner/bin`, then `$HOME/.local/bin`,
 then PATH. Any preferred-directory entry must launch the same shared CLI that
 normal adapters use. Discovery picks the first executable; it does not compare
-versions across directories. With these artifacts preinstalled, startup links
-and verifies them without uploading a binary or installing packages. Deploy
-the updated sandbox image with the matching runner qualification changes.
+versions across directories. With matching artifacts preinstalled, startup links
+and verifies them without uploading a binary or installing packages.
 
 When the provider allows concurrent sync operations, native startup prepares the
 runner and the default image Codex harness together, with at most two operations
@@ -637,6 +644,10 @@ The outcome is logged as `stopped run's task session`. If the provider later
 confirms that the retained state is gone, the next run retires the stopped run's
 controller state and starts a new session.
 
+A Stop that ends a wait for background work counts as a Stop of that turn: the
+saved session records it as cancelled and no longer waiting, and the closing
+Runner commits the run terminal that it held for the wait.
+
 A rejected warm-session close retains its owner, even when no managed instruction
 copy exists. Idle expiry, failed-turn release, and restart must not report that
 owner as quiet or launch a replacement over it. The next retirement attempt uses
@@ -792,3 +803,45 @@ records rotation, unchanged credential, changed binding, undispatched task, or a
 null export. No secret bytes appear in PRP events or lease metadata. The plugin
 provider must support live account-bound exports before enabling the paired Core
 handler.
+
+## Native task context delivery
+
+`get_task_context` includes a bounded child-task overview. Child titles and
+descriptions can be excerpts, marked by `titleTruncated` or
+`descriptionTruncated`. Use `get_task_context` with `view: "full"` to read
+the complete authorized context JSON in bounded text pages, including child
+requirements and exact accepted/source plan revisions. Continue with the returned
+`nextOffset` and `contextDigest`; concatenate only pages with the same digest.
+The live authority retains one serialized snapshot, up to 16 MiB, and rechecks
+access before each page. Pages do not reload every child description or serialize
+the full context again. Start at offset 0 to refresh the snapshot. If a restart
+rebuilds a different snapshot, discard prior pages and restart. A larger snapshot
+returns `paperclip_runner_context_snapshot_too_large`; use scoped comment and
+document reads instead. This route also works
+for native reviewers, Muse, and skill tests without adding a tool grant.
+`childTasksTruncated` reports when the overview omits rows. The full view still
+includes at most 100 visible children; broader task discovery remains subject to
+the profile's existing read permissions.
+The overview does not rewrite the source tasks or shorten the active task's
+scope and approval context.
+
+Saved continuation review outcomes use the child's current task and channel
+access. Inaccessible outcomes are omitted from a fresh full-context read without
+changing the saved continuation. Cached pages recheck these children even when
+they are outside the current child-task overview. The semantic authority returns
+`paperclip_runner_context_access_revoked` if access changes between pages; start
+a new full-context read instead of retrying the old snapshot.
+
+The complete response must fit the native tool-result delivery budget. If the
+remaining active-task or approval context is too large, the tool returns
+`paperclip_runner_task_context_too_large` with bounded approval references and
+the same scoped paging read instead
+of leaving a result that the Runner cannot deliver. This is an incomplete read,
+not evidence that omitted requirements or approval gates are absent.
+The native tool fingerprint advances for the added paging arguments. Saved
+threads with the older tool schema receive a fresh provider bootstrap, while
+their saved session, workspace and command journal remain available to recovery.
+Completed children count as read only when the overview returns them or all
+pages of their full snapshot have been read in order. Failed reads and skipped
+pages do not clear the parent completion gate. Oversized overview failures retain
+the fresh run and saved-continuation authority used by completion drivers.

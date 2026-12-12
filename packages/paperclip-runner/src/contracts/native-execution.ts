@@ -334,6 +334,8 @@ export interface NativeModelEnvelopeV3 extends Omit<NativeModelEnvelopeV2, "sche
    * holds rendered wake and task context). The swarm route sends only this.
    */
   swarmRequest?: string;
+  /** Exact current Agent Chat wake, or a read notice when its body did not fit. */
+  currentChatWakeComment?: { id: string; body?: string; instruction: string };
   schema: typeof NATIVE_MODEL_ENVELOPE_SCHEMA;
   task: Pick<NativeExecutionInputV2["task"], "identifier" | "title" | "prompt" | "workMode">;
   completionContract: Omit<StrictCompletionContractInput, "criteria"> & {

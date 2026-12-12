@@ -30,6 +30,7 @@ export function attemptLaunchesFreshBootstrap(restartRecovery: { kind: string } 
 
 /** The runner never connected, so every bootstrap command is still undelivered. */
 export function runnerdStateIsUnconnectedBootstrap(state: Record<string, unknown>): boolean {
+  if (state.compactedThroughControllerSeq != null) return false;
   const commands = Array.isArray(state.commands) ? state.commands.map(record) : [];
   const committedEvents = Array.isArray(state.committedEvents) ? state.committedEvents : [];
   return RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema)) &&
@@ -59,6 +60,7 @@ const SESSION_OPEN_EVENT_TYPES = new Set([
  * complete authority (a remote runner after its controller's lease expired).
  */
 export function runnerdStateHasNoProviderTurn(state: Record<string, unknown>): boolean {
+  if (state.compactedThroughControllerSeq != null) return false;
   if (runnerdStateIsIncompleteBootstrap(state)) return true;
   if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
   if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
@@ -94,6 +96,7 @@ export function runnerdStateIsIncompleteBootstrap(
   state: Record<string, unknown>,
   runnerJournal?: Record<string, unknown> | null,
 ): boolean {
+  if (state.compactedThroughControllerSeq != null) return false;
   if (runnerdStateIsUnconnectedBootstrap(state)) return true;
   if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
   if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
@@ -142,6 +145,34 @@ const PRE_TURN_EVENT_TYPES = new Set([
   "runner.connected", "runner.disconnected", "runner.reconnected", "runner.diagnostic", "runner.backpressure",
   "runner.drain", "runner.draining", "runner.suspending", "runner.suspended", "runner.shutdown", "runner.stopped",
 ]);
+
+/** Commands that start a per-turn run on its Runner: a fresh bootstrap, or the
+ * attach of the run to the session its checkpoint restored. None is a turn. */
+const PER_TURN_START_COMMAND_TYPES = new Set(["run.prepare", "session.open", "run.attach"]);
+
+/**
+ * A per-turn run's own controller record after a Stop that landed before its
+ * first turn (smarty-dev#23245). It names this run, with no warm hand-over or
+ * staged attachment. Its commands only start the run (run.attach to the
+ * restored session, or run.prepare and session.open) and maintain the Runner,
+ * so no turn command was ever written. Every committed event is session setup,
+ * the attach receipt or runner lifecycle, and the Stop's suspend completed. No
+ * provider turn, tool call or result can exist.
+ */
+export function runnerdStateSuspendedBeforeTurn(state: Record<string, unknown>): boolean {
+  if (state.compactedThroughControllerSeq != null) return false;
+  if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
+  if (state.warmTransition != null || state.completedWarmTransition != null ||
+      state.stagedRunAttachment != null) return false;
+  if (!Array.isArray(state.commands) || !Array.isArray(state.committedEvents)) return false;
+  const commands = state.commands.map(record);
+  if (!commands.every(command => PER_TURN_START_COMMAND_TYPES.has(String(command.type)) ||
+      RUNNER_MAINTENANCE_COMMAND_TYPES.has(String(command.type)))) return false;
+  if (commands.filter(command => command.type === "run.attach").length > 1) return false;
+  if (!commands.some(command => command.type === "runner.suspend" && command.status === "completed")) return false;
+  return state.committedEvents.map(record).every(event => PRE_TURN_EVENT_TYPES.has(prpEventType(event)) ||
+    SESSION_OPEN_EVENT_TYPES.has(prpEventType(event)) || prpEventType(event) === "run.attached");
+}
 
 /** Collects every recorded process and process-group id so each can be proven gone. */
 function collectRecordedProcessIds(value: unknown, into: Array<{ id: unknown; group: boolean }>, depth = 0): boolean {
@@ -192,6 +223,7 @@ export function runnerdStateIsOpenedSessionBeforeTurn(
   options: OpenedSessionProofOptions,
 ): boolean {
   if (!options.localProcesses || !runnerJournal) return false;
+  if (state.compactedThroughControllerSeq != null) return false;
   if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
   if (state.warmTransition != null || state.completedWarmTransition != null ||
       state.stagedRunAttachment != null) return false;

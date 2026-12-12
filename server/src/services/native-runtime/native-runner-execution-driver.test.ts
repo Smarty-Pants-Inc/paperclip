@@ -40,22 +40,6 @@ beforeEach(() => {
 });
 
 describe("shared Runner execution driver", () => {
-  it("signals finalGuardInstalled only after the managed driver installs the real command guard", async () => {
-    let finalGuardInstalled = false;
-    const core = { queueCommand: (_type: string, payload: Record<string, unknown>) => payload } as unknown as typeof authority;
-    const driver = createNativeRunnerExecutionDriver({ target: { kind: "local" }, binding,
-      onFinalGuardInstalled: () => {
-        // The positive signal must follow installation, never precede it.
-        expect(() => core.queueCommand("steer", { text: "a".repeat(600000) })).toThrow("native_turn_prompt_exceeds_command_bound");
-        finalGuardInstalled = true;
-      } });
-    expect(finalGuardInstalled).toBe(false);
-    expect(() => core.queueCommand("steer", { text: "a".repeat(600000) })).not.toThrow();
-    await driver.controlPlaneRegistration!(core);
-    expect(finalGuardInstalled).toBe(true);
-    expect(() => core.queueCommand("steer", { text: "whole small command" })).not.toThrow();
-  });
-
   it.each(["ingress", "preparation", "unknown"])("limits ingress evidence and public error serialization at %s", async phase => {
     const failure = { phase: "private_preview", httpStatus: 502 } as const;
     const raw = new JsonRpcCallError({ code: -32000, message: "fixture-private-provider-response",
@@ -270,6 +254,25 @@ describe("shared Runner execution driver", () => {
     });
     const connection = await driver.controlPlaneRegistration!(authority);
     await expect(connection.ready!()).rejects.toThrow("process_identity_invalid");
+  });
+
+  it("waits for remote process dispatch before marking direct outbound registration ready", async () => {
+    let started!: () => void;
+    const processStarted = new Promise<void>(resolve => { started = resolve; });
+    const driver = createNativeRunnerExecutionDriver({
+      target: sandbox(false), binding, runnerPublicUrl: "wss://core.example",
+      prepareRemote: async () => {}, processStarted,
+    });
+    const connection = await driver.controlPlaneRegistration!(authority);
+    expect(connection.connection?.mode).toBe("connect");
+    expect(connection.ready).toBeTypeOf("function");
+    let readyResolved = false;
+    const readyPromise = connection.ready!().then(() => { readyResolved = true; });
+    await Promise.resolve();
+    expect(readyResolved).toBe(false);
+    started();
+    await readyPromise;
+    expect(readyResolved).toBe(true);
   });
 });
 

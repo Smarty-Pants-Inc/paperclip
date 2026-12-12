@@ -66,7 +66,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Fallback only: discover Paperclip API operations when the available dedicated tools cannot express the task. Prefer dedicated tools for common operations; do not search before using them. For a persistent hire, first list_agents to reuse a suitable teammate. Search agent-hires for the hiring schema and agent-configurations for compatible adapter/runtime settings, then use call_api with the returned operationId. Supply role-specific instructionsBundle.files as a filename-to-content record. Use the returned agent.id for delegation and obey any pending approval. Provider helper threads are temporary workers, not Paperclip hires. If a hire response is uncertain, reconcile with list_agents before retrying.",
+    "description": "Fallback only: discover Paperclip API operations when the available dedicated tools cannot express the task. Prefer dedicated tools for common operations; do not search before using them. Set limit to an integer from 1 to 10 results per page (default 5). To get more results, pass nextCursor as cursor with the same query. For a persistent hire, first list_agents to reuse a suitable teammate. Search agent-hires for the hiring schema and agent-configurations for compatible adapter/runtime settings, then use call_api with the returned operationId. Supply role-specific instructionsBundle.files as a filename-to-content record. Use the returned agent.id for delegation and obey any pending approval. Provider helper threads are temporary workers, not Paperclip hires. If a hire response is uncertain, reconcile with list_agents before retrying.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -245,11 +245,26 @@
       "planning",
       "skill_test"
     ],
-    "description": "Read the active task, actor, wake context, ancestors, and budget summary.",
+    "description": "Read the active task and exact approved plan revision. Use view=full for omitted details as bounded JSON text pages. Concatenate pages only while contextDigest matches.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
-      "properties": {},
+      "properties": {
+        "contextDigest": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "view": {
+          "enum": [
+            "full"
+          ],
+          "type": "string"
+        }
+      },
       "required": [],
       "type": "object"
     },
@@ -1383,7 +1398,7 @@
       "standard",
       "skill_test"
     ],
-    "description": "Create one native Paperclip Runner teammate for the current company and task. The new agent reports to you, inherits your native runtime, and receives no provider, adapter, environment, or credential configuration from the tool. Reuse an existing teammate when appropriate and follow any approval returned by the API.",
+    "description": "Create a persistent native Runner teammate who reports to you. For Pi, choose the teammate's model and reasoning level; other native hires inherit your runtime. Reuse a suitable teammate from list_agents when possible.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -1404,11 +1419,17 @@
             "null"
           ]
         },
+        "model": {
+          "description": "Required for Pi. Choose a provider/model string using the company skill hiring-models."
+        },
         "name": {
           "description": "Name for the new teammate.",
           "maxLength": 200,
           "minLength": 1,
           "type": "string"
+        },
+        "reasoningLevel": {
+          "description": "Required for Pi. Choose off, minimal, low, medium, high, xhigh, or max using the company skill hiring-models."
         },
         "role": {
           "default": "general",
@@ -1835,10 +1856,29 @@
           "minLength": 1,
           "type": "string"
         },
+        "model": {
+          "description": "For a native Pi assignee: the provider/model its run uses for this task, chosen with the company skill hiring-models. Give it with reasoningLevel; when the deployment pins a model policy, both are required.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
         "reason": {
           "description": "Why the task should move and context for the new owner.",
           "maxLength": 20000,
           "minLength": 1,
+          "type": "string"
+        },
+        "reasoningLevel": {
+          "description": "For a native Pi assignee: the reasoning level its run uses for this task, chosen with the company skill hiring-models. Give it with model; when the deployment pins a model policy, both are required.",
+          "enum": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "type": "string"
         },
         "taskId": {
@@ -4274,6 +4314,12 @@
           "maxItems": 64,
           "type": "array"
         },
+        "model": {
+          "description": "For a native Pi assignee: the provider/model its run uses for this task, chosen with the company skill hiring-models. Give it with reasoningLevel; when the deployment pins a model policy, both are required.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "critical",
@@ -4289,6 +4335,19 @@
             "string",
             "null"
           ]
+        },
+        "reasoningLevel": {
+          "description": "For a native Pi assignee: the reasoning level its run uses for this task, chosen with the company skill hiring-models. Give it with model; when the deployment pins a model policy, both are required.",
+          "enum": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "type": "string"
         },
         "requiredQualityReview": {
           "additionalProperties": false,

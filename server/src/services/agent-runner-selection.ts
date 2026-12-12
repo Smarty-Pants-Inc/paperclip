@@ -1,5 +1,6 @@
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
-import type { Db } from "@paperclipai/db";
+import { agents, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import { agentHarnessName, agentHarnessType, paperclipRunnerProfileForHarness, isEnvironmentDriverSupportedForAdapter, paperclipRunnerSupportsPlatform, type AgentRunnerChoice, type AgentRunnerAvailability } from "@paperclipai/shared";
 import { normalizeLegacyRunnerProvider, PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { resolveClaudeModel } from "@paperclipai/adapter-claude-local";
@@ -140,7 +141,7 @@ function resolveNativePiRunnerConfig(config: Record<string, unknown>, setupOnly?
   // An explicit, conflicting choice is an error, never a silent downgrade.
   const levels = ["piThinkingLevel", "piRpcThinkingLevel", "thinking"].flatMap(key => {
     const value = config[key];
-    if (value == null || (typeof value === "string" && !value.trim())) return [];
+    if (value == null || (typeof value === "string" && (!value.trim() || (setupOnly && value.trim() === "auto")))) return [];
     return [{ key, value: typeof value === "string" ? value.trim() : value }];
   });
   if (new Set(levels.map(level => level.value)).size > 1) unsupported.push(...levels.map(level => level.key));
@@ -152,9 +153,20 @@ function resolveNativePiRunnerConfig(config: Record<string, unknown>, setupOnly?
     "Pi requires an explicit provider/model. Select a model before testing or hiring.",
     { code: "agent_runner_config_incompatible", fields: ["model"] },
   );
-  const nativeConfig = { ...translated, ...paperclipRunnerProfileForHarness("pi_rpc"), model,
+  const nativeConfig: Record<string, unknown> = { ...translated, ...paperclipRunnerProfileForHarness("pi_rpc"), model,
     piRpcThinkingLevel: levels[0]?.value, lifecycleMode: config.lifecycleMode ?? "per_turn" };
-  try { const input = resolvePaperclipRunnerNativeProviderInput({ backend: "pi_rpc", adapterConfig: nativeConfig }); if (input.provider === "pi_rpc" && input.piRpcThinkingLevel) nativeConfig.piRpcThinkingLevel = input.piRpcThinkingLevel; }
+  const effortKeys = ["modelReasoningEffort", "reasoningEffort", "effort"];
+  // Keep explicit alias clears through the PATCH merge without persisting a null.
+  if (setupOnly) for (const key of ["thinking", "piThinkingLevel", ...effortKeys]) {
+    const value = nativeConfig[key];
+    if (config[key] === null || (typeof value === "string" && (!value.trim() || value.trim() === "auto"))) nativeConfig[key] = undefined;
+  }
+  try {
+    const input = resolvePaperclipRunnerNativeProviderInput({ backend: "pi_rpc", adapterConfig: nativeConfig });
+    if (input.provider === "pi_rpc" && (!setupOnly || levels.length || effortKeys.some(key => nativeConfig[key] != null))) {
+      nativeConfig.piRpcThinkingLevel = input.piRpcThinkingLevel;
+    }
+  }
   catch (error) {
     if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
     throw error;
@@ -464,7 +476,9 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
       const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, disabledTypes);
       // Only fresh Pi-card selections need the legacy harness availability check.
       // Saved native agents stay editable when the Pi adapter is disabled.
-      if (piCard && !agentRunnerAvailability("pi_local", target, disabledTypes).supportedRunners.includes("paperclip")) throw unprocessable(
+      const pluginSandboxPi = target.driver === "sandbox" && target.pluginSandbox && !target.platform
+        && runnerAdaptersAvailable("pi_local", target.driver, disabledTypes);
+      if (piCard && !pluginSandboxPi && !agentRunnerAvailability("pi_local", target, disabledTypes).supportedRunners.includes("paperclip")) throw unprocessable(
         "The installed native Pi driver requires Paperclip Runner in a supported environment. Enable its adapters, choose a supported Computer or explicitly select Legacy.",
         { code: "agent_runner_unavailable" },
       );
@@ -592,6 +606,15 @@ export async function resolveAgentRunnerEnvironmentForCompany(db: Db, companyId:
 export async function resolveAgentRunnerTaskDriverForCompany(db: Db, companyId: string, defaultEnvironmentId?: string | null) {
   const { environment, driver } = await resolveAgentEnvironmentForCompany(db, companyId, defaultEnvironmentId);
   return driver === "plugin" && environment ? pluginEnvironmentRunnerTaskDriver(db, environment) : undefined;
+}
+
+export async function sandboxProviderForAssignee(db: Db, companyId: string, assigneeId: string) {
+  const [assignee] = await db.select({ environmentId: agents.defaultEnvironmentId }).from(agents)
+    .where(and(eq(agents.id, assigneeId), eq(agents.companyId, companyId)));
+  if (!assignee) return undefined;
+  const { environment } = await resolveAgentEnvironmentForCompany(db, companyId, assignee.environmentId);
+  const provider = environment?.config?.provider;
+  return environment?.driver === "sandbox" && environment.status === "active" && typeof provider === "string" ? provider : undefined;
 }
 
 async function resolveAgentEnvironmentForCompany(db: Db, companyId: string, defaultEnvironmentId?: string | null) {

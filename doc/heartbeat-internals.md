@@ -270,10 +270,20 @@ They read only the queued run's runtime mode. Mutation locks retain complete
 wake and run rows, so edits, ordering, interruption, and saved execution inputs
 keep their existing write contract.
 
-Wake-queue also handles automatic steering for a saved task comment when an
-active session goal is working. It suppresses the assignee's comment wake after
-the live runner acknowledges delivery. When the live command cannot deliver the
-comment, the comment follows the route's normal wake rules.
+Wake-queue also handles automatic steering for a saved comment while its
+assignee's task run is active, whether or not that task is open in a chat pane.
+Agent Chat steering is enabled by default; setting
+`PAPERCLIP_AGENT_CHAT_STEERING=false` explicitly disables it. It suppresses the
+assignee's comment wake after the live runner acknowledges delivery or its
+successful run records a sourced `userMessage` input item naming that comment
+after its latest edit. When neither receipt exists, the comment follows the
+route's normal wake rules. With `enableQueuedMessageSteerCountdown` enabled,
+the originating browser owns the opt-in window: server automatic steering skips
+person-authored messages, and Cancel leaves the saved row queued for later
+ordinary admission. A successful, revision-matched live receiver record settles
+that message in a parked pre-dispatch receipt before any later opening. A manual
+Steer is locked against the oldest steerable message
+and returns `queued_comment_order_mismatch` if it targets a later one.
 
 The task composer offers Steer when the native session has an active provider
 turn that accepts steering. Wake-queue locks the task and receipt for the click,
@@ -492,6 +502,62 @@ allocation, replay checks, and event insertion remain in the same transaction.
 Sandbox-provider driver lookup filters plugin manifests by driver key and kind
 in Postgres before returning rows. Install order, status and worker checks still
 select the provider. Each lookup reads current registry state without a cache.
+
+With `PAPERCLIP_CROSS_PROCESS_WORK=true`, the instance-wide cost-accounting
+scan and the environment cleanup sweep each run on one controller at a time:
+the boot named in that scan's row of `instance_scan_leases`. Every pass starts
+with one transaction that holds the controller's own `controller_instances`
+row and locks the scan's row. A check that waits more than 300 ms for that
+lock counts as refused. The holder's pass extends the row's own `expires_at` by the
+heartbeat scheduler interval (30 s by default). Another controller takes the
+row when the named boot is stopped, fenced or being fenced, or past
+`greatest(expires_at, dispatch lease while it dispatches)` by the database
+clock. So a controller that stops running one scan, such as cleanup during an
+idle drain, or stops altogether, hands that scan to a peer within that
+interval, while a controller that may still start runs keeps both scans
+through quiet periods and long passes. A controller that does not hold a scan
+replays only its own usage-receipt spool or orphan-cleanup buffer for it,
+issues no other statement of that scan, and asks again when the holder would
+lapse. A controller that loses a scan during a pass finishes that pass; its
+writes land only where their row guards allow. There is no release step.
+
+With `PAPERCLIP_CROSS_PROCESS_WORK=true`, both API and controller processes
+reconcile their local plugin workers after registry and company config changes.
+Each process coalesces incoming hints and reads the current registry. A hint
+that arrives while a local start is already running is applied by a fresh read
+after that start. On reconnect it also checks its active workers so a missed
+purge stops the local worker. Peers use the prepared plugin database namespace;
+a local startup failure does not change the shared registry status. Whoever
+publishes a plugin revision, including a bundled upgrade at boot, applies its
+plugin migrations and job declarations in the same transaction, and a separate
+migration pool notifies peers like the main pool. A config restart drains jobs
+in that worker before replacing it, without cancelling jobs owned by another
+process. A status change applies only while the plugin still has the status it
+was decided on. The change that takes a plugin out of `ready` (a disable, an
+uninstall, an error, an upgrade waiting for approval) cancels the plugin's
+unstarted job runs in that change's own transaction. Job admission and claims
+lock the plugin row, then the job, then the request, so a status change waits
+for a claim that decided on `ready`. A revision published on the strength of an
+earlier read of the plugin row (a bundled upgrade at boot, a manifest refresh
+at activation) is written only while that row is unchanged; a boot reads the
+row again and decides again. Scheduled plugin jobs are due, and get their next
+deadline, by the database clock. Resource lifecycle callbacks still use their
+separate durable journal.
+
+Before a newly claimed run acquires an environment lease, the controller can
+start a missing local worker for the selected environment. If an enabled plugin
+is still not ready after the two-second wait, the controller releases the
+claim. The same run returns to the queue without a failed attempt or a Retry.
+All heartbeat queues in the releasing process skip that run while its local
+worker reconciles. If reconciliation fails, a short local backoff applies before
+redispatch. A peer with a ready worker can claim the run in the meantime. Each
+process releases a run at most once after its own worker failed to start; when
+it claims that run again it continues, so the run fails as it does without
+cross-process work and the person can retry it.
+The plugin receives `agent.run.started` after the worker preflight, not on a
+provisional claim that can be released while the worker starts. A run that ends
+before the preflight, such as a `/new` reset, publishes its start event just
+before its terminal event.
 
 Run-to-issue links authorize through `getRunReadAccess`, which reads only the run
 ID, company ID, scope kind, and issue ID. The existing visibility policy then
