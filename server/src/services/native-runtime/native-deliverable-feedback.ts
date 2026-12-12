@@ -167,9 +167,22 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
   return sentences.some((sentence, index) => {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
     const negationPattern = /\b(?:do not|don['’]t|never|no need to)\b/iu;
+    const inputReference = /\b(?:of|about|on|from|using|for|with)\b/iu;
+    // An article can introduce an action ("make a change") as well as content.
+    // Accept shared objects ("export or save"), references and direct content
+    // nouns, not the object of a preposition ("make changes to the plan").
+    const offersDeliveryChoice = (output: string) => {
+      if (/^\s*(?:(?:it|them|this|that|both)\s+)?or\s*$/iu.test(output)) return true;
+      if (inputReference.test(output) || /\b(?:to|into|as|in)\b/iu.test(output)) return false;
+      return /\b(?:data|tables?|charts?|reports?|plans?|decisions?|summar(?:y|ies)|results?|drafts?|documents?|notes?|checklists?)\s+or\s*$/iu.test(output);
+    };
     const outputsForClause = (clause: string, inheritedProhibition: boolean) => {
-      let alternative: "none" | "nameOrFormat" | "destinationOnly" = "none";
       const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
+      // The first alternative can refer to existing content without a creation
+      // verb. Require an explicit file object too, not just "edit it or ...".
+      const lead = clause.slice(0, creates[0]?.index);
+      let deliveryChoice = inheritedProhibition && /\b(?:it|them)\s+(?!or\b)\w+/iu.test(lead) && /\bor\s*$/iu.test(lead)
+        && (/\bfiles?\s+or\s*$/iu.test(lead) || /\.\w+[`'"*]*\s+files?\b/iu.test(clause));
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
         if (/\b(?:do not|don['’]t|never|no need to)\s*$/iu.test(before)) return [];
@@ -180,8 +193,8 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
         }
         // An output verb can itself be a forbidden action ("make changes or write files").
         // Only "or" can offer a second way to deliver an output; "nor" never does.
-        const linked = inheritedProhibition && !negation && /\b(?:or|nor)\s*$/iu.test(before) && !/\binstead\b/iu.test(before);
-        if (linked && (alternative === "none" || /\bnor\s*$/iu.test(before))) return [];
+        const linked = inheritedProhibition && !negation && /\b(?:or|nor)\s*$/iu.test(before) && !/\b(?:instead|then)\b/iu.test(before);
+        if (linked && (!deliveryChoice || /\bnor\s*$/iu.test(before))) return [];
         // Bind each object to its own verb. A denied write or "create no files"
         // cannot suppress a separate requested report in this same clause.
         const output = clause.slice(create.index + create[0].length, creates[createIndex + 1]?.index);
@@ -205,7 +218,6 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           // "Write a summary of this PDF" names input, not a requested file.
           // Explicit export destinations still count after such input references.
           const json = /\.json$/iu.test(match[0]);
-          const inputReference = /\b(?:of|about|on|from|using|for|with)\b/iu;
           const destinationMatch = (json
             ? /\b(as|into|to|named|called)\s+(?:(?:a|an|the|new|separate|markdown|word|excel)\s+)*["'`*]*(?:[^\s]*\/)?$/iu
             : /\b(?:as|into|to)\s+(?:(?:a|an|the|new|separate|markdown|word|excel)\s+)*$/iu).exec(prefix);
@@ -217,10 +229,8 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           if (comparison) return false;
           const destination = destinationMatch !== null && (!json || !/^(?:to|named|called)$/iu.test(destinationMatch[1])
             || !inputReference.test(beforeDestination));
-          // A generic "or write files" is still prohibited. A shared or specific object
-          // can name a file or format; a separate action needs an explicit destination.
-          if (linked && !destination && (alternative !== "nameOrFormat"
-            || /^(?:files?|attachments?|downloads?)$/iu.test(match[0]))) return false;
+          // A destination qualifies the file, never the preceding action.
+          if (linked && !destination && /^(?:files?|attachments?|downloads?)$/iu.test(match[0])) return false;
           if (json) {
             const directObject = /^\s*(?:(?:a|an|the|my|your|our|their|his|her|its|this|that)\s+(?:(?:new|separate|downloadable|attached)\s+)*([\p{L}\p{N}_-]+\s+)?|(?:(?:new|separate|downloadable|attached)\s+)*)["'`*]*(?:[^\s]*\/)?$/iu.exec(prefix);
             if (!destination && (!directObject || inputReference.test(directObject[1] ?? ""))) return false;
@@ -228,11 +238,9 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           if (/^files?$/iu.test(match[0]) && /^\s+(?:tools?|permissions?|systems?|formats?|names?|paths?|types?|sizes?|descriptors?)\b/iu.test(suffix)) return false;
           return true;
         });
+        // Only the adjacent action can share its object with the next verb.
+        deliveryChoice = inheritedProhibition && offersDeliveryChoice(output);
         if (linked && objects.length === 0) return [];
-        // "Export or save report.csv" shares an object. "Export the table" also
-        // identifies one. For bare actions, require a destination like "as table.csv".
-        alternative = /^\s*or\s*$/iu.test(output) || /^\s*(?:an?|the)\s+/iu.test(output)
-          ? "nameOrFormat" : "destinationOnly";
         const publication = /\b(?:downloadable|attached|attach|export|send|provide|return|give|publish)\b/iu.test(create[0] + output);
         const deniedAttempt = create[0].toLowerCase() === "write" && objects.length === 1
           && /\b(?:attempt|try)\s+(?:the\s+)?native\s*$/iu.test(before)
