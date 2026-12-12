@@ -2040,6 +2040,46 @@ return result};`);
     } finally { await captured.cleanup(); }
   });
 
+  it("saves a partial fetch whose promisor remote is named by its URL", async () => {
+    // `git fetch --filter=blob:none <url> <commit>` in a fresh repository records the promisor under the URL itself,
+    // as remote.<url>.promisor and remote.<url>.partialclonefilter, with no remote.<url>.url.
+    const origin = await repository({ revisions: true });
+    for (const name of ["selected", "omitted"]) {
+      await fs.mkdir(path.join(origin, name));
+      await fs.writeFile(path.join(origin, name, "file.txt"), `${name} committed work\n`);
+    }
+    await git(origin, "add", "."); await git(origin, "commit", "-qm", "Add sparse paths");
+    await git(origin, "config", "uploadpack.allowFilter", "true");
+    await git(origin, "config", "uploadpack.allowReachableSHA1InWant", "true");
+    const pin = (await git(origin, "rev-parse", "HEAD")).stdout.trim(), source = pathToFileURL(origin).href;
+    const portable = "https://example.invalid/source.git", repo = path.join(workspace, "fork");
+    await git(workspace, "init", "-q", "fork");
+    await git(repo, "sparse-checkout", "set", "--no-cone", "/selected/");
+    await git(repo, "fetch", "-q", "--depth", "1", "--filter=blob:none", source, pin);
+    await git(repo, "-c", "advice.detachedHead=false", "checkout", "-q", "--detach", "FETCH_HEAD");
+    await expect(git(repo, "config", "--get", `remote.${source}.url`)).rejects.toThrow();
+    await git(repo, "config", "--rename-section", `remote.${source}`, `remote.${portable}`);
+    const missing = async (directory: string) => (await git(directory, "rev-list", "--objects", "--all", "--missing=print"))
+      .stdout.split("\n").filter(line => line.startsWith("?")).sort();
+    const missingBefore = await missing(repo);
+    expect(missingBefore.length).toBeGreaterThan(0);
+    await fs.writeFile(path.join(repo, "selected", "file.txt"), "dirty accepted work\n");
+    const beforeHead = (await git(repo, "rev-parse", "HEAD")).stdout;
+    const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
+    const captured = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() });
+    try {
+      const restoredRoot = path.join(scratch, "url-promisor-restored"), restoredRepo = path.join(restoredRoot, "fork");
+      await restoreRemoteWorkspaceDirectory({ target: remote, remoteCwd: restoredRoot, archivePath: captured.archivePath,
+        manifestDigest: captured.manifestDigest, restorationIdentity: "e".repeat(64) });
+      expect(await fs.readFile(path.join(restoredRepo, "selected", "file.txt"), "utf8")).toBe("dirty accepted work\n");
+      expect((await git(restoredRepo, "rev-parse", "HEAD")).stdout).toBe(beforeHead);
+      expect(await missing(restoredRepo)).toEqual(missingBefore);
+      expect((await git(restoredRepo, "config", "--get", `remote.${portable}.promisor`)).stdout.trim()).toBe("true");
+      expect((await git(restoredRepo, "config", "--get", `remote.${portable}.partialclonefilter`)).stdout.trim()).toBe("blob:none");
+      await git(restoredRepo, "fsck", "--connectivity-only", "--no-dangling");
+    } finally { await captured.cleanup(); }
+  });
+
   it.each(["ordinary", "unmarked-promisor"])("rejects missing objects in an %s repository instead of allowing corruption", async kind => {
     await git(workspace, "init", "-q", "-b", "main");
     await fs.writeFile(path.join(workspace, "saved.txt"), "accepted work remains available\n");

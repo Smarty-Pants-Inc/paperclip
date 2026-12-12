@@ -128,6 +128,12 @@ export async function workspaceArchive(input: {
     });
     const settings = rows.filter((row, index) => !row.sparse || rows.findLastIndex(other => other.key === row.key) === index);
     const remotes = new Set(settings.flatMap(item => item.remote?.[2] === "url" ? [item.remote[1]!] : []));
+    // Git reads a remote name with no url setting as the URL itself. `git fetch --filter=... <url>` records its
+    // promisor that way (remote.<url>.promisor, no remote.<url>.url), so a portable name is a portable remote.
+    const named = new Set(remotes);
+    for (const setting of settings) if (setting.remote && !named.has(setting.remote[1]!) && portableRemoteUrl(setting.remote[1]!)) {
+      remotes.add(setting.remote[1]!);
+    }
     for (const setting of settings) if (setting.remote && ["url", "pushurl"].includes(setting.remote[2]!)) {
       if (!portableRemoteUrl(setting.value)) remotes.delete(setting.remote[1]!);
     }
