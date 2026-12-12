@@ -9,7 +9,7 @@ import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
@@ -24,7 +24,11 @@ import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeu
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
-import { undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
+import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
+import { type TaskRetryModelCorrection } from "@paperclipai/shared";
+import { parseObject } from "../adapters/utils.js";
+import { isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, resolvePiChatModelCorrection,
+  type PiChatModelRetrySelection } from "./native-runtime/pi-chat-model-retry.js";
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { rearmExhaustedNativeFinalization } from "./native-runtime/exhausted-finalization-retry.js";
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
@@ -57,6 +61,7 @@ const taskRetryIntentSchema = z.object({
   actorId: z.string().min(1), actorSource: z.enum(["local_implicit", "session", "board_key", "cloud_tenant"]).default("session"), strategy: z.enum(["evaluate", "continue", "fresh_isolated_workspace", "finalize_result"]),
   chatActionId: z.string().uuid().optional(), canonicalIntentId: z.string().uuid().optional(),
   queuedChatRequestId: z.string().uuid().optional(),
+  modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset"]).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
 });
@@ -245,6 +250,7 @@ type TaskRetryRequest = {
   db: Db; companyId: string; issueId: string; actorId: string;
   idempotencyKey: string; observedRunId: string | null; actorSource?: string;
   retryAction?: "move_forward";
+  modelCorrection?: TaskRetryModelCorrection;
   /** Paperclip requests the user's Retry itself: after a restart lost an
    * unstarted turn, or once a provider usage limit it waited on has reset. */
   initiatedBy?: "restart_recovery" | "provider_limit_reset";
@@ -303,6 +309,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       if (sameRequest.payload?.issueId !== issue.id || sameRequest.requestedByActorId !== input.actorId)
         throw conflict("This retry request belongs to a different task or user.");
       const intent = readTaskRetryIntent(sameRequest.payload);
+      if ((input.modelCorrection || intent?.modelCorrection) && (intent?.sourceRunId !== input.observedRunId ||
+          input.modelCorrection?.model !== intent?.modelCorrection?.model || input.modelCorrection?.effort !== intent?.modelCorrection?.effort))
+        throw conflict("This Retry request already names a different model choice or run.");
       const [coalescedRun] = sameRequest.status === "coalesced" && sameRequest.runId
         ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sameRequest.runId)))
@@ -320,6 +329,24 @@ function admitTaskRetry(input: TaskRetryRequest) {
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
+    }
+    const provider = parseObject(parseObject(latest.runnerProfileJson?.nativeExecutionInput).provider);
+    const startupModelRefused = issue.conversationAgentId === latest.agentId && latest.nativeIssueId === issue.id &&
+      isPiChatStartupModelRejection(latest, typeof provider.kind === "string" ? provider.kind : null);
+    let modelCorrection: PiChatModelRetrySelection | undefined;
+    if (input.modelCorrection) {
+      if (!startupModelRefused || issue.conversationUserId !== input.actorId || input.initiatedBy || input.retryAction ||
+          typeof provider.model !== "string" || latest.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration ||
+          !(await personRetryOwedQuestionIds(db, { companyId: issue.companyId, issueId: issue.id, agentId: latest.agentId,
+            sourceRunId: latest.id, userId: input.actorId, unstopped: true }))?.length)
+        throw conflict("The selected model can only retry this chat's unanswered message after a model refusal.");
+      const [agent] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig }).from(agents)
+        .where(and(eq(agents.companyId, issue.companyId), eq(agents.id, latest.agentId)));
+      if (agent?.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc")
+        throw conflict("This agent no longer uses the provider that refused the model.");
+      const resolvedModel = resolvePiChatModelCorrection(agent, issue.assigneeAdapterOverrides, input.modelCorrection);
+      if (resolvedModel === provider.model) throw conflict("Choose a different model before retrying this message.");
+      modelCorrection = { ...input.modelCorrection, resolvedModel, sessionGeneration: issue.conversationSessionGeneration };
     }
     const versionBlock = (await claudeCodeRetryBlocks(db, issue.companyId, [{
       issueId: issue.id,
@@ -424,6 +451,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       replacedRequestId = active.id;
       active = undefined;
     }
+    if (active && modelCorrection && (activeIntent?.modelCorrection?.resolvedModel !== modelCorrection.resolvedModel ||
+        activeIntent.modelCorrection.effort !== modelCorrection.effort))
+      throw conflict("A Retry is already waiting for this message with another model selection.");
     const id = randomUUID();
     const intent: TaskRetryIntent = { schema: "paperclip.task-retry.v1", generationId: active?.id ?? id,
       sourceRunId: latest.id, actorId: input.actorId,
@@ -431,6 +461,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.chatActionId ? { chatActionId: activeIntent.chatActionId } : {}),
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
+      ...(modelCorrection ? { modelCorrection } : {}),
       ...(input.initiatedBy && !active ? { initiatedBy: input.initiatedBy } : {}) };
     // Preserve external chat authority through its existing admission owner.
     // Generic board Retry must never manufacture a chat-inbound request.
@@ -438,6 +469,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .innerJoin(chatEndpoints, eq(chatEndpoints.id, chatConversations.endpointId)).where(and(
         eq(chatConversations.companyId, issue.companyId), eq(chatConversations.issueId, issue.id),
         eq(chatEndpoints.externalExecutionPolicy, "restricted"))).limit(1);
+    if (chat && modelCorrection) throw conflict("Model Retry is only available in Agent Chat.");
     const boardMessageOrigin = chat && !active && !busy
       ? await readTaskRetryBoardMessageOrigin(db, { companyId: issue.companyId,
         issueId: issue.id, agentId: issue.assigneeAgentId, sourceRunId: latest.id, actorId: input.actorId }) : null;
@@ -524,6 +556,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,
       details: { requestId: active?.id ?? id, sourceRunId: latest.id, attachedToExistingWork: Boolean(active || busy),
         ...(replacedRequestId ? { replacedRequestId } : {}),
+        ...(modelCorrection ? { modelCorrection: { model: modelCorrection.resolvedModel, effort: modelCorrection.effort } } : {}),
         ...(input.initiatedBy ? { initiatedBy: input.initiatedBy, onBehalfOfUserId: input.actorId } : {}) } });
     return { requestId: active?.id ?? id, accepted: true, stale: false, observedRunId: latest.id,
       chatActionId: intent.chatActionId,

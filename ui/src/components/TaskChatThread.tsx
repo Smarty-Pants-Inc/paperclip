@@ -164,7 +164,7 @@ import {
   TaskChatThreadView,
   taskChatContentKey,
 } from "@/components/task-chat/TaskChatThreadView";
-import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
+import { TaskChatComposer, type ChatModelRetryControl } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import {
   RunnerGoalWidget,
@@ -678,6 +678,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onFailureNoticeChange?: (runId: string | null) => void;
   /** The page's own task Retry for the failed run it names. The thread may draw it beside that run's saved notice. */
   taskRetryControl?: { runId: string; enabled: boolean; pending: boolean; onRetry: () => void; onDrawn?: (runId: string) => void } | null;
+  modelRetryControl?: ChatModelRetryControl | null;
   /** Reported by the drawn control while it is on screen; the page then drops its own copy. */
   onRetryPlacementChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
@@ -3288,7 +3289,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : code === "native_provider_model_rejected"
                 ? `${props.interruption?.observedRunId === source.id && props.interruption.rejectedModel
                     ? `The provider rejected the model "${props.interruption.rejectedModel}".`
-                    : meta?.error || "The provider rejected the selected model."} Choose a supported model or clear the task's model override, then retry.`
+                    : meta?.error || "The provider rejected the selected model."} ${props.modelRetryControl?.runId === source.id
+                  ? "Choose a different model below, then press Retry to send the original message again."
+                  : "Choose a supported model or clear the task's model override, then retry."}`
                 : code === "antigravity_swarm_unavailable" && source.status === "failed"
                   // The swarm route's own plain sentence; never the code.
                   ? meta?.error?.trim() || "Swarm did not start, and nothing was changed. Send /swarm again to try once more."
@@ -4155,6 +4158,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     taskHandoffs.handoffs,
     liveHandoffIds,
     props.interruption,
+    props.modelRetryControl?.runId,
     statusRelevance,
     canRetryFailedRun,
     retryRefusedRunIds,
@@ -6060,6 +6064,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         <TaskChatComposer
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}
+                          modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && props.chatSteeringDisposition && onInterruptQueued && liveRun?.status === "running" && !tailBeforeTurn && !tailEnded && !stopPending && !stoppingReply
                             ? { id: liveRun.id, canSteer: props.chatSteeringDisposition !== "unsupported", hasBacklog } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}

@@ -1263,6 +1263,7 @@ type IssueDetailChatTabProps = {
   onFailureNoticeChange?: (runId: string | null) => void;
   /** The page's own task Retry, drawn beside the failed run's saved notice; placement only. */
   taskRetryControl?: TaskChatThreadProps["taskRetryControl"];
+  modelRetryControl?: TaskChatThreadProps["modelRetryControl"];
   onRetryPlacementChange?: (runId: string | null) => void;
   queuedMessageAutoSteerDelayMs?: number | null;
   executionBlocked?: boolean;
@@ -1565,6 +1566,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   tryAgainNoLiveExecutionPathPending,
   onFailureNoticeChange,
   taskRetryControl,
+  modelRetryControl,
   onRetryPlacementChange,
   externalReferences,
   linkCaseReferences,
@@ -2901,6 +2903,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               earlierNativeFailedRunId,
               onFailureNoticeChange,
               taskRetryControl,
+              modelRetryControl,
               onRetryPlacementChange,
               onExpandHistory: conversationMode ? undefined : onExpandHistory,
               scrollingHistory,
@@ -4192,7 +4195,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Retry stays visible whenever it does not, so a retryable hold never dead-ends.
   const [retainedRecoveryOwnsRetry, setRetainedRecoveryOwnsRetry] = useState(true);
   // One Retry for a failed attempt, drawn not enabled until a fresh read confirms the run the task names.
-  const verifiedRetry = useVerifiedTaskRetry(queryClient, chatViewer === "owner" ? issue ?? undefined : undefined, issueId);
+  const verifiedRetry = useVerifiedTaskRetry(queryClient, chatViewer === "owner" ? issue ?? undefined : undefined, issueId,
+    !classicTaskInterfaceEnabled && Boolean(issue?.conversationAgentId));
   const [retryPlacementRunId, setRetryPlacementRunId] = useState<string | null>(null);
   const pageCanRetry = canResolveBoardRecoveryAction && !(issue?.executionBlocker?.workspaceRepairRequired
     && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry);
@@ -4204,7 +4208,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
     ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status));
   const observedRunRefused = isObservedRunRefused(issue?.interruption, interruptionRun, issue?.assigneeAgentId);
-  const inlineRetryRunId = verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
+  const rejectedChatModel = issue?.interruption?.canRetryWithModel ? issue.interruption.rejectedModel : undefined;
+  const modelRetryRunId = rejectedChatModel && !classicTaskInterfaceEnabled && pageCanRetry && !observedRunRefused &&
+    verifiedRetry.state !== "removed" ? verifiedRetry.runId : null;
+  const inlineRetryRunId = !rejectedChatModel && verifiedRetry.runId && verifiedRetry.state !== "removed" && pageCanRetry && noticeExplainsFailure &&
     !observedRunRefused && verifiedRetry.runId === interruptionRunId ? verifiedRetry.runId : null;
   // Like the page's Retry: pressable again once a press is taking longer; the same request (same key) is sent.
   const inlineRetryPending = taskRetry.optimistic && !taskRetry.takingLonger;
@@ -4214,6 +4221,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const taskRetryControl = useMemo(() => inlineRetryRunId ? { runId: inlineRetryRunId, enabled: inlineRetryEnabled,
     pending: inlineRetryPending, onRetry: () => retryRunRef.current(inlineRetryRunId), onDrawn: verifiedRetry.onDrawn } : null,
   [inlineRetryRunId, inlineRetryEnabled, inlineRetryPending, verifiedRetry.onDrawn]);
+  const modelRetryControl = useMemo<NonNullable<TaskChatThreadProps["modelRetryControl"]> | null>(() => modelRetryRunId && rejectedChatModel ? {
+    runId: modelRetryRunId, rejectedModel: rejectedChatModel, enabled: inlineRetryEnabled,
+    pending: inlineRetryPending, onDrawn: verifiedRetry.onDrawn,
+    onRetry: (choice) => retryRunRef.current(modelRetryRunId, choice),
+  } : null, [modelRetryRunId, rejectedChatModel, inlineRetryEnabled, inlineRetryPending, verifiedRetry.onDrawn]);
   // The break-glass override reconcile is `runtime:manage`-gated server-side, not gated on the
   // recovery-resolution permission — so hide its affordance behind the matching client check.
   const canManageBoardRuntime = canBoardManageRuntime(
@@ -9055,7 +9067,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             failureNoticeRunId && failureNoticeRunId === interruptionRunId && (noticeExplainsFailure && verifiedRetry.state === "none"
             || issue.interruption?.state === "failed" && issue.interruption.failure &&
               isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson))) && (
-            <TaskStatusBoundary><PageRetryDrawn runId={verifiedRetry.state === "waiting" ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
+            <TaskStatusBoundary><PageRetryDrawn runId={verifiedRetry.state === "waiting" && !rejectedChatModel ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
               <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
               queuedMessageWait={queuedMessageWait}
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
@@ -9396,6 +9408,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                 <IssueDetailChatTab
                   onFailureNoticeChange={setFailureNoticeRunId}
                   taskRetryControl={taskRetryControl}
+                  modelRetryControl={modelRetryControl}
                   onRetryPlacementChange={setRetryPlacementRunId}
                   queuedMessageAutoSteerDelayMs={instanceExperimentalSettings?.enableQueuedMessageSteerCountdown === true ? QUEUED_MESSAGE_AUTO_STEER_DELAY_MS : 0}
                   executionBlocked={Boolean(issue.executionBlocker)}

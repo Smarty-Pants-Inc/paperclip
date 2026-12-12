@@ -306,6 +306,14 @@ Unknown admission reconciles the same request key. Backoff and real user gates
 replace Thinking when work is not active. Saved input is editable; Steer and
 Interrupt require a live target. Technical diagnostics remain inspectable.
 
+In Agent Chat, a Pi startup refusal that requires a different model can
+be retried from the composer. Choose the replacement model and level, then
+press **Retry** to run the unanswered message again without posting another
+comment. The admitted run owns that selection; the chat remembers it and the
+agent's defaults do not change. Retry still waits for the existing execution
+and cleanup checks. Paperclip does not offer this action for a Stop or an
+unverified previous run.
+
 ## Qualification
 
 Run the focused PostgreSQL/filesystem suites from `server/`:

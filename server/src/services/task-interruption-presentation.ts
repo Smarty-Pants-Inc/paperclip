@@ -1,4 +1,5 @@
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
+import { isPiChatStartupModelRejection } from "./native-runtime/pi-chat-model-retry.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
@@ -108,6 +109,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   nativeFinalizationRetryPending?: boolean;
   /** The configured model id the provider rejected (native_provider_model_rejected only). */
   rejectedModel?: string | null;
+  piChatModelRetrySource?: boolean;
   /** A cleanup-gate refusal after this run's own provider turn completed; its work is saved. */
   completedTurnCleanup?: boolean;
 };
@@ -346,8 +348,20 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       : run.errorCode === "native_provider_model_rejected" ? "choose_model"
       : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
-  if (userAction) return { ...base, responsibility: "user", state: "waiting_for_user", userAction,
-    ...(userAction === "choose_model" && run.rejectedModel ? { rejectedModel: run.rejectedModel } : {}) };
+  if (userAction === "choose_model" && run.rejectedModel) {
+    const correctable = issue.conversationAgentId === run.agentId && run.agentId === issue.assigneeAgentId &&
+      run.nativeIssueId === issue.id && run.piChatModelRetrySource && isPiChatStartupModelRejection(run, "pi_rpc");
+    const owed = input.owedInput;
+    const pending = correctable && retryWait?.sourceRunId === run.id && retryWait.executionWaitReason;
+    if (pending) return { ...base, state: "working", retryWait: { reason: pending, message: taskRetryWaitMessage(pending) } };
+    const canRetryWithModel = correctable && !input.paused && !project?.pausedAt && agent?.status !== "paused" &&
+      company?.status !== "paused" && !input.ownerStopRequired && !input.cleanupSettling && !input.question &&
+      !input.freshContinuation && !run.nativeResumeAt && !system && !wait && !retryWait && owed && !owed.deliveryOwner &&
+      run.createdAt && run.createdAt >= owed.createdAt;
+    return { ...base, responsibility: "user", state: "waiting_for_user", userAction, rejectedModel: run.rejectedModel,
+      ...(canRetryWithModel ? { canRetryWithModel: true } : {}) };
+  }
+  if (userAction) return { ...base, responsibility: "user", state: "waiting_for_user", userAction };
   // The previous controller cannot confirm its own stop. Name the one board
   // action instead of showing the fenced run as working (RC-47).
   if (input.ownerStopRequired) return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "confirm_owner_stop" };
@@ -985,7 +999,7 @@ export async function taskInterruptionPresentations(
     }
   }
   const offered = [...result].flatMap(([issueId, presentation]) =>
-    presentation?.canRetry && restoreHoldCandidateIssueIds.has(issueId) ? [issueId] : []);
+    (presentation?.canRetry || presentation?.canRetryWithModel) && restoreHoldCandidateIssueIds.has(issueId) ? [issueId] : []);
   if (offered.length) {
     await observe(
       "restore_holds",
@@ -998,6 +1012,7 @@ export async function taskInterruptionPresentations(
           const presentation = result.get(issueId);
           if (!presentation || !blocker || blocker.canRetry) continue;
           presentation.canRetry = false;
+          delete presentation.canRetryWithModel;
           delete presentation.retryAction;
           delete presentation.unansweredCommentId;
           delete presentation.failure;
