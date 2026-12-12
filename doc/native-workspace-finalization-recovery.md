@@ -262,14 +262,25 @@ execution lease, and for a previous controller that is still alive (its lease,
 lease grace or live PID). A previous controller it cannot verify, such as one in
 another PID namespace with no lease record, is handled as with one process: its
 copyback receipt shows the board confirmation above, and the confirmation for
-that exact owner lets the work continue. For remote workspace snapshots, a stopped or fenced controller boot
-is sufficient across PID namespaces. In the same PID namespace, a dead or
-reused controller PID is sufficient. Either proof applies only while the run's
+that exact owner lets the work continue. For remote workspace snapshots, with one process or several, a stopped or
+fenced controller boot is sufficient across PID namespaces and hosts. In the same PID namespace, a dead or
+reused controller PID is sufficient, but only while that boot's lease is neither live nor in its grace: a PID
+proof compares process start times, which a clock step can move. A remote save writes no files on the controller
+host. Its owner checks the advisory lock and its token before it publishes, and the commit rechecks the
+workspace's epoch, writer and parent snapshot. A same-run successor joins the save operation the old owner
+registered, with its one immutable sandbox capture and one snapshot row: an old owner that was frozen past its
+last check and still commits publishes the same snapshot the successor would, and the successor's own commit
+is then a no-op. The stop and fence records do not prove that a frozen process stopped; on one process a fence
+does not end the old boot's database sessions. The lock, the token checks and that single operation are what
+keep a second, different snapshot out. A server stop does not wait for a save in flight. A graceful stop
+records its boot stopped; a killed server's boot is fenced once its lease lapses. Either way the next owner
+resumes the save from the accepted result. Either proof applies only while the run's
 workspace holds the matching remote authority (same epoch, with the run writing
 on its lease, or its saved snapshot); the claim rechecks it under the workspace
 row lock. Without it the receipt waits for the board's confirmation, and a local
-directory is never validated in place of the remote save. A controller can stop
-after its final remote save committed and before the finalize receipt, and
+directory is never validated in place of the remote save. With one process or
+several, a controller can stop after its final remote save committed and before
+the finalize receipt, and
 cleanup can then destroy the sandbox and clear its location. The finalizer then
 records that committed save as the receipt, without the sandbox, when the run's
 saved reference, the workspace authority (writer released, nothing unsaved) and
@@ -277,6 +288,13 @@ the committed snapshot name the same epoch and version. The snapshot does not co
 advisory lock, exact owner token, and workspace publication checks still apply.
 A host copyback continues to require its own process-group proof. Recovery applies the accepted result; it does not start a
 new provider turn.
+
+A retained saved-work recovery uses the same boot proof for a remote save. It stamps no finalize attempt, so the
+run's latest operation on that workspace is the boot's last touch. The boot counts as gone when it is stopped or
+fenced, or when both its lease expiry and that touch plus the 90-second lease time are more than 30 seconds in the
+past; the prover then fences it. When the proof stands, the recovery's own hold changes from `operator_required` to
+`resuming`, as a board confirmation would. A recovery of a host copyback keeps the host rule: on the same host the
+process-group proof can clear it; otherwise it waits for the board.
 
 **Same-host restart (automatic).** A control-plane restart that kills the
 controller mid-copyback leaves a receipt whose owner can never confirm its own

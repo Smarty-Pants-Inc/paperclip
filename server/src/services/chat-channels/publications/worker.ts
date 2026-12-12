@@ -364,9 +364,12 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
   async function processSelectedPublication(
     selectedPublication: typeof chatPublications.$inferSelect,
   ): Promise<void> {
-    if (await settleGitHubAutomaticPublication(selectedPublication)) return;
     let publication: typeof chatPublications.$inferSelect;
     try {
+      // No provider I/O has started here either. A refusal from the GitHub
+      // fallback check settles like a preparation failure, so the queue backs
+      // off or stops instead of selecting the same head again at once.
+      if (await settleGitHubAutomaticPublication(selectedPublication)) return;
       publication =
         await ensureDurablePublicationTransport(selectedPublication);
     } catch (error) {

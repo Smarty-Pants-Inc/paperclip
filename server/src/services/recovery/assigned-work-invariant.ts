@@ -312,14 +312,66 @@ export type PauseWait = Extract<WaitingReason, "company_paused" | "agent_paused"
 export function violationBehindPause(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, now: Date = new Date(),
   unpausedInterruption?: AssignedWorkFacts["interruption"]):
   { pause: PauseWait; verdict: Extract<AssignedWorkVerdict, { kind: "violation" }> } | null {
+  const lifted = verdictWithPauseLifted(facts, verdict, now, unpausedInterruption);
+  if (!lifted || lifted.verdict.kind !== "violation" || lifted.verdict.stale) return null;
+  return { pause: lifted.pause, verdict: lifted.verdict };
+}
+
+/** For a pause wait, the verdict with only the pause lifted (as in
+ * `violationBehindPause`), whatever its kind; null when no pause explains the
+ * wait. Read-only. */
+export function verdictWithPauseLifted(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, now: Date = new Date(),
+  unpausedInterruption?: AssignedWorkFacts["interruption"]):
+  { pause: PauseWait; verdict: AssignedWorkVerdict; facts: AssignedWorkFacts } | null {
   const pause = liftablePause(facts, verdict);
   if (!pause) return null;
   const agent = facts.agent && agentHeldByPause(facts.agent)
     ? { ...facts.agent, invokable: facts.agent.invokableUnpaused ?? true } : facts.agent;
   const interruption = unpausedInterruption === undefined ? facts.interruption : unpausedInterruption;
-  const lifted = evaluateAssignedWork({ ...facts, companyPaused: false, pauseHold: false, agent, interruption }, now);
-  if (lifted.kind !== "violation" || lifted.stale) return null;
-  return { pause, verdict: lifted };
+  const lifted = { ...facts, companyPaused: false, pauseHold: false, agent, interruption };
+  return { pause, verdict: evaluateAssignedWork(lifted, now), facts: lifted };
+}
+
+/**
+ * A blocked task that began as a chat message reads as `conversation`, the
+ * person's next message, before its block is read: a block whose unblock
+ * owner is the board, or a failed last run whose Retry only the system acts
+ * on, is never seen. For a blocked conversation wait, the verdict with the
+ * conversation lifted, whatever its kind; null for any other verdict. Only
+ * the report reads it: the sweep never acts on it.
+ */
+export function verdictWithConversationLifted(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict,
+  now: Date = new Date()): AssignedWorkVerdict | null {
+  if (verdict.kind !== "ok" || verdict.clause !== "waiting" || verdict.reason !== "conversation") return null;
+  if (facts.issue.status !== "blocked") return null;
+  return evaluateAssignedWork({ ...facts, issue: { ...facts.issue, isConversation: false } }, now);
+}
+
+/** The task's interruption is a system failure that offers a Retry only the system acts on. */
+export function failedBySystem(facts: AssignedWorkFacts): boolean {
+  return facts.interruption?.responsibility === "system" && facts.interruption.state === "failed" && facts.interruption.canRetry;
+}
+
+/** Waits whose next move is the board's. */
+const BOARD_WAITS: ReadonlySet<WaitingReason> = new Set<WaitingReason>(["board_confirmation", "board_response"]);
+
+/**
+ * Whether the board holds the task: an active recovery action the board owns,
+ * whatever its kind or cause and whatever the task's status, that the sweep
+ * does not continue by itself; or, for a wait, a move that is the board's (a
+ * confirmation, a response, or a declared block whose unblock owner is the
+ * board; not a person's own stop or a dependency).
+ * Read only by the report.
+ */
+export function heldForBoard(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
+  const hold = facts.activeRecoveryAction;
+  if (hold && hold.ownerType === "board" && !hold.continuedBySweep) return true;
+  if (verdict.kind !== "ok" || verdict.clause !== "waiting") return false;
+  // A block names the board as its unblock owner only when the invariant reads
+  // it so; a person's own stop or a dependency is not the board's move, even
+  // when an earlier run's handoff still shows the task's Unblock.
+  return BOARD_WAITS.has(verdict.reason) || (verdict.reason === "assignee_declared_block"
+    && facts.issue.status === "blocked" && facts.issue.unblockOwner === "board" && facts.blockedBy !== "user");
 }
 
 /** For a pause wait, the pause that holds the task: the company's pause, or

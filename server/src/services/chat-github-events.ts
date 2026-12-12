@@ -68,6 +68,13 @@ export async function githubMessageAddressesAnotherRecipient(
   return others.some((other) => githubBodyMentionsBot(body, other.username));
 }
 
+/** GitHub sends `head.repo` on every pull request; null means a deleted fork. */
+const headRepositorySchema = z.object({ full_name: z.string().min(1) }).nullable().optional();
+const pullHeadSchema = z.object({ head: z.object({ repo: headRepositorySchema }) });
+function headRepositoryName(repo: z.infer<typeof headRepositorySchema>): string | null | undefined {
+  return repo === undefined ? undefined : repo === null ? null : repo.full_name.toLowerCase();
+}
+
 const mentionPayloadSchema = z.object({
   action: z.string(),
   repository: z.object({ id, full_name: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/) }),
@@ -121,6 +128,9 @@ export function githubExplicitMentionEvent(
   const issueThread = isIssue && target.data.pull_request === undefined;
   const comment = !description && !review ? commentSchema.parse(source.comment) : null;
   const reviewId = review ? commentSchema.parse(source.review).id : null;
+  // pull_request, pull_request_review and pull_request_review_comment carry the
+  // head; an issue_comment on a pull request does not, so it stays undefined.
+  const pullHead = issueThread ? null : pullHeadSchema.safeParse(source.pull_request);
   // Match the native adapter's repository casing so addressed descriptions
   // and ordinary follow-up comments share the same existing conversation.
   const threadId = `github:${envelope.repository.full_name}:${issueThread ? "issue:" : ""}${number}${eventType === "pull_request_review_comment" ? `:rc:${comment!.in_reply_to_id ?? comment!.id}` : ""}`;
@@ -131,6 +141,8 @@ export function githubExplicitMentionEvent(
     messageId: edited || description ? `mention-event:${deliveryId}` : review ? `review:${reviewId}` : comment!.id,
     sourceMessageId: comment?.id ?? null,
     body: body.slice(0, 65536),
+    repository,
+    headRepository: pullHead?.success ? headRepositoryName(pullHead.data.head.repo) : undefined,
     sender: envelope.sender,
     edited,
     receiptReactionSupported: !description && !review && !edited,
@@ -158,7 +170,7 @@ const payloadSchema = z.object({
     body: z.string().nullable(),
     draft: z.boolean(),
     base: z.object({ sha: githubCommitSchema, ref: z.string() }),
-    head: z.object({ sha: githubCommitSchema }),
+    head: z.object({ sha: githubCommitSchema, repo: headRepositorySchema }),
     user: person,
     labels: z.array(z.object({ name: z.string() })).default([]),
   }),
@@ -212,6 +224,7 @@ export function githubAutomaticReviewEvent(
     body: (pr.body ?? "").slice(0, 24000),
     baseSha: pr.base.sha,
     headSha: pr.head.sha,
+    ...(pr.head.repo === undefined ? {} : { headRepository: headRepositoryName(pr.head.repo) }),
     baseBranch: pr.base.ref,
     author: {
       id: pr.user.id,

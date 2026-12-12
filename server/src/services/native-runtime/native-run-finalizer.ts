@@ -3,7 +3,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isWorkspaceGitOperationInProgress, workspaceSaveRestCause } from "./native-workspace-failure.js";
+import { isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
@@ -122,6 +122,8 @@ import {
 } from "../heartbeat-run-summary.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
+import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
+import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
 import {
@@ -329,11 +331,14 @@ async function claimCoordinator(input: {
 /**
  * A workspace copy-back cause is server-built text in a fixed grammar (see
  * remoteWorkspaceFailureCause and the native post-result diagnostic). Re-check the shape before it reaches the run:
- * no paths, no line breaks, bounded length.
+ * no paths, no line breaks, bounded length. The one exception is a refused Git
+ * setting, which names the repository's path inside the workspace in its own
+ * closed grammar.
  */
 export function readWorkspaceFailureCause(value: unknown): string | null {
   return typeof value === "string" && value.length <= 1024
-    && /^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value) ? value : null;
+    && (/^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value)
+      || workspaceGitSettingRefusal(value) === value) ? value : null;
 }
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
@@ -350,6 +355,11 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
     return "Saving the workspace stopped because a Git operation is still in progress in the workspace. "
       + "The agent's result is kept; finish or abort the Git operation before saving the workspace. "
       + `Last cause: ${failureCause}`;
+  }
+  if (saveRestCause === "unsupported_git_setting") {
+    return "Saving the workspace stopped because a Git repository in the workspace has a setting or file that the save does not carry. "
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; correct or remove that setting, "
+      + `or remove the repository if it is not needed, then follow the run's recovery action. Refused: ${failureCause}`;
   }
   if (failureCode === "native_workspace_sync_out_retry_exhausted") {
     // This code also covers local-directory and plugin workspaces, so the
@@ -872,6 +882,8 @@ export async function recordNativeFinalizationFailure(input: {
             ? "Restore the exact sandbox containing the unexported workspace changes, or resolve the task manually from durable evidence."
             : isWorkspaceGitOperationInProgress(readWorkspaceFailureCause(input.failureCause))
               ? "Finish or abort the in-progress Git operation in the workspace, then retry saving the workspace; do not submit another provider turn."
+            : workspaceGitSettingRefusal(readWorkspaceFailureCause(input.failureCause))
+              ? `Correct or remove the refused Git setting (${readWorkspaceFailureCause(input.failureCause)}), then retry saving the workspace; do not submit another provider turn.`
               : "Retry workspace export and merge from the retained sandbox; do not submit another provider turn."
         : "Repair the persisted native result or contract discriminator, then resume finalization from the coordinator.",
     projectRunStatus: input.projectRunStatus,
@@ -1050,10 +1062,21 @@ export async function recoverCommittedNativeChatResponse(
   return withRunResponsePresentationTiming(input.runId, () => recoverCommittedNativeChatResponseInScope(db, input));
 }
 
+// The live path opts in to the same locked transaction as recovery, without
+// letting it publish ordinary one-answer runs or settle the live owner's turn.
+export async function materializeCommittedSteeredChatReplies(
+  db: Db,
+  scope: { companyId: string; issueId: string; runId: string },
+) {
+  return withRunResponsePresentationTiming(scope.runId,
+    () => recoverCommittedNativeChatResponseInScope(db, { ...scope, steeredRepliesOnly: true }));
+}
+
 async function recoverCommittedNativeChatResponseInScope(
   db: Db,
-  input: { companyId: string; issueId: string; runId: string; onlyWhenDue?: boolean },
+  input: { companyId: string; issueId: string; runId: string; onlyWhenDue?: boolean; steeredRepliesOnly?: boolean },
 ): Promise<boolean> {
+  const replyActivity: ActivityPublication[] = [];
   let agentId: string | null = null;
   let materialized = false;
   let conversationReply = false;
@@ -1120,6 +1143,10 @@ async function recoverCommittedNativeChatResponseInScope(
               'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration',
               'source', ${heartbeatRuns.contextSnapshot}->'source',
               'externalChatContinuation', ${heartbeatRuns.contextSnapshot}->'externalChatContinuation',
+              'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId',
+              'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds',
+              'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput',
+              'chatCompletionDeliveryIds', ${heartbeatRuns.contextSnapshot}->'chatCompletionDeliveryIds',
               'paperclipWake', jsonb_build_object('externalInteractionContinuation',
                 ${heartbeatRuns.contextSnapshot} #> '{paperclipWake,externalInteractionContinuation}')
             ) end`,
@@ -1205,7 +1232,7 @@ async function recoverCommittedNativeChatResponseInScope(
       if (record(decision.decisionJson).externalChatReviewPresentation)
         return false;
       const monitorResult = { nativeResult: result, finalizationPhase: "committed", finalizationReasonCode: decision.reasonCode };
-      if (readAcceptedTaskContinuationSummary(monitorResult) && run.status === "succeeded" &&
+      if (!input.steeredRepliesOnly && readAcceptedTaskContinuationSummary(monitorResult) && run.status === "succeeded" &&
           terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" &&
           terminal.reportedWorkDisposition === "yielded" && record(run.contextSnapshot).skipIssueComment !== true &&
           !await hasChatRunOwnedProviderInteraction(tx, input)) {
@@ -1254,6 +1281,7 @@ async function recoverCommittedNativeChatResponseInScope(
           // A conversation turn can yield while an approval, an execution
           // stage or a blocker holds its task; it still answered the person.
           (currentConversation && result.reportedWorkDisposition === "yielded" && terminal.reportedWorkDisposition === "yielded"));
+      if (input.steeredRepliesOnly && (!currentConversation || externalChatContext)) return false;
       const taskReplyEligible = run.status === "succeeded" &&
         record(run.contextSnapshot).skipIssueComment !== true &&
         terminal.runTerminalState === "succeeded" &&
@@ -1264,7 +1292,8 @@ async function recoverCommittedNativeChatResponseInScope(
         isExternalChatPresentationContext(run.contextSnapshot, replyAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON);
       if (taskReplyEligible && replyAuthorization &&
           (blockedTaskReply || externalChatTaskReply || replyAuthorization === "internal_agent_write")) {
-        const rows = await tx.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })
+        const rows = await tx.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload,
+          sourceEventId: heartbeatRunEvents.sourceEventId, protocolSchemaVersion: heartbeatRunEvents.protocolSchemaVersion })
           .from(heartbeatRunEvents).where(and(
             eq(heartbeatRunEvents.companyId, input.companyId),
             eq(heartbeatRunEvents.runId, run.id),
@@ -1291,7 +1320,8 @@ async function recoverCommittedNativeChatResponseInScope(
           }),
         });
         if (!finalAgentMessage && !blockedTaskReply) return false;
-        const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation, clientRequestId: issueComments.clientRequestId })
+        const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
+          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
           .from(issueComments).where(and(
             eq(issueComments.companyId, input.companyId),
             eq(issueComments.issueId, input.issueId),
@@ -1321,6 +1351,56 @@ async function recoverCommittedNativeChatResponseInScope(
           preferFinalResponseOverExistingComment: Boolean(preferredText) &&
             existingComment?.body.trim() !== preferredText?.trim(),
         });
+        if (currentConversation && !externalChatContext && !responseInput.interactionOwnsResponse &&
+            replyAuthorization === "internal_agent_write" && run.nativeSessionId && accepted.turnId && issue.conversationUserId &&
+            resolved.decision.commentAction === "create" && resolved.decision.chosenSource === "final_agent_message" &&
+            resolved.decision.sourceEventId && rows.length < 200) {
+          const replies = await readSteeredChatReplies(tx, {
+            companyId: run.companyId, issueId: issue.id, agentId: run.agentId, userId: issue.conversationUserId,
+            boundaryId: issue.conversationBoundaryCommentId, runId: run.id, sessionId: run.nativeSessionId,
+            turnId: accepted.turnId, contextSnapshot: run.contextSnapshot, resultJson: run.resultJson,
+            terminalSourceEventId: resolved.decision.sourceEventId, finals: rows, proposedItemIds, responseInput,
+          });
+          if (replies) {
+            await notifyChatRunMilestones(tx, input);
+            const continuousReplies = { ...record(record(run.resultJson).continuousReplies) };
+            let commentId: string | null = null;
+            for (const reply of replies) {
+              // Include soft-deleted comments in the lookup. Replaying a reply
+              // must not resurrect it or turn a same-text note into its receipt.
+              const existing = comments.find(c => c.authorAgentId === run.agentId && c.clientRequestId === reply.key);
+              if (existing) {
+                commentId = existing.id;
+              } else {
+                const comment = await issueService(db).addComment(issue.id, reply.text, { agentId: run.agentId, runId: run.id },
+                  { authorizationReason: replyAuthorization, completionReply: true, clientRequestId: reply.key }, tx);
+                if (comment.clientRequestId !== reply.key || comment.createdByRunId !== run.id || comment.authorAgentId !== run.agentId) {
+                  throw new Error("Steered chat reply did not return its exact comment");
+                }
+                commentId = comment.id;
+                await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, commentId, reply.text);
+                await logActivity(tx, {
+                  companyId: run.companyId, actorType: "agent", actorId: run.agentId, agentId: run.agentId,
+                  runId: run.id, issueId: issue.id, action: "issue.comment_added", entityType: "issue", entityId: issue.id,
+                  details: { commentId, authorizationReason: replyAuthorization, source: "run_presentation_resolver",
+                    presentationSource: resolved.decision.chosenSource },
+                }, replyActivity);
+              }
+              continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds };
+            }
+            await tx.update(heartbeatRuns).set({
+              resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+                continuousReplies,
+                presentationDecision: { ...resolved.decision, commentId,
+                  reasonCodes: [...resolved.decision.reasonCodes, "steered_chat_replies_materialized"] },
+              })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
+            }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+            agentId = run.agentId;
+            conversationReply = true;
+            return true;
+          }
+        }
+        if (input.steeredRepliesOnly) return false;
         if (resolved.decision.commentAction === "reuse" && typeof resolved.decision.commentId === "string") {
           if (existingComment?.body) {
             await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, existingComment.body);
@@ -1365,6 +1445,7 @@ async function recoverCommittedNativeChatResponseInScope(
         return true;
       }
       if (
+        input.steeredRepliesOnly ||
         result.reportedWorkDisposition !== "yielded" ||
         record(result.continuation).kind !== "response_wake" ||
         !Array.isArray(result.attentionRequests) ||
@@ -1441,6 +1522,8 @@ async function recoverCommittedNativeChatResponseInScope(
   } finally {
     entered();
   }
+  for (const publication of replyActivity) publishActivity(publication);
+  if (input.steeredRepliesOnly) return materialized;
   if (promotionHeld) await promoteDeferredWorkIntentsAfterCommit(db, { ...promotionHeld, trigger: "lock_released" });
   if (settledWithoutReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
   if (materialized && agentId) {

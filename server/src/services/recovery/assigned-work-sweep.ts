@@ -15,6 +15,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
+  LONG_PREPARED_SELECT_HINT,
   nativeRunFinalizations,
   statusDecisions,
   type Db,
@@ -65,9 +66,12 @@ import {
   CONTINUATION_REVIEW_MESSAGE,
   CONTINUATION_CAP_WINDOW_MS,
   evaluateAssignedWork,
+  heldForBoard,
   liftablePause,
   type PauseWait,
-  violationBehindPause,
+  failedBySystem,
+  verdictWithConversationLifted,
+  verdictWithPauseLifted,
   STALE_BLOCK_MS,
   NATIVE_STALL_MS,
   type AssignedWorkFacts,
@@ -641,7 +645,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
           and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz)
         and not ${queuedRunStalledSql(aliasedRun("r"), at)})`;
-    return db.select({ id: issues.id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
+    // Reserve the long-plan slot for the measured point lookup, not the paged or variable-shape scans.
+    const id = scope.companyId && scope.issueId && !scope.issueIds && !scope.createdAfter && !scope.changed && !cursor
+      ? sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`
+      : issues.id;
+    return db.select({ id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
       scope.companyId ? eq(issues.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issues.id, scope.issueId) : undefined,
       scope.issueIds ? inArray(issues.id, scope.issueIds) : undefined,
@@ -1163,7 +1171,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       violations: {} as Record<string, number>, violationCount: 0, heldByRecoveryOwner: 0, staleBlocked: 0, settling: 0,
       sample: [] as Array<{ identifier: string | null; status: string; reason: string }>,
       violationsBehindPause: 0, violationsBehindPauseByReason: {} as Record<string, number>, heldByRecoveryOwnerBehindPause: 0,
-      violationsBehindPauseSample: [] as Array<{ identifier: string | null; status: string; reason: string; behindPause: PauseWait }> };
+      heldForBoardWaits: 0, heldForBoardWaitsByReason: {} as Record<string, number>, heldForBoardInViolations: 0,
+      violationsBehindPauseSample: [] as Array<{ identifier: string | null; status: string; reason: string; behindPause: PauseWait }>,
+      heldForBoardPending: 0, heldForBoardPendingByIntent: {} as Record<string, number>,
+      violationsBehindChatFailure: 0, violationsBehindChatFailureByReason: {} as Record<string, number>, heldBehindChatFailure: 0,
+      heldTasks: [] as Array<{ id: string; identifier: string | null; term: string }> };
+    const held = (issue: IssueRow, term: string) => summary.heldTasks.push({ id: issue.id, identifier: issue.identifier, term });
     for (let index = 0; index < rows.length; index += 200) {
       const batch = rows.slice(index, index + 200);
       const facts = await loadFacts(companyId, batch);
@@ -1180,16 +1193,61 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         if (verdict.kind === "ok") {
           const key = verdict.clause === "live_run" ? "live_run" : verdict.clause === "pending_intent" ? `pending:${verdict.intent}` : `waiting:${verdict.reason}`;
           summary.ok[key] = (summary.ok[key] ?? 0) + 1;
-          const behind = unpaused.has(issue.id)
-            ? violationBehindPause(facts.get(issue.id)!, verdict, at, interruptionFact(unpaused.get(issue.id) ?? null)) : null;
+          const taskFacts = facts.get(issue.id)!;
+          const lifted = unpaused.has(issue.id)
+            ? verdictWithPauseLifted(taskFacts, verdict, at, interruptionFact(unpaused.get(issue.id) ?? null)) : null;
+          const behind = lifted && lifted.verdict.kind === "violation" && !lifted.verdict.stale
+            ? { pause: lifted.pause, verdict: lifted.verdict } : null;
+          // A wait the board holds (its recovery hold, or its move), read with
+          // any pause lifted, so a pause changes neither count.
+          const judged = lifted?.verdict ?? verdict;
+          // A blocked chat task reads as a conversation before its block is
+          // read. Read with the conversation lifted: when its last run failed
+          // it is stranded (held or not), and a block the board holds is the
+          // board's wait.
+          const base = lifted?.facts ?? taskFacts;
+          // A wait the board already holds stays a board wait (its hold is the board's move).
+          const boardWait = !behind && judged.kind === "ok" && judged.clause === "waiting" && heldForBoard(taskFacts, judged);
+          const chat = behind || boardWait ? null : verdictWithConversationLifted(base, judged, at);
+          const chatStranded = chat && chat.kind === "violation" && !chat.stale && failedBySystem(base) ? chat : null;
+          const chatWait = chat && chat.kind === "ok" ? chat : null;
+          if (chatStranded) {
+            summary.violationsBehindChatFailure += 1;
+            summary.violationsBehindChatFailureByReason[chatStranded.reason] = (summary.violationsBehindChatFailureByReason[chatStranded.reason] ?? 0) + 1;
+            const hold = taskFacts.activeRecoveryAction;
+            if ((issue.status === "blocked" && hold && !hold.continuedBySweep) || heldForBoard(taskFacts, chatStranded)) {
+              summary.heldBehindChatFailure += 1;
+              held(issue, "heldBehindChatFailure");
+            }
+          } else if (chatWait && chatWait.clause === "waiting" && heldForBoard(taskFacts, chatWait)) {
+            summary.heldForBoardWaits += 1;
+            summary.heldForBoardWaitsByReason[chatWait.reason] = (summary.heldForBoardWaitsByReason[chatWait.reason] ?? 0) + 1;
+            held(issue, `heldForBoardWaits:${chatWait.reason}`);
+          } else if (boardWait && judged.kind === "ok" && judged.clause === "waiting") {
+            summary.heldForBoardWaits += 1;
+            summary.heldForBoardWaitsByReason[judged.reason] = (summary.heldForBoardWaitsByReason[judged.reason] ?? 0) + 1;
+            held(issue, `heldForBoardWaits:${judged.reason}`);
+          } else if (judged.kind === "ok" && judged.clause === "pending_intent" && heldForBoard(taskFacts, judged)) {
+            // A pending intent (a scheduled retry, for one) under a hold the
+            // board owns: the task still waits on the board.
+            summary.heldForBoardPending += 1;
+            summary.heldForBoardPendingByIntent[judged.intent] = (summary.heldForBoardPendingByIntent[judged.intent] ?? 0) + 1;
+            held(issue, `heldForBoardPending:${judged.intent}`);
+          }
           if (behind) {
             summary.violationsBehindPause += 1;
             const reason = behind.verdict.reason;
             summary.violationsBehindPauseByReason[reason] = (summary.violationsBehindPauseByReason[reason] ?? 0) + 1;
             // A pause changes neither count: a block the hold's owner keeps is
             // still held, as in heldByRecoveryOwner.
-            const hold = facts.get(issue.id)!.activeRecoveryAction;
-            if (issue.status === "blocked" && hold && !hold.continuedBySweep) summary.heldByRecoveryOwnerBehindPause += 1;
+            const hold = taskFacts.activeRecoveryAction;
+            if (issue.status === "blocked" && hold && !hold.continuedBySweep) {
+              summary.heldByRecoveryOwnerBehindPause += 1;
+              held(issue, "heldByRecoveryOwnerBehindPause");
+            } else if (heldForBoard(taskFacts, behind.verdict)) {
+              summary.heldForBoardInViolations += 1;
+              held(issue, "heldForBoardInViolations");
+            }
             if (summary.violationsBehindPauseSample.length < 20) {
               summary.violationsBehindPauseSample.push({ identifier: issue.identifier, status: issue.status, reason, behindPause: behind.pause });
             }
@@ -1199,7 +1257,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           if (verdict.stale) { summary.staleBlocked += 1; continue; }
           summary.violationCount += 1;
           const hold = facts.get(issue.id)!.activeRecoveryAction;
-          if (issue.status === "blocked" && hold && !hold.continuedBySweep) summary.heldByRecoveryOwner += 1;
+          if (issue.status === "blocked" && hold && !hold.continuedBySweep) {
+            summary.heldByRecoveryOwner += 1;
+            held(issue, "heldByRecoveryOwner");
+          // A violation the board holds that heldByRecoveryOwner leaves out,
+          // such as an in_progress task under a board-owned hold.
+          } else if (heldForBoard(facts.get(issue.id)!, verdict)) {
+            summary.heldForBoardInViolations += 1;
+            held(issue, "heldForBoardInViolations");
+          }
           summary.violations[verdict.reason] = (summary.violations[verdict.reason] ?? 0) + 1;
           if (summary.sample.length < 20) summary.sample.push({ identifier: issue.identifier, status: issue.status, reason: verdict.reason });
         }

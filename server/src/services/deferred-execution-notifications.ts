@@ -1,4 +1,4 @@
-import { agentWakeupRequests, companies, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
@@ -36,9 +36,11 @@ export const nativeReviewRepairIntentSql = sql<boolean>`coalesce(
   and ${nativeReviewInteractionIdSql} = ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeReviewInteractionId}'
   and ${agentWakeupRequests.idempotencyKey} = ${NATIVE_REVIEW_REPAIR_KEY_PREFIX} || (${nativeReviewInteractionIdSql}) || ${NATIVE_REVIEW_REPAIR_KEY_SUFFIX}, false)`;
 
-export const nativeStatusWakeNotHeldByCompanyPauseSql = sql`not (${nativeReviewRepairIntentSql} and exists (
+/** The repair waits out the company pause, and its tail: a resumed company flips active before
+ * the reviewer's own lifecycle is ready again (paused while pausing, paused or resuming). */
+export const nativeStatusWakeNotHeldByCompanyPauseSql = sql`not (${nativeReviewRepairIntentSql} and (exists (
   select 1 from ${companies} where ${companies.id} = ${agentWakeupRequests.companyId} and ${companies.status} = 'paused'
-))`;
+) or exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId} and ${agents.status} = 'paused')))`;
 
 function hint(scope: DeferredExecutionScope) {
   return JSON.stringify({ companyId: scope.companyId, requestId: scope.requestId });

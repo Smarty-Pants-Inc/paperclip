@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { deriveCommentId } from "../modules/run-dispatch/index.js";
+import { currentConversationCommentCondition } from "./agent-conversations.js";
 import { projectHumanInteractionResponse } from "./execution-continuation.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-input.js";
@@ -136,8 +138,87 @@ function consumedInteractionResponseExists(companyId: string, issueId: string, r
       ${agentId ? sql`AND consuming_run.agent_id = ${agentId}` : sql``})`;
 }
 
-export async function hasConsumedInteractionResponse(db: Pick<Db, "select">, input: {
-  companyId: string; issueId: string; runId: string; agentId: string; payload: unknown;
+type InteractionRow = typeof issueThreadInteractions.$inferSelect;
+type QuestionSteerScope = { payload: unknown; runId: string; agentId: string; parkedSource?: { wakeId: string; commentId: string } };
+
+async function hasSucceededQuestionSteer(db: Pick<Db, "select">, interaction: InteractionRow, scope?: QuestionSteerScope): Promise<boolean> {
+  const { id, companyId, issueId, createdByAgentId: agentId, updatedAt } = interaction;
+  if (!agentId || interaction.kind !== "ask_user_questions" || (scope && scope.agentId !== agentId)) return false;
+  const answer = projectHumanInteractionResponse(interaction);
+  if (!answer) return false;
+  const payload = record(scope?.payload), context = record(payload._paperclipWakeContext), source = scope?.parkedSource;
+  const supplied = record(record(payload.queuedSteeringReservations)[id]);
+  if (scope && (typeof supplied.queueId !== "string" || supplied.targetRunId !== scope.runId)) return false;
+  const only = (value: unknown, entry: string) => value == null || (Array.isArray(value) && value.every(item => item === entry));
+  if (source && (interaction.sourceCommentId !== source.commentId || context.interactionId !== id || payload.queuedCommentInterrupt ||
+    context.source !== "issue.interaction.respond" || context.wakeReason !== "issue_commented" || context.wakeReasons !== undefined ||
+    !only(context.interactionIds, id) || !only(payload.wakeCommentIds, source.commentId) || !only(context.wakeCommentIds, source.commentId) ||
+    [payload.commentId, payload.wakeCommentId, context.sourceCommentId, context.commentId, context.wakeCommentId]
+      .some(value => value != null && value !== source.commentId))) return false;
+  const revision = updatedAt.toISOString();
+  const digest = createHash("sha256").update(queuedInteractionSteeringBody(interaction)).digest("hex");
+
+  const reservation = sql`${agentWakeupRequests.payload}->'queuedSteeringReservations'->${id}::text`;
+  const turn = sql`(${reservation})->>'expectedTurnId'`;
+  const event = sql`${heartbeatRunEvents.payload}->'prpEvent'`;
+  // Compare exact UTF-8 bytes via the verified reservation digest, never bind the answer text.
+  const text = sql`${event}->'payload'->>'text'`;
+  const [receipt] = await db.select({ id: heartbeatRunEvents.id }).from(agentWakeupRequests)
+    .innerJoin(issues, and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "succeeded"),
+      sql`${heartbeatRuns.id}::text = (${reservation})->>'targetRunId'`, scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined))
+    .innerJoin(heartbeatRunEvents, and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId),
+      eq(heartbeatRunEvents.runId, heartbeatRuns.id), eq(heartbeatRunEvents.eventType, "item.started"),
+      sql`${heartbeatRunEvents.sourceEventId} is not null and ${heartbeatRunEvents.sourceSeq} is not null
+        and ${heartbeatRunEvents.sourceInstanceId} = ${heartbeatRuns.runnerInstanceId}::text
+        and ${event}->>'sourceKind' = 'runner' and ${event}->>'runId' = ${heartbeatRuns.id}::text
+        and ${event}->>'normalizedSessionId' = ${heartbeatRuns.nativeSessionId}::text
+        and ${event}->'payload'->>'kind' = 'userMessage'
+        and (coalesce(${text}, '') collate "C" = ''
+          or encode(sha256(convert_to(${text}, 'UTF8')), 'hex') collate "C" = (${reservation})->>'messageDigest')
+        and ${event}->>'turnId' = ${turn} and ${event}->>'itemId' = (${turn}) || ':input:' || ${id}::text
+        and ${heartbeatRunEvents.createdAt} >= ${heartbeatRuns.startedAt}
+        and ${heartbeatRunEvents.createdAt} >= date_trunc('milliseconds', ${revision}::timestamptz)
+        and ${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${heartbeatRunEvents.createdAt})`))
+    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.idempotencyKey, `question-response:${id}`), sql`${agentWakeupRequests.idempotencyKey} like 'question-response:%'`,
+      eq(agentWakeupRequests.source, "automation"),
+      eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, answer.resolvedByUserId),
+      sql`${agentWakeupRequests.payload} @> ${JSON.stringify({ issueId, mutation: "interaction", interactionId: id,
+        interactionStatus: "answered" })}::jsonb
+        and ${agentWakeupRequests.payload}->'externalChatContinuation' is distinct from 'true'::jsonb`,
+      sql`(${reservation})->>'queueId' = ${agentWakeupRequests.id}::text
+        and (${reservation})->>'messageDigest' = ${digest} and (${reservation})->>'commentUpdatedAt' = ${revision}
+        and jsonb_typeof((${reservation})->'expectedTurnId') = 'string' and length(btrim(${turn})) > 0`,
+      scope ? sql`${reservation} = ${JSON.stringify(supplied)}::jsonb` : undefined,
+      source ? sql`${agentWakeupRequests.id} = ${source.wakeId} and ${agentWakeupRequests.coalescedCount} = 0
+        and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
+        and jsonb_typeof(${event}->'payload'->'text') = 'string'
+        and ${issues.conversationAgentId} = ${agentId} and ${issues.conversationUserId} = ${answer.resolvedByUserId}
+        and ${heartbeatRuns.responsibleUserId} = ${issues.conversationUserId}
+        and ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issues.conversationSessionGeneration})
+        and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'executionCancellation'], false)
+        and exists (select 1 from ${agentWakeupRequests} parked
+          join ${heartbeatRuns} failed on failed.id::text = parked.payload->>'preDispatchSourceRunId'
+            and failed.company_id = parked.company_id and failed.agent_id = parked.agent_id and failed.status = 'failed'
+            and coalesce(failed.native_issue_id::text, failed.issue_id::text, failed.context_snapshot->>'issueId') = ${issueId}
+          join ${issueComments} on ${issueComments.id} = ${source.commentId} and ${issueComments.companyId} = parked.company_id
+            and ${issueComments.issueId} = ${issueId} and ${issueComments.authorUserId} = ${issues.conversationUserId}
+            and ${issueComments.authorType} = 'user' and ${issueComments.authorAgentId} is null and ${issueComments.createdByRunId} is null
+            and ${issueComments.deletedAt} is null and ${issueComments.conversationSessionGeneration} is null
+            and btrim(${issueComments.body}) <> '/new' and ${currentConversationCommentCondition()}
+          where parked.company_id = ${companyId} and parked.agent_id = ${agentId} and parked.status = 'deferred_issue_execution'
+            and parked.run_id is null and parked.payload->>'issueId' = ${issueId} and parked.payload->'preDispatchInputOnly' = 'true'::jsonb
+            and parked.idempotency_key = 'continuous-unanswered:' || (parked.payload->>'preDispatchSourceRunId')
+            and parked.payload#>'{_paperclipWakeContext,conversationSessionGeneration}' = to_jsonb(${issues.conversationSessionGeneration})
+            and parked.payload#>'{_paperclipWakeContext,wakeCommentIds}' @> jsonb_build_array(${source.commentId}::text))` : undefined,
+    )).limit(1);
+  return Boolean(receipt);
+}
+
+export async function hasConsumedInteractionResponse(db: Pick<Db, "select">, input: QuestionSteerScope & {
+  companyId: string; issueId: string;
 }) {
   const id = queuedInteractionId(input.payload);
   if (!id) return false;
@@ -148,8 +229,10 @@ export async function hasConsumedInteractionResponse(db: Pick<Db, "select">, inp
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
     eq(issueThreadInteractions.id, id), eq(issueThreadInteractions.status, String(record(input.payload).interactionStatus)),
   )).limit(1);
+  if (input.parkedSource) return !!row && hasSucceededQuestionSteer(db, row.interaction, input);
   if (!row || row.readByTool) return Boolean(row);
   const { interaction } = row;
+  if (await hasSucceededQuestionSteer(db, interaction, input)) return true;
   if (interaction.kind !== "ask_user_questions" || interaction.createdByAgentId !== agentId || !interaction.sourceRunId) return false;
   const answer = projectHumanInteractionResponse(interaction);
   if (!answer) return false;
@@ -332,6 +415,7 @@ export async function readQueuedInteractionResponse(db: Db, companyId: string, i
   ));
   const interaction = row?.interaction;
   if (!interaction || interaction.status !== record(payload).interactionStatus || row.delivered) return null;
+  if (await hasSucceededQuestionSteer(db, interaction)) return null;
   const heading = queuedInteractionSummary(interaction);
   const body = queuedInteractionSteeringBody(interaction);
   const comment: IssueComment = {

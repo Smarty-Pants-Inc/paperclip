@@ -55,7 +55,7 @@ import {
   queuedMessageAutoSteerEligible,
   queuedMessageAutoSteerKey,
 } from "./queued-message-auto-steer";
-import { isQueuedInterruptHandoff, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
+import { isQueuedInterruptHandoff, queuedInterruptUnavailableReason, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -216,7 +216,7 @@ export interface TaskChatQueuedMessagesProps {
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
-  onSteer: (commentId: string, revision: string) => Promise<void>;
+  onSteer: (commentId: string, revision: string, automatic?: boolean) => Promise<void | "pending">;
   onInterrupt?: (commentId: string) => Promise<IssueQueuedCommentQueue | void>;
   onDiscard: (commentId: string, revision: string) => Promise<void>;
   /** The queued message open in the editor; its automatic send waits for the save. */
@@ -224,6 +224,7 @@ export interface TaskChatQueuedMessagesProps {
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
   attemptedAutoSteerKeys?: Set<string>;
+  cancelledAutoSteerIds?: Set<string>;
   /** The thread's browser-local send receipts; never restricts manual controls. */
   autoSteerCommentIds?: ReadonlySet<string>;
 }
@@ -236,6 +237,7 @@ function SortableQueuedMessage({
   sender,
   busy,
   queueMutationDisabled,
+  hasReorderPeer,
   action,
   autoSteerSecondsLeft,
   onEdit,
@@ -251,6 +253,7 @@ function SortableQueuedMessage({
   sender: QueuedMessageSender | null;
   busy: boolean;
   queueMutationDisabled: boolean;
+  hasReorderPeer: boolean;
   action: QueueAction;
   /** Seconds until this message is steered automatically, or null when it waits in the queue. */
   autoSteerSecondsLeft: number | null;
@@ -261,15 +264,19 @@ function SortableQueuedMessage({
   onCancelAutoSteer: () => void;
 }) {
   const immutableResponse = entry.source?.kind === "interaction";
+  const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
+  const showHandoff = !queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
+    (queue.steeringDisposition !== "available" && onInterrupt);
+  const interruptUnavailableReason = queue.targetRunId && showHandoff
+    ? queuedInterruptUnavailableReason(entry.comment.chatDeliveryIntent)
+    : null;
   const body = queuedMessageLabel(entry);
   const images = extractImageRefs(body).filter(image =>
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
   const preview = stripStandaloneImageEmbeds(body).replace(/\s+/g, " ").trim();
   const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
-  const sortable = useSortable({
-    id: entry.comment.id,
-    disabled: queueMutationDisabled || immutableResponse,
-  });
+  const reorderDisabled = queueMutationDisabled || immutableResponse || !hasReorderPeer;
+  const sortable = useSortable({ id: entry.comment.id, disabled: reorderDisabled });
   const style = {
     transform: CSS.Transform.toString(sortable.transform),
     transition: sortable.transition,
@@ -299,7 +306,7 @@ function SortableQueuedMessage({
         ref={sortable.setActivatorNodeRef}
         {...sortable.attributes}
         {...sortable.listeners}
-        disabled={queueMutationDisabled || immutableResponse}
+        disabled={reorderDisabled}
         aria-label={`Reorder queued message: ${label || "Images"}`}
         className="flex h-7 w-7 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
       >
@@ -353,6 +360,8 @@ function SortableQueuedMessage({
 
       {stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Sends when the agent starts" : "Queued"}</span>
+      ) : entry.steeringPending ? (
+        <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
       ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
@@ -378,8 +387,9 @@ function SortableQueuedMessage({
             Cancel
           </button>
         </span>
-      ) : (queue.targetRunId || queue.state === "deferred") && (!queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
-        (queue.steeringDisposition !== "available" && onInterrupt) ? (
+      ) : showDeliveryAction && (interruptUnavailableReason ? (
+        <span className="px-1 text-xs text-muted-foreground">{interruptUnavailableReason}</span>
+      ) : showHandoff ? (
         <button
           type="button"
           onClick={onInterrupt}
@@ -486,6 +496,7 @@ function TaskChatQueuedMessageQueue({
   editingCommentId = null,
   autoSteerDelayMs = null,
   attemptedAutoSteerKeys,
+  cancelledAutoSteerIds,
   autoSteerCommentIds,
 }: TaskChatQueuedMessagesProps) {
   const { text, reportHeld } = useTaskChatStatus();
@@ -497,10 +508,11 @@ function TaskChatQueuedMessageQueue({
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
-  const [cancelledAutoSteer, setCancelledAutoSteer] = useState<ReadonlySet<string>>(() => new Set());
-  const attemptedAutoSteer = useRef(attemptedAutoSteerKeys ?? new Set<string>());
-  // Recomputes the deadlines after an attempt; the set itself is a ref.
-  const [autoSteerAttempts, setAutoSteerAttempts] = useState(0);
+  const localCancelledAutoSteer = useRef(new Set<string>());
+  const localAttemptedAutoSteer = useRef(new Set<string>());
+  const cancelledAutoSteer = cancelledAutoSteerIds ?? localCancelledAutoSteer.current;
+  const attemptedAutoSteer = attemptedAutoSteerKeys ?? localAttemptedAutoSteer.current;
+  const [autoSteerChoiceVersion, setAutoSteerChoiceVersion] = useState(0);
   // First time this view offered each message revision for automatic steering.
   const firstEligibleAt = useRef(new Map<string, number>());
   const [now, setNow] = useState(() => Date.now());
@@ -569,14 +581,14 @@ function TaskChatQueuedMessageQueue({
     for (const entry of autoSteerEntries) {
       if (queuedMessageAutoSteerEligible({ queue, entry,
         holdsSend: autoSteerCommentIds?.has(entry.comment.id) ?? false,
-        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
+        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer, editingCommentId })) {
         const key = queuedMessageAutoSteerKey(entry);
         if (!firstEligibleAt.current.has(key)) firstEligibleAt.current.set(key, Date.now());
         deadlines.set(entry.comment.id, queuedMessageAutoSteerDeadline(entry, firstEligibleAt.current.get(key)!, autoSteerDelayMs));
       }
     }
     return deadlines;
-  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts, autoSteerCommentIds]);
+  }, [autoSteerEntries, queue, cancelledAutoSteer, attemptedAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerChoiceVersion, autoSteerCommentIds]);
 
   // Announce a new countdown once; the ticking text itself is not a live region.
   const announcedCountdowns = useRef(new Set<string>());
@@ -599,15 +611,15 @@ function TaskChatQueuedMessageQueue({
     if (pending || reordering) return;
     const due = autoSteerEntries.find(entry => {
       const deadline = autoSteerDeadlines.get(entry.comment.id);
-      // The deadlines memo does not see these refs change; check them here.
       return deadline !== undefined && (autoSteerDelayMs === 0 || deadline <= now)
         && (autoSteerCommentIds?.has(entry.comment.id) ?? false)
-        && !attemptedAutoSteer.current.has(queuedMessageAutoSteerKey(entry))
+        && !cancelledAutoSteer.has(entry.comment.id)
+        && !attemptedAutoSteer.has(queuedMessageAutoSteerKey(entry))
         && !optimisticDeliveryIds.current.has(entry.comment.id);
     });
     if (!due) return;
-    attemptedAutoSteer.current.add(queuedMessageAutoSteerKey(due));
-    setAutoSteerAttempts((count) => count + 1);
+    attemptedAutoSteer.add(queuedMessageAutoSteerKey(due));
+    setAutoSteerChoiceVersion((version) => version + 1);
     void runRowAction(due.comment.id, "steer", true);
   });
 
@@ -688,8 +700,15 @@ function TaskChatQueuedMessageQueue({
           : "Discarding queued message.",
     );
     try {
-      if (action === "steer") await onSteer(commentId, actionQueue.revision);
-      else if (action === "interrupt") {
+      if (action === "steer") {
+        const result = automatic
+          ? await onSteer(commentId, actionQueue.revision, true)
+          : await onSteer(commentId, actionQueue.revision);
+        if (result === "pending") {
+          setAnnouncement("Steer recorded. The message is still queued.");
+          return;
+        }
+      } else if (action === "interrupt") {
         const updatedQueue = await onInterrupt?.(commentId);
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           for (const entry of updatedQueue.entries) optimisticDeliveryIds.current.delete(entry.comment.id);
@@ -815,12 +834,16 @@ function TaskChatQueuedMessageQueue({
                 sender={sender}
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
+                hasReorderPeer={ids.length > 1}
                 action={action}
                 autoSteerSecondsLeft={(() => {
                   const deadline = autoSteerDeadlines.get(entry.comment.id);
                   return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
                 })()}
-                onCancelAutoSteer={() => setCancelledAutoSteer(current => new Set(current).add(entry.comment.id))}
+                onCancelAutoSteer={() => {
+                  cancelledAutoSteer.add(entry.comment.id);
+                  setAutoSteerChoiceVersion((version) => version + 1);
+                }}
                 onEdit={() => onEdit(entry.comment.id)}
                 onSteer={() => void runRowAction(entry.comment.id, "steer")}
                 onInterrupt={

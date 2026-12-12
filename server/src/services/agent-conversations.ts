@@ -433,6 +433,17 @@ export async function settleConversationTurn(
               isNull(issueComments.deletedAt),
               sql`${issueComments.authorUserId} is not null`,
               wake ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (select cursor.created_at, cursor.id from issue_comments cursor where cursor.id = ${wake.id}::uuid)` : undefined,
+              // A later message stays actionable unless this run has already
+              // saved an exact reply to it. An ACK alone is not a reply.
+              sql`not exists (select 1 from ${heartbeatRuns} answering_run
+                cross join lateral jsonb_each(case when jsonb_typeof(answering_run.result_json->'continuousReplies') = 'object'
+                  then answering_run.result_json->'continuousReplies' else '{}'::jsonb end) receipt
+                join ${issueComments} reply on reply.id::text = receipt.value->>'commentId'
+                  and reply.company_id = answering_run.company_id and reply.issue_id = ${issueId}
+                  and reply.created_by_run_id = answering_run.id and reply.author_agent_id = ${issue.conversationAgentId}
+                  and reply.deleted_at is null
+                where answering_run.id = ${run.id} and answering_run.company_id = ${run.companyId}
+                  and receipt.value->'questionCommentIds' ? ${issueComments.id}::text)`,
             ),
           )
           .limit(1)

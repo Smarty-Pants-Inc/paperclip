@@ -197,6 +197,8 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
   githubLauncherTemplatesQualified?: boolean;
   /** Best-effort run-log diagnostic when a qualified template cannot be used. */
   onGitHubLauncherTemplateFallback?: () => Promise<void>;
+  /** This environment opts into the public agent-directory base baked in its exact save. */
+  preparedAgentDirectoryQualified?: boolean;
   /** Host-bound plugin task RPC. expectedTaskId pins an owner to its physical task after startup. */
   runnerTask?: (operation: unknown, context?: { executionContext?: unknown; expectedTaskId?: string }) => Promise<unknown>;
   runnerTaskProjectIds?: readonly string[];

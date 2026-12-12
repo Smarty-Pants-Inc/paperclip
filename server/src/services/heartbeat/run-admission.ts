@@ -14,11 +14,11 @@ export function resetProcessRunAdmissionForTests(): void {
   runAdmissionClosed = false;
 }
 
-export type ReattachOutcome = "reached" | "given_up";
+export type ReattachOutcome = "reached" | "reached_elsewhere" | "given_up";
 export const REATTACH_FAILURE_THRESHOLD_MS = 150_000;
 export type ReattachPhaseEndReason = "nothing_to_reattach" | "all_settled" | "cap_reached";
 export type ReattachClaimableReason = "handed_over" | "owner_gone" | "lease_expired";
-export type ClaimableReattachRun = { runId: string; reason: ReattachClaimableReason; claimableAt: number };
+export type ClaimableReattachRun = { runId: string; reason: ReattachClaimableReason; claimableAt: number; agentId?: string | null };
 
 export type ReattachPhaseSummary = {
   reason: ReattachPhaseEndReason;
@@ -42,6 +42,7 @@ type ReattachPhase = {
   capMs: number;
   deadline: number;
   pending: Set<string>;
+  agents: Map<string, string>;
   claimable: Map<string, { reason: ReattachClaimableReason; at: number }>;
   settled: Array<{ runId: string; outcome: ReattachOutcome; at: number }>;
   authenticatedAt: Map<string, number>;
@@ -54,6 +55,8 @@ let reattachCapMs = 0;
 let reattachEnabledAt = 0;
 let reattachPhase: ReattachPhase | null = null;
 const joinedReattachRuns = new Set<string>();
+const releasedElsewhereRuns = new Map<string, number>();
+let releasedElsewhereTotal = 0;
 const reattachPhaseEndListeners = new Set<(summary: ReattachPhaseSummary) => void>();
 
 export function isReattachPhaseActive(now = Date.now()): boolean {
@@ -65,6 +68,23 @@ export function isReattachPhaseActive(now = Date.now()): boolean {
   }
   phase.gatedStarts = true;
   return true;
+}
+
+export type ReattachHoldScope = "process" | "agent";
+
+export function reattachHoldScope(env: NodeJS.ProcessEnv = process.env): ReattachHoldScope {
+  return env.PAPERCLIP_REATTACH_HOLD_SCOPE?.trim().toLowerCase() === "agent" ? "agent" : "process";
+}
+
+export function isReattachPhaseHoldingAgent(agentId: string, now = Date.now()): boolean {
+  const phase = reattachPhase;
+  return !!phase && [...phase.pending].some(runId => phase.agents.get(runId) === agentId) && isReattachPhaseActive(now);
+}
+
+export function noteReattachRunAgents(runs: ReadonlyArray<{ runId: string; agentId: string }>): void {
+  const phase = reattachPhase;
+  if (!phase) return;
+  for (const run of runs) if (phase.pending.has(run.runId)) phase.agents.set(run.runId, run.agentId);
 }
 
 export function reattachPhaseRecheckAt(now = Date.now()): Date {
@@ -86,27 +106,32 @@ export function isReattachPhaseEnabled(): boolean {
 }
 
 export function hasJoinedReattachPhase(runId: string): boolean {
-  return joinedReattachRuns.has(runId);
+  return joinedReattachRuns.has(runId) && !releasedElsewhereRuns.has(runId);
 }
 
 export function joinReattachPhase(runs: readonly ClaimableReattachRun[], options: { announce?: boolean } = {},
   now = Date.now()): string[] {
   if (reattachCapMs <= 0) return [];
-  const fresh = runs.filter(run => !joinedReattachRuns.has(run.runId));
+  const fresh = runs.filter(run => !hasJoinedReattachPhase(run.runId)).map(run => {
+    const releasedAt = releasedElsewhereRuns.get(run.runId);
+    return releasedAt === undefined ? run : { ...run, claimableAt: releasedAt };
+  });
   if (fresh.length === 0) return [];
   let phase = reattachPhase;
   if (!phase) {
     const first = fresh.reduce((earliest, run) => run.claimableAt < earliest.claimableAt ? run : earliest);
     phase = {
       startedAt: claimableSince(first.claimableAt, now), startReason: first.reason, capMs: reattachCapMs, deadline: 0,
-      pending: new Set(), claimable: new Map(), settled: [], authenticatedAt: new Map(), gatedStarts: false,
+      pending: new Set(), agents: new Map(), claimable: new Map(), settled: [], authenticatedAt: new Map(), gatedStarts: false,
       announced: false, capTimer: null,
     };
     reattachPhase = phase;
   }
   for (const run of fresh) {
+    if (releasedElsewhereRuns.delete(run.runId)) phase.settled = phase.settled.filter(settled => settled.runId !== run.runId);
     joinedReattachRuns.add(run.runId);
     phase.pending.add(run.runId);
+    if (run.agentId) phase.agents.set(run.runId, run.agentId);
     phase.claimable.set(run.runId, { reason: run.reason, at: claimableSince(run.claimableAt, now) });
   }
   armReattachCap(phase, Math.max(...fresh.map(run => claimableSince(run.claimableAt, now))) + phase.capMs, now);
@@ -142,7 +167,7 @@ export function announceReattachPhase(runIds: readonly string[], now = Date.now(
   const reasons = Object.fromEntries((["handed_over", "owner_gone", "lease_expired"] as const)
     .map(reason => [reason, joined.filter(runId => phase.claimable.get(runId)?.reason === reason).length])
     .filter(([, count]) => count));
-  const fields = { reason: phase.startReason, reasons, liveRuns: phase.claimable.size, joined: joined.length,
+  const fields = { reason: phase.startReason, reasons, holdScope: reattachHoldScope(), liveRuns: phase.claimable.size, joined: joined.length,
     capMs: phase.capMs, capEndsInMs: phase.deadline - now,
     claimableAgoMs: Math.max(...joined.map(runId => now - phase.claimable.get(runId)!.at)) };
   if (!phase.announced) {
@@ -166,6 +191,10 @@ export function pendingReattachRunIds(): string[] {
   return reattachPhase ? [...reattachPhase.pending] : [];
 }
 
+export function releasedElsewhereReattachRunCount(): number {
+  return releasedElsewhereTotal;
+}
+
 export function markReattachAuthenticated(runId: string, now = Date.now()): void {
   const phase = reattachPhase;
   if (!phase || !phase.pending.has(runId) || phase.authenticatedAt.has(runId)) return;
@@ -178,6 +207,10 @@ export function settleReattachRun(runId: string, outcome: ReattachOutcome, now =
   if (!phase || !phase.pending.delete(runId)) return;
   phase.settled.push({ runId, outcome, at: now });
   const claimable = phase.claimable.get(runId)!;
+  if (outcome === "reached_elsewhere") {
+    releasedElsewhereRuns.set(runId, claimable.at);
+    releasedElsewhereTotal += 1;
+  }
   const authenticatedAt = phase.authenticatedAt.get(runId);
   logger.info({ runId, outcome, claimableReason: claimable.reason, latencyMs: now - claimable.at,
     authenticatedMs: authenticatedAt === undefined ? null : authenticatedAt - claimable.at,
@@ -242,5 +275,7 @@ export function resetReattachPhaseForTests(): void {
   reattachCapMs = 0;
   reattachEnabledAt = 0;
   joinedReattachRuns.clear();
+  releasedElsewhereRuns.clear();
+  releasedElsewhereTotal = 0;
   reattachPhaseEndListeners.clear();
 }

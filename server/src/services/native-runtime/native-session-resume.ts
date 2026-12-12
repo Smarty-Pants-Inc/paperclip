@@ -12,6 +12,10 @@ import type {
   PersistedNativeSession,
 } from "../../vendor/paperclip-runner/index.js";
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
+import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
+import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
+import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
 
@@ -125,6 +129,8 @@ export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
 /** The runner proved that this run's saved provider session cannot be
  * restored by the current runner build. Its checkpoint is not resumable. */
 export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompatible";
+/** The provider ended this run's session with a failed terminal. */
+const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
 /**
  * `runnerProfileJson` key on a run whose result was accepted but whose
  * provider state backup was not saved. Its per-turn sandbox is released after
@@ -337,17 +343,24 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   return inherited ? selected : barrier;
 }
 
-/** A process/controller startup is not a committed turn. Keep all provider
- * progress fences and prove no controller checkpoint parts belong to this run. */
+const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
+  RUNNER_REVISION_MISMATCH_CODE,
+  NATIVE_PRE_DISPATCH_FAILURE_CODE,
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  ...WORKSPACE_STORAGE_RETRY_CODES,
+]);
+
+/** Ordinary inherited followers can start a process/controller without a turn. */
 async function isUnstartedInheritedFollowUp(
   db: Db,
   input: NativeSessionResumeSelection,
-  run: { id: string; runtimeMode: string | null; status: string; processPid: number | null;
-    processGroupId: number | null; processStartedAt: Date | null; runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
+  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null;
+    runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
 ): Promise<boolean> {
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
+      run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED ||
       record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
@@ -372,7 +385,10 @@ export async function nativeRunHasNoProviderWork(db: Db,
       personStop: sql<boolean | null>`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user' or
         (${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'operator' and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'user')`,
     }),
+    sessionIdAfter: heartbeatRuns.sessionIdAfter,
+    errorCode: heartbeatRuns.errorCode,
     phase: nativeRunFinalizations.phase,
+    failureCode: nativeRunFinalizations.failureCode,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
     controllerPid: nativeRunFinalizations.controllerPid,
@@ -396,15 +412,17 @@ export async function nativeRunHasNoProviderWork(db: Db,
   // record at all. Absence of actual work, not the failure label, is the proof.
   const recovery = record(evidence?.executionRecovery);
   const checkpoint = record(evidence?.profile?.sessionCheckpoint);
-  if (options.allowProcessStartup && evidence) {
+  if (!evidence || evidence.sessionIdAfter !== null || checkpoint.terminal != null ||
+      evidence.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED || evidence.failureCode === NATIVE_PROVIDER_TERMINAL_FAILED) return false;
+  if (options.allowProcessStartup) {
     const identity = record(checkpoint.identity);
     const hasCleanup = evidence.startupCleanup != null;
     const startup = readNativeStartupCleanup({ id: runId, companyId: input.companyId, agentId: input.agentId,
       resultJson: { nativeStartupCleanup: evidence.startupCleanup } });
     if (hasCleanup && (startup?.state !== "complete" || evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null)) return false;
 
-    // Why a run ended is not read. With no startup-cleanup record, the full checkpoint binding and the shared
-    // no-work proof decide. With one, its receipt decides, unless a person's Stop is recorded on the run.
+    // With no startup-cleanup record, require the full checkpoint binding. With one, its
+    // receipt decides whether the narrower settled-timeout binding can be used.
     const ordinary = !hasCleanup || (evidence.status === "cancelled" && evidence.personStop === true);
     if (!(["companyId", "agentId", "issueId"] as const).every(key =>
       identity[key] === input[key] || (!ordinary && identity[key] === undefined))) return false;
@@ -413,7 +431,7 @@ export async function nativeRunHasNoProviderWork(db: Db,
         identity.runId !== runId || checkpoint.cursor !== null || evidence.profile?.nativeControllerRecovery != null ||
         evidence.processPid !== null || evidence.processGroupId !== null || evidence.processStartedAt !== null)) return false;
   }
-  return Boolean(evidence && (options.allowProcessStartup || (evidence.processPid === null && evidence.processGroupId === null &&
+  const noProviderWork = (options.allowProcessStartup || (evidence.processPid === null && evidence.processGroupId === null &&
     evidence.processStartedAt === null && evidence.leaseOwner === null && evidence.controllerPid === null && !evidence.processStart)) &&
     (options.allowDispatchHandoff || evidence.dispatchHandedOffAt == null) &&
     record(evidence.profile?.nativeControllerRecovery).schema !== "paperclip.native-controller-recovery.v1" &&
@@ -421,8 +439,15 @@ export async function nativeRunHasNoProviderWork(db: Db,
     (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0) &&
     recovery.providerWorkStarted !== true &&
     (evidence.phase === null || ["observed", "terminal_failure"].includes(evidence.phase)) &&
-    evidence.resultId === null && !evidence.committedTurn && !evidence.controllerCheckpoint && !evidence.result &&
-    !(await nativeSessionProviderEvidence(db, [runId])).has(runId));
+    evidence.resultId === null && !evidence.committedTurn && !evidence.controllerCheckpoint && !evidence.result;
+  if (!noProviderWork) return false;
+  // A failure classified as pre-turn must prove that classification; it cannot
+  // fall back to the ordinary inherited follower's looser startup rule.
+  if (options.allowProcessStartup && evidence.status === "failed" &&
+      PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence.failureCode ?? "") &&
+      (evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null ||
+        await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: runId }))) return false;
+  return !(await nativeSessionProviderEvidence(db, [runId])).has(runId);
 }
 
 async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
@@ -431,6 +456,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       id: heartbeatRuns.id,
       runtimeMode: heartbeatRuns.runtimeMode,
       status: heartbeatRuns.status,
+      errorCode: heartbeatRuns.errorCode,
+      sessionIdAfter: heartbeatRuns.sessionIdAfter,
       createdAt: heartbeatRuns.createdAt,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
@@ -457,6 +484,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ne(candidates.runtimeMode, "native"),
       not(inArray(candidates.status, terminalStatuses)),
       candidates.hasCheckpoint,
+      eq(candidates.errorCode, NATIVE_PROVIDER_TERMINAL_FAILED),
+      isNotNull(candidates.sessionIdAfter),
       isNotNull(candidates.processPid),
       isNotNull(candidates.processGroupId),
       isNotNull(candidates.processStartedAt),
@@ -837,6 +866,12 @@ export function rebindNativeSessionCheckpoint(input: {
   if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) {
     // TEST build only (smarty-dev#4605).
     try { warnRefusal("provider_side_effect_pending", false, true); } catch { /* measuring only */ }
+    return null;
+  }
+  // A failed provider terminal remains the progress barrier, but its session
+  // is unusable. The builder starts fresh in the same workspace.
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) {
+    try { warnRefusal("provider_terminal_failed", false, true); } catch { /* measuring only */ }
     return null;
   }
   const previousProfile = record(input.previousRun.runnerProfileJson);

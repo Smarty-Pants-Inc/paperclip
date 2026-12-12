@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
@@ -11,6 +11,25 @@ import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCited
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
+import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
+import { deferredWorkIntentWait } from "../work-intent-outbox.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+
+/** A manual Pause stopped this run before any provider work (#23245): its Runner may have
+ * started, but the provider never opened a session or took a turn, so its input was never
+ * sent. A person's Stop is different: it hands the input back to the composer. */
+async function manualPauseStoppedBeforeProviderWork(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect) {
+  if (run.status !== "cancelled" || !isManualOnlyPauseStop(run)) return false;
+  const result = parseObject(run.resultJson);
+  if (result.personStop !== undefined || result.cancelledByActorType !== undefined) return false;
+  const [work] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
+  if (work) return false;
+  const [saved] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
+  return !saved;
+}
 
 /** Settle passive receipts on delivery proof, independently of the run outcome. */
 async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update">,
@@ -129,7 +148,8 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
       marksAdded: [...new Set([...ownAdded("marksAdded"), ...taken.filter(id => !carried.includes(id))])] } };
 }
 
-/** Issue-release hook: settle proved Pi input, or park input from a failed start. */
+/** Issue-release hook: settle proved Pi input, park input from a failed start, or save the
+ * input of a start that a manual Pause stopped, for the Resume to send. */
 export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
   const [source] = await db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
     ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
@@ -151,14 +171,15 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       .for("update", { of: heartbeatRuns });
     if (!issue || !row || row.config.provider !== "pi_rpc") return;
     if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
-    if (row.run.status !== "failed") return;
+    const pauseStopped = row.run.status === "cancelled" && await manualPauseStoppedBeforeProviderWork(tx, row.run);
+    if (row.run.status !== "failed" && !pauseStopped) return;
     const result = parseObject(row.run.resultJson);
     const contextSnapshot = parseObject(row.run.contextSnapshot);
     // Bootstrap failure is unconsumed input, not a failed delivery. Keep the
     // stock execution-evidence fence: a setup error label alone proves nothing.
     const recovery = parseObject(result.executionRecovery);
     const inheritedProcess = typeof row.run.runnerProfileJson?.inheritedProcessIdentityRunId === "string";
-    const preDispatch = recovery.providerWorkStarted !== true &&
+    const preDispatch = pauseStopped || recovery.providerWorkStarted !== true &&
       (recovery.providerWorkStarted === false || hasNativePreDispatchFailureRecord(result)) &&
       !row.run.sessionIdAfter && (inheritedProcess || !row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt) &&
       !(await hasNativeExecutionStartEvidence(tx, row.run)) &&
@@ -169,7 +190,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
         contextSnapshot.conversationSessionGeneration !== issue.conversationSessionGeneration)) return;
     // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
     if (parseObject(result.personStop).requestedAt !== undefined) return;
-    // One handback per failed run: its receipt's key is the record (this run's row lock serializes the check).
+    // One handback per stopped run: its receipt's key is the record (this run's row lock serializes the check).
     if ((await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId),
       eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${scope.id}`))).limit(1)).length) return;
@@ -238,11 +259,16 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,
       source: "issue", triggerDetail: "comment", reason: "issue_commented",
       status: "deferred_issue_execution",
-      // This is a pending input receipt, not another automatic start. Only the
-      // existing bounded retry scheduler (or the person's next message/Retry)
-      // may start a successor; its first turn claims these saved inputs.
+      // A failed start leaves a pending input receipt, not another automatic
+      // start: only the existing bounded retry scheduler (or the person's next
+      // message/Retry) starts a successor, whose first turn claims it. A manual
+      // Pause's input waits as the receipt of a message the paused agent
+      // refused: the Resume sends it once (resumeDeferredExecutionReceipts).
       payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
-        preDispatchInputOnly: true, preDispatchSourceRunId: scope.id }, ids),
+        ...(pauseStopped ? { executionWait: deferredWorkIntentWait("agent.not_invokable",
+          "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused" }) }
+          : { preDispatchInputOnly: true }),
+        preDispatchSourceRunId: scope.id }, ids),
       requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
       idempotencyKey: `continuous-unanswered:${scope.id}` });
   });

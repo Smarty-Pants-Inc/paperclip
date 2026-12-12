@@ -366,12 +366,19 @@ Pin the resolved releases at image build time for reproducibility and refresh
 the runner's qualification versions and binary digests together with those pins.
 The ACP bridges remain separately qualified protocol dependencies.
 
-Native discovery checks `/opt/paperclip-runner/bin`, then `$HOME/.local/bin`,
+On a newly acquired sandbox, native startup tries the fixed
+`/opt/paperclip-runner/bin/paperclip-runnerd` location first. If the file and its
+ancestors are protected from writes by the command user and the file matches the
+controller's runner SHA-256, one sandbox call reads build metadata and installed
+pack inventory and creates the workspace launch link. The workspace launch
+path is unchanged for recovery. If the fixed-path check does not qualify,
+startup falls back to normal discovery and staging.
+
+Normal discovery checks `/opt/paperclip-runner/bin`, then `$HOME/.local/bin`,
 then PATH. Any preferred-directory entry must launch the same shared CLI that
 normal adapters use. Discovery picks the first executable; it does not compare
-versions across directories. With these artifacts preinstalled, startup links
-and verifies them without uploading a binary or installing packages. Deploy
-the updated sandbox image with the matching runner qualification changes.
+versions across directories. With matching artifacts preinstalled, startup links
+and verifies them without uploading a binary or installing packages.
 
 When the provider allows concurrent sync operations, native startup prepares the
 runner and the default image Codex harness together, with at most two operations

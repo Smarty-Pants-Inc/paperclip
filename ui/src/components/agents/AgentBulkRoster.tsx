@@ -13,6 +13,7 @@ import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
 import { AgentStatusBadge } from "@/components/StatusBadge";
+import { agentDisplayStatus } from "@/lib/agent-status-presentation";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 
@@ -100,7 +101,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
         <td title={bulkAgentDisabledReason(agent, cloud, harnessPolicy)}><Checkbox aria-label={`Select ${agent.name}`} checked={selectedAgents.some(a => a.id === agent.id)} disabled={!!bulkAgentDisabledReason(agent, cloud, harnessPolicy)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} /></td>
         <td className="min-w-64 p-0">{renderAgent(agent)}</td>
         {renderChat && <td>{renderChat(agent)}</td>}
-        <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agent.status} />}</td>
+        <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agentDisplayStatus(agent)} />}</td>
         <td className="whitespace-nowrap text-xs">{metadata.harness.label}</td>
         <td className="text-xs">{metadata.model.label}</td>
         <td className="text-xs">{metadata.connection.label}</td>

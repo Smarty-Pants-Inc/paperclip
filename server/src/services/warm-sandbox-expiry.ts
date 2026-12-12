@@ -7,6 +7,7 @@ import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
+import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 
 /**
  * Warm sandbox expiry.
@@ -153,6 +154,11 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
         // Right before the close: still an expiry candidate (no successor run on the task,
         // no other lease on the sandbox). A successor may be resuming this sandbox.
         if (!await stillExpiryCandidate(db, lease)) continue;
+        // Once this server is shutting down, the restart sweep owns its held sessions'
+        // closes (with their own budget). Checked after the last await before the close:
+        // do not start a close here, which would lengthen the shutdown's delivery-work
+        // stop, and do not stop the sandbox under the session.
+        if (isProcessRunAdmissionClosed()) continue;
         const closing = await executor.closeWarmNativeSessionsForEnvironment({ ...scope,
           reason: "warm window ended", forceStopUnsettled: false, retryIdleCloseOnFailure: true, db })
           .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
