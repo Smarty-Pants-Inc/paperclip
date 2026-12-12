@@ -10256,7 +10256,7 @@ export function nativeProviderRefusalEvidence(input: { providerFailure?: unknown
     + `${failure.providerCode ? ` code=${failure.providerCode}` : ""}${stage ? ` failedStage=${stage}` : ""} message=${message}]` };
 }
 
-/** The typed refusal a failed resume left on its error (evidence only; see native-session-runtime.ts). */
+/** The typed refusal a failed resume left on its error (evidence; see native-session-runtime.ts). Only a model refusal changes the classification. */
 export function nativeRecoveryProviderFailure(error: unknown, depth = 0): ReturnType<typeof readProviderFailure> {
   if (!error || typeof error !== "object" || depth > 5) return null;
   const value = error as { recoveryProviderFailure?: unknown; cause?: unknown };
@@ -10575,6 +10575,12 @@ function classifyNativeSessionFailure(
     return "local_runtime_api_listener_unavailable";
   }
   if (runnerIngressConnectionFailure(error)) return "runner_ingress_startup_failed";
+  // A warm resume the provider refused for its model keeps the typed refusal as
+  // evidence (native-session-runtime.ts). Retrying would resume the same session
+  // with the same model and fail the same way, so it needs a model choice.
+  const recoveryRefusal = nativeRecoveryProviderFailure(error);
+  if (recoveryRefusal?.phase === "startup" && recoveryRefusal.category === "model_unavailable"
+    && recoveryRefusal.retryability === "requires_action") return "native_provider_model_rejected";
   return "native_session_interrupted";
 }
 
