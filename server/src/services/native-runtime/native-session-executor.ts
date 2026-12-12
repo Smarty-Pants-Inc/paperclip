@@ -1048,6 +1048,9 @@ async function refuseSupersededWarmClose(entry: WarmNativeSession, db: Db, provi
     payload: { reason, successorRunId, environmentId: entry.environmentId ?? null, providerLeaseId },
   });
   await (entry.inRunAttempt ? entry.inRunAttempt(append) : append()).catch(() => undefined);
+  await entry.instructionWorkingCopy?.retirementFailed?.().catch(receiptError => {
+    logger.warn({ err: receiptError, runId: entry.runId }, "could not keep the superseded owner's agent files for later collection");
+  });
   logger.warn({ runId: entry.runId, successorRunId, providerLeaseId }, "refused a superseded warm session close; released its owner");
   return true;
 }
