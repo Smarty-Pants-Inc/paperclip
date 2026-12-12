@@ -229,6 +229,44 @@ export async function githubRunReplyState(
   return unsettled ? "unsettled" : confirmed ? "confirmed" : "none";
 }
 
+/** Whether the run published the "Paperclip Review" check of its assessment for
+ * this request (the same delivery) on the pull request's current head. With
+ * summary and inline publication off the check is the review's only GitHub
+ * publication, so the request's status says it was handled. */
+export async function githubRunPublishedReviewCheck(
+  db: Db,
+  input: { companyId: string; endpointId: string; issueId: string; runId: string; deliveryId: string },
+): Promise<boolean> {
+  const [row] = await db.select({ id: chatGitHubReviews.id }).from(chatActions)
+    .innerJoin(chatGitHubReviews, and(
+      eq(chatGitHubReviews.companyId, input.companyId),
+      eq(chatGitHubReviews.endpointId, input.endpointId),
+      eq(chatGitHubReviews.issueId, input.issueId),
+      eq(chatGitHubReviews.runId, input.runId),
+      sql`${chatGitHubReviews.id}::text = ${chatActions.payload}->>'reviewId'`,
+    ))
+    .where(and(
+      eq(chatActions.companyId, input.companyId),
+      eq(chatActions.endpointId, input.endpointId),
+      eq(chatActions.deliveryId, input.deliveryId),
+      eq(chatActions.kind, "github_review_publication"),
+      eq(chatActions.status, "processed"),
+      sql`${chatActions.payload}->>'operation' = 'assessment'`,
+      sql`${chatActions.payload}->'session'->>'runId' = ${input.runId}`,
+      sql`coalesce(${chatActions.result}->>'checkUrl', '') <> ''`,
+      sql`${chatGitHubReviews.checkId} is not null`,
+      sql`${chatGitHubReviews.state} <> 'superseded'`,
+      // The check is for the pull request's current head: no later review of
+      // it names another head or carries another run's assessment.
+      sql`not exists (select 1 from ${chatGitHubReviews} newer
+        where newer.endpoint_id = ${chatGitHubReviews.endpointId} and newer.repository_id = ${chatGitHubReviews.repositoryId}
+          and newer.pull_number = ${chatGitHubReviews.pullNumber} and newer.created_at > ${chatGitHubReviews.createdAt}
+          and (newer.head_sha <> ${chatGitHubReviews.headSha}
+            or (newer.run_id is distinct from ${chatGitHubReviews.runId} and newer.assessment is not null)))`,
+    )).limit(1);
+  return Boolean(row);
+}
+
 type ChatRunMilestoneCandidate = {
   runId: string;
   runStatus: string;
