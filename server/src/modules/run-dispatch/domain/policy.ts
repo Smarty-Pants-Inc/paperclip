@@ -120,7 +120,8 @@ export type QueuedRunStalenessErrorCode =
   | "issue_blocked"
   | "issue_review_participant_changed"
   | "issue_continuation_waiting_on_review"
-  | "issue_in_backlog";
+  | "issue_in_backlog"
+  | "interaction_addressee_cannot_run";
 
 export type StalenessDecision =
   | { stale: false }
@@ -158,6 +159,12 @@ export type QueuedRunFacts = {
   isInteractionWake: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
   isNonAssigneeWorkspaceBusyRetry: boolean;
+  /**
+   * Verified under the issue lock: the run answers a card wake, and this card
+   * is still pending and addressed to the run's agent, which is not the task's
+   * assignee. Null for every other run.
+   */
+  pendingAddressedCardId?: string | null;
 
   resumeIntent: boolean;
   wakeCommentIdPresent: boolean;
@@ -592,6 +599,22 @@ export function decideQueuedRunStaleness(
       facts.reviewParticipant.participantAgentId === facts.runAgentId,
     isAuthorizedSourceScopedRecovery: facts.isAuthorizedSourceScopedRecovery,
   });
+  if (ownership === "reassigned" && facts.pendingAddressedCardId) {
+    // The assignee did not change: the card's addressee is another agent, and
+    // a non-assignee cannot run on the task. The card stays pending for a person.
+    return {
+      stale: true,
+      errorCode: "interaction_addressee_cannot_run",
+      reason:
+        "Cancelled because the card is addressed to an agent that is not assigned to this task, and Paperclip runs an agent on a task only as its assignee or reviewer; the card stays pending for a person to answer",
+      details: {
+        issueId: facts.issueId,
+        interactionId: facts.pendingAddressedCardId,
+        addresseeAgentId: facts.runAgentId,
+        assigneeAgentId: facts.issueAssigneeAgentId,
+      },
+    };
+  }
   if (ownership === "reassigned") {
     return {
       stale: true,
