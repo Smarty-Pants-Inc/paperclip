@@ -38,7 +38,8 @@ const PI_HOME_EXCLUDED_ENTRIES = ["data/pnpm", ".rustup", ".cargo", "cache", "no
 /**
  * Read-only facts from the holder's session directory, on the box clock:
  * - the Runner outbox: how many events no controller acknowledged, and the newest `emittedAt`;
- * - Pi's own conversation file (`runner/pi-sessions/<digest>/pi-home/.../sessions/*.jsonl`, newest): on the
+ * - Pi's own conversation file: the newest `*.jsonl` under `runner/pi-sessions/<digest>/` (the driver's
+ *   `session.jsonl`, or Pi's own `sessions/` under `pi-home`) that holds Pi's session entries. On the
  *   active branch, the last tool call that had no tool result when the run failed (argument 2, epoch ms), with
  *   its entry time and its declared `timeout`.
  */
@@ -52,20 +53,22 @@ export const ORPHAN_RUNNER_FACTS_SCRIPT = [
   "const t=Date.parse(e&&e.envelope&&e.envelope.payload&&e.envelope.payload.emittedAt);",
   "if(Number.isFinite(t)&&(last===null||t>last))last=t}out.outbox={count:s.outbox.length,lastEmittedAtMs:last}}}catch{}",
   "const piRoot=path.join(runnerDir,'pi-sessions');let homes=null;",
-  "try{if(fs.lstatSync(piRoot).isDirectory())homes=fs.readdirSync(piRoot).map(d=>path.join(piRoot,d,'pi-home'))}catch{}",
+  "try{if(fs.lstatSync(piRoot).isDirectory())homes=fs.readdirSync(piRoot).map(d=>path.join(piRoot,d))}catch{}",
   "if(homes){out.pi={state:'unreadable'};",
   "const skip=new Set(['node_modules','pnpm','.rustup','.cargo','cache','.cache','node-compile-cache','.npm']);",
   "const files=[];let visited=0;",
-  "const walk=(d,depth,inSessions)=>{if(depth>8)return;let es;try{es=fs.readdirSync(d,{withFileTypes:true})}catch{return}",
+  "const walk=(d,depth)=>{if(depth>8)return;let es;try{es=fs.readdirSync(d,{withFileTypes:true})}catch{return}",
   "for(const e of es){if(++visited>50000)return;const p=path.join(d,e.name);",
-  "if(e.isDirectory()){if(!skip.has(e.name))walk(p,depth+1,inSessions||e.name==='sessions')}",
-  "else if(e.isFile()&&inSessions&&e.name.endsWith('.jsonl')){try{files.push({p,m:fs.statSync(p).mtimeMs})}catch{}}}};",
-  "for(const home of homes)walk(home,0,false);",
+  "if(e.isDirectory()){if(!skip.has(e.name))walk(p,depth+1)}",
+  "else if(e.isFile()&&e.name.endsWith('.jsonl')){try{files.push({p,m:fs.statSync(p).mtimeMs})}catch{}}}};",
+  "for(const home of homes)walk(home,0);",
   "files.sort((a,b)=>b.m-a.m);",
   "for(const {p} of files){let raw;try{raw=read(p,128*1024*1024)}catch{continue}if(!raw)continue;",
   "const entries=[];for(const line of raw.split(String.fromCharCode(10))){if(!line.trim())continue;",
   "try{const v=JSON.parse(line);if(v&&typeof v==='object')entries.push(v)}catch{}}",
-  "if(!entries.length||entries[0].type!=='session')continue;",
+  // Pi's session header, or at least Pi's message entries (a driver can open the file without its own header).
+  "if(!entries.length||entries[0].type!=='session'&&!entries.some(e=>e.type==='message'&&e.message&&",
+  "['assistant','user','toolResult'].includes(e.message.role)))continue;",
   "const byId=new Map();for(const e of entries)if(typeof e.id==='string')byId.set(e.id,e);",
   "const last=entries[entries.length-1];let chain=entries;",
   "if(typeof last.id==='string'){chain=[];const seen=new Set();",
