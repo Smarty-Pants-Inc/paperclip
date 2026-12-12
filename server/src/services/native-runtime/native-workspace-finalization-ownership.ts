@@ -311,7 +311,16 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
                 eq(workspaceOperations.executionWorkspaceId, remoteReference.workspaceId),
                 sql`${workspaceOperations.metadata}#>>'{finalizeOwner,bootId}' = ${prior.controllerBootId}`,
               )).orderBy(sql`${workspaceOperations.updatedAt} desc`).limit(1);
-              const state = await proveControllerInstance(input.db, prior.controllerBootId, attempt?.updatedAt ?? null);
+              // A retained repair stamps no finalize attempt. Its owner receipt names this boot, and this run's
+              // latest operation on the workspace (its save or recovery receipt) is the boot's last touch of it.
+              const [retainedTouch] = attempt || !input.retainedRepairActionId ? [] : await input.db
+                .select({ updatedAt: workspaceOperations.updatedAt }).from(workspaceOperations).where(and(
+                  eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.heartbeatRunId, input.runId),
+                  eq(workspaceOperations.issueId, run.issueId!),
+                  eq(workspaceOperations.executionWorkspaceId, remoteReference.workspaceId),
+                )).orderBy(sql`${workspaceOperations.updatedAt} desc`).limit(1);
+              const state = await proveControllerInstance(input.db, prior.controllerBootId,
+                attempt?.updatedAt ?? retainedTouch?.updatedAt ?? null);
               if (state === "live" || state === "grace") return { acquired: false, reason: "busy" } as const;
               const reason = state === "fenced" ? "controller_fenced" as const : state === "stopped" ? "controller_stopped" as const : pidProof;
               if (reason) {
@@ -414,6 +423,15 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           eq(issueRecoveryActions.cause, NATIVE_WORKSPACE_OWNER_UNVERIFIED),
           eq(issueRecoveryActions.fingerprint, nativeSha256({ runId: input.runId, owner: rawPrior })),
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        ));
+        // A retained repair waits on its own action (RC-50). The proof resumes it as a board confirmation would.
+        if (stopProof && run.issueId && input.retainedRepairActionId) await input.db.update(issueRecoveryActions).set({
+          evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{workspaceOwnerRecovery,state}', '"resuming"'::jsonb)`,
+          updatedAt: new Date(),
+        }).where(and(
+          eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, run.issueId),
+          eq(issueRecoveryActions.id, input.retainedRepairActionId),
+          sql`${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' = 'operator_required'`,
         ));
         finishAcquisition();
         actionPromise = action(ownership);
