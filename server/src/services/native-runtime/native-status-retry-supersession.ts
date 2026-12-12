@@ -161,13 +161,13 @@ async function resumesPersonStoppedRun(db: Db, run: { companyId: string; id: str
   return previous?.sessionIdAfter === current.sessionIdBefore && personStoppedRun(db, { companyId: run.companyId, id: previous.id });
 }
 
-async function ranNoFailedTool(db: Db, run: { companyId: string; id: string }) {
-  const body = (key: string) => sql`coalesce(${heartbeatRunEvents.payload} #>> ${`{prpEvent,payload,${key}}`}, ${heartbeatRunEvents.payload} ->> ${key})`;
-  const [failed] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+async function ranNoToolOfItsOwn(db: Db, run: { companyId: string; id: string }) {
+  const name = sql`coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,name}', ${heartbeatRunEvents.payload} ->> 'name', '')`;
+  const [used] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    eq(heartbeatRunEvents.eventType, "tool.execution.completed"),
-    sql`(lower(${body("status")}) in ('failed', 'error', 'cancelled', 'canceled', 'interrupted', 'aborted') or ${body("exitCode")} <> '0')`)).limit(1);
-  return !failed;
+    inArray(heartbeatRunEvents.eventType, ["tool.execution.started", "tool.execution.completed"]),
+    sql`${name} not in ('paperclip_finish', 'paperclip_block')`)).limit(1);
+  return !used;
 }
 
 export async function withoutStoppedRunRetry(db: Db, input: { companyId: string; runId: string; decision: NativeStatusDecision }) {
@@ -177,6 +177,6 @@ export async function withoutStoppedRunRetry(db: Db, input: { companyId: string;
   const run = { companyId: input.companyId, id: input.runId };
   if (await personStoppedRun(db, run)) return { ...input.decision, effects: input.decision.effects.filter(effect => !held(effect)) };
   const environmentRetry = (effect: Effect) => effect.kind === "schedule_retry" && effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE;
-  if (!input.decision.effects.some(environmentRetry) || !await resumesPersonStoppedRun(db, run) || !await ranNoFailedTool(db, run)) return input.decision;
+  if (!input.decision.effects.some(environmentRetry) || !await resumesPersonStoppedRun(db, run) || !await ranNoToolOfItsOwn(db, run)) return input.decision;
   return { ...input.decision, effects: input.decision.effects.filter(effect => !environmentRetry(effect)) };
 }
