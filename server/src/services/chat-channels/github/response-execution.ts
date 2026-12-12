@@ -24,6 +24,8 @@ const STATUS_TEXT = {
   ended: "This turn ended without publishing a final response. See the Paperclip task for details.",
   stopped: "This turn stopped before completing. See the Paperclip task for details.",
 } as const;
+/** The status of a request whose run published its review check (githubRunPublishedReviewCheck). */
+export const GITHUB_HANDLED_STATUS_TEXT = STATUS_TEXT.handled;
 
 const finished = (status: string | undefined) => (FINISHED_RUN_STATUSES as readonly string[]).includes(status ?? "");
 
