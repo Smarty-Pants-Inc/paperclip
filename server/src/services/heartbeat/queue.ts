@@ -50,6 +50,7 @@ import { notifyChatResponseAvailability } from "../chat-response-availability.js
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
@@ -3923,6 +3924,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
+          let modelCorrection: PiChatModelRetrySelection | undefined;
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -3970,6 +3972,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: agent.companyId, issueId,
                 actorId: retry.actorId, actorSource: retry.actorSource }))
                 return declineRetry("retry_authority_denied", "The user who requested Retry can no longer change this task.");
+              modelCorrection = retry.modelCorrection;
               if (retry.boardMessageOrigin) {
                 const origin = await readTaskRetryBoardMessageOrigin(tx as unknown as Db, { companyId: agent.companyId,
                   issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
@@ -4230,6 +4233,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               companyId: issue.companyId, issueId: issue.id, requestId: opts.taskRetryRequestId!,
               sourceRunId: readNonEmptyString(enrichedContextSnapshot.previousRunId)!,
             })) return { kind: "deferred" as const };
+          }
+          const [modelRetryChat] = modelCorrection ? await tx.select({ generation: issues.conversationSessionGeneration,
+            overrides: issues.assigneeAdapterOverrides }).from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))) : [];
+          if (modelCorrection && (modelRetryChat?.generation !== modelCorrection.sessionGeneration ||
+              issue.conversationAgentId !== agentId || agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc")) {
+            await writeDeferredExecutionWait(tx as unknown as Db, { companyId: issue.companyId, requestId: opts.taskRetryRequestId! },
+              { reason: "retry_source_changed", message: "The chat or its provider changed before Retry could start." },
+              { replace: true, publications: issueActivityPublications });
+            return { kind: "deferred" as const };
           }
           const issueStateGuard = opts.issueStateGuard;
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
@@ -5652,7 +5664,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           const owedBySource = personRetryQuestionSource
             ? await (await import("../fresh-continuation-retry-fold.js")).personRetryOwedQuestionIds(tx as unknown as Db,
-              { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource }) : null;
+              { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource,
+                ...(modelCorrection ? { unstopped: true } : {}) }) : null;
+          if (modelCorrection && !owedBySource?.length) {
+            await writeDeferredExecutionWait(tx as unknown as Db, { companyId: issue.companyId, requestId: opts.taskRetryRequestId! },
+              { reason: "retry_source_changed", message: "There is no longer an unanswered message for this Retry." },
+              { replace: true, publications: issueActivityPublications });
+            return { kind: "deferred" as const };
+          }
           const retryQuestionCommentIds = owedBySource ?? [];
           const newRun = await freshRecovery.admitFresh({
             receipt: {
@@ -5669,6 +5688,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             allowRunCoalescing: opts.allowRunCoalescing,
+            retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
             queuedCommentRequestId: opts.queuedCommentRequestId,
@@ -5704,6 +5724,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          if (modelCorrection) {
+            // Like Send, the admitted turn saves the choice to this chat, not to the agent.
+            // The click also remains on the run's own receipt so a later edit can't change this turn.
+            const chatOverrides = applyPiChatModelCorrection(modelRetryChat?.overrides, modelCorrection.resolvedModel, modelCorrection.effort);
+            const updated = await issuesSvc.updateForCompany(issue.id, issue.companyId,
+              { assigneeAdapterOverrides: chatOverrides }, tx, issueActivityPublications, issuePostCommitActions);
+            if (!updated) throw conflict("The chat changed before Retry could start.");
+          }
           if (personRetryQuestionSource && (owedBySource !== null || !personRetryQuestionSource.unstopped)) await (await import("../native-runtime/native-status-retry-supersession.js"))
             .retireNativeStatusRetriesContinuedBy(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunIds: [personRetryQuestionSource.sourceRunId] });
 

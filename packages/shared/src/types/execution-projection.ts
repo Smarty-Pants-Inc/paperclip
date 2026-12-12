@@ -167,6 +167,8 @@ export interface TaskInterruptionPresentation {
   };
   /** With `userAction: "choose_model"`: the configured model id the provider rejected. */
   rejectedModel?: string;
+  /** This saved Agent Chat turn can be retried with a different model, not unchanged. */
+  canRetryWithModel?: true;
   /** A persisted Retry admission wait, normalized to public text by the server. */
   retryWait?: { reason: string; message: string };
   intentId: string | null;

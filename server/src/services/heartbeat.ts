@@ -1,4 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
+import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
@@ -2654,11 +2655,20 @@ export function heartbeatService(
         context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
       }
       const wakeCommentId = deriveCommentId(context, null);
+      const modelCorrection = issueId && context.wakeReason === "task_retry"
+        ? await timePreparation("issue_context", () => readRunPiChatModelCorrection(db, { run, issueId }))
+        : null;
+      if (modelCorrection && (!issueContext || issueContext.conversationUserId !== modelCorrection.actorId ||
+          issueContext.conversationAgentId !== agent.id || issueContext.assigneeAgentId !== agent.id ||
+          issueContext.conversationSessionGeneration !== modelCorrection.sessionGeneration ||
+          agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc")) {
+        throw conflict("The chat or its provider changed before Retry could start.");
+      }
       let issueAssigneeOverrides =
         issueContext && issueContext.assigneeAgentId === agent.id
-          ? parseIssueAssigneeAdapterOverrides(
-              normalizePiIssueModelSelection(agent, issueContext.assigneeAdapterOverrides),
-            )
+          ? parseIssueAssigneeAdapterOverrides(normalizePiIssueModelSelection(agent, modelCorrection
+              ? applyPiChatModelCorrection(issueContext.assigneeAdapterOverrides, modelCorrection.resolvedModel, modelCorrection.effort)
+              : issueContext.assigneeAdapterOverrides))
           : null;
       validatePiRunSelection(agent, issueAssigneeOverrides);
       const experimentalInstanceSettings =

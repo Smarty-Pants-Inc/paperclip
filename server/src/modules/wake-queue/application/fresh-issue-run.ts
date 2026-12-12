@@ -79,6 +79,8 @@ type FreshIssueRunInput = {
   contextSnapshot: Record<string, unknown>;
   resolveSessionIdBefore(): Promise<string | null>;
   continuationAttempt: number;
+  /** A model correction repeats the saved turn, not newly queued input. */
+  retryOnlySource?: boolean;
   explicitContinuationRunId: string | null;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
@@ -124,7 +126,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       issueId: issue.id,
       agentId,
       handoffRunId,
-      receiptScope: canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId)
+      receiptScope: !input.retryOnlySource && (canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId))
         ? { kind: "all" }
         : exactWakeId ? { kind: "exact", wakeId: exactWakeId } : null,
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
@@ -143,7 +145,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const { handoffAgentId, candidates } = await readCandidates();
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 

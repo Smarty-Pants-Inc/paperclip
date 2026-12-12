@@ -197,6 +197,9 @@ export async function loadLatestInterruptionRuns(
         else false end`,
       rejectedModel: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
         then ${boundedJsonString(sql`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'provider'->'model'`, 200)} end`,
+      piChatModelRetrySource: sql<boolean>`coalesce(${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
+        and ${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}' = 'pi_rpc'
+        and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${reqIssue.conversationSessionGeneration}::text, false)`,
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
