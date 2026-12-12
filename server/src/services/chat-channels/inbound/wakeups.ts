@@ -14,7 +14,7 @@ import { issueService } from "../../issues.js";
 import { forbidden } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { queueIssueAssignmentWakeup } from "../../issue-assignment-wakeup.js";
-import { isGitHubAutomaticDelivery, acknowledgeGitHubWakeup, assertGitHubWakePullHead, GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, type GitHubWakeLabelCheck } from "../github/wake-authority.js";
+import { isGitHubAutomaticDelivery, acknowledgeGitHubWakeup, GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, type GitHubWakeLabelCheck } from "../github/wake-authority.js";
 import { githubInboundWakeAdmission, recoverGitHubSteeredWake, steerGitHubInboundWake } from "../github/inbound-steering.js";
 import { inboundWakeScope, type createInboundWakeAuthority } from "./wakeup-authorization.js";
 import type { createInboundAttachments } from "../inbound-attachments.js";
@@ -26,6 +26,8 @@ type WakeupOptions = Pick<ReturnType<typeof createInboundWakeAuthority>, "author
   redactError: (error: unknown) => string;
   fetchImpl: typeof globalThis.fetch;
   readonly heartbeat: IssueAssignmentWakeupDeps;
+  /** Fork: before a person's message on a pull request wakes the agent, confirm its head is in the base repository. */
+  assertGitHubPullHead?: (context: { endpoint: Pick<EndpointRow, "id" | "companyId">; conversation: { externalThreadId: string }; resource: { metadata: unknown } | null }) => Promise<void>;
 };
 export function createInboundWakeups(db: Db, options: WakeupOptions) {
   const { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl } = options;
@@ -380,7 +382,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       // Automatic events carry the head in their saved context; a person's
       // message on a pull request is checked against GitHub before work.
       if (context.endpoint.provider === "github" && !isGitHubAutomaticDelivery(context.delivery))
-        await assertGitHubWakePullHead(db, fetchImpl, context);
+        await options.assertGitHubPullHead?.(context);
       if (context.endpoint.provider === "github") githubAdmission = await githubInboundWakeAdmission(db, context.issue);
       await queueIssueAssignmentWakeup({
         heartbeat: options.heartbeat,
