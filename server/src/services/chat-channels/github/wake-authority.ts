@@ -4,6 +4,7 @@ import type { GitHubAutomaticEventContext } from "@paperclipai/shared";
 import { HttpError } from "../../../errors.js";
 import { githubBotRepositoryClient } from "../../chat-github-client.js";
 import { githubAutomaticAdmission } from "../../chat-github-events.js";
+import { githubHeadIsOutsideRepository } from "../../chat-github-review-policy.js";
 import { githubResponseCommentService } from "../../chat-github-response-comments.js";
 import { chatWakeAuthorityDenied } from "../inbound/wakeup-authorization-error.js";
 import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
@@ -37,7 +38,7 @@ export async function readCurrentGitHubWakeLabels(db: Db, fetchImpl: typeof fetc
   const github = await githubBotRepositoryClient(db, target.companyId, target.endpointId, target.repositoryId, fetchImpl);
   const repositoryPath = target.repository.split("/").map(encodeURIComponent).join("/");
   let pull: {
-    number?: number; state?: string; head?: { sha?: string };
+    number?: number; state?: string; head?: { sha?: string; repo?: { full_name?: unknown } | null };
     base?: { repo?: { id?: number; full_name?: string } };
     labels?: { name?: unknown }[];
   };
@@ -51,6 +52,11 @@ export async function readCurrentGitHubWakeLabels(db: Db, fetchImpl: typeof fetc
   }
   const repository = pull?.base?.repo;
   const labels = Array.isArray(pull?.labels) ? pull.labels.map(label => label?.name) : null;
+  // The head's repository as GitHub reports it now: a head in a fork never wakes the agent.
+  const headRepository = pull?.head?.repo === null ? null
+    : typeof pull?.head?.repo?.full_name === "string" ? pull.head.repo.full_name.toLowerCase() : undefined;
+  if (githubHeadIsOutsideRepository(target.repository, headRepository))
+    throw chatWakeAuthorityDenied("automatic_policy");
   if (pull?.number !== target.pullNumber || pull.state !== "open" || pull.head?.sha !== target.headSha ||
     String(repository?.id) !== target.repositoryId || typeof repository?.full_name !== "string" ||
     repository.full_name.toLowerCase() !== target.repository.toLowerCase() ||
