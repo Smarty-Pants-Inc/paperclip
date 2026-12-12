@@ -5,7 +5,8 @@ import { persistActivity } from "../activity-log.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
 import {
-  findNativePredecessorRetirementUnproven, isPortHolderRecoveryBlocked, readPredecessorRetirementFallback, REPLACE_BEFORE_REUSE_KEY,
+  findNativePredecessorRetirementUnproven, isPortHolderRecoveryBlocked, portHolderRecheckUntil, readPredecessorRetirementFallback,
+  REPLACE_BEFORE_REUSE_KEY,
   REPLACE_BEFORE_REUSE_SCHEMA,
   type PredecessorRetirementFallback, type ReplaceBeforeReuseMarker,
 } from "../native-runtime/predecessor-retirement.js";
@@ -70,7 +71,8 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
     return { version: 1 as const, providerWorkStarted: false as const, predecessorRunId: failure.predecessorRunId,
       replacedProviderLeaseIds, ...(current.runtimeMode === "native" && !beforeProviderTurn &&
         retirement?.predecessorRunId && retirement.providerLeaseId ? { cause: retirement.code } : {}),
-      ...(retirement && isPortHolderRecoveryBlocked(retirement) ? { recheckHolder: true as const } : {}) };
+      ...(retirement && isPortHolderRecoveryBlocked(retirement) ? { recheckHolder: true as const,
+        ...(portHolderRecheckUntil(retirement) ? { recheckUntil: portHolderRecheckUntil(retirement)! } : {}) } : {}) };
   });
 }
 

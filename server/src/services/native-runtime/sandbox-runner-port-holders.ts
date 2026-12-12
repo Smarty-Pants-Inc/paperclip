@@ -5,6 +5,7 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { persistActivity } from "../activity-log.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { orphanRunnerDeadlineEnabled, settleOrphanRunnerDeadline, type OrphanRunnerDeadlineStop } from "./orphan-runner-deadline.js";
 import { NativePredecessorRetirementUnprovenError, PORT_HOLDER_RECOVERY_BLOCKED_REASON } from "./predecessor-retirement.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
 
@@ -247,15 +248,28 @@ export async function retireSandboxRunnerPortHolders(input: {
     // Runner holds nothing; otherwise the next attempt rechecks it later. (An idle-looking state file does not
     // prove a started turn ended: an orphan's outbox can be empty while its provider is still alive.)
     const failedOwner = FAILED_HOLDER_RUN_STATUSES.has(owner.status);
-    const blockedProof = !failedOwner || owner.agentId !== input.agentId || !holder.idle ? null
+    let blockedProof: "no_provider_work" | "deadline" | null = !failedOwner || owner.agentId !== input.agentId || !holder.idle ? null
       : !await hasNativeExecutionStartEvidence(input.db, { companyId: input.companyId, id: holder.runId })
         ? "no_provider_work" : null;
+    // Behind a switch (smarty-dev#24907): an orphan whose turn never ends is stopped at its deadline, after its
+    // session was copied off the box and read back. Before the deadline, or without one, the refusal stays.
+    let deadline: OrphanRunnerDeadlineStop | null = null;
+    if (failedOwner && !blockedProof && owner.agentId === input.agentId && orphanRunnerDeadlineEnabled()) {
+      const holderRunId = holder.runId;
+      deadline = await settleOrphanRunnerDeadline(input.db, { companyId: input.companyId, agentId: input.agentId,
+        retiringRunId: input.runId, holderRunId, holder, runner: input.runner, providerLeaseId: input.providerLeaseId,
+        onLog: input.onLog, refuse: recheckUntil => new NativePredecessorRetirementUnprovenError(holderRunId, input.providerLeaseId,
+          Object.assign(new Error(`runner_port_holder_${PORT_HOLDER_RECOVERY_BLOCKED_REASON}`), recheckUntil ? { recheckUntil } : {})) });
+      blockedProof = "deadline";
+    }
     if (failedOwner && !blockedProof) throw unproven(PORT_HOLDER_RECOVERY_BLOCKED_REASON);
     if (!failedOwner && (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle)) {
       throw unproven("owner_not_settled");
     }
     let outcome: "stopped" | "killed" = "stopped";
     let probe = await probeHolder(input.runner, holder, "TERM");
+    // A frozen holder handles its pending TERM once thawed.
+    if (deadline) await deadline.thaw();
     if (probe === "alive") probe = await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500);
     if (probe === "alive") {
       outcome = "killed";
@@ -267,17 +281,19 @@ export async function retireSandboxRunnerPortHolders(input: {
       companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
       action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: input.runId, runId: input.runId,
       details: { holderRunId: holder.runId, holderRunnerInstanceId: holder.runnerInstanceId, holderStatus: owner.status, outcome,
-        providerLeaseId: input.providerLeaseId, ...(blockedProof ? { holderErrorCode: owner.errorCode, proof: blockedProof } : {}) },
+        providerLeaseId: input.providerLeaseId, ...(blockedProof ? { holderErrorCode: owner.errorCode, proof: blockedProof } : {}),
+        ...(deadline ? { deadline: deadline.deadline, sessionCopy: deadline.copy } : {}) },
     });
     // The blocked run's own record names who stopped its Runner, and why that was safe.
     if (blockedProof) await persistActivity(input.db, {
       companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
       action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: holder.runId, runId: holder.runId,
       details: { retiredByRunId: input.runId, holderRunnerInstanceId: holder.runnerInstanceId, outcome, proof: blockedProof,
-        providerLeaseId: input.providerLeaseId },
+        providerLeaseId: input.providerLeaseId, ...(deadline ? { deadline: deadline.deadline, sessionCopy: deadline.copy } : {}) },
     });
-    await input.onLog?.("stdout",
-      `[paperclip-runner] Stopped the finished run ${holder.runId}'s idle Runner that still held this sandbox's Runner port (${outcome}).\n`)
+    await input.onLog?.("stdout", deadline
+      ? `[paperclip-runner] Stopped the failed run ${holder.runId}'s Runner at its deadline, after copying its session (${outcome}).\n`
+      : `[paperclip-runner] Stopped the finished run ${holder.runId}'s idle Runner that still held this sandbox's Runner port (${outcome}).\n`)
       .catch(() => undefined);
     retired.push(holder.runId);
   }

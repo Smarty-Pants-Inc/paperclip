@@ -38,6 +38,9 @@ type Reference = Binding & {
 type Row = typeof nativeHarnessBackups.$inferSelect;
 type OfflineOwner = { kind: "offline_migration"; companyId: string; issueId: string; runId: string;
   writersStopped: true; terminalFailureOnly?: true };
+/** A failed run's orphan Runner, copied before it is stopped at its deadline (orphan-runner-deadline.ts). */
+export type OrphanRunnerCopyOwner = { kind: "orphan_runner"; companyId: string; agentId: string; issueId: string;
+  runId: string; retiringRunId: string };
 type InactiveSource = { root: string; manifestSha256: string; scopeDigest: string;
   normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
 function fail(reason: string): never { throw new Error(`native_harness_storage_${reason}`); }
@@ -101,9 +104,17 @@ export async function nativeHarnessBackupOwner(db: Db, input: { companyId: strin
   if (!row || !row.leaseOwner && (row.phase !== "committed" || !row.resultId)) fail("owner_missing");
   return { ...input, authorityRunId: input.runId, leaseOwner: row!.leaseOwner, generation: row!.controllerGeneration } satisfies NativeRunnerCheckpointFenceOwner;
 }
-async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner,
-  inactiveSource?: InactiveSource, signal?: AbortSignal) {
+async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner
+  | OrphanRunnerCopyOwner, inactiveSource?: InactiveSource, signal?: AbortSignal) {
   if (inactiveSource && "kind" in owner) fail("prestage_requires_runtime_owner");
+  if ("kind" in owner && owner.kind === "orphan_runner") {
+    // The copy is evidence of a run that already ended in failure; it settles and resumes nothing.
+    const [run] = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, owner.runId), eq(heartbeatRuns.companyId, owner.companyId),
+        eq(heartbeatRuns.agentId, owner.agentId), eq(heartbeatRuns.nativeIssueId, owner.issueId))).for("share");
+    if (!run?.finishedAt || !["failed", "timed_out", "interrupted"].includes(run.status)) fail("orphan_owner_changed");
+    return;
+  }
   if ("kind" in owner && owner.kind === "settled_native_harness_backup") {
     await (await import("./native-harness-preservation-source.js")).assertSettledNativeHarnessBackupSource(tx as unknown as Db, owner, signal);
     return;
@@ -196,7 +207,8 @@ export async function assertNativeHarnessBackupOwner(db: Db, owner: NativeRunner
 }
 
 type PersistNativeHarnessBackupInput = {
-  db: Db; storage: StorageService; owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner;
+  db: Db; storage: StorageService; owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner
+    | OrphanRunnerCopyOwner;
   scopeDigest: string; root: string; signal?: AbortSignal; maxArchiveBytes?: number;
   inactiveSource?: { normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
   providerArtifacts?: NativeProviderArtifactSource;
