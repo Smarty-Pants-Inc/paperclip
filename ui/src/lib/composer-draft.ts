@@ -56,6 +56,36 @@ function readStoppedBody(draftKey: string, id: string): string | undefined {
   return row?.id === id && typeof row.body === "string" ? row.body : undefined;
 }
 
+/** Park a confirmed return without replacing the editor or its pending send. */
+export function parkRestoredCommentDraft(draftKey: string, comment: RestoredCommentDraft): boolean {
+  if (!comment.id || !comment.body) return false;
+  try {
+    const key = stoppedKey(draftKey, comment.id);
+    const value = JSON.stringify({ id: comment.id, body: comment.body });
+    const previous = localStorage.getItem(key);
+    if (previous !== null && previous !== value) return false;
+    localStorage.setItem(key, value);
+    return localStorage.getItem(key) === value;
+  } catch { return false; }
+}
+
+export function loadParkedCommentDrafts(draftKey: string): RestoredCommentDraft[] {
+  const drafts: RestoredCommentDraft[] = [];
+  const prefix = stoppedPrefix(draftKey);
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(prefix)) continue;
+      try {
+        const id = decodeURIComponent(key.slice(prefix.length));
+        if (key !== stoppedKey(draftKey, id)) continue;
+        const body = readStoppedBody(draftKey, id);
+        if (body) drafts.push({ id, body });
+      } catch { /* A malformed copy must not block other returns. */ }
+    }
+  } catch { /* Storage unavailable. */ }
+  return drafts;
+}
+
 /** Place returns by what the box holds when they arrive. Earlier returns still
  * whole at the top keep the sent order; otherwise new returns go above everything. */
 function mergeStoppedDraft(draftKey: string, body: string, existing: string[], order: string[], added: ReadonlyMap<string, string>, offset = 0) {
@@ -73,7 +103,7 @@ function saveIncludedComments(draftKey: string, body: string, ids = includedComm
 }
 
 /** Only an explicit discard or a confirmed send can release these IDs. */
-export function discardStoppedCommentDrafts(draftKey: string, ids = includedComments.get(draftKey) ?? []) {
+export function discardStoppedCommentDrafts(draftKey: string, ids: readonly string[] = includedComments.get(draftKey) ?? []) {
   for (const id of ids) {
     try { localStorage.removeItem(stoppedKey(draftKey, id)); } catch { /* Retain on failure. */ }
   }
@@ -100,12 +130,7 @@ export function restoreStoppedCommentDrafts(
     const included = includedComments.get(draftKey) ?? [];
     const added = new Map<string, string>();
     for (const comment of comments) {
-      const key = stoppedKey(draftKey, comment.id);
-      const value = JSON.stringify({ id: comment.id, body: comment.body });
-      const previous = localStorage.getItem(key);
-      if (previous !== null && previous !== value) return null;
-      localStorage.setItem(key, value);
-      if (localStorage.getItem(key) !== value) return null;
+      if (!parkRestoredCommentDraft(draftKey, comment)) return null;
       added.set(comment.id, comment.body);
     }
     // The full receipt also orders copies already acknowledged by another tab.

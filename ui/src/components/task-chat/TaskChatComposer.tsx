@@ -561,10 +561,27 @@ export function TaskChatComposer({
       requestOwner: pending.requestOwner,
     });
   }
+  const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
-    restoreStoppedMessages: (comments, orderedIds) => {
+    takeBackWithdrawnSubmission: (attemptId, authorUserId) => {
+      if (!draftKey || creation || queuedEdit || submittingRef.current ||
+        uncertainSubmission?.attemptId !== attemptId || draftOwner !== authorUserId ||
+        loadDraftSubmission(draftKey)?.attemptId !== attemptId ||
+        uncertainSubmission.requestOwner !== authorUserId) return false;
+      // The retained draft already has the text, next draft, and upload receipts.
+      // A withdrawal ends replay, but must not consume any of that draft.
+      clearDraftSubmission(draftKey, attemptId);
+      if (loadDraftSubmission(draftKey)?.attemptId === attemptId) return false;
+      settledSubmissionIds.current.add(JSON.stringify([draftKey, attemptId]));
+      setUncertainSubmission(null);
+      return true;
+    },
+    restoreStoppedMessages: (comments, orderedIds, options) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
+      if (options?.onlyWhenEmpty && (queuedEditBackupRef.current || bodyRef.current || attachmentsRef.current.length)) {
+        return [];
+      }
       const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
       if (!restored) return [];
       bodyRef.current = restored.body;
@@ -582,16 +599,9 @@ export function TaskChatComposer({
       return !draftKey || loadDraft(draftKey).includes(submittedBody);
     },
   }));
-  // A cancellation can return while the original POST is still settling.
-  // Its page owner keeps the text visible and retries custody when this box
-  // becomes available; never acknowledge it while a submission owns the draft.
-  useLayoutEffect(() => {
-    if (draftKey && !creation && !queuedEdit && !submitting && !uncertainSubmission) onRestoreReady?.();
-  }, [draftKey, creation, queuedEdit, submitting, uncertainSubmission, onRestoreReady]);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedEditRef = useRef(queuedEdit);
   queuedEditRef.current = queuedEdit;
-  const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   const previousQueuedEditIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -717,6 +727,13 @@ export function TaskChatComposer({
     window.addEventListener("beforeunload", flushDraft);
     return () => window.removeEventListener("beforeunload", flushDraft);
   }, [draftKey]);
+
+  // Notify after restoring the draft that was set aside for a queued edit.
+  // Clearing a draft can also make room for a parked cancellation return.
+  const hasDraftInput = Boolean(body || attachments.length);
+  useEffect(() => {
+    if (draftKey && !creation && !queuedEdit && !submitting && !uncertainSubmission) onRestoreReady?.();
+  }, [draftKey, creation, queuedEdit, submitting, uncertainSubmission, hasDraftInput, onRestoreReady]);
 
   const canAcceptFiles =
     !pause &&
@@ -1406,8 +1423,9 @@ export function TaskChatComposer({
     if (!isCurrentAccount()) return "pending";
     const submission = uncertainSubmission;
     const request = replayableRequest(submission, draftOwner);
-    if (!submission || !request || !onAdd) return "rejected";
     const taskKey = draftKey;
+    if (!submission || !request || !onAdd ||
+      settledSubmissionIds.current.has(JSON.stringify([taskKey, submission.attemptId]))) return "rejected";
     const args = [
       request.body,
       request.reopen,
