@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
-import { conflict, forbidden, notFound, HttpError } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
 import { adoptSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
@@ -346,7 +346,10 @@ function admitTaskRetry(input: TaskRetryRequest) {
         throw conflict("This agent no longer uses the provider that refused the model.");
       const resolvedModel = resolvePiChatModelCorrection(agent, issue.assigneeAdapterOverrides, input.modelCorrection);
       if (resolvedModel === provider.model) throw conflict("Choose a different model before retrying this message.");
-      modelCorrection = { ...input.modelCorrection, resolvedModel, sessionGeneration: issue.conversationSessionGeneration };
+      modelCorrection = piChatModelRetrySelectionSchema.safeParse({
+        ...input.modelCorrection, resolvedModel, sessionGeneration: issue.conversationSessionGeneration,
+      }).data;
+      if (!modelCorrection) throw unprocessable("Choose a valid provider/model before retrying this message.");
     }
     const versionBlock = (await claudeCodeRetryBlocks(db, issue.companyId, [{
       issueId: issue.id,
