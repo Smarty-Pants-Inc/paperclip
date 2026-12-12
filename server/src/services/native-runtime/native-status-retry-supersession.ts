@@ -1,6 +1,6 @@
 import { agentWakeupRequests, heartbeatRuns, personStopReceipts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 import { personStopOutcome } from "../person-stop-result.js";
@@ -149,8 +149,22 @@ export async function retireStoppedNativeStatusRetry(db: Db, wake: typeof agentW
 const STOP_HELD_RETRY_CAUSES = [NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_ENVIRONMENT_BLOCKER_CODE,
   NATIVE_AGENT_BLOCKER_CONTINUATION_CODE];
 
+async function resumesPersonStoppedRun(db: Db, run: { companyId: string; id: string }) {
+  const [current] = await db.select({ agentId: heartbeatRuns.agentId, nativeSessionId: heartbeatRuns.nativeSessionId,
+    sessionIdBefore: heartbeatRuns.sessionIdBefore, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+  if (!current?.nativeSessionId || !current.sessionIdBefore) return false;
+  const [previous] = await db.select({ id: heartbeatRuns.id, sessionIdAfter: heartbeatRuns.sessionIdAfter }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, current.agentId),
+      eq(heartbeatRuns.nativeSessionId, current.nativeSessionId), lt(heartbeatRuns.createdAt, current.createdAt)))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  return previous?.sessionIdAfter === current.sessionIdBefore && personStoppedRun(db, { companyId: run.companyId, id: previous.id });
+}
+
 export async function withoutStoppedRunRetry(db: Db, input: { companyId: string; runId: string; decision: NativeStatusDecision }) {
   const held = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && STOP_HELD_RETRY_CAUSES.includes(effect.cause);
-  if (!input.decision.effects.some(held) || !await personStoppedRun(db, { companyId: input.companyId, id: input.runId })) return input.decision;
+  if (!input.decision.effects.some(held)) return input.decision;
+  const run = { companyId: input.companyId, id: input.runId };
+  if (!await personStoppedRun(db, run) && !await resumesPersonStoppedRun(db, run)) return input.decision;
   return { ...input.decision, effects: input.decision.effects.filter(effect => !held(effect)) };
 }
