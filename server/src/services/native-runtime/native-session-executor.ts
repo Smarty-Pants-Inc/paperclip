@@ -14411,7 +14411,7 @@ async function executePaperclipNativeSessionAttempt(
       });
       await trace.measure("runner.port_holders.retire", () => executionContext ? executionContext.wait(retirePortHolders) : retirePortHolders());
     }
-    assertNoStopBeforeProviderSession(input.execution.binding.runId);
+    if (!existingWarmSession) assertNoStopBeforeProviderSession(input.execution.binding.runId);
     nativeSessionExecuteStartedAtMs = Date.now();
     native = await trace.measure(
       "native.session.execute",
@@ -19992,7 +19992,7 @@ async function createRunnerdBackendWithinSessionClaim(
         reuseRetainedRunner: sandboxLeaseAcquisition?.outcome === "resumed", targetPlatformArtifactVerified: remoteOpenCodeArtifacts !== null || remotePiCompanion !== null || useBundledRemoteImageAssets || targetMatchedCodexArtifact || remoteClaude,
         tryFixedRunnerArtifact: sandboxLeaseAcquisition?.outcome === "created",
         trace: input.trace, onLog: input.onLog,
-        assertStartupActive: () => assertNoStopBeforeProviderSession(input.execution.binding.runId),
+        assertStartupActive: input.retainedWarmAttachment ? undefined : () => assertNoStopBeforeProviderSession(input.execution.binding.runId),
         providerPackRoots: requiresRemoteProviderPack && stagedRemoteProviderPackRoot
           ? [stagedRemoteProviderPackRoot, "/opt/paperclip-runner/provider-pack"] : undefined,
       })
