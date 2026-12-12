@@ -1,6 +1,4 @@
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch, remoteRecoveryAllocationTerminated } from "../native-runtime/remote-recovery-lease-mismatch.js";
-import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { holdFreshSuccessorOfFencedOwner } from "../native-runtime/foreign-warm-owner.js";
 import { shouldResetTaskSessionForWake } from "./run-state.js";
 import { recordRetiredRunnerSandboxTerminated } from "../native-runtime/native-runner-retirement.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
@@ -179,7 +177,7 @@ export interface HeartbeatWorkspacePreparationInput {
   services: {
     workspaceWorkers?: WorkspaceWorkers;
     envOrchestrator: Pick<ReturnType<typeof environmentRunOrchestrator>, "resolveEnvironment" | "acquireForRun" | "confirmWorkspaceTaskPlacement" | "realizeForRun" | "releaseForRun"
-      | "planPredecessorStop" | "arbitratePredecessorStop">;
+      | "planPredecessorStop" | "arbitratePredecessorStop" | "fencedWarmOwnerBeforeFreshSession">;
     executionWorkspacesSvc: Pick<ReturnType<typeof executionWorkspaceService>, "create" | "update" | "getStoredById" | "bindTaskWorkspace" | "prepareTaskRepositoriesForAdmission" | "assertTaskRepositoryPublicationAllowed" | "prepareConfiguredRepositoryCopy" | "assertTaskRepositoryRecoveryBinding">;
     workspaceOperationsSvc: Pick<ReturnType<typeof workspaceOperationService>, "createRecorder">;
     resolveWorkspaceForRun: WorkspaceResolver["resolveWorkspaceForRun"];
@@ -1754,6 +1752,11 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       // An ordinary acquisition whose newest predecessor stop is still pending
       // chooses its box only after the wrapper arbitrates that stop outside this
       // fence, then resumes here in a fresh one (#22515).
+      if (!predecessorStopArbitration && !workspaceAcquisition && !retainedSandbox && !("reattachRemoteLease" in acquisitionRequest)
+        && shouldResetTaskSessionForWake(run.contextSnapshot)) {
+        const fencedOwnerHold = await envOrchestrator.fencedWarmOwnerBeforeFreshSession?.(acquisitionRequest);
+        if (fencedOwnerHold) throw fencedOwnerHold;
+      }
       const sourceScope = !predecessorStopArbitration && !workspaceAcquisition && !retainedSandbox
         && !("reattachRemoteLease" in acquisitionRequest) ? currentWorkspaceSourceScope() : null;
       const predecessorStop = sourceScope ? await envOrchestrator.planPredecessorStop?.(acquisitionRequest) ?? null : null;
@@ -1886,12 +1889,6 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
     const workspaceRealization = realizationResult.workspaceRealization;
     const executionTarget = realizationResult.executionTarget;
-    const warmHandoff = parseObject(parseObject(activeEnvironmentLease.lease.metadata).reusableLeasePredecessor);
-    if (crossProcessWorkEnabled() && typeof warmHandoff.previousRunId === "string" && warmHandoff.successorRunId === run.id
-      && activeEnvironmentLease.lease.providerLeaseId && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox") {
-      await holdFreshSuccessorOfFencedOwner(db, { companyId: run.companyId, priorRunId: warmHandoff.previousRunId,
-        providerLeaseId: activeEnvironmentLease.lease.providerLeaseId, freshSession: shouldResetTaskSessionForWake(run.contextSnapshot) });
-    }
     assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget });
     if (ensureTaskWorkspace && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" && executionTarget.runnerTask) {
       if (executionTarget.leaseId !== acquiredEnvironment.lease.id) throw new Error("Workspace Launcher lease changed before task admission");

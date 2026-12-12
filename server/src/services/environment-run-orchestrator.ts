@@ -23,7 +23,7 @@ import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { FOREIGN_WARM_OWNER_WAIT_MS, fenceDeadForeignWarmOwner, ForeignWarmOwnerHoldError, readForeignWarmOwner,
+import { FOREIGN_WARM_OWNER_WAIT_MS, fenceDeadForeignWarmOwner, fencedWarmOwnerHold, ForeignWarmOwnerHoldError, readForeignWarmOwner,
   requestForeignWarmOwnerRelease, type ForeignWarmOwner } from "./native-runtime/foreign-warm-owner.js";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
@@ -494,6 +494,23 @@ export function environmentRunOrchestrator(
     options.signal?.throwIfAborted();
     // Selection rechecks that this lease is still the scope's newest before the arbitration counts.
     return { deadlineAt: plan.deadlineAt, leaseId: plan.leaseId };
+  }
+
+  async function fencedWarmOwnerBeforeFreshSession(input: Parameters<typeof acquireForRun>[0]): Promise<ForeignWarmOwnerHoldError | null> {
+    if (!crossProcessWorkEnabled() || input.reattachRemoteLease || input.recoverPluginTask
+      || (!input.persistedExecutionWorkspace && !input.issueId)) return null;
+    try {
+      const { environment } = await resolveRunEnvironment(input);
+      if (environment.driver !== "sandbox" || environment.config.reuseLease !== true) return null;
+      const newest = await newestScopedReusableLease(db, { companyId: input.companyId, environmentId: environment.id,
+        heartbeatRunId: input.heartbeatRunId, agentId: input.agentId, issueId: input.issueId,
+        executionWorkspaceId: input.persistedExecutionWorkspace?.id ?? null });
+      if (!newest?.runId || !newest.providerLeaseId) return null;
+      return await fencedWarmOwnerHold(db, { companyId: input.companyId, priorRunId: newest.runId, providerLeaseId: newest.providerLeaseId });
+    } catch (error) {
+      logger.warn({ err: error, runId: input.heartbeatRunId }, "fenced warm owner check failed; acquiring as before");
+      return null;
+    }
   }
 
   async function arbitrateForeignWarmOwner(plan: PredecessorStopPlan, owner: ForeignWarmOwner,
@@ -1163,6 +1180,7 @@ export function environmentRunOrchestrator(
     acquireForRun,
     planPredecessorStop,
     arbitratePredecessorStop,
+    fencedWarmOwnerBeforeFreshSession,
     confirmWorkspaceTaskPlacement,
     realizeForRun,
     releaseForRun,

@@ -160,13 +160,12 @@ async function readFencedWarmOwner(db: Db, input: { companyId: string; runId: st
   return closesBy.getTime() > Date.now() ? { ...row, bootId: row.bootId, closesBy } : null;
 }
 
-export async function holdFreshSuccessorOfFencedOwner(db: Db, input: {
-  companyId: string; priorRunId: string; providerLeaseId: string; freshSession: boolean;
-}): Promise<void> {
-  if (!input.freshSession) return;
+export async function fencedWarmOwnerHold(db: Db, input: {
+  companyId: string; priorRunId: string; providerLeaseId: string;
+}): Promise<ForeignWarmOwnerHoldError | null> {
   const owner = await readFencedWarmOwner(db, { companyId: input.companyId, runId: input.priorRunId });
-  if (!owner) return;
-  throw new ForeignWarmOwnerHoldError({ runId: input.priorRunId, bootId: owner.bootId, providerLeaseId: input.providerLeaseId,
+  if (!owner) return null;
+  return new ForeignWarmOwnerHoldError({ runId: input.priorRunId, bootId: owner.bootId, providerLeaseId: input.providerLeaseId,
     closesBy: owner.closesBy, stamp: { controllerPid: null, controllerHostHash: null, controllerProcessStartedAt: null, updatedAt: new Date() } },
   "owner_dead_unproven");
 }
