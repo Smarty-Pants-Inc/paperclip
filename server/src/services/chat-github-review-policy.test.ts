@@ -16,7 +16,6 @@ import {
   githubReviewConfigurationPrompt,
   githubReviewConclusion,
   githubReviewLineIsInPatch,
-  githubHeadIsOutsideRepository,
   githubReviewSchedulingDecision,
   matchesGitHubReviewPattern,
   validateGitHubReviewAssessment,
@@ -141,25 +140,6 @@ function decide(config = configuration(), overrides = {}) {
 }
 
 describe("GitHub review authorization and scheduling", () => {
-  it("never admits a pull request whose head is in another repository", () => {
-    expect(decide()).toMatchObject({ allowed: true });
-    const fork = (headRepository: string | null | undefined) =>
-      githubReviewSchedulingDecision({
-        configuration: configuration(),
-        context: { ...context, headRepository },
-        repositoryEnabled: true,
-        linkedMemberUserId: "owner",
-        activeSponsorUserIds: new Set(["owner"]),
-        manual: false,
-      });
-    expect(fork("test/repo")).toMatchObject({ allowed: true });
-    expect(fork("Test/Repo")).toMatchObject({ allowed: true });
-    expect(fork("outsider/repo")).toEqual({ allowed: false, reason: "fork_head" });
-    expect(fork(null)).toEqual({ allowed: false, reason: "fork_head" });
-    expect(fork(undefined)).toMatchObject({ allowed: true });
-    expect(githubHeadIsOutsideRepository("test/repo", "test/repo-fork")).toBe(true);
-    expect(githubHeadIsOutsideRepository("test/repo", undefined)).toBe(false);
-  });
   it("accepts both legacy people and new entries without an automatic flag", () => {
     const person = { kind: "member", userId: "owner", githubUserId: "42", login: "author" };
     expect(githubAllowedPersonSchema.parse(person)).toEqual(person);

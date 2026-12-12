@@ -14,7 +14,7 @@ import { issueService } from "../../issues.js";
 import { forbidden } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { queueIssueAssignmentWakeup } from "../../issue-assignment-wakeup.js";
-import { isGitHubAutomaticDelivery, acknowledgeGitHubWakeup, GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, type GitHubWakeLabelCheck } from "../github/wake-authority.js";
+import { isGitHubAutomaticDelivery, acknowledgeGitHubWakeup, assertGitHubWakePullHead, GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, type GitHubWakeLabelCheck } from "../github/wake-authority.js";
 import { githubInboundWakeAdmission, recoverGitHubSteeredWake, steerGitHubInboundWake } from "../github/inbound-steering.js";
 import { inboundWakeScope, type createInboundWakeAuthority } from "./wakeup-authorization.js";
 import type { createInboundAttachments } from "../inbound-attachments.js";
@@ -377,6 +377,10 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       });
       if (context.delivery.state !== "processed")
         throw new Error("chat_inbound_wakeup_acceptance_not_committed");
+      // Automatic events carry the head in their saved context; a person's
+      // message on a pull request is checked against GitHub before work.
+      if (context.endpoint.provider === "github" && !isGitHubAutomaticDelivery(context.delivery))
+        await assertGitHubWakePullHead(db, fetchImpl, context);
       if (context.endpoint.provider === "github") githubAdmission = await githubInboundWakeAdmission(db, context.issue);
       await queueIssueAssignmentWakeup({
         heartbeat: options.heartbeat,

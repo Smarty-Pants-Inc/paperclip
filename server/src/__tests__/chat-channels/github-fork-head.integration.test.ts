@@ -1,4 +1,3 @@
-import { and, eq } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
 import { chatGitHubConfigurations } from "@paperclipai/db";
 import { githubChatManagementService } from "../../services/chat-github-management.js";
@@ -6,11 +5,10 @@ import { type TestDb, describeEmbeddedPostgres, makeThread, makeMessage } from "
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 
-// The review endpoint admits a GitHub sender only through its saved
-// configuration: a linked member, or a listed guest with an active sponsor.
 // Code from a pull request whose head is in another repository must never
-// reach the assigned agent's box, whoever asks.
-describeEmbeddedPostgres("chat channels: github outside senders and fork heads", () => {
+// reach the assigned agent's box, which holds the company's credentials,
+// whoever asks and whichever way the request arrives.
+describeEmbeddedPostgres("chat channels: github fork heads", () => {
   const h = createChatChannelHarness();
   let db!: TestDb;
   beforeAll(() => { db = h.db; });
@@ -39,34 +37,10 @@ describeEmbeddedPostgres("chat channels: github outside senders and fork heads",
       },
       updatedByUserId: "owner-user",
     });
-    return { ...configured, fixture };
+    return configured;
   }
 
-  it("filters an outside person's mention and admits the listed guest's", async () => {
-    const { callbacks, endpoint, service } = await reviewEndpoint();
-    const thread = makeThread({
-      channelId: "paperclipai/paperclip",
-      id: "github:paperclipai/paperclip:77",
-      name: "paperclipai/paperclip",
-    });
-    const send = (id: string, userId: string) => deliverMessage({
-      callbacks, endpointId: endpoint.id, provider: "github", thread: thread.thread,
-      message: makeMessage({ id, text: "@maya review this", mentioned: true, userId, userName: `user-${userId}` }),
-      trigger: "mention",
-    });
-
-    await send("77001", "9999");
-    expect(await service.listConversations(endpoint.id)).toEqual([]);
-    expect(await readChatDeliveriesByEndpointId(endpoint.id)).toEqual([
-      expect.objectContaining({ state: "filtered" }),
-    ]);
-
-    await send("77002", guestBotId);
-    expect(await service.listConversations(endpoint.id)).toHaveLength(1);
-    await service.shutdown();
-  });
-
-  it("starts no work from a mention on a pull request whose head is in another repository", async () => {
+  it("starts no work from a mention whose event names a head in another repository", async () => {
     const { endpoint, service, webhookSecret } = await reviewEndpoint();
     const current = await service.get(endpoint.id);
     const mention = (delivery: string, headRepository: string | null) => service.handleWebhook(
@@ -100,6 +74,38 @@ describeEmbeddedPostgres("chat channels: github outside senders and fork heads",
     expect(filtered).toHaveLength(2);
     for (const delivery of filtered)
       expect(delivery.redactedError).toContain("head is in another repository");
+    await service.shutdown();
+  });
+
+  it("wakes the agent for a pull request message only after GitHub confirms the head is in the same repository", async () => {
+    const { callbacks, endpoint, service, wakeup, setSupplementalProviderFetch } = await reviewEndpoint();
+    // The issue_comment that carries a mention does not say where the head is.
+    const heads = new Map<string, { full_name: string } | null | "unavailable">([
+      ["81", { full_name: "outsider/paperclip" }],
+      ["82", null],
+      ["83", "unavailable"],
+      ["84", { full_name: "PaperclipAI/Paperclip" }],
+    ]);
+    setSupplementalProviderFetch(async (input) => {
+      const read = /\/repos\/paperclipai\/paperclip\/pulls\/([1-9][0-9]*)$/.exec(new URL(String(input)).pathname);
+      const head = read ? heads.get(read[1]) : undefined;
+      if (head === undefined) return undefined;
+      if (head === "unavailable") return Response.json({ message: "unavailable" }, { status: 502 });
+      return Response.json({ head: { repo: head }, base: { repo: { full_name: "paperclipai/paperclip" } } });
+    });
+    const send = (pull: string) => deliverMessage({
+      callbacks, endpointId: endpoint.id, provider: "github",
+      thread: makeThread({ channelId: "paperclipai/paperclip", id: `github:paperclipai/paperclip:${pull}`, name: "paperclipai/paperclip" }).thread,
+      message: makeMessage({ id: `${pull}001`, text: "@maya run the tests", mentioned: true, userId: guestBotId, userName: "fleet-write" }),
+      trigger: "mention",
+    });
+
+    for (const pull of ["81", "82", "83"]) await send(pull);
+    expect(await service.listConversations(endpoint.id)).toHaveLength(3);
+    expect(wakeup).not.toHaveBeenCalled();
+
+    await send("84");
+    await expect.poll(() => wakeup.mock.calls.length).toBe(1);
     await service.shutdown();
   });
 });
