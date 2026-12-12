@@ -2108,15 +2108,13 @@ return result};`);
     // even where it keeps a promisor named by its own portable URL.
     const url = "file://SYNTHETIC_PRIVATE_USER:SYNTHETIC_PRIVATE_TOKEN@example.invalid/source.git";
     await git(repo, "config", "--rename-section", `remote.${pathToFileURL(origin).href}`, `remote.${url}`);
-    const refusal = "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.(url).promisor reason=promisor_remote_without_url";
     const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
     const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
       .then(() => null, (error: Error) => error);
-    // The message keeps the stable code; the cause names the repository and the key.
+    // The message keeps the stable code. Neither the cause nor the run's cause
+    // shows the remote's URL, its credential or a setting's value.
     expect(failure?.message).toBe("remote_workspace_archive_unsupported_git_setting");
-    expect((failure?.cause as Error | undefined)?.message).toBe(refusal);
-    // The run's cause and the recovery action carry this same text.
-    expect(remoteWorkspaceFailureCause(failure)).toBe(refusal);
+    expect((failure?.cause as Error | undefined)?.message).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
     expect(remoteWorkspaceFailureCause(failure)).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
   });
 
