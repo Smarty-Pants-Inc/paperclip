@@ -85,6 +85,8 @@ export function registerGitHubTerminalResponseWork(
           coalesce(${chatActions.result}->>'statusNotice', 'true') <> 'false'
           and coalesce((${chatActions.result}->>'revisitAfter')::timestamptz, '-infinity'::timestamptz) <= now()
           and ${latestIssueRun.createdAt} > (${chatActions.result}->>'versionAt')::timestamptz
+          -- The parked run version is saved at millisecond precision.
+          and date_trunc('milliseconds', ${latestIssueRun.createdAt}::timestamptz) > coalesce((${chatActions.result}->>'revisitParkedAt')::timestamptz, '-infinity'::timestamptz)
           and exists (select 1 from ${chatMessageLinks} sl join ${heartbeatRuns} q on q.id = ${latestIssueRun.id}
               and q.company_id = ${chatActions.companyId}
             where sl.company_id = ${chatActions.companyId} and sl.endpoint_id = ${chatActions.endpointId}

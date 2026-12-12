@@ -186,7 +186,9 @@ export async function writeGitHubResponseComment(
   if (providerVersion && Date.parse(providerVersion) > versionAt.getTime()) throw conflict("A newer GitHub response has already been published");
   const sameRequest = !shared || previous?.body?.includes(requestResponseMarker(source)) === true;
   const alreadyFinal = sameRequest && holdsPublishedResponse(previous?.body);
-  if (replacesStatus && alreadyFinal) throw conflict("This GitHub response is already final");
+  // Whichever request published it (the main PR comment is shared), an answer
+  // is never replaced by a later run's write.
+  if (replacesStatus && holdsPublishedResponse(previous?.body)) throw conflict("This GitHub response is already final");
   const body = `${projectSafeChatPublicationText(input.body)}\n\n${marker}${shared ? `\n${requestResponseMarker(source)}` : ""}\n<!-- paperclip-response-version:${versionAt.toISOString()} -->${input.status ? `\n${statusMarker}` : ""}${input.final ? "\n<!-- paperclip-response-state:final -->" : ""}`;
   const preserved = previous && (previous.body === body || (input.acknowledgement && (sameRequest || (shared && previous.body?.includes("<!-- paperclip-response-state:final -->")))) || (alreadyFinal && !input.final) ||
     (input.preserveFinal && holdsPublishedResponse(previous.body)) || (input.status && holdsPublishedResponse(previous.body))) ? previous : null;
@@ -286,11 +288,23 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           throw conflict("GitHub reply is still being resolved");
         }
         if (execution.presentationPending) return;
+        // A status notice settles the request only for the run it reports on;
+        // a later run of the same request settles it again, once per run.
+        const laterRun = mayHoldStatusNotice(existing.result) && !!execution.runCreatedAt &&
+          execution.runCreatedAt.getTime() > Date.parse(String(existing.result?.versionAt)) &&
+          !(execution.runCreatedAt.getTime() <= Date.parse(String(existing.result?.revisitParkedAt ?? "")));
         if (isMainPullResponse(source) && execution.passiveResponseWait) {
           // Preserve the shared assessment when this exact run intentionally waits
-          // without publishing. Retire only its request acknowledgement.
+          // without publishing. Retire only its request acknowledgement, or, for
+          // a revisited status notice, park this run version without a write.
           await lease.commit(async tx => {
             await notifyChatResponseAvailability(tx, { companyId: source.endpoint.companyId, deliveryId });
+            if (laterRun) {
+              await tx.update(chatActions).set({ result: { ...existing.result, revisitParkedAt: execution.runCreatedAt!.toISOString() },
+                updatedAt: new Date() }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId),
+                eq(chatActions.status, existing.status), sql`${chatActions.result}->>'final' = 'true'`));
+              return;
+            }
             await tx.update(chatActions).set({ status: "cancelled",
               result: { ...existing.result, final: true, code: "passive_response_wait" }, updatedAt: new Date(),
             }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId),
@@ -298,10 +312,6 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           });
           return;
         }
-        // A status notice settles the request only for the run it reports on;
-        // a later run of the same request settles it again.
-        const laterRun = mayHoldStatusNotice(existing.result) && !!execution.runCreatedAt &&
-          execution.runCreatedAt.getTime() > Date.parse(String(existing.result?.versionAt));
         if (existing.result?.final === true && !laterRun) return existing.result.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         if (execution.paused && existing.status === "processed" && existing.result?.id && existing.result?.pausedVersion === execution.version)
           return existing.result.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
@@ -493,6 +503,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
             coalesce(${chatActions.result}->>'statusNotice', 'true') <> 'false'
             and coalesce((${chatActions.result}->>'revisitAfter')::timestamptz, '-infinity'::timestamptz) <= now()
             and r.created_at > (${chatActions.result}->>'versionAt')::timestamptz
+            -- The parked run version is saved at millisecond precision.
+            and date_trunc('milliseconds', r.created_at) > coalesce((${chatActions.result}->>'revisitParkedAt')::timestamptz, '-infinity'::timestamptz)
             and exists (select 1 from ${chatMessageLinks} sl where sl.company_id = ${chatActions.companyId}
               and sl.endpoint_id = ${chatActions.endpointId} and sl.delivery_id = ${chatActions.deliveryId}
               and sl.direction = 'inbound' and ${runWokeForComment(sql`r`, sql`sl.comment_id`)})))
