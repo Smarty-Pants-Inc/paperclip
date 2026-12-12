@@ -91,6 +91,7 @@ import { CHAT_CONTROL_RECOVERY_ADMISSION_KEY } from "../chat-control-recovery-st
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../native-runtime/native-active-runs.js";
 import type { issueService } from "../issues.js";
 import { buildPlanReviewContext } from "../plan-review-context.js";
+import { responseInteractionIdsForWake } from "../../modules/run-dispatch/index.js";
 import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown } from "@paperclipai/adapter-utils/server-utils";
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
@@ -683,7 +684,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         });
       }
     } else {
-      const interactionId = readNonEmptyString(context.interactionId);
       const interactionResponses = context[
         EXTERNAL_CHAT_QUESTION_RESPONSE_KEY
       ]
@@ -703,18 +703,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             issueId: issueRef.id,
             runId: run.id,
             agentId: agent.id,
-            interactionIds: Array.isArray(context.interactionIds)
-              ? [
-                  ...new Set([
-                    ...(interactionId ? [interactionId] : []),
-                    ...context.interactionIds.filter(
-                      (id): id is string => typeof id === "string",
-                    ),
-                  ]),
-                ]
-              : interactionId
-                ? [interactionId]
-                : [],
+            interactionIds: responseInteractionIdsForWake(context),
           }));
       const runnerAdapterConfig = parseObject(agent.adapterConfig);
       const managedProfile =
