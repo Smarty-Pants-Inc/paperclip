@@ -2092,6 +2092,34 @@ return result};`);
     expect(await fs.readFile(outside, "utf8")).toBe("outside sentinel\n");
   });
 
+  it("names the repository and the key when a promisor remote named by its URL has no url key", async () => {
+    // The scratch repository an agent makes with `git init` and
+    // `git fetch --depth 1 --filter=blob:none <URL> <commit>`: Git records
+    // remote.<URL>.promisor and remote.<URL>.partialclonefilter, and no url key.
+    const origin = await repository(); await git(origin, "config", "uploadpack.allowFilter", "true");
+    await git(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
+    const commit = (await git(origin, "rev-parse", "HEAD")).stdout.trim();
+    const repo = path.join(workspace, "work", "fork");
+    await fs.mkdir(repo, { recursive: true });
+    await git(repo, "init", "-q");
+    await git(repo, "fetch", "-q", "--depth", "1", "--filter=blob:none", pathToFileURL(origin).href, commit);
+    // Name the promisor by a made-up URL with a credential. The refusal must name
+    // the key, never the URL. A file URL is not portable, so the save refuses it
+    // even where it keeps a promisor named by its own portable URL.
+    const url = "file://SYNTHETIC_PRIVATE_USER:SYNTHETIC_PRIVATE_TOKEN@example.invalid/source.git";
+    await git(repo, "config", "--rename-section", `remote.${pathToFileURL(origin).href}`, `remote.${url}`);
+    const refusal = "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.(url).promisor reason=promisor_remote_without_url";
+    const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
+    const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
+      .then(() => null, (error: Error) => error);
+    // The message keeps the stable code; the cause names the repository and the key.
+    expect(failure?.message).toBe("remote_workspace_archive_unsupported_git_setting");
+    expect((failure?.cause as Error | undefined)?.message).toBe(refusal);
+    // The run's cause and the recovery action carry this same text.
+    expect(remoteWorkspaceFailureCause(failure)).toBe(refusal);
+    expect(remoteWorkspaceFailureCause(failure)).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
+  });
+
   it("identifies a timed-out preparation without exposing transport output or retrying it", async () => {
     const { remote, execute } = target();
     const resolveGitAuth = vi.fn(async () => null);
