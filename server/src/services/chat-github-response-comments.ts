@@ -305,7 +305,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         pausedVersion = execution.paused ? execution.version : undefined;
         requestRunning = execution.running;
         requestPaused = execution.paused;
-        preserveFinal = execution.reply === "confirmed";
+        preserveFinal = execution.reply === "confirmed" || execution.reviewCheck;
         onlyExisting = preserveFinal && !existing.result?.id;
         finalBody = execution.body;
         finalVersionAt = execution.versionAt;
