@@ -171,6 +171,7 @@ export interface HeartbeatRuntimeExecutionInput {
     persistedExecutionWorkspace: typeof executionWorkspaces.$inferSelect | null;
     executionWorkspace: RealizedExecutionWorkspace;
     executionTarget: Selection["workspace"]["executionTarget"];
+    githubLauncherTarget?: NativeSessionInput["githubLauncherTarget"];
     workspaceOperationRecorder: ReturnType<ReturnType<typeof workspaceOperationService>["createRecorder"]>;
     nativeWorkspaceSync: Selected["nativeWorkspaceSync"];
     workspaceRestoreSource: Parameters<typeof recordLegacyWorkspaceRestoreFailure>[3] | null;
@@ -824,6 +825,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               },
               onTaskDispatched: markDispatchStarted,
               runnerExecutionTarget: executionTarget,
+              githubLauncherTarget: input.workspace.githubLauncherTarget,
               runnerIngressAuthorized: isRunnerIngressAuthorized(
                 nativeRuntimeResolution,
               ),
