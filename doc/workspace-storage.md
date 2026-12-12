@@ -220,6 +220,19 @@ provider cannot confirm the command's result, the failure is the provider's
 unconfirmed-result error instead. Re-creatable data, such as a full clone of a
 large Git repository, keeps saves fast when it lives outside the workspace.
 
+A save of an unchanged tree does not read the files again. After a full capture
+during which the tree did not change, the sandbox keeps the capture's receipt,
+its manifest and a fingerprint of the tree's metadata in
+`.paperclip-runtime/workspace-capture-cache`. The fingerprint records every
+entry's path, mode, size, modification and change times, device, inode, link
+count and link target, Git internals included. It is kept only if no entry
+changed in the 2 seconds before the capture. The next save fingerprints the tree
+again. On an exact match it offers the kept receipt, and the server accepts it
+only when it names the committed parent snapshot exactly: same manifest digest,
+archive hash and size. That save then reuses the parent snapshot without a
+capture, transfer or upload. Any other case, including a new sandbox restored
+from a snapshot, runs the full capture.
+
 Loading an encrypted saved snapshot cancels its storage request after five
 minutes without incoming bytes, including a wait for response headers. Incoming
 bytes renew that idle deadline, so a large download can take longer while it
