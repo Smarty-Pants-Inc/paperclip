@@ -14,7 +14,7 @@ export function resetProcessRunAdmissionForTests(): void {
   runAdmissionClosed = false;
 }
 
-export type ReattachOutcome = "reached" | "given_up";
+export type ReattachOutcome = "reached" | "reached_elsewhere" | "given_up";
 export const REATTACH_FAILURE_THRESHOLD_MS = 150_000;
 export type ReattachPhaseEndReason = "nothing_to_reattach" | "all_settled" | "cap_reached";
 export type ReattachClaimableReason = "handed_over" | "owner_gone" | "lease_expired";
