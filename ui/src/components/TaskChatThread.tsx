@@ -690,6 +690,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   hiddenQueuedCommentIds?: ReadonlySet<string>;
   /** Local send identities of queue discards confirmed by the server. */
   discardedQueuedRequestIds?: ReadonlySet<string>;
+  onStopDeferredRun?: (runId: string) => Promise<void>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
   conversationMode?: boolean;
@@ -1981,7 +1982,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // invalidated by this event can show their relationship; the socket can't.
     if (status === "failed" || status === "timed_out") return;
     if (event.companyId === companyId && event.type === "heartbeat.run.status" &&
-      typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId))
+      typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) &&
+      (runs.some((run) => run.id === runId) || queuedMessageQueue?.targetRunId === runId || statusSend?.deferredRunId === runId))
       setTerminalStatuses((current) => new Map(current).set(runId, status));
   });
   // Recovery owns status, never a predecessor's saved activity or reply.
@@ -4593,6 +4595,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [statusSend, setStatusSend] = useState<{
     scope: typeof historyKey; clientRequestId: string; atMs: number; agentId: string | null;
     runIds: Set<string>;
+    deferredRunId?: string;
   } | null>(null);
   // Status is readable even when this viewer cannot Stop. Execution authority
   // and the existing Stop/Send controls remain unchanged; an ended attempt or
@@ -5048,6 +5051,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !startupBlocked &&
     !tailRunId &&
     (props.retryPreparing || runnerPreparing || pendingWorkMessage);
+  // A deferred receipt can name the earlier turn before the live-run read.
+  // Discard ends the send, not that turn. Keep only its exact Stop target
+  // until normal live controls take over or we learn that it ended.
+  const deferredRunId = statusSend?.deferredRunId;
+  const deferredRun = deferredRunId ? linkedRunMetaById.get(deferredRunId) : undefined;
+  const retireDeferredStop = !!deferredRunId && (!!liveRun || liveSeenRef.current.has(deferredRunId) ||
+    isTerminalIssueStatus(issueStatus) || isUserStop(deferredRunId) || stopMarkerRunIds.has(deferredRunId) ||
+    isTerminalRunStatus(terminalStatuses.get(deferredRunId) ?? deferredRun?.status) ||
+    (observedRunId === deferredRunId && (observedRunEnded || isTerminalRunStatus(props.interruption?.observedRunStatus))) ||
+    deferredRun?.execution?.phase === "finishing" || hasVisibleRunAnswer(comments, deferredRunId, deferredRun?.resultJson));
+  useLayoutEffect(() => {
+    if (retireDeferredStop) setStatusSend(current => current && current === statusSend
+      ? { ...current, deferredRunId: undefined } : current);
+  }, [retireDeferredStop, statusSend]);
+  const stopDeferredRun = props.onStopDeferredRun;
+  const stopEarlierTurn = deferredRunId && !retireDeferredStop && !startupBlocked && stopDeferredRun &&
+    statusSend.scope === historyKey && props.discardedQueuedRequestIds?.has(statusSend.clientRequestId)
+    ? async () => {
+        await stopDeferredRun(deferredRunId);
+        setStatusSend(current => current === statusSend ? null : current);
+      }
+    : undefined;
   const handleCancelRun = useMemo(() => {
     if (!onCancelRun || (liveRun ? tailEnded || tailHasFinalResponse : !optimisticRunnerStartup)) return undefined;
     return async () => {
@@ -6049,6 +6074,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             }
                             if (!onDiscardQueuedComment)
                               throw new Error("Discard is unavailable.");
+                            const target = queuedMessageQueue?.state === "deferred" && queuedMessageQueue.queueId
+                              ? queuedMessageQueue.targetRunId : null;
+                            const requestId = queuedMessageQueue?.entries.find(entry => entry.comment.id === commentId)?.comment.clientRequestId;
+                            if (conversationMode && target && requestId && !liveRun) {
+                              setStatusSend(current => current?.clientRequestId === requestId
+                                ? { ...current, deferredRunId: target } : current);
+                            }
                             await onDiscardQueuedComment(commentId, revision);
                             if (queuedEdit?.commentId === commentId)
                               setQueuedEdit(null);
@@ -6068,7 +6100,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !comment.id.startsWith("optimistic-")
                           ).map((comment) => comment.clientRequestId!))}
-                          onStop={handleCancelRun}
+                          onStop={stopEarlierTurn ?? handleCancelRun}
                           confirmedStoppedRunIds={confirmedStoppedRunIds}
                           stopPending={stoppingReply}
                           stopScope={stopScope}

@@ -2901,6 +2901,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              onStopDeferredRun: conversationMode && onStopResponse && issueAssigneeAgentId ? async (runId: string) => {
+                const agent = agentMap.get(issueAssigneeAgentId);
+                if (agent?.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "grok_bot") {
+                  await stopGrokWork.mutateAsync({ id: runId, agentId: agent.id });
+                } else {
+                  await onStopResponse(runId);
+                }
+              } : undefined,
               earlierNativeFailedRunId,
               onFailureNoticeChange,
               taskRetryControl,
