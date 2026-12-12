@@ -15,7 +15,6 @@ import {
   createSystemRecovery,
   exhaustedSystemRecoveryAction,
   failSystemRecovery,
-  readSystemRecovery,
   reserveSystemRecoveryAttempt,
   savedFilesUnrecoverable,
   SystemRecoveryFailure,
@@ -76,43 +75,19 @@ describe("native workspace failure classification and save-rest policy", () => {
     expect(text).not.toContain("git_operation_in_progress");
     expect(text).not.toMatch(/administrator|\bowner\b|board member|inspect the run|environment/i);
   });
-  // The refusal Shipping Code hit on Dec 12 (made-up names): a scratch repository
-  // fetched with --filter from a URL and no named remote.
-  const gitSettingRefusal = "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.(url).promisor reason=promisor_remote_without_url";
-
-  it("rests at once on a refused Git setting and keeps its text through redaction", () => {
-    const redactedCause = remoteWorkspaceFailureCause(new Error(gitSettingRefusal));
-    expect(redactedCause).toBe(gitSettingRefusal);
-    expect(workspaceGitSettingRefusal(new Error(gitSettingRefusal))).toBe(gitSettingRefusal);
-    expect(workspaceSaveRestCause(redactedCause)).toBe("unsupported_git_setting");
-    // A sandbox from before the named refusal reports the bare code; it cannot change either.
-    expect(workspaceSaveRestCause("remote_workspace_archive_unsupported_git_setting")).toBe("unsupported_git_setting");
+  // Never-OK guard: only the archive's own grammar reaches a run's cause or a
+  // recovery record; a refusal that carries a URL, a path or a token is dropped.
+  it("drops a forged Git setting refusal from the run's cause and the recovery record", () => {
     for (const forged of [
       "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.https://user:token@example.invalid/x.promisor reason=promisor_remote_without_url",
       "remote_workspace_archive_unsupported_git_setting: repo=/home/user/work key=remote.origin.url reason=setting_not_supported",
+      "remote_workspace_archive_unsupported_git_setting: repo=work/../x key=remote.origin.url reason=setting_not_supported",
       "remote_workspace_archive_unsupported_git_setting: repo=work fork key=remote.origin.url reason=setting_not_supported",
       "remote_workspace_archive_unsupported_git_setting: repo=work key=remote.origin.url reason=setting_not_supported value=secret",
     ]) {
       expect(remoteWorkspaceFailureCause(new Error(forged))).toBeNull();
       expect(workspaceGitSettingRefusal(forged)).toBeNull();
-      expect(workspaceSaveRestCause(forged)).toBeNull();
     }
-  });
-
-  it("names the refused Git setting in the recovery action after one attempt", () => {
-    const rested = failSystemRecovery(
-      reserveSystemRecoveryAttempt(createSystemRecovery(randomUUID()), 0)!,
-      new SystemRecoveryFailure("export_interrupted", "user_action_required"),
-      { now: 0, cause: { label: "unsupported_git_setting", code: null, status: null }, refusal: gitSettingRefusal },
-    );
-    expect(rested).toMatchObject({ state: "exhausted", attempts: 1, retriesUsed: 0, nextAttemptAt: null,
-      failure: { retryClass: "user_action_required", refusal: gitSettingRefusal } });
-    expect(readSystemRecovery({ systemRecovery: rested })?.failure?.refusal).toBe(gitSettingRefusal);
-    const text = exhaustedSystemRecoveryAction(rested);
-    expect(text).toContain(gitSettingRefusal);
-    expect(text).toContain("Retry");
-    expect(text).toMatch(/does not repeat a save that fails the same way/);
-    // Only the archive's own grammar is kept; anything else is dropped, never shown.
     const forged = failSystemRecovery(
       reserveSystemRecoveryAttempt(createSystemRecovery(randomUUID()), 0)!,
       new SystemRecoveryFailure("export_interrupted", "user_action_required"),

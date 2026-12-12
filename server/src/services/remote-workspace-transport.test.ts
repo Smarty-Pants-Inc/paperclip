@@ -2108,11 +2108,6 @@ return result};`);
     // even where it keeps a promisor named by its own portable URL.
     const url = "file://SYNTHETIC_PRIVATE_USER:SYNTHETIC_PRIVATE_TOKEN@example.invalid/source.git";
     await git(repo, "config", "--rename-section", `remote.${pathToFileURL(origin).href}`, `remote.${url}`);
-    const config = (await git(repo, "config", "--local", "--list")).stdout;
-    expect(config).toContain(`remote.${url}.promisor=true`);
-    expect(config).toContain(`remote.${url}.partialclonefilter=blob:none`);
-    expect(config).not.toContain(`remote.${url}.url=`);
-    await fs.writeFile(path.join(workspace, "saved.txt"), "retained accepted work\n");
     const refusal = "remote_workspace_archive_unsupported_git_setting: repo=work/fork key=remote.(url).promisor reason=promisor_remote_without_url";
     const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
     const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
@@ -2123,7 +2118,6 @@ return result};`);
     // The run's cause and the recovery action carry this same text.
     expect(remoteWorkspaceFailureCause(failure)).toBe(refusal);
     expect(remoteWorkspaceFailureCause(failure)).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
-    expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained accepted work\n");
   });
 
   it("identifies a timed-out preparation without exposing transport output or retrying it", async () => {

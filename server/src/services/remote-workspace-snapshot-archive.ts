@@ -76,7 +76,7 @@ export async function workspaceArchive(input: {
     if (!parts) return "(unprintable)";
     const name = parts[2];
     const shown = name === undefined ? ""
-      : /^[A-Za-z0-9._-][A-Za-z0-9._/-]{0,63}$/u.test(name) && !name.includes("//") && !name.split("/").includes("..") ? `${name}.`
+      : name.length <= 64 && /^[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/u.test(name) ? `${name}.`
       : /[:@]/u.test(name) ? "(url)." : "(name).";
     return `${parts[1]!.toLowerCase()}.${shown}${parts[3]!.toLowerCase()}`;
   };
@@ -145,10 +145,11 @@ export async function workspaceArchive(input: {
     const raw = await read("--local", "^(remote\\..*\\.(url|pushurl|fetch|promisor|partialclonefilter)|branch\\..*\\.(remote|merge|rebase)|user\\.(name|email)|extensions\\.partialclone|core\\.(sparsecheckout|sparsecheckoutcone)|index\\.sparse)$")
       + (perWorktree.trim() === "true" ? await read("--worktree", sparsePattern) : "");
     const refuse = (key: string, reason: string) => failGitSetting(repo, key, reason);
-    // Only Git's own verdict refuses a setting. A Git child that was killed, timed
-    // out or did not start keeps its error, which recovery may retry.
+    // Only Git's own verdict refuses a setting: `check-ref-format` exits 1 for an
+    // invalid ref. Any other exit (128 when Git cannot start in the repository), a
+    // signal, a timeout or a spawn failure keeps its error, which recovery may retry.
     const gitVerdict = (refusal: () => never) => (error: { code?: unknown; killed?: unknown; signal?: unknown }) =>
-      typeof error?.code === "number" && error.killed !== true && !error.signal ? refusal() : Promise.reject(error);
+      error?.code === 1 && error.killed !== true && !error.signal ? refusal() : Promise.reject(error);
     const boolean = (key: string, value: string) => /^(true|yes|on|1|)$/iu.test(value) ? "true"
       : /^(false|no|off|0)$/iu.test(value) ? "false" : refuse(key, "value_not_boolean");
     const rows = raw.split("\0").filter(Boolean).map(row => {
@@ -969,7 +970,7 @@ export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | n
     // A refused Git setting: the repository's path in the workspace and the
     // setting's key or Git file, in the closed grammar workspaceArchive writes.
     || failure.message.length <= 640
-      && /^remote_workspace_archive_unsupported_git_setting: (?:repo=(?:\.|[A-Za-z0-9._@+-]{1,128}(?:\/[A-Za-z0-9._@+-]{1,128}){0,31})|repoHash=[a-f0-9]{12}) (?:key=(?:[a-z0-9-]{1,32}\.(?:[A-Za-z0-9._-][A-Za-z0-9._/-]{0,63}\.|\(url\)\.|\(name\)\.)?[a-z0-9-]{1,32}|\(unprintable\))|file=objects\/(?:[A-Za-z0-9._-]{1,64}(?:\/[A-Za-z0-9._-]{1,64}){0,3}|\(name\))) reason=[a-z_]{1,48}$/.test(failure.message))) {
+      && /^remote_workspace_archive_unsupported_git_setting: (?:repo=(?:\.|(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}(?:\/(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}){0,31})|repoHash=[a-f0-9]{12}) (?:key=(?:[a-z0-9-]{1,32}\.(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}){0,31}\.|\(url\)\.|\(name\)\.)?[a-z0-9-]{1,32}|\(unprintable\))|file=objects\/(?:[A-Za-z0-9._-]{1,64}(?:\/[A-Za-z0-9._-]{1,64}){0,3}|\(name\))) reason=[a-z_]{1,48}$/.test(failure.message))) {
     return failure.message;
   }
   const childText = (typeof failure.stderr === "string" ? failure.stderr : "")
