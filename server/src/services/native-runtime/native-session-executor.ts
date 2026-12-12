@@ -11130,6 +11130,11 @@ export async function closeHeldNativeTurn(runId: string): Promise<boolean> {
   }
 }
 
+/** Whether this process holds the run's provider session. After a restart it does not until recovery reattaches it. */
+export function nativeSessionAttached(runId: string) {
+  return activeNativeSessions.has(runId);
+}
+
 /** A person's Stop ends the live turn only: the stock turn interrupt, never cancel (seam 0233). */
 export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number; onlyIfHeldIdle?: boolean; expectedTurnId?: string }): Promise<{ turnId: string } | "no_turn" | null> {
   const active = activeNativeSessions.get(input.runId);
