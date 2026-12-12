@@ -7,6 +7,7 @@ import { persistActivity } from "../activity-log.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { NativePredecessorRetirementUnprovenError, PORT_HOLDER_RECOVERY_BLOCKED_REASON } from "./predecessor-retirement.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
+import { findSandboxRunnerPortOwners } from "./sandbox-runner-port-owners.js";
 
 export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   "set -eu",
@@ -112,10 +113,12 @@ async function probeHolder(runner: CommandManagedRuntimeRunner, holder: SandboxR
   return "unproven";
 }
 
-async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, runtimeRoot: string, ownSessionRoot: string) {
+async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, runtimeRoot: string, ownSessionRoot: string,
+  extraIdentities: readonly string[] = []) {
   const listed = await runner.execute({
     command: "sh",
-    args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-port-holders", runtimeRoot, ownSessionRoot],
+    // Arguments after the own session root are identity files the scan below adds to.
+    args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-port-holders", runtimeRoot, ownSessionRoot, ...extraIdentities],
     bypassSession: true,
     timeoutMs: 15_000,
   }).catch(() => null);
@@ -219,7 +222,16 @@ export async function retireSandboxRunnerPortHolders(input: {
   waitMs?: number;
   pollMs?: number;
 }): Promise<string[]> {
-  const { listed, holders } = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, input.ownSessionRoot);
+  // Never a silent pass (smarty-dev#25065): the Runners holding a listener port outside the scanned root join the list.
+  const portOwners = await findSandboxRunnerPortOwners(input.runner,
+    { runtimeRoot: input.runtimeRoot, ownSessionRoot: input.ownSessionRoot });
+  if (portOwners === null) {
+    await input.onLog?.("stderr", "[paperclip-runner] Could not list the Runners holding a listener port in this sandbox.\n")
+      .catch(() => undefined);
+  }
+  const outsideRoot = new Set(portOwners ?? []);
+  const { listed, holders } = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, input.ownSessionRoot,
+    [...outsideRoot]);
   if (!holders) {
     throw new NativePredecessorRetirementUnprovenError(null, input.providerLeaseId,
       new Error(`runner_port_holder_inventory_unavailable: exit=${listed?.exitCode ?? "none"} timedOut=${listed?.timedOut ?? false}`));
@@ -233,6 +245,13 @@ export async function retireSandboxRunnerPortHolders(input: {
     const unproven = (reason: string) => new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId,
       new Error(`runner_port_holder_${reason}`));
     if (initial === "unproven") throw unproven("unverifiable");
+    if (outsideRoot.has(holder.identityPath)) {
+      // A Runner the scan cannot see holds the port this run's Runner needs: name both paths, then decide on it
+      // exactly as on a holder the scan found (a typed refusal, or a proven retire).
+      await input.onLog?.("stderr", `[paperclip-runner] This sandbox's Runner port is held by run ${holder.runId ?? "unknown"
+      }'s Runner at ${posix.dirname(holder.identityPath)}, outside the scanned runtime root ${input.runtimeRoot}.\n`)
+        .catch(() => undefined);
+    }
     if (holder.runId && await input.retireInProcess(holder.runId)) {
       if (await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500) !== "gone") throw unproven("still_running");
       retired.push(holder.runId);
