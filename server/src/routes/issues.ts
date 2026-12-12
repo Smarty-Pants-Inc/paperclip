@@ -21157,7 +21157,8 @@ export function issueRoutes(
           "Chat comment was saved, but post-commit work was refused");
         };
         let intent = comment.chatDeliveryIntent;
-        if (intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
+        // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
+        if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
           try {
             await issueReferencesSvc.syncComment(comment.id);
