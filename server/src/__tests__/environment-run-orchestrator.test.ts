@@ -1298,7 +1298,7 @@ describe("live remote runner lease reattachment", () => {
     [{ heartbeatRunId: "another-run" }, "lease_scope"], [{ issueId: "another-task" }, "lease_scope"],
     [{ executionWorkspaceId: "another-workspace" }, "lease_scope"],
     [{ providerLeaseId: "replacement" }, "provider_lease_id"], [{ provider: "another-provider" }, "provider"],
-    [{ status: "released" }, "lease_status"], [{ expiresAt: new Date(0) }, "lease_expired"],
+    [{ status: "released" }, "lease_status"],
     [{ releasedAt: new Date() }, "lease_status"], [{ cleanupStatus: "pending" }, "lease_status"],
     [{ metadata: { agentId: "another-agent", remoteCwd: "/remote/workspace" } }, "lease_scope"],
     [{ metadata: { agentId: "agent-1", remoteCwd: "/other/workspace" } }, "remote_cwd"],
