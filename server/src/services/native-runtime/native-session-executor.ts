@@ -588,6 +588,13 @@ async function waitForNativeSessionStartup(
   }
 }
 
+function assertNoStopBeforeProviderSession(runId: string) {
+  const startup = nativeSessionStartups.get(runId);
+  if (startup?.stopRequested && startup.sessionPublished !== true && startup.providerWorkMayPrecede !== true) {
+    throw new NativeCancellationPendingRecoveryError();
+  }
+}
+
 export async function detachNativeSessionsForRestart(
   runIds: readonly string[],
   leaseOwner?: string,
@@ -14407,6 +14414,7 @@ async function executePaperclipNativeSessionAttempt(
       });
       await trace.measure("runner.port_holders.retire", () => executionContext ? executionContext.wait(retirePortHolders) : retirePortHolders());
     }
+    if (!existingWarmSession) assertNoStopBeforeProviderSession(input.execution.binding.runId);
     nativeSessionExecuteStartedAtMs = Date.now();
     native = await trace.measure(
       "native.session.execute",
@@ -19987,6 +19995,7 @@ async function createRunnerdBackendWithinSessionClaim(
         reuseRetainedRunner: sandboxLeaseAcquisition?.outcome === "resumed", targetPlatformArtifactVerified: remoteOpenCodeArtifacts !== null || remotePiCompanion !== null || useBundledRemoteImageAssets || targetMatchedCodexArtifact || remoteClaude,
         tryFixedRunnerArtifact: sandboxLeaseAcquisition?.outcome === "created",
         trace: input.trace, onLog: input.onLog,
+        assertStartupActive: input.retainedWarmAttachment ? undefined : () => assertNoStopBeforeProviderSession(input.execution.binding.runId),
         providerPackRoots: requiresRemoteProviderPack && stagedRemoteProviderPackRoot
           ? [stagedRemoteProviderPackRoot, "/opt/paperclip-runner/provider-pack"] : undefined,
       })
@@ -22249,6 +22258,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   providerPackRoots?: readonly string[];
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  assertStartupActive?: () => void;
 }) {
   const remoteTarget = input.target;
   const remoteCommandRunner = input.runner;
@@ -22414,6 +22424,7 @@ export function createRemoteNativeArtifactPreparation(input: {
       }
     };
     const prepareRunner = async () => {
+      input.assertStartupActive?.();
       const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
       if (input.tryFixedRunnerArtifact && controllerArtifactAvailable) {
         try {
@@ -22453,6 +22464,7 @@ export function createRemoteNativeArtifactPreparation(input: {
               "runner.artifact.verify_preinstalled",
               () => verifyRemoteRunner(requiredMode, preinstalledRunner),
             );
+            input.assertStartupActive?.();
             if (controllerArtifactAvailable &&
                 !await matchesControllerRunnerArtifact(preinstalledRunner)) {
               throw new Error("runner_remote_preinstalled_artifact_mismatch");
@@ -22467,12 +22479,14 @@ export function createRemoteNativeArtifactPreparation(input: {
               "stderr",
               "[paperclip-runner] using preinstalled runnerd from the sandbox image\n",
             );
-          } catch {
+          } catch (error) {
+            if (error instanceof NativeCancellationPendingRecoveryError) throw error;
             runnerArtifactPrepared = false;
           }
         }
       }
       if (!runnerArtifactPrepared) {
+        input.assertStartupActive?.();
         const sourceBinary = controllerRunnerBinary;
         if (!existsSync(sourceBinary)) {
           throw new Error("runner_remote_artifact_unavailable");
