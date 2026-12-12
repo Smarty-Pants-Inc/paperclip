@@ -722,6 +722,7 @@ export function createPostgresRunDispatchAdapter(
     const retryReasonKind = classifyRetryReasonKind(retryReason);
     // A card wake for an agent that is not the assignee: name the card when it
     // is still pending and addressed to this agent, so the gate can say why.
+    // Read in the caller's transaction, under the issue lock when it holds one.
     const cardId = readNonEmptyString(context.interactionId);
     const pendingAddressedCardId = issue && issue.assigneeAgentId !== input.agentId &&
       wakeReason === PENDING_INTERACTION_WAKE_REASON && cardId && isUuidLike(cardId) &&
@@ -1311,7 +1312,7 @@ export function createPostgresRunDispatchAdapter(
             eq(issues.executionRunId, row.id),
           ),
         );
-      if (decision.errorCode === "issue_assignee_changed") {
+      if (decision.errorCode === "issue_assignee_changed" || decision.errorCode === "interaction_addressee_cannot_run") {
         await notifyDeferredWakesForIssue(tx, { companyId: row.companyId, issueId });
       }
 
