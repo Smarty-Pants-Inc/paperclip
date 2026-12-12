@@ -78,13 +78,17 @@ export const ORPHAN_RUNNER_FACTS_SCRIPT = [
   "const ts=Date.parse(e.timestamp);const at=Number.isFinite(ts)?ts:typeof m.timestamp==='number'?m.timestamp:null;",
   // Only what Pi had written when the run failed: a result after that does not close the call that was in flight.
   "if(at===null||!(at<=failedAt))continue;",
-  "if(m.role==='assistant'&&Array.isArray(m.content)){for(const c of m.content)",
-  "if(c&&c.type==='toolCall'&&typeof c.id==='string')open.set(c.id,{name:typeof c.name==='string'?c.name.slice(0,128):null,",
-  "startedAtMs:at,timeout:c.arguments&&typeof c.arguments==='object'?c.arguments.timeout:undefined})}",
-  "else if(m.role==='toolResult'&&typeof m.toolCallId==='string')open.delete(m.toolCallId)}",
+  // Pi's own blocks (toolCall/arguments, a toolResult message), and the toolUse/tool_result spelling some writers use.
+  "const content=Array.isArray(m.content)?m.content:[];",
+  "if(m.role==='assistant'){for(const c of content){const args=c&&(c.arguments??c.input);",
+  "if(c&&['toolCall','toolUse','tool_use'].includes(c.type)&&typeof c.id==='string')open.set(c.id,",
+  "{name:typeof c.name==='string'?c.name.slice(0,128):null,startedAtMs:at,timeout:args&&typeof args==='object'?args.timeout:undefined})}}",
+  "if(m.role==='toolResult'&&typeof(m.toolCallId??m.toolUseId)==='string')open.delete(m.toolCallId??m.toolUseId);",
+  "for(const c of content){const id=c&&(c.toolCallId??c.toolUseId??c.tool_use_id);",
+  "if(c&&['toolResult','tool_result'].includes(c.type)&&typeof id==='string')open.delete(id)}}",
   "const tools=[...open.values()],tool=tools[tools.length-1]||null;",
   "out.pi={state:'read',file:path.relative(dir,p),openTool:tool&&{name:tool.name,startedAtMs:tool.startedAtMs,",
-  "timeoutSec:tool.name==='bash'&&typeof tool.timeout==='number'&&Number.isFinite(tool.timeout)&&tool.timeout>0?tool.timeout:null}};",
+  "timeoutSec:String(tool.name).toLowerCase()==='bash'&&typeof tool.timeout==='number'&&Number.isFinite(tool.timeout)&&tool.timeout>0?tool.timeout:null}};",
   "break}}",
   "process.stdout.write(JSON.stringify(out));",
 ].join("");
