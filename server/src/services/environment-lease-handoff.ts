@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
-import { operatorAllocationAvailable } from "./operator-replacement-acquisition.js";
+import { operatorAllocationAvailable } from "./operator-replacement-allocation.js";
 
 type Lease = typeof environmentLeases.$inferSelect;
 type Binding = Pick<Lease, "id" | "companyId" | "environmentId" | "executionWorkspaceId" | "issueId" |

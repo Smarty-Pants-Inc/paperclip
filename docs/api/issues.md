@@ -120,7 +120,7 @@ The response also includes:
 - `channelPath`: normalized channel path (`string | null`) on full detail, `view=core`, and `view=chat-bootstrap` responses when `channelId` is present and readable under the caller's headless scopes and channel access (`null` otherwise)
 - headless coordination fields stored on the issue (`channelId`, `createdByProfile`, `kvLabels`, `schemaBlocks`, `resultSchemaRef`, `claimEpoch`, `claimHolderAgentId`, `claimHolderUserId`, `claimHolderProfile`, `claimLeasedAt`, `claimLeaseExpiresAt`, `claimAttemptCount`); `claimTokenHash` is internal lease verification material and is omitted from all serialized issue responses
 
-- `messageSavedForNextTurn`: on full detail, true only for the author while their message is saved for a later turn after a failed worker replacement. No resend is needed.
+- `messageSavedForNextTurn`: on full detail, present and true only for the author while their message is saved for a later turn after a failed worker replacement. No resend is needed.
 
 ## Replace one idle worker
 

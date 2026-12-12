@@ -11,6 +11,7 @@ import {
   writeOperatorReplacement, type OperatorReplacement,
 } from "./operator-replacement.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
+import { operatorAllocationAvailable, operatorReplacementHeld } from "./operator-replacement-allocation.js";
 
 type Operation = typeof sandboxCreationOperations.$inferSelect;
 type Scope = { companyId: string; environmentId: string; heartbeatRunId?: string | null; issueId?: string | null;
@@ -21,18 +22,8 @@ type Scope = { companyId: string; environmentId: string; heartbeatRunId?: string
 export const replacementCreationKey = (requestId: string) => `operator-replacement:${requestId}`;
 export const replacementCreation = (operation: Operation) => operation.requestKey.startsWith("operator-replacement:");
 
-const held = sql`(custody.operator_replacement->>'phase' = 'claimed'
-  or custody.operator_replacement->>'recoveryRunId' is not null)`;
-
-/** On environment_leases, including stale predecessors naming the same box. */
-export function operatorAllocationAvailable() {
-  return sql`(${environmentLeases.operatorReplacement}->>'phase' is distinct from 'claimed'
-    and ${environmentLeases.operatorReplacement}->>'recoveryRunId' is null
-    and not exists (select 1 from environment_leases custody where ${held} and (
-    custody.id = ${environmentLeases.id} or custody.operator_replacement->>'targetLeaseId' = ${environmentLeases.id}::text
-    or (custody.provider = ${environmentLeases.provider} and ${environmentLeases.providerLeaseId} in
-      (custody.provider_lease_id, custody.operator_replacement->>'targetProviderLeaseId')))))`;
-}
+const held = operatorReplacementHeld;
+export { operatorAllocationAvailable };
 
 type Allocation = Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "environmentId" | "heartbeatRunId" | "provider" | "providerLeaseId">;
 

@@ -1184,7 +1184,6 @@ export function environmentRoutes(
     res.json(leases);
   });
 
-  const replacementPath = "/environment-leases/:leaseId/replacement";
   const replacementBody = z.object({ issueId: z.string().uuid(), requestId: z.string().uuid(),
     expectedGeneration: z.string().regex(/^[a-f0-9]{64}$/), expectedPackDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/) }).strict();
   function replacementSource(req: Request) {
@@ -1196,18 +1195,18 @@ export function environmentRoutes(
     if (!leaseId.success) throw badRequest("Invalid source lease ID");
     return leaseId.data;
   }
-  router.get(replacementPath, async (req, res) => {
+  router.get("/environment-leases/:leaseId/replacement", async (req, res) => {
     const result = await operatorReplacementRequest(db, req.actor, replacementSource(req), { kind: "inspect" });
     res.status(result.status).json(result.body);
   });
-  router.post(replacementPath, async (req, res) => {
+  router.post("/environment-leases/:leaseId/replacement", async (req, res) => {
     const source = replacementSource(req);
     const body = replacementBody.safeParse(req.body);
     if (!body.success) throw badRequest("Invalid worker replacement request");
     const result = await operatorReplacementRequest(db, req.actor, source, { kind: "request", body: body.data });
     res.status(result.status).json(result.body);
   });
-  router.post(`${replacementPath}/:requestId/cancel`, async (req, res) => {
+  router.post("/environment-leases/:leaseId/replacement/:requestId/cancel", async (req, res) => {
     const source = replacementSource(req);
     const id = z.string().uuid().safeParse(req.params.requestId);
     if (!id.success || !z.object({}).strict().safeParse(req.body ?? {}).success) throw badRequest("Invalid worker replacement cancellation");
