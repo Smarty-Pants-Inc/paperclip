@@ -1037,9 +1037,7 @@ function shouldImplicitlyReopenComment(
   assigneeValue: string,
 ) {
   const resumesToTodo =
-    issueStatus === "done" ||
-    issueStatus === "cancelled" ||
-    issueStatus === "blocked";
+    issueStatus === "done" || issueStatus === "blocked";
   return resumesToTodo && assigneeValue.startsWith("agent:");
 }
 
@@ -5070,8 +5068,10 @@ const IssueChatComposer = forwardRef<
     composerAttachments.length === 0 &&
     canShowStop;
   const showSecondaryStop = canShowStop && !showStop;
+  const noteOnly = issueStatus === "cancelled";
+  const canReopenTask = noteOnly && (enableReassign ? reassignTarget : currentAssigneeValue).startsWith("agent:");
 
-  async function handleSubmit() {
+  async function handleSubmit(reopenTask = false) {
     if (composerPause) return;
     const trimmed = body.trim();
     if (
@@ -5085,17 +5085,17 @@ const IssueChatComposer = forwardRef<
     const composerHasAssigneePicker =
       enableReassign && reassignOptions.length > 0;
     if (
-      composerHasAssigneePicker &&
+      !noteOnly && composerHasAssigneePicker &&
       isUnassignedReassignValue(reassignTarget)
     ) {
       setNoAssigneeDialogOpen(true);
       return;
     }
 
-    await submitComment();
+    await submitComment(reopenTask);
   }
 
-  async function submitComment() {
+  async function submitComment(reopenTask = false) {
     if (composerPause) return;
     const trimmed = body.trim();
     if (
@@ -5111,12 +5111,10 @@ const IssueChatComposer = forwardRef<
     const reassignment = hasReassignment
       ? (parseReassignment(reassignTarget) ?? undefined)
       : undefined;
-    const reopen = shouldImplicitlyReopenComment(
+    const reopen = (noteOnly ? reopenTask : shouldImplicitlyReopenComment(
       issueStatus,
       hasReassignment ? reassignTarget : currentAssigneeValue,
-    )
-      ? true
-      : undefined;
+    )) ? true : undefined;
     const submittedBody = [
       trimmed,
       ...attachedFiles.map(
@@ -5788,12 +5786,17 @@ const IssueChatComposer = forwardRef<
                 variant="secondary"
               />
             ) : null}
+            {canReopenTask ? (
+              <Button variant="outline" size="sm" disabled={!canSubmit} onClick={() => void handleSubmit(true)}>
+                Reopen and send
+              </Button>
+            ) : null}
             <Button
               size="sm"
               disabled={!canSubmit}
               onClick={() => void handleSubmit()}
             >
-              {submitting ? "Posting..." : "Send"}
+              {submitting ? "Posting..." : noteOnly ? "Add note" : "Send"}
             </Button>
           </>
         )}
