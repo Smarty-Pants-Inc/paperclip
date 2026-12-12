@@ -49,6 +49,15 @@ describe("server-side tool input variants", () => {
     expect((questions as HttpError).message).toContain('interactionKind: "questions" requires payload.questionSet');
   });
 
+  it("refuses human-input variants missing required payload fields with a named 422 before any dispatch", async () => {
+    const error = await reject("request_human_input", { idempotencyKey: "k", interactionKind: "project_git_authorization", title: "T", prompt: "P", continuationPolicy: "wake_assignee", payload: {} });
+    expect(error).toBeInstanceOf(HttpError);
+    expect((error as HttpError).status).toBe(422);
+    expect((error as HttpError).message).toBe("Invalid tool input for request_human_input: project_git_authorization requires payload.projectId, the project's UUID.");
+    const questions = await reject("request_human_input", { idempotencyKey: "k", interactionKind: "questions", title: "T", prompt: "P", continuationPolicy: "wake_assignee", payload: { version: 1 } });
+    expect((questions as HttpError).message).toContain('interactionKind: "questions" requires payload.questionSet');
+  });
+
   it("lets the repeated failure guard stop the third identical variant rejection", async () => {
     const epoch = new SessionAuthorityEpoch(A, authority);
     const args = { idempotencyKey: "k", caseType: "receipt", title: "T", kickoff: { toAgentId: A, phase: "triage", instructions: "Go." } };
