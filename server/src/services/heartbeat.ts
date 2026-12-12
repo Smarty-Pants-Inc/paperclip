@@ -4883,7 +4883,7 @@ export function heartbeatService(
 
   async function agentInvocationStopBlocker(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {
     await cancelInvocationsForAgentsInternal(agentIds, reason, options);
-    const runs = await withoutQueuedRunsKeptForCompanyPause(db, await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds)));
+    const runs = await withoutQueuedRunsKeptForCompanyPause(db, await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds)), options);
     const leasesToRelease = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
       .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))
       .where(and(inArray(heartbeatRuns.agentId, agentIds),
@@ -4909,7 +4909,7 @@ export function heartbeatService(
           ...(options.trigger ? { trigger: options.trigger } : {}) });
       }
     }
-    return blocker ?? agentExecutionStopBlocker(db, agentIds);
+    return blocker ?? agentExecutionStopBlocker(db, agentIds, options);
   }
 
   async function stopInvocationsForAgents(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {

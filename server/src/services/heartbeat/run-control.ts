@@ -1968,6 +1968,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     agentId: string,
     reason = "Cancelled due to agent pause",
     errorCode = "cancelled",
+    stop: StopInvocationOptions = {},
   ) {
     const runs = await db
       .select({ id: heartbeatRuns.id })
@@ -1981,7 +1982,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       );
 
     for (const run of runs) {
-      if (await deferManualPauseForAcceptedResult(db, run.id, reason) || await keepQueuedRunForCompanyPause(db, run.id, reason)) continue;
+      if (await deferManualPauseForAcceptedResult(db, run.id, reason) || await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
       await cancelRunInternal(run.id, reason, { errorCode });
     }
 
@@ -2039,7 +2040,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     );
     let runsCancelled = 0;
     for (const agentId of uniqueAgentIds) {
-      runsCancelled += await cancelActiveForAgentInternal(agentId, reason);
+      runsCancelled += await cancelActiveForAgentInternal(agentId, reason, undefined, options);
     }
     const wakeupsCancelled = await cancelPendingWakeupsForAgentsInternal(
       uniqueAgentIds,

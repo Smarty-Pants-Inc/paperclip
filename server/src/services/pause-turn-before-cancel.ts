@@ -5,6 +5,7 @@ import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governan
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
+import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 
 // The lifecycle worker revisits a nonterminal run. End this grace period before
 // the finalizer's first retry.
@@ -101,10 +102,16 @@ type PausingAgent = Pick<typeof agents.$inferSelect, "lifecycleState" | "lifecyc
 type QueuedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "status" | "startedAt" | "controllerBootId"
   | "controllerLeaseExpiresAt" | "processPid" | "executionStage">;
 
-/** The agent is stopping for an ordinary company pause (the same cause as `ordinaryCompanyPauseSql`). */
-function stopsForOrdinaryCompanyPause(agent: PausingAgent) {
-  const cause = agent.lifecycleOperation?.pauseCause;
-  return agent.lifecycleState === "pausing" && cause?.holds.length === 1 && cause.holds[0] === "company_paused"
+/**
+ * This stop is the agent's own ordinary company pause: the stop is a pause's (`preservePauseDeferred`), its trigger
+ * is this agent's lifecycle operation, and that operation's cause is the company hold alone (as `ordinaryCompanyPauseSql`).
+ * Any other stop that reaches a pausing agent, such as its manager's termination, keeps upstream's cancellation.
+ */
+function stopsForOrdinaryCompanyPause(agent: PausingAgent, stop: StopInvocationOptions) {
+  const operation = agent.lifecycleOperation;
+  const cause = operation?.pauseCause;
+  return stop.preservePauseDeferred === true && !!operation?.id && stop.trigger === `lifecycle:${operation.id}`
+    && agent.lifecycleState === "pausing" && cause?.holds.length === 1 && cause.holds[0] === "company_paused"
     && cause.companyPauseReason == null && (agent.lifecycleHolds ?? []).every(hold => hold === "company_paused");
 }
 
@@ -115,17 +122,18 @@ function neverStarted(run: QueuedRun) {
 }
 
 /**
- * The queued runs an ordinary company pause's stop keeps: never started, with no environment lease, of an agent
- * stopping for that pause. Dispatch refuses them while the agent is paused, and the agent's ready step starts
+ * The queued runs an ordinary company pause's own stop keeps: never started, with no environment lease, of the agent
+ * that pause stops. Dispatch refuses them while the agent is paused, and the agent's ready step starts
  * them again (`resumeQueuedRunsForAgent`). A run admitted just before the pause committed is one of them.
  */
-async function queuedRunsKeptForCompanyPause(db: Db, runs: QueuedRun[]): Promise<Set<string>> {
+async function queuedRunsKeptForCompanyPause(db: Db, runs: QueuedRun[], stop: StopInvocationOptions): Promise<Set<string>> {
+  if (!stop.preservePauseDeferred) return new Set();
   const candidates = runs.filter(neverStarted);
   if (!candidates.length) return new Set();
   const pausing = await db.select({ id: agents.id, lifecycleState: agents.lifecycleState, lifecycleHolds: agents.lifecycleHolds,
     lifecycleOperation: agents.lifecycleOperation }).from(agents)
     .where(inArray(agents.id, [...new Set(candidates.map(run => run.agentId))]));
-  const stopping = new Set(pausing.filter(stopsForOrdinaryCompanyPause).map(agent => agent.id));
+  const stopping = new Set(pausing.filter(agent => stopsForOrdinaryCompanyPause(agent, stop)).map(agent => agent.id));
   const kept = candidates.filter(run => stopping.has(run.agentId));
   if (!kept.length) return new Set();
   const leased = new Set((await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
@@ -133,16 +141,16 @@ async function queuedRunsKeptForCompanyPause(db: Db, runs: QueuedRun[]): Promise
   return new Set(kept.filter(run => !leased.has(run.id)).map(run => run.id));
 }
 
-/** True leaves this run queued instead of cancelling it for the lifecycle stop of an ordinary company pause. */
-export async function keepQueuedRunForCompanyPause(db: Db, runId: string, reason: string): Promise<boolean> {
-  if (reason !== AGENT_LIFECYCLE_STOP_REASON) return false;
+/** True leaves this run queued instead of cancelling it, for the lifecycle stop of its agent's own ordinary company pause. */
+export async function keepQueuedRunForCompanyPause(db: Db, runId: string, reason: string, stop: StopInvocationOptions = {}): Promise<boolean> {
+  if (reason !== AGENT_LIFECYCLE_STOP_REASON || !stop.preservePauseDeferred) return false;
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-  return Boolean(run) && (await queuedRunsKeptForCompanyPause(db, [run!])).has(runId);
+  return Boolean(run) && (await queuedRunsKeptForCompanyPause(db, [run!], stop)).has(runId);
 }
 
-/** The runs a stop waits for, without the queued runs an ordinary company pause keeps. */
-export async function withoutQueuedRunsKeptForCompanyPause<T extends QueuedRun>(db: Db, runs: T[]): Promise<T[]> {
-  const kept = await queuedRunsKeptForCompanyPause(db, runs);
+/** The runs a stop waits for, without the queued runs this stop, an ordinary company pause's own, keeps. */
+export async function withoutQueuedRunsKeptForCompanyPause<T extends QueuedRun>(db: Db, runs: T[], stop: StopInvocationOptions = {}): Promise<T[]> {
+  const kept = await queuedRunsKeptForCompanyPause(db, runs, stop);
   return kept.size ? runs.filter(run => !kept.has(run.id)) : runs;
 }
 
