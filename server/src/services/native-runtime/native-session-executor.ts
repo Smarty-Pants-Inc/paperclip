@@ -11780,7 +11780,9 @@ async function performNativeCancellation(
           // while no other controller that can still acknowledge holds the run.
           const bootId = currentControllerBootId();
           const [state] = await tx.select({ live: sql<boolean>`coalesce(${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp(), false)`,
-            otherOwner: sql<boolean>`coalesce(${nativeRunFinalizations.controllerBootId} <> ${bootId}, false) and ${nativeCancellationOwnerCondition(bootId)}` })
+            otherOwner: sql<boolean>`coalesce(${nativeRunFinalizations.controllerBootId} <> ${bootId}, false) and ${nativeCancellationOwnerCondition(bootId)}
+              and not (${nativeRunFinalizations.phase} = 'terminal_failure' and ${nativeRunFinalizations.failureCode} = 'native_retry_cancelled'
+                and ${nativeRunFinalizations.leaseOwner} is null)` })
             .from(nativeRunFinalizations).where(coordinatorWhere).limit(1);
           const claim = active?.claim ?? (retiredRunnerExit
             ? { generation: retiredRunnerExit.generation, leaseOwner: retiredRunnerExit.leaseOwner } : undefined);
