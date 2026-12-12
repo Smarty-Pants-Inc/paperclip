@@ -168,7 +168,7 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
     const negationPattern = /\b(?:do not|don['’]t|never|no need to)\b/iu;
     const outputsForClause = (clause: string, inheritedProhibition: boolean) => {
-      let prohibitionOpen = inheritedProhibition;
+      let alternative: "none" | "nameOrFormat" | "destinationOnly" = "none";
       const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
@@ -178,11 +178,10 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           const rest = before.slice(negation.index + negation[0].length);
           if (!/\binstead\b/iu.test(rest) && /^(?:\s*|[\s\S]*\b(?:and|or|nor)\s*)$/iu.test(rest)) return [];
         }
-        // In "Do not run tools, change task status or write files", only or/nor carries the prohibition.
-        if (!negation && prohibitionOpen && /\b(?:or|nor)\s*$/iu.test(before) && !/\binstead\b/iu.test(before)) return [];
-        // After an affirmative verb, "export or save" offers a choice. In a prohibited
-        // chain like "or create or write files", both verbs return above instead.
-        prohibitionOpen = false;
+        // An output verb can itself be a forbidden action ("make changes or write files").
+        // Only "or" can offer a second way to deliver an output; "nor" never does.
+        const linked = inheritedProhibition && !negation && /\b(?:or|nor)\s*$/iu.test(before) && !/\binstead\b/iu.test(before);
+        if (linked && (alternative === "none" || /\bnor\s*$/iu.test(before))) return [];
         // Bind each object to its own verb. A denied write or "create no files"
         // cannot suppress a separate requested report in this same clause.
         const output = clause.slice(create.index + create[0].length, creates[createIndex + 1]?.index);
@@ -218,6 +217,10 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           if (comparison) return false;
           const destination = destinationMatch !== null && (!json || !/^(?:to|named|called)$/iu.test(destinationMatch[1])
             || !inputReference.test(beforeDestination));
+          // A generic "or write files" is still prohibited. A shared or specific object
+          // can name a file or format; a separate action needs an explicit destination.
+          if (linked && !destination && (alternative !== "nameOrFormat"
+            || /^(?:files?|attachments?|downloads?)$/iu.test(match[0]))) return false;
           if (json) {
             const directObject = /^\s*(?:(?:a|an|the|my|your|our|their|his|her|its|this|that)\s+(?:(?:new|separate|downloadable|attached)\s+)*([\p{L}\p{N}_-]+\s+)?|(?:(?:new|separate|downloadable|attached)\s+)*)["'`*]*(?:[^\s]*\/)?$/iu.exec(prefix);
             if (!destination && (!directObject || inputReference.test(directObject[1] ?? ""))) return false;
@@ -225,6 +228,11 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           if (/^files?$/iu.test(match[0]) && /^\s+(?:tools?|permissions?|systems?|formats?|names?|paths?|types?|sizes?|descriptors?)\b/iu.test(suffix)) return false;
           return true;
         });
+        if (linked && objects.length === 0) return [];
+        // "Export or save report.csv" shares an object. "Export the table" also
+        // identifies one. For bare actions, require a destination like "as table.csv".
+        alternative = /^\s*or\s*$/iu.test(output) || /^\s*(?:an?|the)\s+/iu.test(output)
+          ? "nameOrFormat" : "destinationOnly";
         const publication = /\b(?:downloadable|attached|attach|export|send|provide|return|give|publish)\b/iu.test(create[0] + output);
         const deniedAttempt = create[0].toLowerCase() === "write" && objects.length === 1
           && /\b(?:attempt|try)\s+(?:the\s+)?native\s*$/iu.test(before)
