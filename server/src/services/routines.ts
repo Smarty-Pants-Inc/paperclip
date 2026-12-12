@@ -1674,6 +1674,38 @@ export function routineService(
       .then((rows) => rows[0]?.issues ?? null);
   }
 
+  // A task kept for a paused assignee has no live run yet, so the live lookup
+  // above cannot see it. Count it as active so an identical trigger does not
+  // add another task while the assignee stays paused.
+  async function findKeptExecutionIssueForPausedAssignee(
+    routine: typeof routines.$inferSelect,
+    executor: Db,
+    dispatchFingerprint: string,
+    assigneeAgentId: string | null,
+    origin: { kind: string; id: string | null },
+  ) {
+    if (!assigneeAgentId) return null;
+    return executor
+      .select({ issue: issues })
+      .from(issues)
+      .innerJoin(agents, and(eq(agents.id, issues.assigneeAgentId), eq(agents.status, "paused")))
+      .where(
+        and(
+          eq(issues.companyId, routine.companyId),
+          eq(issues.originKind, origin.kind),
+          eq(issues.originId, origin.id ?? routine.id),
+          eq(issues.originFingerprint, dispatchFingerprint),
+          eq(issues.assigneeAgentId, assigneeAgentId),
+          eq(issues.status, "todo"),
+          isNull(issues.executionRunId),
+          visibleIssueCondition(),
+        ),
+      )
+      .orderBy(asc(issues.createdAt))
+      .limit(1)
+      .then((rows) => rows[0]?.issue ?? null);
+  }
+
   async function finalizeRun(runId: string, patch: Partial<typeof routineRuns.$inferInsert>, executor: Db = db) {
     return finalizeRoutineRun(executor, runId, patch);
   }
@@ -1980,12 +2012,16 @@ export function routineService(
 
       let createdIssue: Awaited<ReturnType<typeof issueSvc.create>> | null = null;
       try {
-        const activeIssue = await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
-          kind: issueOriginKind,
-          id: issueOriginId,
-          allowLegacyDefault: !creationRunFingerprint,
-        });
-        if (activeIssue && input.routine.concurrencyPolicy !== "always_enqueue") {
+        const activeIssue = input.routine.concurrencyPolicy === "always_enqueue" ? null
+          : await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
+            kind: issueOriginKind,
+            id: issueOriginId,
+            allowLegacyDefault: !creationRunFingerprint,
+          }) ?? await findKeptExecutionIssueForPausedAssignee(input.routine, txDb, dispatchFingerprint, assigneeAgentId, {
+            kind: issueOriginKind,
+            id: issueOriginId,
+          });
+        if (activeIssue) {
           // Coalescing has no cross-connection create or wakeup await.
           await checkInteraction(tx, true);
           const status = input.routine.concurrencyPolicy === "skip_if_active" ? "skipped" : "coalesced";
