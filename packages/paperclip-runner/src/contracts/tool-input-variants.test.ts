@@ -101,8 +101,11 @@ test("rejections name what is wrong and how to send it", () => {
   expect(toolInputVariantError("request_human_input", { ...ask, payload: { version: 1 } }))
     .toContain('interactionKind: "questions" requires payload.questionSet');
   expect(toolInputVariantError("update_case", { idempotencyKey: "k" })).toContain("at least one of title, summary, fields");
+  expect(toolInputVariantError("paperclip_finish", { ...report, reportedWorkDisposition: "done", continuation: { kind: "response_wake", summary: "s", idempotencyKey: "k" } }))
+    .toContain('continuation is only for reportedWorkDisposition: "yielded"');
   expect(toolInputVariantError("connections_search", {})).toBeNull();
   expect(toolInputVariantError("handoff_case", agent)).toBeNull();
+  expect(toolInputVariantError("paperclip_finish", { ...report, reportedWorkDisposition: "done" })).toBeNull();
 });
 
 test("the questions correction suggests a payload that is admitted", () => {

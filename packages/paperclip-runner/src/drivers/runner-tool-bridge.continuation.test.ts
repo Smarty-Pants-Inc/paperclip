@@ -37,6 +37,8 @@ it("advertises readable continuation fields and rejects malformed waits before d
     { ...report.continuation, idempotencyKey: "" },
     { ...report.continuation, idempotencyKey: 42 },
     { ...report.continuation, kind: "case_handoff" },
+    { ...report.continuation, kind: "invented" },
+    { ...report.continuation, kind: "invented" },
   ].entries()) {
     expect((await call(`invalid-${index}`, { ...report, continuation: invalid })).isError).toBe(true);
   }
