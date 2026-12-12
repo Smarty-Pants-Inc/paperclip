@@ -24,6 +24,7 @@ import {
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
+import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import {
   approvalTitle,
@@ -116,7 +117,9 @@ export async function resolveAttentionCardAudience(
         .from(agents)
         .where(eq(agents.companyId, companyId));
       const addressee = companyAgentRows.find((agent) => agent.id === row.addresseeAgentId);
-      if (evaluateAgentInvokability(addressee, companyAgentRows).invokable) return null;
+      // An addressee the dispatch gate refused cannot answer it either.
+      if (evaluateAgentInvokability(addressee, companyAgentRows).invokable
+        && !(await addresseeRefusedCardIds(db, companyId, [{ ...row, id: source.sourceId }])).has(source.sourceId)) return null;
     }
     input = { issueId: row.issueId, addresseeUserId: row.addresseeUserId };
     title = row.title ?? row.summary ?? interactionLabel(row.kind);
