@@ -1,4 +1,4 @@
-import { deferManualPauseForAcceptedResult, notKeptByCompanyPauseSql, saveCompanyPauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, notKeptByCompanyPauseSql, saveCompanyPauseMessages } from "../pause-turn-before-cancel.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -1981,7 +1981,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       );
 
     for (const run of runs) {
-      if (await deferManualPauseForAcceptedResult(db, run.id, reason)) continue;
+      if (await deferManualPauseForAcceptedResult(db, run.id, reason) || await keepQueuedRunForCompanyPause(db, run.id, reason)) continue;
       await cancelRunInternal(run.id, reason, { errorCode });
     }
 

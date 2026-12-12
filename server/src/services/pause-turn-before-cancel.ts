@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
@@ -95,6 +95,55 @@ export async function saveCompanyPauseMessages(tx: Db, agentIds: string[]) {
         then jsonb_build_object('heldWait', ${agentWakeupRequests.payload}->'executionWait') else '{}'::jsonb end)`, updatedAt: new Date(),
   }).where(and(inArray(agentWakeupRequests.id, rows.map(row => row.id)), owed)).returning({ id: agentWakeupRequests.id });
   return saved.length;
+}
+
+type PausingAgent = Pick<typeof agents.$inferSelect, "lifecycleState" | "lifecycleHolds" | "lifecycleOperation">;
+type QueuedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "status" | "startedAt" | "controllerBootId"
+  | "controllerLeaseExpiresAt" | "processPid" | "executionStage">;
+
+/** The agent is stopping for an ordinary company pause (the same cause as `ordinaryCompanyPauseSql`). */
+function stopsForOrdinaryCompanyPause(agent: PausingAgent) {
+  const cause = agent.lifecycleOperation?.pauseCause;
+  return agent.lifecycleState === "pausing" && cause?.holds.length === 1 && cause.holds[0] === "company_paused"
+    && cause.companyPauseReason == null && (agent.lifecycleHolds ?? []).every(hold => hold === "company_paused");
+}
+
+/** Queued and never started: no start, controller, process or execution stage. */
+function neverStarted(run: QueuedRun) {
+  return run.status === "queued" && !run.startedAt && !run.controllerBootId && !run.controllerLeaseExpiresAt
+    && run.processPid == null && !run.executionStage;
+}
+
+/**
+ * The queued runs an ordinary company pause's stop keeps: never started, with no environment lease, of an agent
+ * stopping for that pause. Dispatch refuses them while the agent is paused, and the agent's ready step starts
+ * them again (`resumeQueuedRunsForAgent`). A run admitted just before the pause committed is one of them.
+ */
+async function queuedRunsKeptForCompanyPause(db: Db, runs: QueuedRun[]): Promise<Set<string>> {
+  const candidates = runs.filter(neverStarted);
+  if (!candidates.length) return new Set();
+  const pausing = await db.select({ id: agents.id, lifecycleState: agents.lifecycleState, lifecycleHolds: agents.lifecycleHolds,
+    lifecycleOperation: agents.lifecycleOperation }).from(agents)
+    .where(inArray(agents.id, [...new Set(candidates.map(run => run.agentId))]));
+  const stopping = new Set(pausing.filter(stopsForOrdinaryCompanyPause).map(agent => agent.id));
+  const kept = candidates.filter(run => stopping.has(run.agentId));
+  if (!kept.length) return new Set();
+  const leased = new Set((await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
+    .where(inArray(environmentLeases.heartbeatRunId, kept.map(run => run.id)))).map(row => row.runId));
+  return new Set(kept.filter(run => !leased.has(run.id)).map(run => run.id));
+}
+
+/** True leaves this run queued instead of cancelling it for the lifecycle stop of an ordinary company pause. */
+export async function keepQueuedRunForCompanyPause(db: Db, runId: string, reason: string): Promise<boolean> {
+  if (reason !== AGENT_LIFECYCLE_STOP_REASON) return false;
+  const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  return Boolean(run) && (await queuedRunsKeptForCompanyPause(db, [run!])).has(runId);
+}
+
+/** The runs a stop waits for, without the queued runs an ordinary company pause keeps. */
+export async function withoutQueuedRunsKeptForCompanyPause<T extends QueuedRun>(db: Db, runs: T[]): Promise<T[]> {
+  const kept = await queuedRunsKeptForCompanyPause(db, runs);
+  return kept.size ? runs.filter(run => !kept.has(run.id)) : runs;
 }
 
 /**
