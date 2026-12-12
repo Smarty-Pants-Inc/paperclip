@@ -88,7 +88,7 @@ export function captureReviewWaitQueries(db: Db, queries: CapturedReviewWaitQuer
  * yet, so the check state must find the wake run from the inbound comment. */
 export async function seedGitHubReviewCheck(db: Db) {
   const f = await seedGitHubReviewWait(db);
-  const githubDeliveryId = randomUUID(), chatDeliveryId = randomUUID(), wakeRunId = randomUUID();
+  const githubDeliveryId = f.reviewId, chatDeliveryId = randomUUID(), wakeRunId = randomUUID();
   const event = { deliveryId: githubDeliveryId, repository: "synthetic/repository", repositoryId: "42",
     pullNumber: 7, headSha: f.headSha };
   await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, f.endpointId));
