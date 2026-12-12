@@ -33,10 +33,7 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   'runnerInstanceId:typeof state.runnerInstanceId==="string"?state.runnerInstanceId:undefined,',
   'outbox:Array.isArray(state.outbox)?(state.outbox.length?[true]:[]):undefined,',
   'pendingTerminalDelivery:state.pendingTerminalDelivery===null?null:true,',
-  'pendingProviderCleanup:state.pendingProviderCleanup==null?undefined:true,warmTransition:state.warmTransition==null?undefined:true,',
-  // The last turn event the Runner holds unacknowledged is a terminal: its turn ended. Only a controller acknowledges events.
-  'turnEnded:Array.isArray(state.outbox)&&state.outbox.reduce((ended,event)=>event?.eventType==="turn.started"?false',
-  ':["turn.completed","turn.failed","turn.cancelled","turn.interrupted"].includes(event?.eventType)?true:ended,false)};',
+  'pendingProviderCleanup:state.pendingProviderCleanup==null?undefined:true,warmTransition:state.warmTransition==null?undefined:true};',
   'const encodedState=compact?Buffer.from(JSON.stringify(compact)).toString("base64"):"";',
   'const row=identity+"\\t"+encodedIdentity+"\\t"+encodedState+"\\n";hash.update(row);process.stdout.write(row);count++;',
   '}',
@@ -58,10 +55,6 @@ export type SandboxRunnerHolder = {
   processStartFingerprint: string | null;
   runId: string | null;
   idle: boolean;
-  /** No suspend or shutdown, provider cleanup or warm transition is in flight. */
-  quiet: boolean;
-  /** The Runner's own outbox ends its last turn with a terminal event. */
-  turnEnded: boolean;
 };
 
 function decode(value: string | undefined): string | null {
@@ -89,11 +82,9 @@ export function parseSandboxRunnerHolders(stdout: string): SandboxRunnerHolder[]
       || !runnerInstanceId || (fingerprint !== undefined && !/^linux:[0-9a-f-]+:[0-9]+$/.test(fingerprint))) continue;
     const state = parseObject(decode(encodedState));
     const runId = typeof state?.runId === "string" && state.runnerInstanceId === runnerInstanceId ? state.runId : null;
-    const quiet = state !== null && state.pendingTerminalDelivery === null && state.pendingProviderCleanup == null
-      && state.warmTransition == null;
-    const idle = quiet && state !== null && Array.isArray(state.outbox) && state.outbox.length === 0;
-    holders.push({ identityPath, nonce, pid, runnerInstanceId, processStartFingerprint: fingerprint ?? null, runId, idle,
-      quiet, turnEnded: quiet && state !== null && state.turnEnded === true });
+    const idle = state !== null && Array.isArray(state.outbox) && state.outbox.length === 0
+      && state.pendingTerminalDelivery === null && state.pendingProviderCleanup == null && state.warmTransition == null;
+    holders.push({ identityPath, nonce, pid, runnerInstanceId, processStartFingerprint: fingerprint ?? null, runId, idle });
   }
   return holders;
 }
@@ -252,11 +243,12 @@ export async function retireSandboxRunnerPortHolders(input: {
       errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
     if (!owner) throw unproven("unknown_owner");
-    // A failed run left this Runner unowned. Stop it only once its turn ended, or when it never started
-    // provider work and holds nothing; otherwise the next attempt rechecks it later.
+    // A failed run left this Runner unowned. Stop it only when its run never started provider work and the
+    // Runner holds nothing; otherwise the next attempt rechecks it later. (An idle-looking state file does not
+    // prove a started turn ended: an orphan's outbox can be empty while its provider is still alive.)
     const failedOwner = FAILED_HOLDER_RUN_STATUSES.has(owner.status);
-    const blockedProof = !failedOwner || owner.agentId !== input.agentId ? null : holder.turnEnded ? "turn_ended"
-      : holder.idle && !await hasNativeExecutionStartEvidence(input.db, { companyId: input.companyId, id: holder.runId })
+    const blockedProof = !failedOwner || owner.agentId !== input.agentId || !holder.idle ? null
+      : !await hasNativeExecutionStartEvidence(input.db, { companyId: input.companyId, id: holder.runId })
         ? "no_provider_work" : null;
     if (failedOwner && !blockedProof) throw unproven(PORT_HOLDER_RECOVERY_BLOCKED_REASON);
     if (!failedOwner && (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle)) {
