@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { githubAutomaticIssueEvent, githubBodyMentionsBot, githubExplicitMentionEvent } from "./chat-github-events.js";
+import { githubAutomaticIssueEvent, githubAutomaticReviewEvent, githubBodyMentionsBot, githubExplicitMentionEvent } from "./chat-github-events.js";
 
 function payload() {
   return {
@@ -73,5 +73,40 @@ describe("explicit GitHub mentions", () => {
     expect(githubExplicitMentionEvent("issues", { ...input, repository: { id: 1, full_name: "wrong/repo/extra" } }, "delivery", "maya")).toBeNull();
     expect(githubExplicitMentionEvent("issues", { ...input, sender: { id: Number.MAX_SAFE_INTEGER + 1, login: "sender" } }, "delivery", "maya")).toBeNull();
     expect(githubExplicitMentionEvent("issues", input, "", "maya")).toBeNull();
+  });
+});
+
+describe("pull request head repository", () => {
+  const pull = (repo?: { full_name: string } | null) => ({
+    action: "opened", repository: { id: 12, full_name: "Test/Repo" }, sender: { id: 42, login: "author" },
+    pull_request: {
+      number: 3, title: "Change", body: null, draft: false, base: { sha: "a".repeat(40), ref: "main" },
+      head: { sha: "b".repeat(40), ...(repo === undefined ? {} : { repo }) },
+      user: { id: 42, login: "author", type: "User" }, labels: [],
+    },
+  });
+  it("records where an automatic event's head lives", () => {
+    expect(githubAutomaticReviewEvent(pull({ full_name: "Test/Repo" }), "d")).toMatchObject({ headRepository: "test/repo" });
+    expect(githubAutomaticReviewEvent(pull({ full_name: "Outsider/Repo" }), "d")).toMatchObject({ headRepository: "outsider/repo" });
+    expect(githubAutomaticReviewEvent(pull(null), "d")).toMatchObject({ headRepository: null });
+    expect(githubAutomaticReviewEvent(pull(), "d")).not.toHaveProperty("headRepository");
+  });
+  it("records a mention's head only when GitHub sent it with the event", () => {
+    const comment = { id: 5, body: "@maya review" };
+    const reviewComment = githubExplicitMentionEvent("pull_request_review_comment", {
+      action: "created", repository: { id: 12, full_name: "Test/Repo" }, sender: { id: 77, login: "sender", type: "User" },
+      pull_request: { number: 3, body: null, head: { repo: { full_name: "Outsider/Repo" } } }, comment,
+    }, "delivery", "maya[bot]");
+    expect(reviewComment).toMatchObject({ repositoryId: "12", repository: "test/repo", pullNumber: 3, headRepository: "outsider/repo" });
+    const issueComment = githubExplicitMentionEvent("issue_comment", {
+      action: "created", repository: { id: 12, full_name: "Test/Repo" }, sender: { id: 77, login: "sender", type: "User" },
+      issue: { number: 3, body: null, pull_request: {} }, comment,
+    }, "delivery", "maya[bot]");
+    expect(issueComment).toMatchObject({ pullNumber: 3, headRepository: undefined });
+    const plainIssue = githubExplicitMentionEvent("issue_comment", {
+      action: "created", repository: { id: 12, full_name: "Test/Repo" }, sender: { id: 77, login: "sender", type: "User" },
+      issue: { number: 4, body: null }, comment,
+    }, "delivery", "maya[bot]");
+    expect(plainIssue).toMatchObject({ pullNumber: null, headRepository: undefined });
   });
 });
