@@ -688,6 +688,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   chatSteeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
   hiddenThreadCommentIds?: ReadonlySet<string>;
   hiddenQueuedCommentIds?: ReadonlySet<string>;
+  /** Local send identities of queue discards confirmed by the server. */
+  discardedQueuedRequestIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
   conversationMode?: boolean;
@@ -4469,6 +4471,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     runId: liveRun?.id ?? null,
     linkedRuns,
     interruption: props.interruption,
+    discardedQueuedRequestIds: props.discardedQueuedRequestIds,
     onRefresh: props.onRefreshLatestComments,
   });
   const visibleTailOwner = tailRunId ? tailOwner : null;
@@ -5101,7 +5104,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // The newest unresolved input owns the gap, not the predecessor's live
   // record. Saving it, ending that predecessor, or admitting its successor is
   // not an answer receipt. Keep the existing run/answer end guard above.
-  const localStatusSend = statusSend?.scope === historyKey ? statusSend : null;
+  const localStatusSend = statusSend && statusSend.scope === historyKey &&
+    !props.discardedQueuedRequestIds?.has(statusSend.clientRequestId) ? statusSend : null;
   const statusComment = localStatusSend && latestUserComment?.clientRequestId !== localStatusSend.clientRequestId &&
     toMs(latestUserComment?.createdAt) < localStatusSend.atMs ? null : latestUserComment;
   const statusInput = localStatusSend && (!statusComment || statusComment.clientRequestId === localStatusSend.clientRequestId)

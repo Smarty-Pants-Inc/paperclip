@@ -1702,9 +1702,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
-  const [discardedQueuedCommentIds, setDiscardedQueuedCommentIds] = useState<
-    ReadonlySet<string>
-  >(() => new Set());
+  const [discardedQueuedComments, setDiscardedQueuedComments] = useState<
+    ReadonlyMap<string, string | null>
+  >(() => new Map());
+  const discardedQueuedRequestIds = useMemo(() => new Set(
+    [...discardedQueuedComments.values()].filter((requestId) => requestId !== null),
+  ), [discardedQueuedComments]);
   const [localSteeringPlacements, setLocalSteeringPlacements] = useState<
     ReadonlyMap<
       string,
@@ -1724,7 +1727,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     useState<string | null>(null);
   useEffect(() => {
     setConsumedQueuedCommentIds(new Set());
-    setDiscardedQueuedCommentIds(new Set());
+    setDiscardedQueuedComments(new Map());
   }, [issueId]);
   useEffect(() => {
     setLocalSteeringPlacements(new Map());
@@ -2376,7 +2379,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           entries: authoritativeQueuedCommentQueue.entries.filter(
             (entry) =>
               !consumedQueuedCommentIds.has(entry.comment.id) &&
-              !discardedQueuedCommentIds.has(entry.comment.id) &&
+              !discardedQueuedComments.has(entry.comment.id) &&
               !deliveredCommentQueueIds.get(entry.comment.id)?.includes(
                 authoritativeQueuedCommentQueue.queueId ?? "",
               ) &&
@@ -2390,7 +2393,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (
         consumedQueuedCommentIds.has(comment.id) ||
         deliveredCommentRunIds.has(comment.id) ||
-        discardedQueuedCommentIds.has(comment.id) ||
+        discardedQueuedComments.has(comment.id) ||
         comment.steeredIntoRunId
       ) {
         return [];
@@ -2424,7 +2427,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     authoritativeQueuedCommentQueue,
     commentsWithRunMeta,
     consumedQueuedCommentIds,
-    discardedQueuedCommentIds,
+    discardedQueuedComments,
     issueId,
     liveRunIds,
     liveRuntimeRun,
@@ -2472,7 +2475,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       // Gate after reconciliation so neither a queue snapshot nor a retained
       // row can bypass the stamp/receipt pair. Unstamped commands reconcile like ordinary messages.
       if (conversationMode && comment.authorType === "user" && isConversationSessionStartComment(comment)) {
-        if (discardedQueuedCommentIds.has(comment.id)) return [];
+        if (discardedQueuedComments.has(comment.id)) return [];
         hiddenQueuedCommentIds.add(comment.id);
         const receipt = resetReceipts.get(`${comment.id}:${comment.conversationSessionGeneration}`);
         if (!receipt) return [];
@@ -2490,7 +2493,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const pendingPlacement = stagedSend || localSteeringPlacements.has(comment.id);
       if (inThread) sentCommentIds.add(comment.id);
       if (inThread || pendingPlacement) hiddenQueuedCommentIds.add(comment.id);
-      if (discardedQueuedCommentIds.has(comment.id)) return [];
+      if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!inThread && !pendingPlacement && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
       if (!inThread) return [pendingPlacement ? { ...comment, clientStatus: "pending", queueState: undefined } : comment];
@@ -2503,7 +2506,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }];
     });
     const keepEntry = (entry: (typeof queueEntries)[number]) => byId.has(entry.comment.id) && !returnedIds.has(entry.comment.id) && !deliveredIds.has(entry.comment.id) &&
-      !discardedQueuedCommentIds.has(entry.comment.id) && !startingCommentIds.has(entry.comment.id) &&
+      !discardedQueuedComments.has(entry.comment.id) && !startingCommentIds.has(entry.comment.id) &&
       (!classicTaskInterfaceEnabled || !hiddenQueuedCommentIds.has(entry.comment.id));
     const visibleQueuedCommentQueue = effectiveQueuedCommentQueue ? {
       ...effectiveQueuedCommentQueue,
@@ -2514,7 +2517,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       } : null,
     } : null;
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
-  }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedCommentIds,
+  }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
     classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, queuedMessageAutoSteerDelayMs]);
   useLayoutEffect(() => {
@@ -2778,8 +2781,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           await issuesApi.cancelComment(issueId, commentId);
         }
         offer("Message discarded");
-        setDiscardedQueuedCommentIds((current) =>
-          new Set(current).add(commentId),
+        setDiscardedQueuedComments((current) =>
+          new Map(current).set(commentId, row?.comment.clientRequestId ?? null),
         );
         if (!queueId) {
           void queryClient.invalidateQueries({
@@ -2914,7 +2917,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             interruption={interruption}
             retryPreparing={retryPreparing}
             key={conversationMode ? draftKey : issueId}
-            {...(!classicTaskInterfaceEnabled ? { creationActivity: resolvedActivity, createdTasks } : {})}
+            {...(!classicTaskInterfaceEnabled ? { creationActivity: resolvedActivity, createdTasks, discardedQueuedRequestIds } : {})}
             onOpenSkill={onOpenSkill}
             browsers={browsers}
             onOpenBrowser={onOpenBrowser}
