@@ -10,9 +10,6 @@ import { NativePredecessorRetirementUnprovenError, PORT_HOLDER_RECOVERY_BLOCKED_
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
 import { findSandboxRunnerPortOwners } from "./sandbox-runner-port-owners.js";
 
-/** The Runner port is held by a Runner outside the scanned runtime root (smarty-dev#25065): refused, never stopped. */
-export const PORT_HOLDER_OUTSIDE_SCANNED_ROOT_REASON = "outside_scanned_root";
-
 export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   "set -eu",
   'root=$1; own=$2; shift 2',
@@ -250,14 +247,11 @@ export async function retireSandboxRunnerPortHolders(input: {
       new Error(`runner_port_holder_${reason}`));
     if (initial === "unproven") throw unproven("unverifiable");
     if (outsideRoot.has(holder.identityPath)) {
-      // A Runner the scan cannot see holds the port this run's Runner needs: refuse before launch, naming both paths.
-      // Only the deadline switch lets the decision below stop it (smarty-dev#24907).
-      const decided = orphanRunnerDeadlineEnabled();
+      // A Runner the scan cannot see holds the port this run's Runner needs: name both paths, then decide on it
+      // exactly as on a holder the scan found (a typed refusal, or a proven retire).
       await input.onLog?.("stderr", `[paperclip-runner] This sandbox's Runner port is held by run ${holder.runId ?? "unknown"
-      }'s Runner at ${posix.dirname(holder.identityPath)}, outside the scanned runtime root ${input.runtimeRoot}. ${decided
-        ? "Deciding on it as on any holder." : "This run stops before launch instead of failing to bind that port."}\n`)
+      }'s Runner at ${posix.dirname(holder.identityPath)}, outside the scanned runtime root ${input.runtimeRoot}.\n`)
         .catch(() => undefined);
-      if (!decided) throw unproven(PORT_HOLDER_OUTSIDE_SCANNED_ROOT_REASON);
     }
     if (holder.runId && await input.retireInProcess(holder.runId)) {
       if (await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500) !== "gone") throw unproven("still_running");
