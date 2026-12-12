@@ -11,7 +11,7 @@ import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { EnvironmentProviderUnavailableError, readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
-import { ForeignWarmOwnerHoldError, foreignWarmOwnerGone, readForeignWarmOwner } from "./native-runtime/foreign-warm-owner.js";
+import { fenceDeadForeignWarmOwner, ForeignWarmOwnerHoldError, foreignWarmOwnerProcessGone, readForeignWarmOwner } from "./native-runtime/foreign-warm-owner.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import {
   REUSABLE_SANDBOX_IDLE_RESUME_BUDGET_MS,
@@ -2094,11 +2094,13 @@ function createSandboxEnvironmentDriver(
           : null;
 
         if (crossProcessWorkEnabled() && reusableLease?.providerLeaseId && reusableLease.heartbeatRunId) {
-          const foreignOwner = await readForeignWarmOwner(db, { companyId: input.companyId,
-            runId: reusableLease.heartbeatRunId, providerLeaseId: reusableLease.providerLeaseId });
+          const readOwner = () => readForeignWarmOwner(db, { companyId: input.companyId,
+            runId: reusableLease.heartbeatRunId!, providerLeaseId: reusableLease.providerLeaseId! });
+          let foreignOwner = await readOwner();
+          if (foreignOwner && await fenceDeadForeignWarmOwner(db, foreignOwner)) foreignOwner = await readOwner();
           if (foreignOwner) {
             throw new ForeignWarmOwnerHoldError(foreignOwner,
-              await foreignWarmOwnerGone(foreignOwner) ? "owner_dead_unproven" : "owner_alive_unreleased");
+              await foreignWarmOwnerProcessGone(foreignOwner) ? "owner_fence_pending" : "owner_alive_unreleased");
           }
         }
         let providerLease: PluginEnvironmentLease | null = null;

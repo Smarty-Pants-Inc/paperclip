@@ -3,6 +3,7 @@ import { controllerInstances, environmentLeases, heartbeatRunEvents, heartbeatRu
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { currentProcessProbe, proveOwnerGone } from "../owner-proof.js";
+import { proveControllerInstance } from "../controller-instance-lease.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 
@@ -52,15 +53,20 @@ export async function readForeignWarmOwner(db: Db, input: { companyId: string; r
     stamp: row.owner };
 }
 
-export async function foreignWarmOwnerGone(owner: ForeignWarmOwner): Promise<boolean> {
+export async function foreignWarmOwnerProcessGone(owner: ForeignWarmOwner): Promise<boolean> {
   const proof = await proveOwnerGone({
     kind: "local", scope: "native_warm_session", generation: null, host: null,
     processSpace: owner.stamp.controllerHostHash, processSpaceUnrecorded: owner.stamp.controllerHostHash == null,
     bootId: owner.bootId, pid: owner.stamp.controllerPid,
     processStartedAt: owner.stamp.controllerProcessStartedAt?.toISOString() ?? null,
     touchedAt: owner.stamp.updatedAt.toISOString(),
-  }, currentProcessProbe());
+  }, { ...currentProcessProbe(), readOnly: true });
   return proof.verdict === "gone";
+}
+
+export async function fenceDeadForeignWarmOwner(db: Db, owner: ForeignWarmOwner): Promise<boolean> {
+  const state = await proveControllerInstance(db, owner.bootId, owner.stamp.updatedAt).catch(() => null);
+  return state === "fenced" || state === "stopped";
 }
 
 export async function requestForeignWarmOwnerRelease(db: Db, input: { companyId: string; runId: string; owner: ForeignWarmOwner }) {
@@ -94,10 +100,13 @@ export async function warmSessionClosed(db: Db, companyId: string, runId: string
 
 export class ForeignWarmOwnerHoldError extends Error {
   readonly code = FOREIGN_WARM_OWNER_HOLD_CODE;
-  constructor(readonly owner: ForeignWarmOwner, readonly reason: "owner_alive_unreleased" | "owner_dead_unproven") {
+  constructor(readonly owner: ForeignWarmOwner,
+    readonly reason: "owner_alive_unreleased" | "owner_fence_pending" | "owner_dead_unproven") {
     super(reason === "owner_alive_unreleased"
       ? "The previous run's warm session on this sandbox is still held by another controller and was not released. The sandbox and its files are kept; this task continues when that controller releases it or stops."
-      : "The controller that held the previous run's warm session on this sandbox stopped without proof that its Runner exited. The sandbox and its files are kept for recovery.");
+      : reason === "owner_fence_pending"
+        ? "The controller that held the previous run's warm session on this sandbox stopped, and its lease has not ended yet. The sandbox and its files are kept; this task continues automatically when that lease ends."
+        : "The controller that held the previous run's warm session on this sandbox stopped without proof that its Runner exited. The sandbox and its files are kept for recovery.");
     this.name = "ForeignWarmOwnerHoldError";
   }
 }

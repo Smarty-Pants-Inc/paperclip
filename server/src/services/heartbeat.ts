@@ -3197,7 +3197,7 @@ export function heartbeatService(
         const error = findForeignWarmOwnerHold(caught);
         if (!error) return false;
         const now = new Date();
-        const delayMs = Math.max(1_000, Math.min(error.reason === "owner_alive_unreleased" ? FOREIGN_WARM_OWNER_RETRY_MS : Infinity,
+        const delayMs = Math.max(1_000, Math.min(error.reason === "owner_dead_unproven" ? Infinity : FOREIGN_WARM_OWNER_RETRY_MS,
           error.owner.closesBy.getTime() - now.getTime()));
         const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
           error: error.message, errorCode: error.code, finishedAt: now,

@@ -23,7 +23,7 @@ import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { FOREIGN_WARM_OWNER_WAIT_MS, ForeignWarmOwnerHoldError, foreignWarmOwnerGone, readForeignWarmOwner,
+import { FOREIGN_WARM_OWNER_WAIT_MS, fenceDeadForeignWarmOwner, ForeignWarmOwnerHoldError, readForeignWarmOwner,
   requestForeignWarmOwnerRelease, type ForeignWarmOwner } from "./native-runtime/foreign-warm-owner.js";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
@@ -507,7 +507,7 @@ export function environmentRunOrchestrator(
       if (!current || plan.deadlineAt <= performance.now()) break;
       if (performance.now() - checkedAt >= 5_000) {
         checkedAt = performance.now();
-        if (await foreignWarmOwnerGone(current)) break;
+        if (await fenceDeadForeignWarmOwner(db, current)) break;
         await requestForeignWarmOwnerRelease(db, { companyId: plan.companyId, runId: plan.heartbeatRunId, owner: current });
         logger.info({ ...log, atMs: Math.round(performance.now() - plan.enteredAt) }, "asked another controller to release its warm sandbox owner");
       }
