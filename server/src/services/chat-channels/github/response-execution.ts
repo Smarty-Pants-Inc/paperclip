@@ -96,6 +96,8 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   return {
     body, outcome, paused, reply, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
     continuationDeadline: outcome === "waiting" && awaitingContinuation && latestRun ? latestRun.updatedAt.getTime() + GITHUB_CONTINUATION_WAIT_MS : undefined,
+    /** When the run this request settles from started: a status notice saved before it is about an earlier run. */
+    runCreatedAt: run?.createdAt,
     versionAt: run ? new Date(Math.max(run.updatedAt.getTime(), input.deliveryCreatedAt.getTime()))
       : paused ? input.deliveryCreatedAt : undefined,
     version: JSON.stringify([latestRun?.id ?? null, latestRun?.status ?? null,

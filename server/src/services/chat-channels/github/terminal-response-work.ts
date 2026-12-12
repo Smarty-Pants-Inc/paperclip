@@ -5,7 +5,7 @@ import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordina
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
 import { githubResponseExecution } from "./response-execution.js";
-import { readGitHubResponseRuns, type GitHubResponseRunRead } from "./response-run-state.js";
+import { readGitHubResponseRuns, runWokeForComment, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubResponseReconstructionIntervalMs, type GitHubResponseSweepScope as Scope } from "./response-sweep-scope.js";
 import { HttpError } from "../../../errors.js";
 export const GITHUB_TERMINAL_RESPONSE_DECISION_VERSION = "v3";
@@ -30,6 +30,8 @@ export function registerGitHubTerminalResponseWork(
   // precedence branches are disjoint and each uses an issue index, so a
   // candidate does not walk (and detoast) the agent's whole run history.
   const latestIssueRun = db.select({
+    id: sql<string>`latest.id`.as("latest_run_id"),
+    createdAt: sql<string>`latest.created_at`.as("latest_run_created_at"),
     status: sql<string>`latest.status`.as("latest_run_status"),
     version: sql<string>`latest.id::text || ':' || latest.status || ':' || extract(epoch from latest.updated_at)::text`
       .as("latest_run_version"),
@@ -77,7 +79,15 @@ export function registerGitHubTerminalResponseWork(
       .leftJoinLateral(latestIssueRun, sql`true`)
       .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
         isNotNull(chatActions.deliveryId), isNotNull(chatEndpoints.assignedAgentId),
-        sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
+        sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true' or (
+          -- A status notice settled the request before its latest run of it started.
+          coalesce(${chatActions.result}->>'statusNotice', 'true') <> 'false'
+          and ${latestIssueRun.createdAt} > (${chatActions.result}->>'versionAt')::timestamptz
+          and exists (select 1 from ${chatMessageLinks} sl join ${heartbeatRuns} q on q.id = ${latestIssueRun.id}
+              and q.company_id = ${chatActions.companyId}
+            where sl.company_id = ${chatActions.companyId} and sl.endpoint_id = ${chatActions.endpointId}
+              and sl.delivery_id = ${chatActions.deliveryId} and sl.direction = 'inbound'
+              and ${runWokeForComment(sql`q`, sql`sl.comment_id`)})))`,
         sql`(${issues.status} = 'blocked' or ${latestIssueRun.status} in ('succeeded', 'failed', 'interrupted', 'timed_out', 'cancelled'))`,
         broad(scope) && !actionId ? sql`${chatActions.result}->>'terminalWaitKey' is distinct from ${waitKey}` : undefined,
         scope ? eq(chatActions.companyId, scope.companyId) : undefined,

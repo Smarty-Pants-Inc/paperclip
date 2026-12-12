@@ -43,6 +43,14 @@ const legacyStatusBodies = new Set(["Work is paused. Your request is saved. See 
 /** A reply or review the agent published, as opposed to a placeholder or a Paperclip status notice. */
 export const holdsPublishedResponse = (body: string | undefined) => !!body?.includes("<!-- paperclip-response-state:final -->") &&
   !body.includes(statusMarker) && !legacyStatusBodies.has(body.split("\n\n<!-- paperclip-")[0]!.trim());
+/** A final Paperclip status notice. It settles a request only for the run it
+ * reports on: a later run of the same request may replace it, never an answer. */
+const holdsStatusNotice = (body: string | undefined) => !!body?.includes("<!-- paperclip-response-state:final -->") &&
+  !holdsPublishedResponse(body);
+/** Whether a stored final may be a status notice. Receipts saved before
+ * `statusNotice` existed are decided from the provider comment. */
+const mayHoldStatusNotice = (result: Record<string, unknown> | null | undefined) =>
+  result?.final === true && result.statusNotice !== false;
 /** A 404 when reading the request's own posted comment: it was deleted on GitHub. */
 const responseCommentDeleted = (error: unknown) => {
   const details = error instanceof HttpError ? error.details as { code?: string; providerStatus?: number } | undefined : undefined;
@@ -110,11 +118,16 @@ export async function writeGitHubResponseComment(
   const settleStatus = async (current: { id: string; url: string }, code: string) => {
     if (shared) await retireLegacyResponsePlaceholder(source, response.result, current, api, assertCurrent);
     await lease.commit(async tx => { await tx.update(chatActions).set({ status: "processed", result: {
-      ...current, final: true, code, versionAt: versionAt.toISOString(),
+      ...current, final: true, statusNotice: false, code, versionAt: versionAt.toISOString(),
     }, updatedAt: new Date() }).where(and(eq(chatActions.id, response.id),
-      sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`)); });
+      sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true'
+        or (${chatActions.result}->>'versionAt')::timestamptz < ${versionAt.toISOString()}::timestamptz)`)); });
     return current;
   };
+  // A later run's write of the same request may replace a status notice. The
+  // provider comment decides below whether the stored final is one.
+  const replacesStatus = !input.acknowledgement && !input.final && mayHoldStatusNotice(response.result) &&
+    !!input.versionAt && Date.parse(String(response.result!.versionAt)) < input.versionAt.getTime();
   if (target.result?.id && Date.parse(String(target.result.versionAt)) > versionAt.getTime()) {
     if (shared && input.status)
       return settleStatus({ id: String(target.result.id), url: String(target.result.url) }, "status_superseded");
@@ -128,7 +141,7 @@ export async function writeGitHubResponseComment(
     return { id: String(target.result.id), url: String(target.result.url) };
   }
   // A delayed acknowledgement or progress retry must never replace a result.
-  if (response.result?.id && (!shared || response.result.id === target.result?.id) && (input.acknowledgement || (response.result.final === true && !input.final) ||
+  if (response.result?.id && (!shared || response.result.id === target.result?.id) && (input.acknowledgement || (response.result.final === true && !input.final && !replacesStatus) ||
       (input.versionAt && Date.parse(String(response.result.versionAt)) > input.versionAt.getTime()))) {
     if (!input.acknowledgement && response.result.final === true && !input.final)
       throw conflict("This GitHub response is already final");
@@ -169,10 +182,11 @@ export async function writeGitHubResponseComment(
     return settleStatus({ id: String(previous.id), url: previous.html_url }, keepsResponse ? "published_response_kept" : "status_superseded");
   if (providerVersion && Date.parse(providerVersion) > versionAt.getTime()) throw conflict("A newer GitHub response has already been published");
   const sameRequest = !shared || previous?.body?.includes(requestResponseMarker(source)) === true;
-  const alreadyFinal = sameRequest && previous?.body?.includes("<!-- paperclip-response-state:final -->") === true;
+  const alreadyFinal = sameRequest && holdsPublishedResponse(previous?.body);
+  if (replacesStatus && alreadyFinal) throw conflict("This GitHub response is already final");
   const body = `${projectSafeChatPublicationText(input.body)}\n\n${marker}${shared ? `\n${requestResponseMarker(source)}` : ""}\n<!-- paperclip-response-version:${versionAt.toISOString()} -->${input.status ? `\n${statusMarker}` : ""}${input.final ? "\n<!-- paperclip-response-state:final -->" : ""}`;
   const preserved = previous && (previous.body === body || (input.acknowledgement && (sameRequest || (shared && previous.body?.includes("<!-- paperclip-response-state:final -->")))) || (alreadyFinal && !input.final) ||
-    (input.preserveFinal && previous.body?.includes("<!-- paperclip-response-state:final -->"))) ? previous : null;
+    (input.preserveFinal && holdsPublishedResponse(previous.body)) || (input.status && holdsPublishedResponse(previous.body))) ? previous : null;
   const posted = preserved && (!shared || preserved.body?.includes(marker)) ? preserved : await api.request<Comment>(
     previous ? `${item}/${previous.id}` : source.replyId
       ? `/pulls/${source.number}/comments/${source.replyId}/replies` : list,
@@ -191,6 +205,7 @@ export async function writeGitHubResponseComment(
     }, updatedAt: new Date() }).where(eq(chatActions.id, target.id));
     await tx.update(chatActions).set({ status: "processed", result: {
       ...receipt, final: input.final || alreadyFinal, versionAt: versionAt.toISOString(),
+      statusNotice: holdsStatusNotice(preserved ? preserved.body : body),
       ...(input.pausedVersion ? { pausedVersion: input.pausedVersion } : {}),
     }, updatedAt: new Date() }).where(eq(chatActions.id, response.id));
     await logActivity(tx as unknown as Db, { companyId: source.endpoint.companyId,
@@ -280,7 +295,11 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           });
           return;
         }
-        if (existing.result?.final === true) return existing.result.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
+        // A status notice settles the request only for the run it reports on;
+        // a later run of the same request settles it again.
+        const laterRun = mayHoldStatusNotice(existing.result) && !!execution.runCreatedAt &&
+          execution.runCreatedAt.getTime() > Date.parse(String(existing.result?.versionAt));
+        if (existing.result?.final === true && !laterRun) return existing.result.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         if (execution.paused && existing.status === "processed" && existing.result?.id && existing.result?.pausedVersion === execution.version)
           return existing.result.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         pausedVersion = execution.paused ? execution.version : undefined;
@@ -461,8 +480,14 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
       .innerJoin(issues, and(eq(issues.id, chatConversations.issueId), eq(issues.companyId, chatActions.companyId)))
       .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
-        sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
         sql`exists (select 1 from ${heartbeatRuns} r where r.company_id = ${chatActions.companyId}
+          and (coalesce(${chatActions.result}->>'final', 'false') <> 'true' or (
+            -- A status notice settled the request before this run of it started.
+            coalesce(${chatActions.result}->>'statusNotice', 'true') <> 'false'
+            and r.created_at > (${chatActions.result}->>'versionAt')::timestamptz
+            and exists (select 1 from ${chatMessageLinks} sl where sl.company_id = ${chatActions.companyId}
+              and sl.endpoint_id = ${chatActions.endpointId} and sl.delivery_id = ${chatActions.deliveryId}
+              and sl.direction = 'inbound' and ${runWokeForComment(sql`r`, sql`sl.comment_id`)})))
           and r.agent_id = ${chatEndpoints.assignedAgentId}
           and coalesce(r.native_issue_id::text, r.context_snapshot->>'issueId') = ${chatConversations.issueId}::text
           and ${finishedRunStatusSql(sql`r.status`)}
