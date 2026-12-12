@@ -303,6 +303,8 @@ import {
   createAutomaticGoalCommentSteering,
   createQueuedCommentQueue,
   requireQueuedCommentMutationTarget,
+  wakeDispatchesBefore,
+  wakeDispatchOrder,
   QueuedCommentMutationError,
   QueuedCommentMutationForbiddenError,
   type QueuedCommentIssueContext,
@@ -18899,7 +18901,7 @@ export function issueRoutes(
           eq(agentWakeupRequests.requestedByActorType, "user"),
           sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issue.id}`,
           sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' @> ${JSON.stringify([input.target.commentId])}::jsonb`,
-        )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(1);
+        )).orderBy(...wakeDispatchOrder).limit(1);
         if (!wake) return { submissionIntent: await markSavedInterruptHandled() };
         queueId = wake.id;
       } else {
@@ -18910,6 +18912,7 @@ export function issueRoutes(
         locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue: input.issue, actor: input.actor, queueId,
           targetRunId: input.target.targetRunId ?? undefined, allowStoppedTarget: true,
+          ...(!input.fromSavedIntent ? { revision: input.queueRevision, commentId: input.target.commentId } : {}),
         });
       } catch (error) {
         if (!isChatCommentPostCommitRefusal(error)) throw error;
@@ -18963,9 +18966,9 @@ export function issueRoutes(
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issue.id}`,
-        lt(agentWakeupRequests.requestedAt, locked.wake.requestedAt),
+        wakeDispatchesBefore(locked.wake.id, input.issue.companyId),
         sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-      )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)) : [];
+      )).orderBy(...wakeDispatchOrder) : [];
       const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx as unknown as Db, input.issue.companyId,
         input.issue.id, locked.wake.agentId, older.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
       const firstOlder = older.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
@@ -19166,7 +19169,7 @@ export function issueRoutes(
       const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{ firstTurnRunId: string } | { runToInterrupt: string | null }> => {
         const locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
-          allowStoppedTarget: true,
+          revision: req.body.revision, allowStoppedTarget: true,
         });
         requireQueuedCommentMutationTarget(locked.queue, req.body.queueId, req.body.revision);
         if (locked.state !== "deferred" || !locked.queue.entries.length ||

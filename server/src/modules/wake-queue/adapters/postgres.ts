@@ -3,6 +3,7 @@ import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-n
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
+import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
@@ -303,7 +304,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
-          .orderBy(asc(agentWakeupRequests.requestedAt))
+          .orderBy(...wakeDispatchOrder)
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
@@ -1143,7 +1144,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
               : []),
           ),
         )
-        .orderBy(asc(agentWakeupRequests.requestedAt))
+        .orderBy(...wakeDispatchOrder)
         .limit(1)
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
@@ -1784,7 +1785,7 @@ export function createFreshIssueRunStore(
         return receipt;
       }
       const [receipt] = await tx.update(agentWakeupRequests).set({
-        payload: input.payload, status: "queued", error: null, finishedAt: null, updatedAt: new Date(),
+        payload: preserveWakeDispatchSlot(input.payload), status: "queued", error: null, finishedAt: null, updatedAt: new Date(),
       }).where(and(
         eq(agentWakeupRequests.id, input.wakeId),
         eq(agentWakeupRequests.companyId, companyId),
@@ -1814,7 +1815,7 @@ export function createFreshIssueRunStore(
             eq(agentWakeupRequests.status, "deferred_issue_execution"),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
             receiptScope.kind === "exact" ? eq(agentWakeupRequests.id, receiptScope.wakeId) : undefined,
-          )).orderBy(asc(agentWakeupRequests.requestedAt))
+          )).orderBy(...wakeDispatchOrder)
         : [];
       const blocked = candidates.length > 0 && checkExecutionBlocker && await (
         conversationResetCommentId
@@ -1851,7 +1852,7 @@ export function createFreshIssueRunStore(
         await tx.update(agentWakeupRequests).set({
           status: "coalesced", runId, finishedAt: new Date(), updatedAt: new Date(),
         }).where(and(inCompany, inArray(agentWakeupRequests.id, adopted.wakeIds)));
-        await tx.update(agentWakeupRequests).set({ payload: adopted.payload }).where(primaryReceipt);
+        await tx.update(agentWakeupRequests).set({ payload: preserveWakeDispatchSlot(adopted.payload) }).where(primaryReceipt);
       }
       if (primary?.issueId) await upsertParkedAgentMessageNotice(tx, { companyId, issueId: primary.issueId });
     },
