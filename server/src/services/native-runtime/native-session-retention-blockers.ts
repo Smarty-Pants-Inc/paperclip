@@ -1,4 +1,5 @@
 import type { Db } from "@paperclipai/db";
+import { liveReplacementPinText } from "../operator-replacement-retention.js";
 
 const SESSION_RETENTION_BLOCKERS_SQL = `
 with input as (
@@ -47,12 +48,18 @@ with input as (
       union all select l.id from environment_leases l where l.company_id = s.company_id and l.id = s.lease_id
     ) referenced), '{}') as lease_ids,
     exists (select 1 from agent_task_sessions t where t.company_id = s.company_id and t.agent_id = s.agent_id
-      and (t.last_run_id = any(s.run_ids) or t.session_params_json->>'sessionId' = s.session_id::text)) as resumable
+      and (t.last_run_id = any(s.run_ids) or t.session_params_json->>'sessionId' = s.session_id::text)) as resumable,
+    exists (select 1 from environment_leases l where l.company_id = s.company_id and ${liveReplacementPinText("l")}
+      and (l.operator_replacement->>'sessionId' = s.session_id::text
+        or l.operator_replacement->'backup'->>'sessionScopeSha256' = s.scope_digest
+        or l.operator_replacement->>'sourceRunId' in (select x::text from unnest(s.run_ids || s.run_id) x)
+        or l.operator_replacement->>'runId' in (select x::text from unnest(s.run_ids || s.run_id) x))) as replacement_pinned
   from sessions s
 )
 select i.key, a.company_id, a.agent_id, a.run_ids, a.issue_ids, a.owner_issue_id, a.lease_ids, a.closed_at, coalesce(a.resumable, false) as resumable,
   case
     when a.key is null then 'run_missing'
+    when a.replacement_pinned then 'operator_replacement'
     when a.live then 'live_run'
     when a.incomplete then 'native_recovery_incomplete'
     when $3::boolean and a.recent then 'recent_run'

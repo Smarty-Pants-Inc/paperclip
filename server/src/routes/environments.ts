@@ -17,7 +17,8 @@ import {
   type EnvironmentDeleteBlastRadius,
   updateEnvironmentSchema,
 } from "@paperclipai/shared";
-import { conflict, forbidden, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { operatorReplacementRequest } from "../services/operator-replacement-request.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getManagedInstanceConfig, SECRET_LIKE_CONFIG_KEY_PATTERN } from "../services/managed-config.js";
 import {
@@ -1181,6 +1182,36 @@ export function environmentRoutes(
       status: req.query.status as string | undefined,
     });
     res.json(leases);
+  });
+
+  const replacementBody = z.object({ issueId: z.string().uuid(), requestId: z.string().uuid(),
+    expectedGeneration: z.string().regex(/^[a-f0-9]{64}$/), expectedPackDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/) }).strict();
+  function replacementSource(req: Request) {
+    assertCanAccessInstanceEnvironments(req);
+    if (req.actor.type !== "board" || req.actor.source !== "session" || !req.actor.isInstanceAdmin || !req.actor.userId) {
+      throw forbidden("Worker replacement requires an instance admin board session");
+    }
+    const leaseId = z.string().uuid().safeParse(req.params.leaseId);
+    if (!leaseId.success) throw badRequest("Invalid source lease ID");
+    return leaseId.data;
+  }
+  router.get("/environment-leases/:leaseId/replacement", async (req, res) => {
+    const result = await operatorReplacementRequest(db, req.actor, replacementSource(req), { kind: "inspect" });
+    res.status(result.status).json(result.body);
+  });
+  router.post("/environment-leases/:leaseId/replacement", async (req, res) => {
+    const source = replacementSource(req);
+    const body = replacementBody.safeParse(req.body);
+    if (!body.success) throw badRequest("Invalid worker replacement request");
+    const result = await operatorReplacementRequest(db, req.actor, source, { kind: "request", body: body.data });
+    res.status(result.status).json(result.body);
+  });
+  router.post("/environment-leases/:leaseId/replacement/:requestId/cancel", async (req, res) => {
+    const source = replacementSource(req);
+    const id = z.string().uuid().safeParse(req.params.requestId);
+    if (!id.success || !z.object({}).strict().safeParse(req.body ?? {}).success) throw badRequest("Invalid worker replacement cancellation");
+    const result = await operatorReplacementRequest(db, req.actor, source, { kind: "cancel", requestId: id.data });
+    res.status(result.status).json(result.body);
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {

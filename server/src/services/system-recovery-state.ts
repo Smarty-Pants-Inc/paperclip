@@ -195,6 +195,12 @@ export function stopProofRearmsSpent(evidence: Record<string, unknown> | null | 
 /** User-facing text for a spent recovery budget. It names what happens next and
  * never asks a person to inspect a sandbox or environment. The code stays for support. */
 export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, evidence?: Record<string, unknown> | null): string {
+  // An operator replacement's held run shows its own specific repair (an
+  // unconfirmed worker stop or unproven worker files), never a Retry offer.
+  for (const key of ["operatorReplacementStop", "operatorReplacementFiles"]) {
+    const held = evidence?.[key] as { runId?: unknown; instruction?: unknown } | undefined;
+    if (held && held.runId === state.sourceRunId && typeof held.instruction === "string" && held.instruction) return held.instruction;
+  }
   // Another Retry cannot release a copyback owner that stopped without reporting.
   if (state.failure?.code === "copyback_stop_unconfirmed")
     return "Recovery of saved work is waiting for the previous server's file copy to stop. "

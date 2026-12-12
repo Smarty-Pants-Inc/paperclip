@@ -5,6 +5,7 @@ import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, he
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { operatorAllocationAvailable } from "./operator-replacement-allocation.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
@@ -210,20 +211,24 @@ export async function reusableSandboxReplacementPlan(input: {
  * `pending_cleanup` row hands the destroy to the existing cleanup sweep. The
  * write is guarded, so a lease that another run resumed meanwhile is untouched.
  */
-export async function retireReplacedReusableSandboxLease(input: {
+type Retirement = {
   db: Db;
-  lease: EnvironmentLease;
+  lease: Pick<EnvironmentLease, "id" | "providerLeaseId" | "heartbeatRunId">;
   companyId: string;
   heartbeatRunId: string;
-}): Promise<boolean> {
-  const { db, lease } = input;
-  if (!lease.providerLeaseId) return false;
+};
+export function retireReplacedReusableSandboxLease(input: Retirement): Promise<boolean>;
+export function retireReplacedReusableSandboxLease(input: Retirement & { operatorRequestId: string }): Promise<string | null>;
+export async function retireReplacedReusableSandboxLease(input: Retirement & { operatorRequestId?: string }) {
+  const { db, lease, operatorRequestId } = input;
+  const operator = operatorRequestId !== undefined;
+  if (!lease.providerLeaseId) return operator ? null : false;
   const now = new Date();
   const held = abandonedWorkspaceFilesHeldOnLeaseRowSql();
   const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: sql`case when ${held} then 'retained' else 'pending_cleanup' end`,
     cleanupStatus: "failed",
-    failureReason: sql`case when ${held} then ${ABANDONED_WORKSPACE_FILES_PARKED_REASON} else ${REUSABLE_SANDBOX_RESUME_REPLACED_REASON} end`,
+    failureReason: operator ? "operator_replacement" : sql`case when ${held} then ${ABANDONED_WORKSPACE_FILES_PARKED_REASON} else ${REUSABLE_SANDBOX_RESUME_REPLACED_REASON} end`,
     releasedAt: now,
     lastUsedAt: now,
     updatedAt: now,
@@ -236,14 +241,17 @@ export async function retireReplacedReusableSandboxLease(input: {
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),
     inArray(environmentLeases.status, ["released", "retained"]),
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
+    operator ? sql`not ${held} and operator_replacement->>'requestId' = ${operatorRequestId}
+      and operator_replacement->>'phase' = 'claimed' and operator_replacement->>'runId' = ${input.heartbeatRunId}` : operatorAllocationAvailable(),
     sql`NOT EXISTS (
       SELECT 1 FROM ${heartbeatRuns}
       WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
         AND ${heartbeatRuns.id} <> ${input.heartbeatRunId}
         AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
     )`,
-  )).returning({ id: environmentLeases.id }), { companyId: input.companyId, runId: lease.heartbeatRunId ?? undefined });
-  return Boolean(claimed);
+  )).returning({ id: environmentLeases.id, ...(operator ? { status: environmentLeases.status } : {}) }),
+  { companyId: input.companyId, runId: lease.heartbeatRunId ?? undefined });
+  return operator ? claimed?.status ?? null : Boolean(claimed);
 }
 
 export async function keepReplacedReusableSandboxLease(input: {

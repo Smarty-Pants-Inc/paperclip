@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { replacementPinsBackup } from "../operator-replacement-retention.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -20,6 +21,8 @@ export async function retireObsoleteNativeHarnessBackup(tx: Transaction, input: 
     sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'sessionScopeSha256' = ${input.scopeDigest}`,
     sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'manifestSha256' = ${candidate.manifestSha256}`)).limit(1);
   if (lease) return false;
+  // A live operator replacement pins its exact backup even after its source lease left a live status.
+  if (await replacementPinsBackup(tx, { companyId: input.companyId, manifestSha256: candidate.manifestSha256 })) return false;
   if (candidate.status === "pending") {
     const [run] = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt })
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, candidate.runId));

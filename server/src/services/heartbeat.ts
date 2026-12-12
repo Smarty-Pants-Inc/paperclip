@@ -70,6 +70,7 @@ import { createHeartbeatRunOutput } from "./heartbeat/run-output.js";
 import { readRecoverableRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
+import { pendingReplacement, prepareReplacementClaim } from "./operator-replacement-claim.js";
 import { runContentDeleted } from "./tool-access/connections/run-session-reset.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
 import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
@@ -2455,6 +2456,8 @@ export function heartbeatService(
       const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
       const sessionCodec = getAdapterSessionCodec(agent.adapterType);
       const issueId = readNonEmptyString(context.issueId);
+      const requestedMove = issueId && !runOptions.nativeRestartRecovery && !runOptions.nativeLeaseOwner
+        ? await pendingReplacement(db, agent.companyId, issueId, run.id) : null;
       let freshWorkspace = await timePreparation("workspace_selection", async () => {
         const readiness = await readFreshWorkspaceReadiness(db, run);
         if (issueId && canApplyTaskWorkspaceSelectionAtAdmission({ admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput, restarting: Boolean(runOptions.nativeRestartRecovery), hasLeaseOwner: Boolean(runOptions.nativeLeaseOwner) })) {
@@ -3147,7 +3150,12 @@ export function heartbeatService(
         getLatestAgentConfigRevision,
       }));
       let preparedSession = await prepareSession();
+      const replacement = await prepareReplacementClaim(db, requestedMove, {
+        runId: run.id, session: preparedSession, environmentId: workspaceSelection.selectedEnvironmentForConfig?.id,
+        env: runtimeEnv, fresh: Boolean(freshWorkspace?.mode === "fresh_isolated_workspace" || explicitResumeSessionParams),
+      });
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
+        replacement,
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
         task: {
           issueRef,

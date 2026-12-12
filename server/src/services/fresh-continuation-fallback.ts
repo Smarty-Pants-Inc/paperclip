@@ -9,6 +9,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { taskHistoryReadsForRun } from "./queued-comment-delivery.js";
+import { hasReplacementHold } from "./operator-replacement-admission.js";
 import { undeliveredLegacyUserCommentIds } from "./explicit-native-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -462,6 +463,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const issueId = peek.nativeIssueId ?? peek.issueId ?? (typeof contextIssueId === "string" ? contextIssueId : null);
   if (!issueId) return { kind: "not_applicable", reason: "run_has_no_task" };
   const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+  if (await hasReplacementHold(tx, companyId, issueId)) return { kind: "not_applicable", reason: "operator_replacement_pending" };
   const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, input.runId))).for("update");
   const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
@@ -812,6 +814,7 @@ export async function settleHoldIntoAbandonedEpochContinuation(db: Db, input: {
   return db.transaction(async raw => {
     const tx = raw as unknown as Db;
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
+    if (await hasReplacementHold(tx, input.companyId, input.issueId)) return false;
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.id, input.runId)));
     if (!issue || !run) return false;

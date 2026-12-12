@@ -118,6 +118,7 @@ export class RetryWorkspaceRefused extends Error {}
 
 /** Prepares the workspace and environment; dispatch and terminal lease release stay with the caller. */
 export interface HeartbeatWorkspacePreparationInput {
+  replacement?: import("../operator-replacement-claim.js").ReplacementPreparation;
   signal?: AbortSignal;
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
@@ -216,6 +217,34 @@ async function finishPredecessorStopDeferral<T>(db: Db, prepared: T): Promise<Ex
 }
 
 export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspacePreparationInput) {
+  if (!input.replacement) return prepareWorkspaceOnce(db, input);
+  const scope = { companyId: input.agent.companyId, runId: input.run.id };
+  try {
+    const prepared = await prepareWorkspaceOnce(db, input);
+    // Another workspace path may have been selected instead of reservation.
+    const { rejectPendingReplacement } = await import("../operator-replacement-claim.js");
+    await rejectPendingReplacement(db, input.replacement.move, "reservation_not_taken");
+    return prepared;
+  } catch (error) {
+    const { abortUnpublishedReplacement } = await import("../operator-replacement-abort.js");
+    if (!await abortUnpublishedReplacement(db, scope)) {
+      const { reconcileOperatorReplacement } = await import("../operator-replacement-recovery.js");
+      await reconcileOperatorReplacement(db, scope);
+      throw error;
+    }
+    // This owner proved no publication or provider work. Re-enter from an
+    // empty acquisition, never from the partial lease, with this same wake.
+    input.signal?.throwIfAborted();
+    await input.controllerLease.assertOwned();
+    const [mayContinue] = await db.execute(sql`select 1 from heartbeat_runs where id = ${scope.runId}
+      and company_id = ${scope.companyId} and status = 'running' and execution_stage = 'preparing'
+      and not (coalesce(result_json, '{}'::jsonb) ?| array['personStopHeld','personStop','startupCancellation','nativeCancellation'])`);
+    if (!mayContinue) throw error;
+    return prepareWorkspaceOnce(db, { ...input, replacement: undefined });
+  }
+}
+
+async function prepareWorkspaceOnce(db: Db, input: HeartbeatWorkspacePreparationInput) {
   const sourceIssueId = input.reuse.reusableExistingExecutionWorkspace?.sourceIssueId
     ?? input.reuse.existingExecutionWorkspace?.sourceIssueId ?? input.task.issueId;
   // Outside a source scope preparation never defers (no plan without a held scope).
@@ -1399,6 +1428,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       if (!selectedEnvironmentId) throw new Error("remote_workspace_environment_missing");
       await assertRemotePreparationOwned();
       const reserved = await reserveRemoteWorkspace({
+        replacement: input.replacement,
         db, companyId: agent.companyId, issueId, runId: run.id, agentId: agent.id,
         environmentId: selectedEnvironmentId,
         mode: effectiveExecutionWorkspaceMode === "shared_workspace" ? "shared_workspace"

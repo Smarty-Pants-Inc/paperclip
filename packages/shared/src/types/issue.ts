@@ -1042,6 +1042,8 @@ export interface Issue {
   stalledDependencies?: IssueBlockerStalledWakeContext[];
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   executionBlocker?: ExecutionBlocker | null;
+  /** Full detail for the author only, while their unsent comment is parked. */
+  messageSavedForNextTurn?: boolean;
   interruption?: TaskInterruptionPresentation | null;
   watchdog?: IssueWatchdogSummary | null;
   scheduledRetry?: IssueScheduledRetry | null;

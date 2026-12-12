@@ -41,6 +41,7 @@ import { saveRemoteWorkspace } from "./remote-workspaces.js";
 import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold } from "./workspace-recovery-fallback.js";
 import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, stopProofRearmDueCondition } from "./workspace-recovery-fallback-discovery.js";
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
+import { isUnresolvedReplacementRun, reconcileOperatorReplacement } from "./operator-replacement-recovery.js";
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
 import { expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
@@ -209,6 +210,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
   const { db } = input;
   await adoptSystemRecovery(db, input);
   let initial = await loadSystemRecovery(db, input);
+  // The failed run of an operator replacement is settled only by its own
+  // recovery: no fallback, re-arm, fresh continuation or board
+  // handoff may end its hold, and an unconfirmed stop stays visibly held.
+  if (initial?.state === "exhausted" && await isUnresolvedReplacementRun(db, input)) {
+    await reconcileOperatorReplacement(db, input);
+    return;
+  }
   if (initial?.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;
   // A hold whose files a sibling saved, or whose source is refused permanently
   // (including holds saved by older releases), settles without a person.
@@ -545,6 +553,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         ...(gitSettingRefusal ? { refusal: gitSettingRefusal } : {}),
       });
       const recorded = await updateSystemRecovery(db, input, current!, failed);
+      // A destroyed provisional target or another permanent refusal of an
+      // operator replacement's run goes to that move's settlement, never to
+      // the generic continue-from-last-save fallback.
+      if (recorded && failed.state === "exhausted" && await isUnresolvedReplacementRun(db, input)) {
+        logger.info({ runId: input.runId, failureCode: failure.code }, "Operator replacement recovery takes over this hold");
+        return;
+      }
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;
       // A permanent refusal of the recorded source repeats on every retry.
       // Continue from the last save in this same pass, under this ownership.
