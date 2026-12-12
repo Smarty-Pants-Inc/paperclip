@@ -34,7 +34,10 @@ type Reference = Binding & {
   schema: typeof SCHEMA; objectKey: string; sha256: string; byteSize: number;
   material: Record<string, unknown>; manifestSha256: string;
   providerArtifacts?: NativeProviderArtifactReceipt;
+  /** An orphan Runner's session copy is a session trace: durable-backup expiration never retires it. */
+  ownerKind?: typeof ORPHAN_RUNNER_COPY_OWNER_KIND;
 };
+export const ORPHAN_RUNNER_COPY_OWNER_KIND = "orphan_runner";
 type Row = typeof nativeHarnessBackups.$inferSelect;
 type OfflineOwner = { kind: "offline_migration"; companyId: string; issueId: string; runId: string;
   writersStopped: true; terminalFailureOnly?: true };
@@ -253,6 +256,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     const cipher = createCipheriv("aes-256-gcm", key, iv); cipher.setAAD(aad(binding));
     await pipeline(createReadStream(archive), cipher, createWriteStream(encrypted, { flags: "wx", mode: 0o600 }), { signal: input.signal });
     const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...(providerArtifacts ? { providerArtifacts } : {}),
+      ...("kind" in input.owner && input.owner.kind === ORPHAN_RUNNER_COPY_OWNER_KIND ? { ownerKind: ORPHAN_RUNNER_COPY_OWNER_KIND } : {}),
       objectKey: `${binding.companyId}/native-harness-backups/${binding.scopeDigest}/${binding.id}.pchn`,
       ...await digest(encrypted, input.signal),
       material: createLocalEncryptedCipher("write").encrypt(JSON.stringify({ schema: SCHEMA, ...binding,
