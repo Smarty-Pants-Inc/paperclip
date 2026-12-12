@@ -11,6 +11,11 @@ import { notifyEnvironmentCleanup, writeEnvironmentCleanup } from "./environment
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
 import { prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
+import { type OperatorReplacement } from "./operator-replacement.js";
+import {
+  checkOrdinaryAcquisition, distinctReplacementTarget, lockProviderAllocation, lockReplacementTask,
+  recordReplacementCreation, replacementCreation, replacementCreationKey,
+} from "./operator-replacement-acquisition.js";
 
 export type SandboxCreationOperation = typeof sandboxCreationOperations.$inferSelect;
 
@@ -63,6 +68,7 @@ type CreationOwner = {
   metadata: Record<string, unknown>;
   timeoutMs?: number;
   requestKey?: string;
+  replacement?: OperatorReplacement | null;
   configSchema?: Record<string, unknown> | null;
   resolvedConfig?: Record<string, unknown>;
 };
@@ -87,9 +93,14 @@ export async function createOwnedSandbox(
   const runId = owner.heartbeatRunId ?? randomUUID();
   const settleAt = new Date(Date.now() + Math.max(CREATION_SETTLE_FLOOR_MS, (owner.timeoutMs ?? 0) + 60_000));
   const creationController = await currentControllerProcess();
+  const { replacement } = owner;
+  const requestKey = replacement ? replacementCreationKey(replacement.requestId) : owner.requestKey ?? "run";
   const admit = (stopped?: SandboxCreationOperation) => db.transaction(async tx => {
+    const database = tx as unknown as Db;
+    if (replacement) await lockReplacementTask(database, replacement, true);
+    await assertEnvironmentCompanyBinding(database, owner.environmentId, owner.companyId);
+    if (!replacement && owner.heartbeatRunId) await checkOrdinaryAcquisition(database, owner);
     await notifyEnvironmentCleanup(tx, { companyId: owner.companyId, runId: owner.heartbeatRunId ?? undefined });
-    await assertEnvironmentCompanyBinding(tx as unknown as Db, owner.environmentId, owner.companyId);
     // Only one concurrent attempt resolves the stopped operation; any other one
     // then meets the replacement below and is fenced exactly as before.
     if (stopped) await tx.update(sandboxCreationOperations).set({ state: "resolved", updatedAt: new Date() }).where(and(
@@ -97,27 +108,30 @@ export async function createOwnedSandbox(
       eq(sandboxCreationOperations.leaseId, stopped.leaseId!)));
     const [inserted] = await tx.insert(sandboxCreationOperations).values({
       id, companyId: owner.companyId, environmentId: owner.environmentId, originalEnvironmentId: owner.environmentId,
-      runId, requestKey: owner.requestKey ?? "run", issueId: owner.issueId, executionWorkspaceId: owner.executionWorkspaceId,
+      runId, requestKey, issueId: owner.issueId, executionWorkspaceId: owner.executionWorkspaceId,
       provider: owner.provider, pluginId: owner.pluginId, driverKey: owner.driverKey,
       config: owner.config, metadata: { ...owner.metadata, creationHeartbeatRunId: owner.heartbeatRunId ?? null, creationCredentialHashes: credentialHashes,
         creationController, creationSettleAt: settleAt.toISOString() },
       nextAttemptAt: settleAt,
     }).onConflictDoNothing().returning();
-    if (inserted) return inserted;
+    if (inserted) {
+      if (replacement) await recordReplacementCreation(database, replacement, inserted);
+      return inserted;
+    }
     const [existing] = await tx.select().from(sandboxCreationOperations).where(and(
       eq(sandboxCreationOperations.companyId, owner.companyId), eq(sandboxCreationOperations.originalEnvironmentId, owner.environmentId),
-      eq(sandboxCreationOperations.runId, runId), eq(sandboxCreationOperations.requestKey, owner.requestKey ?? "run"),
+      eq(sandboxCreationOperations.runId, runId), eq(sandboxCreationOperations.requestKey, requestKey),
       ne(sandboxCreationOperations.state, "resolved"),
     ));
-    if (!existing) throw new Error("Sandbox creation ownership was not recorded");
+    if (!existing || (replacement && existing.id !== replacement.creationOperationId)) throw new Error("Sandbox creation ownership was not recorded");
     return existing;
   });
   let operation = await admit();
-  if (operation.id !== id && await createdSandboxStopped(db, operation)) operation = await admit(operation);
+  if (!replacement && operation.id !== id && await createdSandboxStopped(db, operation)) operation = await admit(operation);
   if (operation.id !== id) {
     if (operation.state !== "attached" || !operation.leaseId) throw new Error("Sandbox creation requires reconciliation before another attempt");
     let existing = await environmentService(db).getLeaseById(operation.leaseId);
-    if (existing && existing.status !== "active" && await createdSandboxStopped(db, operation)) {
+    if (!replacement && existing && existing.status !== "active" && await createdSandboxStopped(db, operation)) {
       operation = await admit(operation);
       if (operation.id !== id) {
         if (operation.state !== "attached" || !operation.leaseId) throw new Error("Sandbox creation requires reconciliation before another attempt");
@@ -164,6 +178,8 @@ export async function queueCancelledSandboxCreationStops(db: Db, companyId: stri
     eq(sandboxCreationOperations.state, "pending"),
   ));
   for (const operation of operations) {
+    // A Stop cannot bypass the move's fenced detach or orphan inspection.
+    if (replacementCreation(operation)) continue;
     const providerLeaseId = operation.metadata.creationProviderLeaseId;
     if (typeof providerLeaseId !== "string" || !providerLeaseId) continue;
     await queueSandboxCreationCleanup(db, { id: operation.id, companyId, environmentId: operation.originalEnvironmentId,
@@ -198,7 +214,17 @@ export async function recordSandboxCreationResource(db: Db, input: {
   providerMetadata?: Record<string, unknown>;
 }): Promise<void> {
   await writeEnvironmentCleanup(db, async tx => {
+    const [operation] = await tx.select().from(sandboxCreationOperations)
+      .where(and(eq(sandboxCreationOperations.id, input.id), eq(sandboxCreationOperations.companyId, input.companyId),
+        eq(sandboxCreationOperations.originalEnvironmentId, input.environmentId))).for("update");
+    if (!operation) throw new Error("Sandbox creation operation missing");
+    await lockProviderAllocation(tx, operation.provider, input.providerLeaseId);
+    // A late, exact returned handle reactivates inspection, not attachment.
+    // Never reactivate a recorded identity collision.
+    const late = replacementCreation(operation) && operation.state === "needs_reconciliation"
+      && operation.metadata.creationReconciliationReason === "creation_identity_unavailable" && !operation.leaseId;
     const [recorded] = await tx.update(sandboxCreationOperations).set({
+      ...(late ? { state: "pending" } : {}),
       nextAttemptAt: sql`case when ${sandboxCreationOperations.state} = 'needs_reconciliation' then clock_timestamp() else ${sandboxCreationOperations.nextAttemptAt} end`,
       metadata: sql`coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ creationProviderLeaseId: input.providerLeaseId, ...(input.providerMetadata ? { creationProviderMetadata: input.providerMetadata } : {}) })}::jsonb`,
       updatedAt: new Date(),
@@ -231,7 +257,8 @@ export async function queueSandboxCreationCleanup(db: Db, input: {
     // original optional heartbeat reference belongs in the lease's foreign key.
     // Older task intents predate that explicit field; retain their relationship
     // only when an actual same-company heartbeat row still exists.
-    const heartbeatReference = Object.hasOwn(operation.metadata, "creationHeartbeatRunId")
+    if (replacementCreation(operation) && !await mayCleanReplacementCreation(tx as unknown as Db, operation, input.providerLeaseId)) return;
+    const heartbeatReference = replacementCreation(operation) ? null : Object.hasOwn(operation.metadata, "creationHeartbeatRunId")
       ? operation.metadata.creationHeartbeatRunId : operation.runId;
     const [heartbeat] = typeof heartbeatReference === "string"
       ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -255,6 +282,24 @@ export async function queueSandboxCreationCleanup(db: Db, input: {
         creationProviderMetadata: input.providerMetadata ?? operation.metadata.creationProviderMetadata ?? {} },
     }).where(eq(sandboxCreationOperations.id, operation.id));
   });
+}
+
+/** Neither an unreturned RPC nor a second receipt transfers custody. Only a
+ * closed, unpublished move can yield its unattached creation to cleanup. */
+async function mayCleanReplacementCreation(tx: Db, operation: SandboxCreationOperation, providerLeaseId: string) {
+  const [closed] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, operation.companyId),
+    sql`${environmentLeases.operatorReplacement}->>'creationOperationId' = ${operation.id}`,
+    sql`${environmentLeases.operatorReplacement}->>'phase' = 'blocked'`,
+    sql`${environmentLeases.operatorReplacement}->>'targetLeaseId' is null`,
+    sql`${environmentLeases.operatorReplacement}->>'reason' = 'unpublished_replacement'`,
+    sql`${environmentLeases.operatorReplacement}->>'runId' = ${operation.runId}`));
+  if (!closed) throw new Error("operator_replacement_creation_still_claimed");
+  if (await distinctReplacementTarget(tx, operation, providerLeaseId)) return true;
+  await tx.update(sandboxCreationOperations).set({ state: "needs_reconciliation", updatedAt: new Date(),
+    metadata: { ...operation.metadata, creationReconciliationReason: "conflicting_allocation_identity" },
+  }).where(eq(sandboxCreationOperations.id, operation.id));
+  return false;
 }
 
 export async function recoverSandboxCreations(db: Db,
@@ -282,7 +327,33 @@ export async function recoverSandboxCreations(db: Db,
       }
       const [existingCompany] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, candidate.companyId)).limit(1);
       const observation = existingCompany ? await inspect(candidate) : null;
-      if (existingCompany && recoverablePluginCreation(candidate) && observation?.creationLease) {
+      if (existingCompany && replacementCreation(candidate) && observation && candidate.metadata.creationProviderLeaseId
+        && observation.providerLeaseId !== candidate.metadata.creationProviderLeaseId && observation.providerLeaseId !== candidate.id) {
+        await writeEnvironmentCleanup(db, tx => tx.update(sandboxCreationOperations).set({ state: "needs_reconciliation",
+          metadata: sql`${sandboxCreationOperations.metadata} || '{"creationReconciliationReason":"conflicting_allocation_identity"}'::jsonb`,
+          updatedAt: new Date(),
+        }).where(and(eq(sandboxCreationOperations.id, candidate.id), eq(sandboxCreationOperations.state, "pending"))),
+        { companyId: candidate.companyId });
+        continue;
+      }
+      if (existingCompany && replacementCreation(candidate) && !observation?.creationCleanup && !observation?.creationLease) {
+        const recorded = candidate.metadata.creationProviderLeaseId;
+        if (typeof recorded === "string" && recorded) {
+          // A returned handle (even one whose attach failed) is the resource
+          // to reconcile. An observation of the request ID cannot erase it.
+          await queueSandboxCreationCleanup(db, { id: candidate.id, companyId: candidate.companyId,
+            environmentId: candidate.originalEnvironmentId, providerLeaseId: recorded });
+          continue;
+        }
+        if (observation?.state === "destroyed" && observation.providerLeaseId === candidate.id) {
+          if (!(Date.parse(String(candidate.metadata.creationSettleAt)) <= Date.now())) throw new Error("Sandbox creation has not settled yet");
+          await writeEnvironmentCleanup(db, tx => tx.update(sandboxCreationOperations).set({ state: "resolved", updatedAt: new Date() })
+            .where(and(eq(sandboxCreationOperations.id, candidate.id), eq(sandboxCreationOperations.state, "pending"),
+              sql`${sandboxCreationOperations.metadata}->>'creationProviderLeaseId' is null`)), { companyId: candidate.companyId });
+          continue;
+        }
+      }
+      if (existingCompany && (recoverablePluginCreation(candidate) || replacementCreation(candidate)) && observation?.creationLease) {
         const lease = observation.creationLease;
         // The inspect call is scoped to this creation operation. Providers may
         // assign a different resource ID; require the receipt/envelope to agree,
@@ -333,6 +404,7 @@ export async function recoverSandboxCreations(db: Db,
             .where(eq(sandboxCreationOperations.id, operation.id));
           return;
         }
+        if (replacementCreation(operation) && !await mayCleanReplacementCreation(tx as unknown as Db, operation, cleanup.providerLeaseId)) return;
         const lease = await environmentService(tx as unknown as Db).insertPendingCleanupLease({
           companyId: operation.companyId, environmentId: operation.originalEnvironmentId,
           provider: operation.provider, providerLeaseId: cleanup.providerLeaseId,

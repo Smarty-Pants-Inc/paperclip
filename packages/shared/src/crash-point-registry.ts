@@ -47,6 +47,31 @@ export const CRASH_POINTS = {
     kinds: ["sandbox_creation_intent", "environment_run_lease_active"],
     invariants: ["I2", "I7"],
   },
+  "native.replacement.after_resume_before_commit": {
+    description: "The replacement recovered the saved session but has no dispatch authority. Preserve the source and unsent input.",
+    environments: ["daytona"], kinds: ["native_executor_claim"], invariants: ["I2", "I7"],
+    prerequisite: "a claimed replacement of a stopped reusable worker",
+  },
+  "native.replacement.after_commit_before_publication": {
+    description: "Only the target is authoritative; finish publishing the committed pack before dispatch.",
+    environments: ["daytona"], kinds: ["native_executor_claim"], invariants: ["I2", "I7"],
+    prerequisite: "a committed replacement of a stopped reusable worker",
+  },
+  "native.replacement.before_file_sync": {
+    description: "The replacement pack receipt is written but not durable. Its publication remains pending.",
+    environments: ["daytona"], kinds: ["native_executor_claim"], invariants: ["I2", "I7"],
+    prerequisite: "a committed worker replacement publishing its pack",
+  },
+  "native.replacement.after_rename_before_directory_sync": {
+    description: "The target pack is visible but its directory is not synced. Repeat publication before dispatch.",
+    environments: ["daytona"], kinds: ["native_executor_claim"], invariants: ["I2", "I7"],
+    prerequisite: "a committed worker replacement publishing its pack",
+  },
+  "native.replacement.after_publication_before_dispatch": {
+    description: "The replacement pack is published and verified. Recover this target without resending the first input.",
+    environments: ["daytona"], kinds: ["native_executor_claim"], invariants: ["I2", "I7"],
+    prerequisite: "a committed worker replacement with durable pack publication",
+  },
   "native.provider_artifacts.before_capture": {
     description: "A remote OpenCode session opened and the controller ledger holds no turn command; the launch-artifact capture gate has not saved its receipt. Fail mode throws the typed transfer timeout, so the task must continue on a fresh sandbox without a Retry.",
     environments: ["daytona"],

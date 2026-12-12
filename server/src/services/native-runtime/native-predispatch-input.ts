@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { settledReplacementWithoutTurn } from "./operator-replacement-proof.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
@@ -106,7 +107,9 @@ function pendingParkedReceipts(tx: Pick<Db, "select">, issue: typeof issues.$inf
     sql`exists (select 1 from ${heartbeatRuns} source_run
       where source_run.id::text = ${agentWakeupRequests.payload}->>'preDispatchSourceRunId'
         and source_run.company_id = ${run.companyId} and source_run.agent_id = ${run.agentId}
-        and source_run.status = 'failed'
+        and (source_run.status = 'failed'
+          -- A cancelled operator replacement settled without any turn parks its input too.
+          or (source_run.status = 'cancelled' and source_run.runner_profile_json->'operatorReplacementNoTurn'->>'runId' = source_run.id::text))
         and coalesce(source_run.native_issue_id::text, source_run.issue_id::text, source_run.context_snapshot->>'issueId') = ${issue.id})`,
   )).orderBy(asc(agentWakeupRequests.id));
 }
@@ -172,14 +175,19 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     if (!issue || !row || row.config.provider !== "pi_rpc") return;
     if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
     const pauseStopped = row.run.status === "cancelled" && await manualPauseStoppedBeforeProviderWork(tx, row.run);
-    if (row.run.status !== "failed" && !pauseStopped) return;
+    // A failed or cancelled operator replacement settled without any turn
+    // delivered nothing: its sealed disposition is the proof.
+    const replacementNoTurn = row.run.runnerProfileJson?.operatorReplacementNoTurn != null
+      && (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, scope.id),
+        eq(heartbeatRuns.companyId, scope.companyId), settledReplacementWithoutTurn())).limit(1)).length > 0;
+    if (row.run.status !== "failed" && !pauseStopped && !replacementNoTurn) return;
     const result = parseObject(row.run.resultJson);
     const contextSnapshot = parseObject(row.run.contextSnapshot);
     // Bootstrap failure is unconsumed input, not a failed delivery. Keep the
     // stock execution-evidence fence: a setup error label alone proves nothing.
     const recovery = parseObject(result.executionRecovery);
     const inheritedProcess = typeof row.run.runnerProfileJson?.inheritedProcessIdentityRunId === "string";
-    const preDispatch = pauseStopped || recovery.providerWorkStarted !== true &&
+    const preDispatch = pauseStopped || replacementNoTurn || recovery.providerWorkStarted !== true &&
       (recovery.providerWorkStarted === false || hasNativePreDispatchFailureRecord(result)) &&
       !row.run.sessionIdAfter && (inheritedProcess || !row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt) &&
       !(await hasNativeExecutionStartEvidence(tx, row.run)) &&

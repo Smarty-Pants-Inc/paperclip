@@ -28,6 +28,7 @@ import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLI
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { NATIVE_STARTUP_CLEANUP_PENDING, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-runtime/native-startup-cleanup.js";
 import { releaseAbandonedNativeOwners } from "./native-runtime/native-failed-run-owner-release.js";
+import { findOutstandingOperatorReplacements, reconcileOperatorReplacement } from "./operator-replacement-recovery.js";
 
 /** Only newly recorded control deadlines are eligible. Upgrades never replay ambiguous historical runs. */
 export async function reconcileAbandonedExecutionControl(
@@ -380,5 +381,16 @@ export async function reconcileAbandonedExecutionControl(
     logger.warn({ err: error }, "Abandoned native owner release remains pending");
     return 0;
   });
-  return { scanned: due.length, surfaced, releasedOwners };
+  // An operator replacement whose run ended (claimed) or whose hold is not yet
+  // settled is finished here: each pass re-reads it under its own locks.
+  const replacements = await findOutstandingOperatorReplacements(db, 50).catch((error: unknown) => {
+    logger.warn({ err: error }, "Operator replacement discovery remains pending");
+    return [];
+  });
+  for (const scope of replacements) {
+    await reconcileOperatorReplacement(db, scope).catch((error: unknown) => {
+      logger.warn({ err: error, runId: scope.runId }, "Operator replacement recovery remains pending");
+    });
+  }
+  return { scanned: due.length, surfaced, releasedOwners, replacements: replacements.length };
 }

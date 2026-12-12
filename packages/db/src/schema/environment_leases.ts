@@ -1,4 +1,4 @@
-import { index, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { companies } from "./companies.js";
 import { environments } from "./environments.js";
@@ -33,10 +33,21 @@ export const environmentLeases = pgTable(
     failureReason: text("failure_reason"),
     cleanupStatus: text("cleanup_status"),
     metadata: jsonb("metadata").$type<Record<string, unknown>>(),
+    // Private operator receipt on the source lease, not provider metadata.
+    operatorReplacement: jsonb("operator_replacement").$type<Record<string, unknown>>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
+    // One open replacement per instance. A blocked receipt holds only its recovery run.
+    operatorReplacementOpenIdx: uniqueIndex("environment_leases_operator_replacement_open_idx")
+      .on(sql`(1)`)
+      .where(sql`${table.operatorReplacement}->>'phase' IN ('requested','claimed')`)
+      .concurrently(),
+    operatorReplacementRecoveryIdx: uniqueIndex("environment_leases_operator_replacement_recovery_idx")
+      .on(sql`(${table.operatorReplacement}->>'recoveryRunId')`)
+      .where(sql`${table.operatorReplacement}->>'recoveryRunId' IS NOT NULL`)
+      .concurrently(),
     retainedRecoveryAdoptionIdx: index("environment_leases_retained_recovery_adoption_idx")
       .on(table.heartbeatRunId).concurrently().where(sql`${table.leasePolicy} = 'retain_on_failure'
         and ${table.heartbeatRunId} is not null

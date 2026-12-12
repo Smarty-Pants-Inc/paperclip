@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
 import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
+import { replacementNoTurn, settledReplacementWithoutTurn } from "./operator-replacement-proof.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
@@ -326,12 +327,27 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   // checkpoint, result or provider progress and inherited that exact session.
   const skipped: NonNullable<typeof barrier>[] = [];
   let selected = barrier;
-  while (selected && skipped.length < NATIVE_RESUME_CANDIDATE_WINDOW &&
-      await isUnstartedInheritedFollowUp(db, input, selected)) {
+  let replaced = false;
+  while (selected && skipped.length < NATIVE_RESUME_CANDIDATE_WINDOW) {
+    // The move may be behind one or more ordinary unstarted followers. Its
+    // own recovery checkpoint is evidence, never an inheritable source.
+    if (selected.hasMoveDisposition) {
+      const sourceId = selected.settledSourceId;
+      if (!sourceId || selected.immediatePredecessor !== sourceId) {
+        throw new Error("native_controller_recovery_missing_evidence:replacement_disposition");
+      }
+      selected = await selectNativeSessionResumeBarrier(db, input, [...skipped.map(run => run.id), selected.id]);
+      if (selected?.id !== sourceId || selected.status !== "succeeded" || selected.hasMoveDisposition) {
+        throw new Error("native_controller_recovery_missing_evidence:replacement_source");
+      }
+      replaced = true;
+      break;
+    }
+    if (!await isUnstartedInheritedFollowUp(db, input, selected)) break;
     skipped.push(selected);
     selected = await selectNativeSessionResumeBarrier(db, input, skipped.map(run => run.id));
   }
-  if (!skipped.length) return selected;
+  if (!skipped.length) return resumeSelection(selected);
   const source = record(selected?.runnerProfileJson.sessionCheckpoint);
   const inherited = selected !== null && typeof source.sessionId === "string" && skipped.every(run => {
     const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
@@ -340,7 +356,15 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
       // new progress, but it must still be the exact source cursor.
       (checkpoint.cursor == null || isDeepStrictEqual(checkpoint.cursor, source.cursor));
   });
-  return inherited ? selected : barrier;
+  if (!inherited && replaced) throw new Error("native_controller_recovery_missing_evidence:replacement_follower");
+  return resumeSelection(inherited ? selected : barrier);
+}
+
+// Disposition and ordering are selector evidence, not a new run projection.
+function resumeSelection(row: Awaited<ReturnType<typeof selectNativeSessionResumeBarrier>>) {
+  if (!row) return null;
+  const { hasMoveDisposition: _move, settledSourceId: _source, immediatePredecessor: _prior, ...selected } = row;
+  return selected;
 }
 
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
@@ -463,6 +487,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
       hasCheckpoint: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`.as("has_checkpoint"),
+      hasMoveDisposition: sql<boolean>`${replacementNoTurn} is not null`.as("has_move_disposition"),
     })
     .from(heartbeatRuns)
     .where(
@@ -484,6 +509,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ne(candidates.runtimeMode, "native"),
       not(inArray(candidates.status, terminalStatuses)),
       candidates.hasCheckpoint,
+      candidates.hasMoveDisposition,
       eq(candidates.errorCode, NATIVE_PROVIDER_TERMINAL_FAILED),
       isNotNull(candidates.sessionIdAfter),
       isNotNull(candidates.processPid),
@@ -501,6 +527,12 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
   const [run] = await db.with(candidates, barrier)
     .select({
       id: heartbeatRuns.id,
+      hasMoveDisposition: barrier.hasMoveDisposition,
+      settledSourceId: sql<string | null>`case when ${settledReplacementWithoutTurn()} then ${replacementNoTurn}->>'sourceRunId' end`,
+      immediatePredecessor: sql<string | null>`case when ${barrier.hasMoveDisposition} then (
+        select prior.id from native_resume_candidates prior
+        where (prior.created_at, prior.id) < (${heartbeatRuns.createdAt}, ${heartbeatRuns.id})
+        order by prior.created_at desc, prior.id desc limit 1) end`,
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
       runnerInstanceId: heartbeatRuns.runnerInstanceId,
@@ -543,7 +575,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ...(input.includeProgressBarrier ? [] : [
         eq(barrier.runtimeMode, "native"),
         inArray(barrier.status, terminalStatuses),
-        eq(barrier.hasCheckpoint, true),
+        or(eq(barrier.hasCheckpoint, true), eq(barrier.hasMoveDisposition, true)),
         sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
       ]),
       sql`${heartbeatRuns.companyId}::text = ${input.companyId}`,

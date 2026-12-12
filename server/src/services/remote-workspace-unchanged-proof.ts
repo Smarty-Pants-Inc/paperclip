@@ -47,6 +47,12 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   callerOwnsWriter?: boolean;
   /** The caller is the recovery/save path itself and will settle any restore hold. */
   allowWithRequiredWorkspaceRecovery?: boolean;
+  /** Only operator-replacement recovery passes this, for its own ended
+   * provisional run, after proving under the same locks that the run's durable
+   * controller record holds only recovery traffic and no turn or result.
+   * Its resumed session identity, process and recovery
+   * checkpoint then count as no work; every other check still applies. */
+  recoveryOnlyRunId?: string;
   isSavedRepository: (repository: Repository) => boolean;
 }): Promise<{ proven: true; baseline: UnchangedBaseline } | { proven: false; reason: UnchangedProofRefusal }> {
   const { workspace, authority } = input;
@@ -74,13 +80,14 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     && (hasRequiredWorkspaceRecovery(run.resultJson) || hasWorkspaceRestoreFailure(run.resultJson))) {
     return { proven: false, reason: "workspace_recovery_required" };
   }
+  const recoveryOnly = input.recoveryOnlyRunId !== undefined && input.recoveryOnlyRunId === runId;
   const failedBeforeTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson);
-  const beforeProviderTurn = failedBeforeTurn !== null
+  const beforeProviderTurn = recoveryOnly || failedBeforeTurn !== null
     // A follow-up stopped before its first turn has the same proof in its own journal.
     || await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
   // A recorded provider session is the run's own, except the session a warm follow-up
   // inherited when the controller refused its turn before sending it (refused-turn-follower.ts).
-  if (run.sessionIdAfter !== null && (failedBeforeTurn?.technicalCause !== REFUSED_TURN_COMMAND_CAUSE
+  if (run.sessionIdAfter !== null && !recoveryOnly && (failedBeforeTurn?.technicalCause !== REFUSED_TURN_COMMAND_CAUSE
     || run.sessionIdAfter !== await inheritedSessionId(tx, workspace.companyId, runId, run.runnerProfileJson)))
     return { proven: false, reason: "process_recorded" };
   if (!beforeProviderTurn && (run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null)

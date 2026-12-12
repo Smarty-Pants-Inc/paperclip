@@ -229,6 +229,14 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
       const [expiry] = await tx.select({ epoch: sql<string | null>`extract(epoch from ${nativeRunFinalizations.leaseExpiresAt})::numeric::text` })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
       const authority = action?.evidence.controllerAuthority;
+      // An operator replacement's provisional run keeps its prepared remote
+      // workspace on the provisional target; containment releases only its
+      // owner, and the move's own recovery proves the stop and the files.
+      // Any other remote workspace stays excluded.
+      const [replacement] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, run.companyId), sql`${environmentLeases.operatorReplacement}->>'runId' = ${run.id}`,
+        sql`(${environmentLeases.operatorReplacement}->>'phase' = 'claimed'
+          or ${environmentLeases.operatorReplacement}->>'recoveryRunId' = ${run.id})`)).limit(1);
       const recordedDigest = authority && typeof authority === "object" && !Array.isArray(authority)
         && (authority as Record<string, unknown>).schema === "paperclip.native-controller-authority.v1"
         ? (authority as Record<string, unknown>).digest : null;
@@ -249,7 +257,7 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
         || coordinator.leaseOwner?.startsWith("native-finalizer:") || coordinator.leaseOwner?.startsWith("native-cleanup:")
         || coordinator.failureDetail?.successorRunId || isCurrentNativeControllerProcess(coordinator)
         || isNativeRunnerOwnershipHeld(run) || (run.controllerLeaseExpiresAt !== null && run.controllerLeaseExpiresAt > now)
-        || run.runnerProfileJson?.nativeWorkspaceSync != null || run.runnerProfileJson?.remoteWorkspace != null
+        || run.runnerProfileJson?.nativeWorkspaceSync != null || (run.runnerProfileJson?.remoteWorkspace != null && !replacement)
         || run.runnerProfileJson?.nativeControllerRecovery != null
         || run.resultJson?.[LEGACY_WORKSPACE_RECOVERY_KEY] != null
         || adapterExecutionControls.has(run.id) || activeNativeExecutionRunIds.has(run.id)) return false;

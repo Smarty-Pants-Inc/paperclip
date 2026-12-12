@@ -120,6 +120,18 @@ The response also includes:
 - `channelPath`: normalized channel path (`string | null`) on full detail, `view=core`, and `view=chat-bootstrap` responses when `channelId` is present and readable under the caller's headless scopes and channel access (`null` otherwise)
 - headless coordination fields stored on the issue (`channelId`, `createdByProfile`, `kvLabels`, `schemaBlocks`, `resultSchemaRef`, `claimEpoch`, `claimHolderAgentId`, `claimHolderUserId`, `claimHolderProfile`, `claimLeasedAt`, `claimLeaseExpiresAt`, `claimAttemptCount`); `claimTokenHash` is internal lease verification material and is omitted from all serialized issue responses
 
+- `messageSavedForNextTurn`: on full detail, true only for the author while their message is saved for a later turn after a failed worker replacement. No resend is needed.
+
+## Replace one idle worker
+
+This instance-admin operation is off by default. It requires a signed-in board session, environment administration and access to the task. It does not start a turn or change the task's environment. An operator must first verify the saved image, zero spares and the environment-specific provider pack. The server accepts a request only with exactly one ready run dispatcher (with cross-process work) or a single process (without it); the operator must also confirm that no other server process can attach to the same database. A source whose last run was a warm run attachment is refused. Configure the same single `PAPERCLIP_OPERATOR_REPLACEMENT_LEASE_ID`, `PAPERCLIP_OPERATOR_REPLACEMENT_CONFIG_DIGEST` (canonical SHA-256 of the stored configuration, lowercase hex) and `PAPERCLIP_OPERATOR_REPLACEMENT_PACK_DIGEST` (`sha256:` plus lowercase hex) on both API and controller, or the combined process. Drain all running and held sessions before restarting to enable or disable. Do not restart to free a claim.
+
+1. `GET /api/environment-leases/{leaseId}/replacement` returns `issueId`, `eligible`, `reason`, `generation`, `expectedPackDigest` and the requester's current `receipt`. Eligibility covers database facts, not the later checks on the worker.
+2. `POST` to the same path with `{issueId, expectedGeneration, expectedPackDigest, requestId}` using the returned generation and digest and a new UUID. `202` records conditional intent only. An identical replay returns the original acceptance (`200`), not a second request. Read the current receipt after an uncertain reply. A changed generation, conflict or consumed source returns `409`.
+3. `POST /api/environment-leases/{leaseId}/replacement/{requestId}/cancel` with an empty object cancels only before claim. A cancelled or blocked request consumes that source lease, as does a committed move.
+
+Only the requester's next ordinary comment can trigger the move. A different first dispatch closes the request and proceeds normally. Before startup, an unusable replacement can return to the original worker. After publication, a failed move must settle worker stop, file recovery and undelivered input before the task can continue. A committed move with `publicationPending` must finish publishing its verified target before dispatch. Older servers do not understand outstanding receipts: do not downgrade with a request, claim, recovery or publication outstanding.
+
 ## Create Issue
 
 ```

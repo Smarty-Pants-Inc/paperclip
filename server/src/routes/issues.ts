@@ -87,6 +87,7 @@ import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { replacementMessageSaved } from "../services/operator-replacement-request.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
 import {
   validateExecutionReconciliation,
@@ -10534,6 +10535,7 @@ export function issueRoutes(
       visibleProject,
       executionBlocker,
       interruption,
+      messageSavedForNextTurn,
     ] = await Promise.all([
       timing.time("relation_recovery", () => relationRecoveryActionMap(recoveryActionsSvc, issue.companyId, relations)),
       revalidatePromise,
@@ -10550,6 +10552,8 @@ export function issueRoutes(
       visibleIssueProject(req, project),
       executionBlockerPromise,
       interruptionPromise,
+      req.actor.type === "board" && req.actor.userId
+        ? replacementMessageSaved(db, issue, req.actor.userId) : false,
     ]);
     const relationsWithRecoveryActions = withRecoveryActionsOnRelationSummaries(
       relations, recoveryActionsByRelationIssue,
@@ -10576,6 +10580,7 @@ export function issueRoutes(
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
       executionBlocker,
       interruption,
+      messageSavedForNextTurn,
       scheduledRetry,
       activeRecoveryAction: revalidatedActiveRecoveryAction,
       // Always present, so a cleared stall replaces the cached list.

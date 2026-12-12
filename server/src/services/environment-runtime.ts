@@ -47,6 +47,10 @@ import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { findClaimedReplacement } from "./operator-replacement.js";
+import {
+  allocationHeld, checkOrdinaryAcquisition, operatorAllocationAvailable, publishedReplacementTarget,
+} from "./operator-replacement-acquisition.js";
 import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../vendor/paperclip-runner/index.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
@@ -2072,7 +2076,23 @@ function createSandboxEnvironmentDriver(
               lease.heartbeatRunId === input.heartbeatRunId,
           }),
         );
-        if (reusableCandidateLeases.length > reusableExistingLeases.length) {
+        // A claimed move is neither a failed resume nor an obsolete lease. Only
+        // the exact scoped tip (or its attached replay) may take this branch.
+        const replacement = input.heartbeatRunId
+          ? await findClaimedReplacement(db, input.companyId, input.heartbeatRunId) : null;
+        if (replacement) {
+          const tip = reusableExistingLeases[0];
+          if (input.issueId !== replacement.issueId || input.environment.id !== replacement.environmentId
+            || input.executionWorkspaceId !== replacement.workspaceId || input.agentId !== replacement.agentId
+            || input.adapterType !== "paperclip_runner" || !leaseFingerprint || replacement.workspacePublished
+            || reusableExistingLeases.length !== 1 || !tip || tip.id !== (replacement.targetLeaseId ?? replacement.sourceLeaseId)
+            || tip.providerLeaseId !== (replacement.targetProviderLeaseId ?? replacement.sourceProviderLeaseId)) {
+            throw new Error("operator_replacement_reusable_tip_changed");
+          }
+        } else if (input.heartbeatRunId && input.executionWorkspaceId) {
+          await checkOrdinaryAcquisition(db, { ...input, environmentId: input.environment.id });
+        }
+        if (!replacement && reusableCandidateLeases.length > reusableExistingLeases.length) {
           await cleanupObsoleteReusableSandboxLeases({
             environment: input.environment,
             leases: reusableCandidateLeases,
@@ -2087,7 +2107,7 @@ function createSandboxEnvironmentDriver(
           input.agentId !== null
           ? findReusableSandboxLeaseId({ config: storedConfig, leases: reusableExistingLeases })
           : null;
-        const reusableLease = reusableProviderLeaseId
+        const reusableLease = replacement ? reusableExistingLeases[0] : reusableProviderLeaseId
           ? reusableExistingLeases.find((lease) => lease.providerLeaseId === reusableProviderLeaseId)
           : null;
 
@@ -2100,7 +2120,8 @@ function createSandboxEnvironmentDriver(
           | "identity_mismatch"
           | "resume_failed"
           | undefined;
-        if (reusableLease?.providerLeaseId) {
+        if (!replacement && reusableLease?.providerLeaseId) {
+          if (await allocationHeld(db, reusableLease)) throw new Error("operator_replacement_allocation_held");
           // The `supportsReusableLeases` check above reads a snapshot of the
           // worker methods. The runtime then does asynchronous database work
           // (list, fingerprint, obsolete-lease cleanup) before this dispatch. A
@@ -2265,7 +2286,7 @@ function createSandboxEnvironmentDriver(
           }
         }
         const acquiredLease = providerLease ?? await createOwnedSandbox(db, {
-          companyId: input.companyId, environmentId: input.environment.id,
+          replacement, companyId: input.companyId, environmentId: input.environment.id,
           heartbeatRunId: input.heartbeatRunId, issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,
           provider: parsed.config.provider, pluginId: pluginProvider.resolved.plugin.id, driverKey: parsed.config.provider,
           resolvedConfig: { ...parsed.config },
@@ -2364,7 +2385,9 @@ function createSandboxEnvironmentDriver(
             : reusableLease?.providerLeaseId
               ? {
                   outcome: "replacement",
-                  reason: replacementReason ?? "resume_failed",
+                  ...(replacement
+                    ? { previousProviderLeaseId: replacement.sourceProviderLeaseId, providerLeaseId: acquiredLease.providerLeaseId }
+                    : { reason: replacementReason ?? "resume_failed" }),
                   ...(replacingUnretiredOwner ? { cause: NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } : {}),
                 }
               : {
@@ -2662,6 +2685,7 @@ function createSandboxEnvironmentDriver(
     },
 
     async releaseRunLease(input) {
+      if (await allocationHeld(db, input.lease)) return null;
       if (input.status === "expired" && input.lease.leasePolicy === "reuse_by_environment") {
         // Expiry of borrowed ownership is not expiry of the predecessor's box.
         // Persist stop-only intent so even a direct driver caller cannot destroy it.
@@ -3558,7 +3582,7 @@ function createSandboxEnvironmentDriver(
     lease: EnvironmentLease;
     failureReason: string;
   }): Promise<EnvironmentLease | null> {
-    if (reusableSandboxKeptAfterReplacement(input.lease)) return null;
+    if (reusableSandboxKeptAfterReplacement(input.lease) || await allocationHeld(db, input.lease)) return null;
     if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
     if (await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
@@ -4392,6 +4416,31 @@ export function environmentRuntimeService(
     return claimed ? { snapshot: toEnvironmentLeaseSnapshot(claimed), attemptId } : null;
   }
 
+  async function inspectRunLeaseAllocation(input: { environment: Environment; lease: EnvironmentLease }) {
+    return await getDriver(getLeaseDriverKey(input.lease, input.environment))?.inspectRunLease?.(input);
+  }
+
+  // Both the initial release and the existing cleanup sweep own an attempt.
+  // A lost stop reply alone proves nothing. The exact target's provider can
+  // independently confirm termination under the same attempt fence.
+  async function retryOrInspectStop(driver: EnvironmentRuntimeDriver, input: {
+    environment: Environment | null; lease: EnvironmentLease; dispatch?: StopOnlyDispatch;
+  }) {
+    const { environment, lease } = input;
+    if (!driver.retryPendingSandboxTeardown) throw new Error("Workspace export recovery requires stop-only cleanup.");
+    try {
+      return await driver.retryPendingSandboxTeardown(input);
+    } catch (error) {
+      const attempt = lease.metadata?.pendingCleanupAttemptId;
+      if (environment && typeof attempt === "string" && readStopOnlyCleanup(lease)
+        && await publishedReplacementTarget(db, lease, attempt)) {
+        const receipt = await inspectRunLeaseAllocation({ environment, lease }).catch(() => undefined);
+        if (acceptedStopOnlyReceipt(lease, receipt) && await publishedReplacementTarget(db, lease, attempt)) return receipt;
+      }
+      throw error;
+    }
+  }
+
   /** Makes a claimed stop-only attempt and settles it by that attempt id only. A failed or timed-out call
    * settles without a receipt, so the lease stays pending for the cleanup sweep. */
   async function runClaimedStopOnlyCleanup(claim: { snapshot: EnvironmentLease; attemptId: string },
@@ -4400,8 +4449,7 @@ export function environmentRuntimeService(
     const renewal = renewCleanupClaim(snapshot.id, attemptId, "stop-only cleanup ownership renewal failed");
     try {
       const driver = requireDriverKey(getLeaseDriverKey(snapshot, environment));
-      if (!driver.retryPendingSandboxTeardown) throw new Error("Workspace export recovery requires stop-only cleanup.");
-      const receipt = await driver.retryPendingSandboxTeardown({ environment, lease: snapshot, ...(dispatch ? { dispatch } : {}) });
+      const receipt = await retryOrInspectStop(driver, { environment, lease: snapshot, ...(dispatch ? { dispatch } : {}) });
       clearInterval(renewal);
       return await settleStopOnlyCleanup(db, snapshot, { attemptId, receipt });
     } catch (error) {
@@ -4424,7 +4472,7 @@ export function environmentRuntimeService(
     /** An operator consented to discard this sandbox (environment delete): the unsaved-session guard does not apply. */
     operatorDiscard?: boolean;
   }): Promise<EnvironmentLease | null> {
-    if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
+    if (await allocationHeld(db, input.leaseRow) || await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
     if (!input.operatorDiscard
       && await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, { condition: input.scopeCondition })) return null;
     if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.leaseRow))) return null;
@@ -4460,7 +4508,7 @@ export function environmentRuntimeService(
       eq(environmentLeases.environmentId, input.environment.id),
       input.runId ? eq(environmentLeases.heartbeatRunId, input.runId)
         : input.anyLeasePolicy ? undefined : eq(environmentLeases.leasePolicy, "reuse_by_environment"),
-      eq(environmentLeases.status, input.leaseRow.status),
+      eq(environmentLeases.status, input.leaseRow.status), operatorAllocationAvailable(),
       input.scopeCondition,
       input.releasesKeptSandbox ? undefined : reusableSandboxNotKeptAfterReplacementSql(),
       sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
@@ -4717,6 +4765,8 @@ export function environmentRuntimeService(
       const requestedDisposition = providerResourceDisposition;
       for (let leaseRow of leaseRows) {
         try {
+          if (await allocationHeld(db, leaseRow) && !((requestedDisposition === "stop_and_retain" || hasStopOnlyCleanup(leaseRow))
+            && await publishedReplacementTarget(db, leaseRow))) continue;
           const borrowed = status === "expired" && await isBorrowedReusableSandboxLease(db, leaseRow);
           // Absence of creation custody alone is not positive inheritance proof.
           const failedPreparationBorrow = unstartedFailedPreparation && leaseRow.status === "active" &&
@@ -5003,7 +5053,10 @@ export function environmentRuntimeService(
           `Environment driver "${driver.driver}" does not support orphan sandbox teardown.`,
         );
       }
-      return await driver.retryPendingSandboxTeardown(input);
+      if (await allocationHeld(db, input.lease) && !(hasStopOnlyCleanup(input.lease) && await publishedReplacementTarget(db, input.lease))) {
+        throw new Error("operator_replacement_allocation_held");
+      }
+      return await retryOrInspectStop(driver, input);
     },
 
     async settleRunPendingCleanup(input: {
@@ -5390,12 +5443,10 @@ export function environmentRuntimeService(
 
     /** Observes the exact allocation of a run's lease without starting, stopping or deleting it.
      * Undefined when its driver or provider has no such observation. */
-    async inspectRunLeaseAllocation(input: { environment: Environment; lease: EnvironmentLease }): Promise<PluginEnvironmentLeaseObservation | undefined> {
-      return await getDriver(getLeaseDriverKey(input.lease, input.environment))?.inspectRunLease?.(input);
-    },
+    inspectRunLeaseAllocation,
 
     async resumeRunLease(input: EnvironmentDriverResumeInput): Promise<PluginEnvironmentLease | EnvironmentLease | null> {
-      if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
+      if (await allocationHeld(db, input.lease) || await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.resumeRunLease) {
         throw new Error(`Environment driver "${driver.driver}" does not support lease resume.`);
@@ -5418,7 +5469,7 @@ export function environmentRuntimeService(
     },
 
     async destroyRunLease(input: EnvironmentDriverLeaseInput): Promise<EnvironmentLease | null> {
-      if (await nativeWorkspaceExportPendingForLease(db, input.lease)) return null;
+      if (await allocationHeld(db, input.lease) || await nativeWorkspaceExportPendingForLease(db, input.lease)) return null;
       // A pending-cleanup retry names the destroy claim it holds; it is checked against the current row.
       if (!input.operatorDiscard && await keepSandboxForUnsavedWarmSession(db, input.lease, input.failureReason ?? "destroy_run_lease",
         { ownedClaimAttemptId: input.ownedCleanupAttemptId })) return null;

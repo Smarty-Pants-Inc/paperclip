@@ -2,6 +2,7 @@ import { and, eq, or, sql } from "drizzle-orm";
 import { environmentLeases, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
+import { openReplacement } from "./operator-replacement.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";
 
 export const ENVIRONMENT_CLEANUP_RETRY_MS = 5 * 60_000;
@@ -87,7 +88,9 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
     .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition());
   const expiry = await nextAbandonedWorkspaceFileHoldExpiryAt(db);
   const warmStop = await nextWarmSandboxStopAt(db);
-  const deadlines = [row?.next, creation?.next, expiry, warmStop].filter((value): value is string | number => value != null).map(Number);
+  const [request] = await db.select({ next: sql<string | null>`min(extract(epoch from ${environmentLeases.expiresAt}) * 1000)` })
+    .from(environmentLeases).where(and(openReplacement, sql`${environmentLeases.operatorReplacement}->>'phase' = 'requested'`));
+  const deadlines = [row?.next, creation?.next, expiry, warmStop, request?.next].filter((value): value is string | number => value != null).map(Number);
   const saved = deadlines.length ? Math.min(...deadlines) : null;
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
   return saved === null ? buffered : buffered === null ? saved : Math.min(saved, buffered);

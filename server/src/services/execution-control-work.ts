@@ -12,6 +12,7 @@ import { hasPendingPauseResume } from "./issue-tree-resume.js";
 import { hasPendingBudgetResume } from "./budget-resume-continuation.js";
 import { continuationDeliveryDue } from "./recovery/continuation-delivery-attempt.js";
 import { nextNativeInterruptionCheckAt } from "./native-interruption-continuation.js";
+import { findOutstandingOperatorReplacements } from "./operator-replacement-recovery.js";
 
 export function registerExecutionControlWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -77,6 +78,8 @@ export function executionControlSchedule(db: Db) {
   };
   return {
     async finalization() {
+      // An outstanding operator replacement is re-read on the worker's own cadence.
+      if ((await findOutstandingOperatorReplacements(db, 1)).length) return retry();
       const [native, legacy, abandonedOwner] = await Promise.all([
         db.select({ at: nativeRunFinalizations.controlDeadlineAt }).from(nativeRunFinalizations)
           .where(isNotNull(nativeRunFinalizations.controlDeadlineAt)).orderBy(asc(nativeRunFinalizations.controlDeadlineAt)).limit(1),

@@ -240,6 +240,11 @@ export async function remoteWorkspaceReplacementEvidence(
 export function nativeReplacementPending() {
   return and(
     eq(heartbeatRuns.status, "failed"),
+    // A provisional move has its own no-replay settlement. Even after it
+    // releases the task, this failed run is not authority for a successor.
+    sql`not exists (select 1 from environment_leases op where op.company_id = ${heartbeatRuns.companyId}
+      and op.issue_id = ${heartbeatRuns.nativeIssueId} and op.operator_replacement->>'runId' = ${heartbeatRuns.id}::text
+      and op.operator_replacement->>'workspacePublished' = 'true' and op.operator_replacement->>'phase' in ('claimed','blocked'))`,
     // An exact chat Retry is authorized only through its own chat action and
     // the user's Retry intent. A system successor cannot hold that authority,
     // so admission would always refuse it. Keep the task's hold for the user.

@@ -87,6 +87,7 @@ import {
 } from "../explicit-native-continuation.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { checkOperatorReplacementDispatch, hasReplacementHold } from "../operator-replacement-admission.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
@@ -714,7 +715,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const issueId = readNonEmptyString(
       parseObject(run.contextSnapshot).issueId,
     );
-    if (!issueId || run.invocationSource !== "automation") return onClear(db);
+    if (!issueId || run.invocationSource !== "automation") {
+      const task = issueId ?? run.issueId ?? run.nativeIssueId ?? readNonEmptyString(run.contextSnapshot?.taskId);
+      if (stage !== "claim" || !task || !isUuidLike(task)) return onClear(db);
+      return db.transaction(async raw => {
+        const tx = raw as unknown as Db;
+        await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, task), eq(issues.companyId, run.companyId))).for("update");
+        const admission = await checkOperatorReplacementDispatch(tx, run);
+        if (!admission) return null;
+        const claimed = await onClear(tx);
+        if (claimed) await admission.dispatched?.(claimed);
+        return claimed;
+      });
+    }
     await options.beforeChatControlRecoveryCheck?.({
       runId: run.id,
       issueId,
@@ -767,6 +780,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           .for("update", { noWait: true })
           .limit(1);
         if (!issue) return null;
+        const replacement = stage === "claim" ? await checkOperatorReplacementDispatch(tx as unknown as Db, run) : undefined;
+        if (replacement === null) return null;
         if (run.wakeupRequestId)
           await tx
             .select({ id: agentWakeupRequests.id })
@@ -845,7 +860,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 updatedAt: new Date(),
               })
               .where(eq(heartbeatRuns.id, current.id));
-          return onClear(tx as unknown as Db);
+          const claimed = await onClear(tx as unknown as Db);
+          if (claimed) await replacement?.dispatched?.(claimed);
+          return claimed;
         }
         if (proof.kind === "unresolved" && stage === "claim") return null;
         const now = new Date();
@@ -1173,6 +1190,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const runContext = parseObject(run.contextSnapshot);
     const systemContinuationReason = readNonEmptyString(runContext.wakeReason);
     const continuedIssueId = readNonEmptyString(runContext.issueId);
+    // The stale-run gate cancels a queued run behind a recovery blocker. This
+    // hold must leave its wake intact instead. Recheck under the claim lock.
+    const heldTask = continuedIssueId ?? run.issueId ?? run.nativeIssueId ?? readNonEmptyString(runContext.taskId);
+    if (heldTask && isUuidLike(heldTask) && await hasReplacementHold(db, run.companyId, heldTask)) return null;
     // For a recovery run judged still needed: whether that answer saw the run it continues as a finished chat turn.
     let sourceTurnSeen: boolean | null = null;
     if (systemContinuationReason === ONBOARDING_CHAT_GREETING_REASON && !run.startedAt) {
@@ -1698,6 +1719,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // this claim observes the cancelled queue and does no work.
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
               if (issueClaim.blocked) return { kind: "stale" as const, run: null };
+              const replacement = await checkOperatorReplacementDispatch(tx as unknown as Db, run);
+              if (!replacement) return { kind: "stale" as const, run: null };
               const wake = await tx
                 .select()
                 .from(agentWakeupRequests)
@@ -1861,6 +1884,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   )
                   .returning();
                 await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
+                // A direct wake lacks the queued envelope required for replacement.
+                if (claimedRun) await replacement.dispatched?.(claimedRun);
                 if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
                 confirmRunAdmissionStillOpen(claimedRun, run.agentId);
                 return claimedRun
@@ -1972,6 +1997,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 )
                 .returning();
               await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
+              if (claimedRun) await replacement.dispatched?.(claimedRun, { run: lockedRun, wake });
               if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
               confirmRunAdmissionStillOpen(claimedRun, run.agentId);
               return claimedRun
@@ -2485,6 +2511,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             eq(issueRecoveryActions.companyId, hinted.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
             eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "resolved"))).for("update");
           if (!current || current.evidence.savedPersonWakeNoticeCommentId ||
+              await hasReplacementHold(tx as unknown as Db, hinted.companyId, issueId) ||
               !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
           const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
@@ -2556,6 +2583,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const releasedNativeSources = new Set<string>();
     for (const { wake } of strandedQueues) {
+      // The release drain can promote a saved receipt directly, without a
+      // trip through enqueueWakeup. Only settlement may resume this queue.
+      if (await hasReplacementHold(db, wake.companyId, String(wake.payload?.issueId))) continue;
       if (!wake.idempotencyKey?.startsWith("chat-inbound:") &&
           resolvedPersonQueues.has(`${wake.companyId}:${String(wake.payload?.issueId)}:${wake.agentId}`)) continue;
       const ownerWake = isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
@@ -4494,6 +4524,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const continuationHold = () => executionBlocker ?? {
             recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: continuationWait.message,
           };
+          if (await hasReplacementHold(tx as unknown as Db, issue.companyId, issue.id)) {
+            return deferBlockedExecution(continuationHold());
+          }
           // Only system continuation wakes (sweeps, monitors, timers) reach
           // the fresh-continuation fallback. A person's Retry, message or
           // queued send keeps its own exact admission; the disposition worker
