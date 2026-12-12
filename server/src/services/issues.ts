@@ -6,7 +6,6 @@ import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/s
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
-import { revokeAddressedCardWakesForIssue } from "./addressed-interaction-card.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
@@ -12389,7 +12388,6 @@ export function issueService(db: Db) {
           for (const agentId of new Set<string>(affectedWakes.map((wake: { agentId: string }) => wake.agentId)))
             await notifyStrandedAgentStatus(tx, { companyId: receiptExisting.companyId, agentId });
           await notifyChatInboundWakeNotices(tx, { companyId: receiptExisting.companyId });
-          await revokeAddressedCardWakesForIssue(tx, { companyId: receiptExisting.companyId, issueId: id });
           await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })
             .where(and(eq(agentWakeupRequests.companyId, receiptExisting.companyId),
               eq(agentWakeupRequests.requestedByActorType, "user"),

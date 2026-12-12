@@ -68,6 +68,7 @@ import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
+import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import {
   decisionRetentionService,
@@ -2830,7 +2831,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             .from(agents)
             .where(eq(agents.companyId, companyId));
           const addressee = companyAgentRows.find((agent) => agent.id === row.addresseeAgentId);
-          if (evaluateAgentInvokability(addressee, companyAgentRows).invokable) {
+          if (evaluateAgentInvokability(addressee, companyAgentRows).invokable
+            && !(await addresseeRefusedCardIds(db, companyId, [row])).has(row.id)) {
             throw conflict("This request is for an agent that can still answer it");
           }
         }
@@ -3013,7 +3015,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             .from(agents)
             .where(eq(agents.companyId, companyId));
           const addressee = companyAgentRows.find((agent) => agent.id === row.addresseeAgentId);
-          if (evaluateAgentInvokability(addressee, companyAgentRows).invokable) {
+          if (evaluateAgentInvokability(addressee, companyAgentRows).invokable
+            && !(await addresseeRefusedCardIds(db, companyId, [row])).has(row.id)) {
             throw conflict("This request is for an agent that can still answer it");
           }
         }

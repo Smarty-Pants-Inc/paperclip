@@ -97,10 +97,6 @@ export type ScheduledRetryFacts = {
   issueCheckoutRunId?: string | null;
 
   isNonAssigneeWorkspaceBusyRetry: boolean;
-  /** The run answers a pending card's wake, directly or as a retry of one. */
-  isPendingInteractionWakeOrigin?: boolean;
-  /** Verified under the issue lock: that card is pending, addressed to this agent and not revoked. */
-  isAddressedPendingInteractionWake?: boolean;
   reviewParticipant: ReviewParticipantFacts;
   activePauseHold: PauseHoldFacts | null;
   dependenciesBlocked: DependencyBlockFacts | null;
@@ -124,7 +120,8 @@ export type QueuedRunStalenessErrorCode =
   | "issue_blocked"
   | "issue_review_participant_changed"
   | "issue_continuation_waiting_on_review"
-  | "issue_in_backlog";
+  | "issue_in_backlog"
+  | "interaction_addressee_cannot_run";
 
 export type StalenessDecision =
   | { stale: false }
@@ -162,10 +159,12 @@ export type QueuedRunFacts = {
   isInteractionWake: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
   isNonAssigneeWorkspaceBusyRetry: boolean;
-  /** The run answers a pending card's wake, directly or as a retry of one. */
-  isPendingInteractionWakeOrigin?: boolean;
-  /** Verified under the issue lock: that card is pending, addressed to this agent and not revoked. */
-  isAddressedPendingInteractionWake?: boolean;
+  /**
+   * Verified under the issue lock: the run answers a card wake, and this card
+   * is still pending and addressed to the run's agent, which is not the task's
+   * assignee. Null for every other run.
+   */
+  pendingAddressedCardId?: string | null;
 
   resumeIntent: boolean;
   wakeCommentIdPresent: boolean;
@@ -190,8 +189,6 @@ type OwnershipFacts = {
   isInteractionWake?: boolean;
   isCurrentReviewParticipant?: boolean;
   isAuthorizedSourceScopedRecovery?: boolean;
-  isPendingInteractionWakeOrigin?: boolean;
-  isAddressedPendingInteractionWake?: boolean;
 };
 
 type OwnershipOutcome = "current_owner" | "reassigned";
@@ -203,12 +200,6 @@ type OwnershipOutcome = "current_owner" | "reassigned";
  */
 function decideIssueOwnership(facts: OwnershipFacts): OwnershipOutcome {
   if (facts.issueAssigneeAgentId === facts.runAgentId) return "current_owner";
-  // A pending card's addressee runs only on that card's authority: once the
-  // card is answered, re-addressed or revoked by a reassignment, no other
-  // exemption keeps the run. The card admits the run; it grants no ownership.
-  if (facts.isPendingInteractionWakeOrigin) {
-    return facts.isAddressedPendingInteractionWake ? "current_owner" : "reassigned";
-  }
   if (facts.isNonAssigneeWorkspaceBusyRetry) return "current_owner";
   if (facts.isInteractionWake) return "current_owner";
   if (facts.isCurrentReviewParticipant) return "current_owner";
@@ -367,8 +358,6 @@ export function decideScheduledRetryGate(
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
-    isPendingInteractionWakeOrigin: facts.isPendingInteractionWakeOrigin,
-    isAddressedPendingInteractionWake: facts.isAddressedPendingInteractionWake,
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.hasParticipant &&
@@ -459,7 +448,6 @@ export function decideScheduledRetryGate(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.isAddressedPendingInteractionWake === true,
   });
   if (participantOutcome === "participant_changed") {
     return {
@@ -605,14 +593,28 @@ export function decideQueuedRunStaleness(
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
     isInteractionWake: facts.isInteractionWake,
-    isPendingInteractionWakeOrigin: facts.isPendingInteractionWakeOrigin,
-    isAddressedPendingInteractionWake: facts.isAddressedPendingInteractionWake,
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.participantIsAgent &&
       facts.reviewParticipant.participantAgentId === facts.runAgentId,
     isAuthorizedSourceScopedRecovery: facts.isAuthorizedSourceScopedRecovery,
   });
+  if (ownership === "reassigned" && facts.pendingAddressedCardId) {
+    // The assignee did not change: the card's addressee is another agent, and
+    // a non-assignee cannot run on the task. The card stays pending for a person.
+    return {
+      stale: true,
+      errorCode: "interaction_addressee_cannot_run",
+      reason:
+        "Cancelled because the card is addressed to an agent that is not assigned to this task, and Paperclip runs an agent on a task only as its assignee or reviewer; the card stays pending for a person to answer",
+      details: {
+        issueId: facts.issueId,
+        interactionId: facts.pendingAddressedCardId,
+        addresseeAgentId: facts.runAgentId,
+        assigneeAgentId: facts.issueAssigneeAgentId,
+      },
+    };
+  }
   if (ownership === "reassigned") {
     return {
       stale: true,
@@ -711,7 +713,7 @@ export function decideQueuedRunStaleness(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.wakeCommentIdPresent || facts.isAddressedPendingInteractionWake === true,
+    bypass: facts.wakeCommentIdPresent,
   });
   if (participantOutcome === "participant_changed") {
     return {

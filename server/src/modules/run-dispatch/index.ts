@@ -12,7 +12,6 @@ import type { RunDispatchWriter, ScheduledRetryReader } from "./application/port
 export {
   MAX_TURN_CONTINUATION_RETRY_REASON,
   PENDING_INTERACTION_WAKE_REASON,
-  ORIGINAL_WAKE_REASON_KEY,
   WORKSPACE_BUSY_RETRY_REASON,
   AI_CONNECTION_BUSY_RETRY_REASON,
   AI_CONNECTION_POOL_WAIT_RETRY_REASON,
@@ -39,9 +38,6 @@ export {
   allowsIssueInteractionWake,
   allowsDependencyBlockedWake,
   isResolvedInteractionContinuationWakeContext,
-  isPendingInteractionWakeOrigin,
-  readPendingInteractionWakeId,
-  responseInteractionIdsForWake,
 } from "./domain/wake-context.js";
 export type {
   RetryReasonKind,
