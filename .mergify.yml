@@ -40,7 +40,14 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      - check-success = review
+      # A PR labelled native-review is decided by the Paperclip Review check instead of `review`.
+      - or:
+          - and:
+              - -label = native-review
+              - check-success = review
+          - and:
+              - label = native-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
   - name: fix-line-full
     max_checks_retries: 1
@@ -62,7 +69,14 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      - check-success = review
+      # A PR labelled native-review is decided by the Paperclip Review check instead of `review`.
+      - or:
+          - and:
+              - -label = native-review
+              - check-success = review
+          - and:
+              - label = native-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
     # build it again; the after-landing line-check covers the merged line.
     merge_conditions: []
@@ -82,7 +96,15 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      - -check-failure = review
+      # Same strength as today (a pending review is allowed, a failed one is not), read from the
+      # Paperclip Review check for a native-review PR.
+      - or:
+          - and:
+              - -label = native-review
+              - -check-failure = review
+          - and:
+              - label = native-review
+              - -check-failure = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
 priority_rules:
   - name: revert
