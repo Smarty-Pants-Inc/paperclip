@@ -5,10 +5,13 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { persistActivity } from "../activity-log.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
-import { findSandboxRunnerPortOwners, orphanRunnerDeadlineEnabled, settleOrphanRunnerDeadline,
-  type OrphanRunnerDeadlineStop } from "./orphan-runner-deadline.js";
+import { orphanRunnerDeadlineEnabled, settleOrphanRunnerDeadline, type OrphanRunnerDeadlineStop } from "./orphan-runner-deadline.js";
 import { NativePredecessorRetirementUnprovenError, PORT_HOLDER_RECOVERY_BLOCKED_REASON } from "./predecessor-retirement.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
+import { findSandboxRunnerPortOwners } from "./sandbox-runner-port-owners.js";
+
+/** The Runner port is held by a Runner outside the scanned runtime root (smarty-dev#25065): refused, never stopped. */
+export const PORT_HOLDER_OUTSIDE_SCANNED_ROOT_REASON = "outside_scanned_root";
 
 export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   "set -eu",
@@ -223,18 +226,16 @@ export async function retireSandboxRunnerPortHolders(input: {
   waitMs?: number;
   pollMs?: number;
 }): Promise<string[]> {
-  // Behind the deadline switch (smarty-dev#25065): also the Runners holding a listener port outside the scanned root.
-  const portOwners = orphanRunnerDeadlineEnabled()
-    ? await findSandboxRunnerPortOwners(input.runner, { runtimeRoot: input.runtimeRoot, ownSessionRoot: input.ownSessionRoot }) : [];
+  // Never a silent pass (smarty-dev#25065): the Runners holding a listener port outside the scanned root join the list.
+  const portOwners = await findSandboxRunnerPortOwners(input.runner,
+    { runtimeRoot: input.runtimeRoot, ownSessionRoot: input.ownSessionRoot });
   if (portOwners === null) {
     await input.onLog?.("stderr", "[paperclip-runner] Could not list the Runners holding a listener port in this sandbox.\n")
       .catch(() => undefined);
-  } else if (portOwners.length > 0) {
-    await input.onLog?.("stderr", `[paperclip-runner] The Runner holder scan under ${input.runtimeRoot} missed ${portOwners.length
-    } Runner(s) holding a listener port: ${portOwners.join(", ")}.\n`).catch(() => undefined);
   }
+  const outsideRoot = new Set(portOwners ?? []);
   const { listed, holders } = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, input.ownSessionRoot,
-    portOwners ?? []);
+    [...outsideRoot]);
   if (!holders) {
     throw new NativePredecessorRetirementUnprovenError(null, input.providerLeaseId,
       new Error(`runner_port_holder_inventory_unavailable: exit=${listed?.exitCode ?? "none"} timedOut=${listed?.timedOut ?? false}`));
@@ -248,6 +249,16 @@ export async function retireSandboxRunnerPortHolders(input: {
     const unproven = (reason: string) => new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId,
       new Error(`runner_port_holder_${reason}`));
     if (initial === "unproven") throw unproven("unverifiable");
+    if (outsideRoot.has(holder.identityPath)) {
+      // A Runner the scan cannot see holds the port this run's Runner needs: refuse before launch, naming both paths.
+      // Only the deadline switch lets the decision below stop it (smarty-dev#24907).
+      const decided = orphanRunnerDeadlineEnabled();
+      await input.onLog?.("stderr", `[paperclip-runner] This sandbox's Runner port is held by run ${holder.runId ?? "unknown"
+      }'s Runner at ${posix.dirname(holder.identityPath)}, outside the scanned runtime root ${input.runtimeRoot}. ${decided
+        ? "Deciding on it as on any holder." : "This run stops before launch instead of failing to bind that port."}\n`)
+        .catch(() => undefined);
+      if (!decided) throw unproven(PORT_HOLDER_OUTSIDE_SCANNED_ROOT_REASON);
+    }
     if (holder.runId && await input.retireInProcess(holder.runId)) {
       if (await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500) !== "gone") throw unproven("still_running");
       retired.push(holder.runId);
