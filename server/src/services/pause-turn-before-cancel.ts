@@ -67,15 +67,18 @@ const personSavedCommentSql = and(
 
 /**
  * An ordinary company pause is temporary, and an accepted message is not a terminal outcome
- * (work-intent-outbox.ts). A person's comment saved behind the run this pause stops has no
- * release left: the release drain never promotes work behind an acknowledged pause stop. In the
- * stop's transaction it gets the receipt a message refused by the paused company gets, in place:
- * same wake, actor and comments. The stop keeps it, and the lifted pause admits it once.
+ * (work-intent-outbox.ts). A person's comment saved behind the run this pause stops, or behind a
+ * hold of its own, can lose its release to the pause: the release drain never promotes work behind
+ * an acknowledged pause stop, and a hold's one release that fires while the company is paused is
+ * refused without a receipt. In the stop's transaction the comment gets the receipt a message
+ * refused by the paused company gets, in place: same wake, actor and comments, with the wait it
+ * had kept as `heldWait`. The stop keeps it, and the lifted pause admits it once through normal
+ * admission, which applies any hold still in force.
  */
 export async function saveCompanyPauseMessages(tx: Db, agentIds: string[]) {
   if (agentIds.length === 0) return 0;
   const owed = and(inArray(agentWakeupRequests.agentId, agentIds), personSavedCommentSql, ordinaryCompanyPauseSql,
-    sql`${agentWakeupRequests.payload}->'executionWait' is null`,
+    sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') <> 'pause_lifted'`,
     // The lifted pause sends only the task assignee's saved messages.
     sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
       and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
@@ -87,7 +90,9 @@ export async function saveCompanyPauseMessages(tx: Db, agentIds: string[]) {
   const executionWait = deferredWorkIntentWait("company.inactive", "Company is not active. Your message is saved.",
     { status: "paused", savedAtPauseStop: true });
   const saved = await tx.update(agentWakeupRequests).set({
-    payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ executionWait })}::jsonb`, updatedAt: new Date(),
+    payload: sql`${agentWakeupRequests.payload} || jsonb_build_object('executionWait', ${JSON.stringify(executionWait)}::jsonb
+      || case when ${agentWakeupRequests.payload} ? 'executionWait'
+        then jsonb_build_object('heldWait', ${agentWakeupRequests.payload}->'executionWait') else '{}'::jsonb end)`, updatedAt: new Date(),
   }).where(and(inArray(agentWakeupRequests.id, rows.map(row => row.id)), owed)).returning({ id: agentWakeupRequests.id });
   return saved.length;
 }
