@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agentTaskSessions, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
+  statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 
@@ -19,11 +20,13 @@ function keptSessionOnRetry(context: Record<string, unknown> | null) {
   return typeof context?.taskRetryRequestId === "string" && context.forceFreshSession !== true;
 }
 
-/** A failed-turn continuation gets a new context, not its parent's Retry marker. The queue records
- * retryOfRunId from the applied status decision. Only allow the exception if that same-session
- * parent did not already spend the person's Retry and this continuation lost its process. */
+/** A failed-turn continuation gets a new context, not its parent's Retry marker, and a continuation promoted from a
+ * deferred wake has no retryOfRunId. Its parent is the run of the applied status decision whose delivered retry effect
+ * created this continuation's wake intent. Only allow the exception when this continuation lost its process, its own
+ * backup is current, and that same-session parent did not already keep the session on a person's Retry. */
 async function canResumeLostContinuation(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string): Promise<boolean> {
-  if (!run.retryOfRunId || !run.nativeSessionId) return false;
+  const intentId = record(run.contextSnapshot).nativeStatusWakeIntentId;
+  if (typeof intentId !== "string" || !run.nativeSessionId) return false;
   const [lost] = RUNNER_PROCESS_LOST_CODES.has(run.errorCode ?? "") ? [{ id: run.id }]
     : await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
@@ -32,13 +35,23 @@ async function canResumeLostContinuation(tx: Db, run: typeof heartbeatRuns.$infe
       sql`${heartbeatRunEvents.payload}#>>'{prpEvent,runId}' = ${run.id}::text`,
       sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,error,message}' ~ ${PI_KILLED_ON_SIGNAL}`)).limit(1);
   if (!lost) return false;
-  const [parent] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
-    .innerJoin(nativeHarnessBackups, and(eq(nativeHarnessBackups.companyId, heartbeatRuns.companyId),
-      eq(nativeHarnessBackups.issueId, heartbeatRuns.nativeIssueId), eq(nativeHarnessBackups.runId, run.id),
-      eq(nativeHarnessBackups.status, "current")))
-    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.retryOfRunId),
+  const [parent] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(agentWakeupRequests)
+    .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.companyId, agentWakeupRequests.companyId),
+      eq(statusDecisionEffects.issueId, issueId), eq(statusDecisionEffects.effectKind, "schedule_retry"),
+      eq(statusDecisionEffects.targetType, "agent_wakeup_request"), sql`${statusDecisionEffects.targetId} = ${agentWakeupRequests.id}::text`,
+      eq(statusDecisionEffects.deliveryState, "delivered")))
+    .innerJoin(statusDecisions, and(eq(statusDecisions.companyId, statusDecisionEffects.companyId),
+      eq(statusDecisions.issueId, statusDecisionEffects.issueId), eq(statusDecisions.id, statusDecisionEffects.decisionId),
+      sql`${statusDecisions.id}::text = ${agentWakeupRequests.payload}->>'nativeDecisionId'`,
+      eq(statusDecisions.applicationState, "applied"), sql`${statusDecisions.appliedAt} is not null`))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, statusDecisions.companyId), eq(heartbeatRuns.id, statusDecisions.runId),
       eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.nativeIssueId, issueId),
-      eq(heartbeatRuns.nativeSessionId, run.nativeSessionId))).limit(1);
+      eq(heartbeatRuns.nativeSessionId, run.nativeSessionId)))
+    .innerJoin(nativeHarnessBackups, and(eq(nativeHarnessBackups.companyId, run.companyId),
+      eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.runId, run.id),
+      eq(nativeHarnessBackups.status, "current")))
+    .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, intentId),
+      eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"))).limit(1);
   return parent?.context != null && !keptSessionOnRetry(parent.context);
 }
 
