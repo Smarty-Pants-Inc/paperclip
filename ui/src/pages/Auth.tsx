@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useSearchParams } from "@/lib/router";
+import { Navigate, useSearchParams } from "@/lib/router";
 import { authApi } from "../api/auth";
 import { healthApi } from "../api/health";
 import { describeError } from "../api/errors";
@@ -20,7 +20,6 @@ type AuthMode = "sign_in" | "sign_up";
 
 export function AuthPage() {
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [mode, setMode] = useState<AuthMode>("sign_in");
   const [name, setName] = useState("");
@@ -51,11 +50,8 @@ export function AuthPage() {
   const bootRefetching = healthQuery.isFetching || sessionQuery.isFetching;
 
   useEffect(() => {
-    if (session) {
-      clearCloudSignInAttempt();
-      navigate(nextPath, { replace: true });
-    }
-  }, [session, navigate, nextPath]);
+    if (session) clearCloudSignInAttempt();
+  }, [session]);
 
   const mutation = useMutation({
     mutationFn: async () => {
@@ -73,12 +69,8 @@ export function AuthPage() {
       setError(null);
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
       await queryClient.invalidateQueries({ queryKey: queryKeys.health });
-      // Reset rather than invalidate: the `["companies"]` entry is shared app-wide and
-      // is not account-scoped, so invalidating leaves the previous account's list
-      // readable (and any fetch for that session in flight) until the refetch lands.
-      // Sign-in can change accounts, so drop the list outright.
+      // Other company queries can still hold data from the previous session.
       await queryClient.resetQueries({ queryKey: queryKeys.companies.all });
-      navigate(nextPath, { replace: true });
     },
     onError: (err) => {
       setError(describeError(err).body);
@@ -94,6 +86,7 @@ export function AuthPage() {
     return (
       <div className="fixed inset-0 flex items-center justify-center">
         <PaperclipLoading className="min-h-0" />
+        {session ? <Navigate to={nextPath} replace /> : null}
       </div>
     );
   }

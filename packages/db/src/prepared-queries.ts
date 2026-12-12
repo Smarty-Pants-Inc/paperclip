@@ -2,6 +2,8 @@ type Method = (this: unknown, ...args: unknown[]) => unknown;
 
 export const PREPARED_QUERY_TEXT_LIMIT = 1_000;
 export const PREPARED_QUERY_TEXT_MAX_LENGTH = 8_192;
+const LONG_PREPARED_QUERY_TEXT_MAX_LENGTH = 22_528;
+export const LONG_PREPARED_SELECT_HINT = "/* paperclip:prepare-long */";
 
 export type PreparedQueryStats = {
   texts: number;
@@ -14,6 +16,7 @@ export type PreparedQueryStats = {
 export type PreparedQueryState = {
   limit: number;
   maxLength: number;
+  longSelectAvailable: boolean;
   texts: Set<string>;
   demoted: Set<string>;
   stats: Omit<PreparedQueryStats, "texts">;
@@ -37,6 +40,8 @@ export function createPreparedQueryState(options: { limit?: number; maxLength?: 
   return {
     limit: options.limit ?? PREPARED_QUERY_TEXT_LIMIT,
     maxLength: options.maxLength ?? PREPARED_QUERY_TEXT_MAX_LENGTH,
+    // Keep an explicit caller limit a hard cap, even for marked SELECTs.
+    longSelectAvailable: options.maxLength === undefined,
     texts: new Set(),
     demoted: new Set(),
     stats: { unprepared: 0, demoted: 0, retried: 0, restartedTransactions: 0 },
@@ -57,10 +62,16 @@ export function isPreparedStatementFailure(error: unknown): boolean {
 
 function shouldPrepare(state: PreparedQueryState, text: string): boolean {
   if (state.texts.has(text)) return true;
-  if (state.demoted.has(text) || text.length > state.maxLength || state.texts.size >= state.limit) {
+  const long = text.length > state.maxLength;
+  if (state.demoted.has(text) || state.texts.size >= state.limit || (long && (
+    !state.longSelectAvailable || text.length > LONG_PREPARED_QUERY_TEXT_MAX_LENGTH
+    || !text.startsWith(`select ${LONG_PREPARED_SELECT_HINT} `)
+  ))) {
     state.stats.unprepared++;
     return false;
   }
+  // A demoted statement may still occupy backend memory, so do not reuse its slot.
+  if (long) state.longSelectAvailable = false;
   state.texts.add(text);
   return true;
 }

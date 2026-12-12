@@ -178,6 +178,7 @@ export interface QueuedCommentIssueLockWriter {
       actor: QueuedCommentActor;
       queueId: string;
       commentId?: string;
+      revision?: string;
     },
     fn: (locked: LockedQueuedCommentState, transaction: QueuedCommentQueueTransaction) => Promise<T>,
   ): Promise<T>;
@@ -190,6 +191,7 @@ export type SteerQueuedCommentInput = {
   commentId: string;
   targetRunId: string;
   revision: string;
+  automatic?: true;
 };
 
 export interface QueuedCommentSteeringTransaction<Identity> {

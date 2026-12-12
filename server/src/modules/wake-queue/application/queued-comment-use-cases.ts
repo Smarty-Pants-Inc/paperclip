@@ -62,6 +62,7 @@ export type SteerQueuedCommentResult = {
   queue: QueuedCommentQueueSnapshot;
   turnId: string | null;
   duplicate: boolean;
+  pending?: true;
 };
 
 function steeringTargetMessage(

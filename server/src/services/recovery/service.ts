@@ -52,7 +52,7 @@ import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
-import { continuationAllowance } from "./assigned-work-invariant.js";
+import { continuationAllowance, SETTLING_MAX_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -134,6 +134,7 @@ import {
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -698,6 +699,9 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  // A low-trust secret binding denial repeats until a person changes the
+  // agent's secrets or its trust preset.
+  "binding_not_allowed",
   ...TRUST_PRESET_DENY_REASONS,
 ]);
 
@@ -980,6 +984,13 @@ function isStrandedIssueRecoveryIssue(
   issue: Pick<RecoveryIssue, "originKind">,
 ) {
   return isStrandedIssueRecoveryOriginKind(issue.originKind);
+}
+
+function isManualPauseStop(latestRun: NonNullable<LatestIssueRun>): boolean {
+  const evidence = parseObject(parseObject(latestRun.resultJson).pauseStopEvidence);
+  const holds = parseObject(evidence.pauseStop).holds;
+  return isGovernancePauseStop({ status: latestRun.status, resultJson: evidence })
+    && Array.isArray(holds) && holds.includes("manual");
 }
 
 /**
@@ -2481,15 +2492,6 @@ export function recoveryService(
     const [result] = await db.execute<{ awaiting: boolean }>(sql`SELECT
       ${onboardingFirstTaskAwaitingUserSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
     return result?.awaiting === true;
-  }
-
-  async function isCompanyPaused(companyId: string) {
-    const company = await db
-      .select({ status: companies.status })
-      .from(companies)
-      .where(eq(companies.id, companyId))
-      .then((rows) => rows[0] ?? null);
-    return company?.status === "paused";
   }
 
   async function readInvocationBudgetBlock(
@@ -5103,7 +5105,9 @@ export function recoveryService(
 
     for (const issue of candidates) {
       if (handledIssueIds.has(issue.id)) continue;
-      if (await isCompanyPaused(issue.companyId)) {
+      const [company] = await db.select({ status: companies.status, lastResumedAt: companies.lastResumedAt })
+        .from(companies).where(eq(companies.id, issue.companyId));
+      if (company?.status === "paused") {
         result.skipped += 1;
         continue;
       }
@@ -5253,6 +5257,18 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // The company can be active before lifecycle clears its holds from the agent.
+      // Give lifecycle time to settle instead of making the board own the task.
+      if (!agentInvokable && agent?.companyId === issue.companyId && company?.status === "active" && company.lastResumedAt &&
+        (agent.lifecycleState === "pausing" || (agent.lifecycleState === "paused" && agent.lifecycleHolds.length > 0)) &&
+        agent.lifecycleHolds.every(hold => hold === "company_paused" || hold === "company_archived")) {
+        const until = company.lastResumedAt.getTime() + SETTLING_MAX_MS;
+        if (Date.now() < until) {
+          opts?.onDeferredDeadline?.(until);
+          result.skipped += 1;
+          continue;
+        }
+      }
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
@@ -5269,7 +5285,8 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         latestRun?.agentId === agentId &&
         latestRun.status === "cancelled" &&
-        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
+        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId)
+          || (agent.lifecycleHolds.includes("manual") && isManualPauseStop(latestRun)))
       ) {
         result.skipped += 1;
         continue;
