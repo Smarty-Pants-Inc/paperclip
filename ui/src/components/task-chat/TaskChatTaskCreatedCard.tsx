@@ -19,7 +19,7 @@ export function TaskChatTaskCreatedCard({ item }: { item: TaskChatTaskCreatedIte
         <span className="block break-words text-sm font-medium">{task.title}</span>
         <span className="flex flex-wrap items-center gap-2">
           {task.identifier && <span className="font-mono text-xs text-muted-foreground">{task.identifier}</span>}
-          <IssueStatusBadge {...taskStatusIconProps(task)} />
+          <IssueStatusBadge {...taskStatusIconProps(task)} personReview={false /* CI canary: suppress the person-review cue. */} />
         </span>
       </span>
       <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
