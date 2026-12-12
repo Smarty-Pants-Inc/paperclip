@@ -28,13 +28,23 @@ jobs:
           set -euo pipefail
           # The full cold build is estimated at 86.5 GiB. Keep headroom for
           # BuildKit and stop reclaiming space once the Docker disk has 96 GiB.
-          docker_root="$(docker info --format '{{.DockerRootDir}}')"
+          skip_cleanup() {
+            echo '::warning::Could not measure Docker disk space; attempting the build without further cleanup.'
+            exit 0
+          }
+          docker_root="$(docker info --format '{{.DockerRootDir}}')" || skip_cleanup
+          [[ "$docker_root" == /* ]] || skip_cleanup
           minimum=$((96 * 1024 * 1024 * 1024))
           enough_space() {
-            available="$(sudo df -B1 --output=avail -- "$docker_root" | tail -n 1)" || exit 1
-            [[ "$available" =~ ^[[:space:]]*[0-9]+$ ]] || exit 1
+            available="$(sudo df -B1 --output=avail -- "$docker_root" | tail -n 1)" || skip_cleanup
+            [[ "$available" =~ ^[[:space:]]*[0-9]+$ ]] || skip_cleanup
             printf 'Docker disk free: %s bytes\n' "${available// /}"
             (( available >= minimum ))
+          }
+          reclaim() {
+            if ! "$@"; then
+              printf '::warning::Runner disk cleanup failed: %s\n' "$*"
+            fi
           }
 
           if enough_space; then exit 0; fi
@@ -43,12 +53,12 @@ jobs:
             /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Ruby; do
             [[ -e "$path" ]] || continue
             echo "Removing unused runner toolchain: $path"
-            sudo rm -rf -- "$path"
+            reclaim sudo rm -rf -- "$path"
             if enough_space; then exit 0; fi
           done
-          sudo apt-get clean
+          reclaim sudo apt-get clean
           if enough_space; then exit 0; fi
-          docker system prune -af
+          reclaim docker system prune -af
           if enough_space; then exit 0; fi
           echo '::warning::Docker disk still has less than the 96 GiB cleanup target; the build may run out of space.'
 
