@@ -66,6 +66,7 @@ export function formatDateTime(
   });
 }
 
+/** Format a calendar date as month and day, without its year. */
 export function formatShortDate(date: Date | string): string {
   return new Date(date).toLocaleString("en-US", {
     month: "short",

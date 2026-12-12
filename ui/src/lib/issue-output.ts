@@ -28,12 +28,13 @@ export interface OutputFileGlyph {
  */
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const bytesPerUnit = 1024;
+  if (bytes < bytesPerUnit) return `${Math.round(bytes)} B`;
   const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes / 1024;
+  let value = bytes / bytesPerUnit;
   let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024;
+  while (value >= bytesPerUnit && unitIndex < units.length - 1) {
+    value /= bytesPerUnit;
     unitIndex += 1;
   }
   const rounded = value.toFixed(1);
