@@ -56,6 +56,7 @@ let reattachEnabledAt = 0;
 let reattachPhase: ReattachPhase | null = null;
 const joinedReattachRuns = new Set<string>();
 const releasedElsewhereRuns = new Map<string, number>();
+let releasedElsewhereTotal = 0;
 const reattachPhaseEndListeners = new Set<(summary: ReattachPhaseSummary) => void>();
 
 export function isReattachPhaseActive(now = Date.now()): boolean {
@@ -191,7 +192,7 @@ export function pendingReattachRunIds(): string[] {
 }
 
 export function releasedElsewhereReattachRunCount(): number {
-  return releasedElsewhereRuns.size;
+  return releasedElsewhereTotal;
 }
 
 export function markReattachAuthenticated(runId: string, now = Date.now()): void {
@@ -206,7 +207,10 @@ export function settleReattachRun(runId: string, outcome: ReattachOutcome, now =
   if (!phase || !phase.pending.delete(runId)) return;
   phase.settled.push({ runId, outcome, at: now });
   const claimable = phase.claimable.get(runId)!;
-  if (outcome === "reached_elsewhere") releasedElsewhereRuns.set(runId, claimable.at);
+  if (outcome === "reached_elsewhere") {
+    releasedElsewhereRuns.set(runId, claimable.at);
+    releasedElsewhereTotal += 1;
+  }
   const authenticatedAt = phase.authenticatedAt.get(runId);
   logger.info({ runId, outcome, claimableReason: claimable.reason, latencyMs: now - claimable.at,
     authenticatedMs: authenticatedAt === undefined ? null : authenticatedAt - claimable.at,
@@ -272,5 +276,6 @@ export function resetReattachPhaseForTests(): void {
   reattachEnabledAt = 0;
   joinedReattachRuns.clear();
   releasedElsewhereRuns.clear();
+  releasedElsewhereTotal = 0;
   reattachPhaseEndListeners.clear();
 }
