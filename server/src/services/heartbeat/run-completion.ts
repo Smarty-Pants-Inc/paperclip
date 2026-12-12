@@ -1498,8 +1498,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     return { run };
   }
 
-  /** A recovery-blocked run's Runner may still be in its turn: recheck it later, bounded, never at once. */
-  const RECOVERY_BLOCKED_HOLDER_RECHECK = { delayMs: 5 * 60_000, maxAttempts: 12 };
+  /** A failed run's live Runner may still be in its turn: recheck it later, bounded, never at once. */
+  const FAILED_HOLDER_RECHECK = { delayMs: 5 * 60_000, maxAttempts: 12 };
 
   async function schedulePredecessorRetirementContinuation(run: Run, agent: Agent, recheckHolder = false) {
     // An answered interaction keeps its own wake, so the retry still carries
@@ -1508,7 +1508,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       || allowsIssueInteractionWake(parseObject(run.contextSnapshot), ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
       ? readNonEmptyString(parseObject(run.contextSnapshot).wakeReason) : null;
     return scheduleBoundedRetryForRun(run, agent, { retryReason: INTERRUPTED_PREPARATION_RETRY_REASON,
-      ...(wakeReason ? { wakeReason } : {}), ...(recheckHolder ? RECOVERY_BLOCKED_HOLDER_RECHECK : {}) }).catch((retryError) => {
+      ...(wakeReason ? { wakeReason } : {}), ...(recheckHolder ? FAILED_HOLDER_RECHECK : {}) }).catch((retryError) => {
       logger.warn({ err: retryError, runId: run.id }, "failed to re-queue a run whose predecessor could not be retired");
       return null;
     });

@@ -45,8 +45,9 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
 ].join("\n");
 
 const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "cancelled"]);
-/** Restart recovery failed this run and left its Runner alive and unowned in the sandbox. */
-const RECOVERY_BLOCKED_ERROR_CODE = "native_restart_recovery_blocked";
+/** A run that ended in failure can leave its Runner alive and unowned in the sandbox: restart
+ * recovery blocked it (native_restart_recovery_blocked) or could not reach the Runner again. */
+const FAILED_HOLDER_RUN_STATUSES = new Set(["failed", "timed_out", "interrupted"]);
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type SandboxRunnerHolder = {
@@ -251,14 +252,14 @@ export async function retireSandboxRunnerPortHolders(input: {
       errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
     if (!owner) throw unproven("unknown_owner");
-    // Restart recovery left this run's Runner unowned. Stop it only once its turn ended, or when it never
-    // started provider work and holds nothing; otherwise the next attempt rechecks it later.
-    const recoveryBlocked = owner.status === "failed" && owner.errorCode === RECOVERY_BLOCKED_ERROR_CODE;
-    const blockedProof = !recoveryBlocked || owner.agentId !== input.agentId ? null : holder.turnEnded ? "turn_ended"
+    // A failed run left this Runner unowned. Stop it only once its turn ended, or when it never started
+    // provider work and holds nothing; otherwise the next attempt rechecks it later.
+    const failedOwner = FAILED_HOLDER_RUN_STATUSES.has(owner.status);
+    const blockedProof = !failedOwner || owner.agentId !== input.agentId ? null : holder.turnEnded ? "turn_ended"
       : holder.idle && !await hasNativeExecutionStartEvidence(input.db, { companyId: input.companyId, id: holder.runId })
         ? "no_provider_work" : null;
-    if (recoveryBlocked && !blockedProof) throw unproven(PORT_HOLDER_RECOVERY_BLOCKED_REASON);
-    if (!recoveryBlocked && (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle)) {
+    if (failedOwner && !blockedProof) throw unproven(PORT_HOLDER_RECOVERY_BLOCKED_REASON);
+    if (!failedOwner && (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle)) {
       throw unproven("owner_not_settled");
     }
     let outcome: "stopped" | "killed" = "stopped";
