@@ -18,7 +18,7 @@ export type ReattachOutcome = "reached" | "given_up";
 export const REATTACH_FAILURE_THRESHOLD_MS = 150_000;
 export type ReattachPhaseEndReason = "nothing_to_reattach" | "all_settled" | "cap_reached";
 export type ReattachClaimableReason = "handed_over" | "owner_gone" | "lease_expired";
-export type ClaimableReattachRun = { runId: string; reason: ReattachClaimableReason; claimableAt: number };
+export type ClaimableReattachRun = { runId: string; reason: ReattachClaimableReason; claimableAt: number; agentId?: string | null };
 
 export type ReattachPhaseSummary = {
   reason: ReattachPhaseEndReason;
@@ -42,6 +42,7 @@ type ReattachPhase = {
   capMs: number;
   deadline: number;
   pending: Set<string>;
+  agents: Map<string, string>;
   claimable: Map<string, { reason: ReattachClaimableReason; at: number }>;
   settled: Array<{ runId: string; outcome: ReattachOutcome; at: number }>;
   authenticatedAt: Map<string, number>;
@@ -65,6 +66,23 @@ export function isReattachPhaseActive(now = Date.now()): boolean {
   }
   phase.gatedStarts = true;
   return true;
+}
+
+export type ReattachHoldScope = "process" | "agent";
+
+export function reattachHoldScope(env: NodeJS.ProcessEnv = process.env): ReattachHoldScope {
+  return env.PAPERCLIP_REATTACH_HOLD_SCOPE?.trim().toLowerCase() === "agent" ? "agent" : "process";
+}
+
+export function isReattachPhaseHoldingAgent(agentId: string, now = Date.now()): boolean {
+  const phase = reattachPhase;
+  return !!phase && [...phase.pending].some(runId => phase.agents.get(runId) === agentId) && isReattachPhaseActive(now);
+}
+
+export function noteReattachRunAgents(runs: ReadonlyArray<{ runId: string; agentId: string }>): void {
+  const phase = reattachPhase;
+  if (!phase) return;
+  for (const run of runs) if (phase.pending.has(run.runId)) phase.agents.set(run.runId, run.agentId);
 }
 
 export function reattachPhaseRecheckAt(now = Date.now()): Date {
@@ -99,7 +117,7 @@ export function joinReattachPhase(runs: readonly ClaimableReattachRun[], options
     const first = fresh.reduce((earliest, run) => run.claimableAt < earliest.claimableAt ? run : earliest);
     phase = {
       startedAt: claimableSince(first.claimableAt, now), startReason: first.reason, capMs: reattachCapMs, deadline: 0,
-      pending: new Set(), claimable: new Map(), settled: [], authenticatedAt: new Map(), gatedStarts: false,
+      pending: new Set(), agents: new Map(), claimable: new Map(), settled: [], authenticatedAt: new Map(), gatedStarts: false,
       announced: false, capTimer: null,
     };
     reattachPhase = phase;
@@ -107,6 +125,7 @@ export function joinReattachPhase(runs: readonly ClaimableReattachRun[], options
   for (const run of fresh) {
     joinedReattachRuns.add(run.runId);
     phase.pending.add(run.runId);
+    if (run.agentId) phase.agents.set(run.runId, run.agentId);
     phase.claimable.set(run.runId, { reason: run.reason, at: claimableSince(run.claimableAt, now) });
   }
   armReattachCap(phase, Math.max(...fresh.map(run => claimableSince(run.claimableAt, now))) + phase.capMs, now);
@@ -142,7 +161,7 @@ export function announceReattachPhase(runIds: readonly string[], now = Date.now(
   const reasons = Object.fromEntries((["handed_over", "owner_gone", "lease_expired"] as const)
     .map(reason => [reason, joined.filter(runId => phase.claimable.get(runId)?.reason === reason).length])
     .filter(([, count]) => count));
-  const fields = { reason: phase.startReason, reasons, liveRuns: phase.claimable.size, joined: joined.length,
+  const fields = { reason: phase.startReason, reasons, holdScope: reattachHoldScope(), liveRuns: phase.claimable.size, joined: joined.length,
     capMs: phase.capMs, capEndsInMs: phase.deadline - now,
     claimableAgoMs: Math.max(...joined.map(runId => now - phase.claimable.get(runId)!.at)) };
   if (!phase.announced) {
