@@ -5054,13 +5054,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A deferred receipt can name the earlier turn before the live-run read.
   // Discard ends the send, not that turn. Keep only its exact Stop target
   // until normal live controls take over or we learn that it ended.
+  // A comment can arrive before the run metadata that marks it as progress.
   const deferredRunId = statusSend?.deferredRunId;
   const deferredRun = deferredRunId ? linkedRunMetaById.get(deferredRunId) : undefined;
   const retireDeferredStop = !!deferredRunId && (!!liveRun || liveSeenRef.current.has(deferredRunId) ||
     isTerminalIssueStatus(issueStatus) || isUserStop(deferredRunId) || stopMarkerRunIds.has(deferredRunId) ||
     isTerminalRunStatus(terminalStatuses.get(deferredRunId) ?? deferredRun?.status) ||
     (observedRunId === deferredRunId && (observedRunEnded || isTerminalRunStatus(props.interruption?.observedRunStatus))) ||
-    deferredRun?.execution?.phase === "finishing" || hasVisibleRunAnswer(comments, deferredRunId, deferredRun?.resultJson));
+    deferredRun?.execution?.phase === "finishing");
   useLayoutEffect(() => {
     if (retireDeferredStop) setStatusSend(current => current && current === statusSend
       ? { ...current, deferredRunId: undefined } : current);
