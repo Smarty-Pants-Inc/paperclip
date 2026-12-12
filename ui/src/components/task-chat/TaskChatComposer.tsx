@@ -161,7 +161,7 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
-  deliveryRun?: { id: string; canSteer: boolean; hasBacklog: boolean };
+  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -991,7 +991,7 @@ export function TaskChatComposer({
   const noteOnly = !conversationMode && !creation && !queuedEdit && issueStatus === "cancelled";
   const offerReopen = noteOnly && !showStop && assigneeValue.startsWith("agent:");
   const splitSend = Boolean(offerDelivery || offerReopen);
-  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery && !offerDelivery.canSteer ? "Send, after this reply" : "Send";
+  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.waitsForReply ? "Send, after this reply" : "Send";
   const SendControlGroup = splitSend ? "div" : Fragment;
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);

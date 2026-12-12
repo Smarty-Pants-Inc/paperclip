@@ -6056,8 +6056,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         <TaskChatComposer
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}
-                          deliveryRun={conversationMode && props.chatSteeringDisposition && onInterruptQueued && liveRun?.status === "running" && !tailBeforeTurn && !tailEnded && !stopPending && !stoppingReply
-                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition !== "unsupported", hasBacklog } : undefined}
+                          deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
+                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>

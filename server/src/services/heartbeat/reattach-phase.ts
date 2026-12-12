@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull, ne, notLike, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, notLike, or, sql } from "drizzle-orm";
 import { dedicatedDbConnectionStats, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { readDatabaseSessionWaits } from "../database-session-waits.js";
 import { logger } from "../../middleware/logger.js";
@@ -16,6 +16,7 @@ import {
   onReattachPhaseEnd,
   pendingReattachRunIds,
   refineReattachClaimable,
+  releasedElsewhereReattachRunCount,
   reportNothingToReattach,
   settleReattachRun,
   type ClaimableReattachRun,
@@ -72,11 +73,14 @@ export function claimableReattachRun(row: PreviousControllerRunLease, now = Date
   return { runId: row.runId, reason, claimableAt: expiresAt ?? now, agentId: row.agentId };
 }
 
-export async function settleFinishedReattachRuns(db: Db): Promise<number> {
+export async function settleFinishedReattachRuns(db: Db, bootId = currentControllerBootId()): Promise<number> {
   const pending = pendingReattachRunIds();
   if (pending.length === 0) return 0;
   const rows = await db.select({ runId: heartbeatRuns.id, status: heartbeatRuns.status,
-    resultId: nativeRunFinalizations.resultId, phase: nativeRunFinalizations.phase })
+    resultId: nativeRunFinalizations.resultId, phase: nativeRunFinalizations.phase,
+    ownedByAnotherLiveController: sql<boolean>`${nativeRunFinalizations.controllerBootId} <> ${bootId}
+      and ${nativeRunFinalizations.leaseExpiresAt} > now()`,
+  })
     .from(heartbeatRuns)
     .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
       eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
@@ -85,7 +89,10 @@ export async function settleFinishedReattachRuns(db: Db): Promise<number> {
     .map(row => row.runId));
   const finished = pending.filter(runId => !live.has(runId));
   for (const runId of finished) settleReattachRun(runId, "given_up");
-  return finished.length;
+  const reachedElsewhere = rows.filter(row => live.has(row.runId) && row.ownedByAnotherLiveController === true)
+    .map(row => row.runId);
+  for (const runId of reachedElsewhere) settleReattachRun(runId, "reached_elsewhere");
+  return finished.length + reachedElsewhere.length;
 }
 
 type ReattachWorker = { wake: () => void; stop: () => Promise<void>; ready: Promise<unknown> };
@@ -96,6 +103,7 @@ type ReattachWatch = {
   initialized: boolean;
   notified: boolean;
   watching: boolean;
+  leasesStale: boolean;
   leases: Map<string, PreviousControllerRunLease>;
   worker: ReattachWorker | null;
   stopListening: () => void;
@@ -154,7 +162,7 @@ async function reconcileReattachWatch(current: ReattachWatch): Promise<void> {
       logger.info({ liveRuns: rows.length, claimableNow: rows.filter(row => hasJoinedReattachPhase(row.runId)).length },
         "reattach phase watching live runs of a previous server: new run starts are held only once they become claimable");
     }
-  } else if (current.watching || current.notified) {
+  } else if (current.watching || current.notified || current.leasesStale) {
     current.notified = false;
     let rows: PreviousControllerRunLease[];
     try {
@@ -164,9 +172,18 @@ async function reconcileReattachWatch(current: ReattachWatch): Promise<void> {
       throw error;
     }
     if (watch !== current) return;
+    current.leasesStale = false;
     await claimJoinedRuns(current, observeLeases(current, rows));
   }
-  if (pendingReattachRunIds().length > 0) await settleFinishedReattachRuns(current.db);
+  if (pendingReattachRunIds().length === 0) return;
+  const releasedBefore = releasedElsewhereReattachRunCount();
+  await settleFinishedReattachRuns(current.db, current.bootId);
+  if (releasedElsewhereReattachRunCount() === releasedBefore || watch !== current) return;
+  current.leasesStale = true;
+  const rows = await listPreviousControllerRunLeases(current.db, current.bootId);
+  if (watch !== current) return;
+  current.leasesStale = false;
+  await claimJoinedRuns(current, observeLeases(current, rows));
 }
 
 export function noteReattachRunsClaimed(runIds: readonly string[], now = Date.now()): void {
@@ -228,7 +245,7 @@ export function registerReattachPhaseWork(
   enableReattachPhase(capMs);
   const stopEndListener = options.onEnd ? onReattachPhaseEnd(options.onEnd) : () => undefined;
   const current: ReattachWatch = { db, bootId: options.bootId ?? currentControllerBootId(), initialized: false,
-    notified: false, watching: false, leases: new Map(), worker: null, claim: options.claim, stallReports: new Set(),
+    notified: false, watching: false, leasesStale: false, leases: new Map(), worker: null, claim: options.claim, stallReports: new Set(),
     stopListening: () => undefined };
   const stopStallReport = onReattachPhaseEnd(summary => {
     if (watch !== current || !stalledReattach(summary)) return;
@@ -247,7 +264,7 @@ export function registerReattachPhaseWork(
   current.worker = coordinator.register(DELIVERY_QUEUES.reattachPhase, {
     retryMs: options.recheckMs ?? REATTACH_PHASE_RECHECK_MS,
     run: () => reconcileReattachWatch(current),
-    hasPending: async () => watch === current && pendingReattachRunIds().length > 0,
+    hasPending: async () => watch === current && (pendingReattachRunIds().length > 0 || current.leasesStale),
     nextRunAt: () => watch === current && current.watching ? nextReattachLeaseDeadline(current.leases.values()) : null,
     onSettled: () => { current.notified = true; },
     onStop: release,
