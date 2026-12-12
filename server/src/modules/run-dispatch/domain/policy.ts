@@ -160,7 +160,7 @@ export type QueuedRunFacts = {
   isAuthorizedSourceScopedRecovery: boolean;
   isNonAssigneeWorkspaceBusyRetry: boolean;
   /**
-   * Verified under the issue lock: the run answers a card wake, and this card
+   * Read by the gate (under the issue lock when it holds one): the run answers a card wake, and this card
    * is still pending and addressed to the run's agent, which is not the task's
    * assignee. Null for every other run.
    */
