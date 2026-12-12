@@ -1,4 +1,4 @@
-import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { chatConversations, chatEndpoints, chatMessageLinks, heartbeatRuns, issueComments, runIdentityContexts, type Db } from "@paperclipai/db";
 import type { ChatProvider } from "@paperclipai/shared";
 import { forbidden, HttpError } from "../../errors.js";
@@ -22,6 +22,7 @@ const readColumns = {
   context: contextColumns,
   link: { issueId: chatConversations.issueId, provider: chatEndpoints.provider },
   boardMessage: { authorUserId: issueComments.authorUserId },
+  agentNote: { id: issueComments.id },
   parent: contextColumns,
   sourceRun: {
     issueId: boundRunIssueIdSql().as("bound_issue_id"),
@@ -54,6 +55,16 @@ const provenanceReads = {
       eq(issueComments.id, of.messageId), eq(issueComments.companyId, of.companyId),
       eq(issueComments.issueId, of.issueId),
       or(eq(issueComments.authorType, "user"), and(isNull(issueComments.authorType), isNull(issueComments.authorAgentId))),
+      isNull(issueComments.deletedAt),
+    )).limit(1),
+  /** The accepted message as an agent's comment on the task of the run. Steering
+   * keeps the run's responsible user for it (prepareSteeredIdentity): it is input
+   * to the run, not a request, so the walk passes over it. */
+  agentNote: (db: Db, of: Record<"messageId" | "companyId" | "issueId", Value>) => db.select(readColumns.agentNote)
+    .from(issueComments).where(and(
+      eq(issueComments.id, of.messageId), eq(issueComments.companyId, of.companyId),
+      eq(issueComments.issueId, of.issueId),
+      eq(issueComments.authorType, "agent"), isNotNull(issueComments.authorAgentId),
       isNull(issueComments.deletedAt),
     )).limit(1),
   /** The identity context that the current context continues. */
@@ -108,7 +119,6 @@ function* sourceMessageWalk(run: Run, options: Options & { context?: Row<"contex
   let acceptedMessageSeen = false;
   while (true) {
     if (origin.messageId) {
-      acceptedMessageSeen = true;
       if (!options.provider) return origin.messageId;
       const link = yield* read("link", { messageId: origin.messageId, companyId: run.companyId });
       if (link) {
@@ -119,10 +129,19 @@ function* sourceMessageWalk(run: Run, options: Options & { context?: Row<"contex
       const message = yield* read("boardMessage", {
         messageId: origin.messageId, companyId: run.companyId, issueId: boundRunIssueId(run) ?? NO_TASK,
       });
-      if (!run.responsibleUserId || message?.authorUserId !== run.responsibleUserId) throw forbidden("Chat requester provenance changed");
-      // This verified board message may continue its same-user channel history,
-      // but its own wake metadata is not the earlier channel request.
-      legacyMessageId = null;
+      const agentNote = message ? undefined : yield* read("agentNote", {
+        messageId: origin.messageId, companyId: run.companyId, issueId: boundRunIssueId(run) ?? NO_TASK,
+      });
+      // An agent's comment on this task is input, not a request: it neither ends
+      // nor replaces the request that the run continues, and it is never one itself.
+      if (agentNote && !origin.parentContextId) throw forbidden("Chat requester provenance changed");
+      if (!agentNote) {
+        acceptedMessageSeen = true;
+        if (!run.responsibleUserId || message?.authorUserId !== run.responsibleUserId) throw forbidden("Chat requester provenance changed");
+        // This verified board message may continue its same-user channel history,
+        // but its own wake metadata is not the earlier channel request.
+        legacyMessageId = null;
+      }
     }
     if (!origin.parentContextId) return legacyMessageId;
     if (seen.has(origin.id)) throw forbidden("Chat source provenance could not be verified");
@@ -260,10 +279,24 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
           and ic.deleted_at is null
         limit 1
       ) board_msg on true
+      left join lateral (
+        select true as found
+        from ${issueComments} ic
+        where w.message_id is not null
+          and link.provider is null
+          and board_msg.found is null
+          and ic.id = w.message_id
+          and ic.company_id = w.company_id
+          and ic.issue_id = w.board_issue_id
+          and ic.author_type = 'agent'
+          and ic.author_agent_id is not null
+          and ic.deleted_at is null
+        limit 1
+      ) agent_note on true
       cross join lateral (
         select
-          (w.accepted_message_seen or w.message_id is not null) as next_accepted_message_seen,
-          case when w.message_id is not null then null else w.legacy_message_id end as cleared_legacy_message_id,
+          (w.accepted_message_seen or (w.message_id is not null and agent_note.found is null)) as next_accepted_message_seen,
+          case when w.message_id is not null and agent_note.found is null then null else w.legacy_message_id end as cleared_legacy_message_id,
           case
             when w.message_id is not null and link.provider is not null then
               case
@@ -271,7 +304,9 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
                 when link.provider <> ${provider} then 'none'
                 else 'found'
               end
-            when w.message_id is not null and (
+            when w.message_id is not null and agent_note.found is not null and w.parent_context_id is null
+              then 'provenance_changed'
+            when w.message_id is not null and agent_note.found is null and (
               w.responsible_user_id is null
               or w.responsible_user_id = ''
               or board_msg.found is null
