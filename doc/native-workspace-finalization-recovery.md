@@ -289,6 +289,11 @@ advisory lock, exact owner token, and workspace publication checks still apply.
 A host copyback continues to require its own process-group proof. Recovery applies the accepted result; it does not start a
 new provider turn.
 
+A retained saved-work recovery uses the same boot proof for a remote save. It stamps no finalize attempt, so the
+run's latest operation on that workspace is the boot's last touch, and the grace counts from the later of that touch
+and the boot's lease. When the proof stands, the recovery's own hold changes from `operator_required` to
+`resuming`, as a board confirmation would. A recovery of a host copyback still waits for the board.
+
 **Same-host restart (automatic).** A control-plane restart that kills the
 controller mid-copyback leaves a receipt whose owner can never confirm its own
 stop. Each receipt records the controller's process group (`processGroupId`).
