@@ -290,9 +290,11 @@ A host copyback continues to require its own process-group proof. Recovery appli
 new provider turn.
 
 A retained saved-work recovery uses the same boot proof for a remote save. It stamps no finalize attempt, so the
-run's latest operation on that workspace is the boot's last touch, and the grace counts from the later of that touch
-and the boot's lease. When the proof stands, the recovery's own hold changes from `operator_required` to
-`resuming`, as a board confirmation would. A recovery of a host copyback still waits for the board.
+run's latest operation on that workspace is the boot's last touch. The boot counts as gone when it is stopped or
+fenced, or when both its lease expiry and that touch plus the 90-second lease time are more than 30 seconds in the
+past; the prover then fences it. When the proof stands, the recovery's own hold changes from `operator_required` to
+`resuming`, as a board confirmation would. A recovery of a host copyback keeps the host rule: on the same host the
+process-group proof can clear it; otherwise it waits for the board.
 
 **Same-host restart (automatic).** A control-plane restart that kills the
 controller mid-copyback leaves a receipt whose owner can never confirm its own
