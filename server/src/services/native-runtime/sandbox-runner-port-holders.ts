@@ -5,7 +5,8 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { persistActivity } from "../activity-log.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
-import { orphanRunnerDeadlineEnabled, settleOrphanRunnerDeadline, type OrphanRunnerDeadlineStop } from "./orphan-runner-deadline.js";
+import { findSandboxRunnerPortOwners, orphanRunnerDeadlineEnabled, settleOrphanRunnerDeadline,
+  type OrphanRunnerDeadlineStop } from "./orphan-runner-deadline.js";
 import { NativePredecessorRetirementUnprovenError, PORT_HOLDER_RECOVERY_BLOCKED_REASON } from "./predecessor-retirement.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
 
@@ -113,10 +114,12 @@ async function probeHolder(runner: CommandManagedRuntimeRunner, holder: SandboxR
   return "unproven";
 }
 
-async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, runtimeRoot: string, ownSessionRoot: string) {
+async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, runtimeRoot: string, ownSessionRoot: string,
+  extraIdentities: readonly string[] = []) {
   const listed = await runner.execute({
     command: "sh",
-    args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-port-holders", runtimeRoot, ownSessionRoot],
+    // Arguments after the own session root are identity files the scan below adds to.
+    args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-port-holders", runtimeRoot, ownSessionRoot, ...extraIdentities],
     bypassSession: true,
     timeoutMs: 15_000,
   }).catch(() => null);
@@ -220,7 +223,18 @@ export async function retireSandboxRunnerPortHolders(input: {
   waitMs?: number;
   pollMs?: number;
 }): Promise<string[]> {
-  const { listed, holders } = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, input.ownSessionRoot);
+  // Behind the deadline switch (smarty-dev#25065): also the Runners holding a listener port outside the scanned root.
+  const portOwners = orphanRunnerDeadlineEnabled()
+    ? await findSandboxRunnerPortOwners(input.runner, { runtimeRoot: input.runtimeRoot, ownSessionRoot: input.ownSessionRoot }) : [];
+  if (portOwners === null) {
+    await input.onLog?.("stderr", "[paperclip-runner] Could not list the Runners holding a listener port in this sandbox.\n")
+      .catch(() => undefined);
+  } else if (portOwners.length > 0) {
+    await input.onLog?.("stderr", `[paperclip-runner] The Runner holder scan under ${input.runtimeRoot} missed ${portOwners.length
+    } Runner(s) holding a listener port: ${portOwners.join(", ")}.\n`).catch(() => undefined);
+  }
+  const { listed, holders } = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, input.ownSessionRoot,
+    portOwners ?? []);
   if (!holders) {
     throw new NativePredecessorRetirementUnprovenError(null, input.providerLeaseId,
       new Error(`runner_port_holder_inventory_unavailable: exit=${listed?.exitCode ?? "none"} timedOut=${listed?.timedOut ?? false}`));
