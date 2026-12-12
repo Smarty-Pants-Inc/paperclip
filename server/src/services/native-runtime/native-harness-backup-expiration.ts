@@ -22,7 +22,7 @@ import { nativeSessionScopeDigestIsBusy } from "./native-session-executor.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeHarnessBackupExpirationScope } from "../native-harness-backup-expiration-notifications.js";
-import { deleteRetiredNativeHarnessBackup, durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
+import { deleteRetiredNativeHarnessBackup, durableNativeHarnessStorage, ORPHAN_RUNNER_COPY_OWNER_KIND } from "./native-harness-backup-storage.js";
 import { retireObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
 import type { StorageService } from "../../storage/types.js";
 import { releaseExpiredNativeProviderArtifactRun } from "./native-provider-artifacts.js";
@@ -313,7 +313,9 @@ export function nativeHarnessBackupExpirationService(
       sessionId: heartbeatRuns.nativeSessionId, status: nativeHarnessBackups.status })
       .from(nativeHarnessBackups).leftJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId))
       .where(and(durableBackupCursor ? gt(nativeHarnessBackups.id, durableBackupCursor) : undefined,
-        or(eq(nativeHarnessBackups.status, "retired"), lt(nativeHarnessBackups.createdAt, options.closedBefore))))
+        or(eq(nativeHarnessBackups.status, "retired"), lt(nativeHarnessBackups.createdAt, options.closedBefore)),
+        // An orphan Runner's session copy (smarty-dev#24907) is a session trace: no retention path deletes it.
+        sql`(${nativeHarnessBackups.reference}->>'ownerKind') is distinct from ${ORPHAN_RUNNER_COPY_OWNER_KIND}`))
       .orderBy(asc(nativeHarnessBackups.id)).limit(options.maxEntries + 1);
     const assessments = await assessSessionRetention(db, candidates.slice(0, options.maxEntries)
       .filter(candidate => candidate.survivingRunId && candidate.sessionId && !["retired", "pending", "superseded"].includes(candidate.status))
