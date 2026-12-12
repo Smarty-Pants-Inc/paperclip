@@ -99,6 +99,9 @@ export async function workspaceArchive(input: {
   });
   const portableRemoteUrl = (value: string) => {
     if (!value || /[\u0000-\x20\u007f\\]/u.test(value)) return false;
+    // Git's remote-helper form, <transport>::<address>, runs a helper and can nest any address,
+    // credentials included. It is never portable, and the host:path pattern below must not read it as one.
+    if (/^[a-z][a-z0-9+.-]*::/iu.test(value)) return false;
     if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(value)) {
       let url: URL; try { url = new URL(value); } catch { return false; }
       if (!["http:", "https:", "ssh:", "git:"].includes(url.protocol)) return false;
@@ -130,9 +133,11 @@ export async function workspaceArchive(input: {
     const settings = rows.filter((row, index) => !row.sparse || rows.findLastIndex(other => other.key === row.key) === index);
     const remotes = new Set(settings.flatMap(item => item.remote?.[2] === "url" ? [item.remote[1]!] : []));
     // Git reads a remote name with no url setting as the URL itself. `git fetch --filter=... <url>` records its
-    // promisor that way (remote.<url>.promisor, no remote.<url>.url), so a portable name is a portable remote.
+    // promisor that way (remote.<url>.promisor, no remote.<url>.url). Such a name counts as a portable remote only
+    // when it is a full URL that passes the same checks as a url value, credential check included.
     const named = new Set(remotes);
-    for (const setting of settings) if (setting.remote && !named.has(setting.remote[1]!) && portableRemoteUrl(setting.remote[1]!)) {
+    for (const setting of settings) if (setting.remote && !named.has(setting.remote[1]!)
+      && /^[a-z][a-z0-9+.-]*:\/\//iu.test(setting.remote[1]!) && portableRemoteUrl(setting.remote[1]!)) {
       remotes.add(setting.remote[1]!);
     }
     for (const setting of settings) if (setting.remote && ["url", "pushurl"].includes(setting.remote[2]!)) {
