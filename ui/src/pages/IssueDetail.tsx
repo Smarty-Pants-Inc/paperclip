@@ -8274,7 +8274,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const previewAffectedAgentCount =
     treeControlPreview?.totals.affectedAgents ?? 0;
   const reopenComposerHint = closedIsolatedWorkspaceReopenPending
-    ? "This issue's isolated workspace was archived. Your next comment or resume reopens it and rebuilds the worktree."
+    ? issue.status === "cancelled" && !conversation
+      ? "This task's isolated workspace was archived. Add a note without opening it, or reopen the task to rebuild the worktree."
+      : "This issue's isolated workspace was archived. Your next comment or resume reopens it and rebuilds the worktree."
     : null;
   const composerHint = activePauseHold ? null : reopenComposerHint;
   const queuedCommentReason: "hold" | "active_run" | "other" = activePauseHold

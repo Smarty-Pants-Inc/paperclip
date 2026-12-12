@@ -172,7 +172,7 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
-  deliveryRun?: { id: string; canSteer: boolean; hasBacklog: boolean };
+  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -1010,12 +1010,15 @@ export function TaskChatComposer({
   const defaultKey = submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter";
   const queueKey = isMac ? "Ctrl+⌘+Enter" : "Ctrl+Alt+Enter";
   const interruptKey = isMac ? "Shift+⌘+Enter" : "Ctrl+Shift+Enter";
-  const defaultSendLabel = offerDelivery && !offerDelivery.canSteer ? "Send, after this reply" : "Send";
-  const SendControlGroup = offerDelivery ? "div" : Fragment;
+  const noteOnly = !conversationMode && !creation && !queuedEdit && issueStatus === "cancelled";
+  const offerReopen = noteOnly && !showStop && assigneeValue.startsWith("agent:");
+  const splitSend = Boolean(offerDelivery || offerReopen);
+  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.waitsForReply ? "Send, after this reply" : "Send";
+  const SendControlGroup = splitSend ? "div" : Fragment;
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
 
-  async function submit(mode?: ChatSendMode) {
+  async function submit(mode?: ChatSendMode, reopenTask = false) {
     if (disabled || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
@@ -1187,7 +1190,7 @@ export function TaskChatComposer({
     const reassignment = hasReassignment
       ? parseAssigneeValue(assigneeValue)
       : undefined;
-    const reopen = shouldImplicitlyReopenComment(issueStatus, assigneeValue)
+    const reopen = (noteOnly ? reopenTask : shouldImplicitlyReopenComment(issueStatus, assigneeValue))
       ? true
       : undefined;
 
@@ -2023,7 +2026,7 @@ export function TaskChatComposer({
                 testId="task-chat-composer-stop"
               />
             ) : null}
-            <SendControlGroup {...(offerDelivery ? { className: "flex shrink-0 items-center" } : {})}>
+            <SendControlGroup {...(splitSend ? { className: "flex shrink-0 items-center" } : {})}>
             <button
               type="button"
               onClick={() => void (showStop ? stopResponse() : submit())}
@@ -2057,7 +2060,7 @@ export function TaskChatComposer({
               aria-busy={submitting}
               className={cn(
                 "flex h-8 min-w-8 shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                offerDelivery ? cn("rounded-r-none px-2.5 text-xs font-medium", mobile && "h-11") : "aspect-square transition-transform hover:scale-105 disabled:scale-100",
+                splitSend || noteOnly ? cn(splitSend && "rounded-r-none", "px-2.5 text-xs font-medium", mobile && "h-11") : "aspect-square transition-transform hover:scale-105 disabled:scale-100",
                 streamlined
                   ? "bg-foreground text-background disabled:bg-foreground disabled:text-background disabled:opacity-100"
                   : "bg-primary text-primary-foreground disabled:bg-muted disabled:text-muted-foreground",
@@ -2071,11 +2074,11 @@ export function TaskChatComposer({
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
               ) : showStop ? (
                 <Square className="h-4 w-4 fill-current" aria-hidden />
-              ) : offerDelivery ? "Send" : (
+              ) : noteOnly ? "Add note" : offerDelivery ? "Send" : (
                 <ArrowUp className="h-4 w-4" aria-hidden />
               )}
             </button>
-            {offerDelivery ? <DropdownMenu>
+            {splitSend ? <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button type="button" variant={streamlined ? "cta" : "default"} size="icon" className={cn("rounded-l-none rounded-r-full", mobile ? "size-11" : "size-8")}
                   aria-label="Send options" disabled={sendDisabled} data-testid="task-chat-composer-send-menu">
@@ -2083,7 +2086,10 @@ export function TaskChatComposer({
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                {[
+                {offerReopen ? (
+                  <DropdownMenuItem onSelect={() => void submit(undefined, true)}>Reopen and send</DropdownMenuItem>
+                ) : null}
+                {offerDelivery ? [
                   ...(offerDelivery.canSteer ? [["steer", "Steer", "After the current tool calls", defaultKey]] : []),
                   ["queue", "Queue", "After this reply finishes", queueKey],
                   ["interrupt", offerDelivery.hasBacklog ? "Interrupt and send waiting messages in order" : "Interrupt", "Stop this reply and send now", interruptKey],
@@ -2093,7 +2099,7 @@ export function TaskChatComposer({
                       <span><span className="block">{label}</span><span className="block text-xs text-muted-foreground">{description}</span></span>
                       {shortcut ? <kbd className="ml-auto whitespace-nowrap text-xs">{shortcut}</kbd> : null}
                     </DropdownMenuItem>
-                  ))}
+                  )) : null}
               </DropdownMenuContent>
             </DropdownMenu> : null}
             </SendControlGroup>

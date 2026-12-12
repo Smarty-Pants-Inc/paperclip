@@ -5042,17 +5042,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const interruptionStarting = !isTerminalIssueStatus(issueStatus) &&
     ((props.interruption?.state === "working" && (!observedRunEnded || Boolean(props.interruption.recoveryStep))) ||
       props.interruption?.state === "retry_scheduled");
+  const pendingWorkMessage = (conversationMode || issueStatus !== "cancelled") &&
+    commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending");
   const optimisticRunnerStartup =
     hasAgentAssignee &&
     !startupBlocked &&
     !tailRunId &&
-    (props.retryPreparing || runnerPreparing ||
-      commentItems.some(
-        (item) =>
-          item.kind === "message" &&
-          item.author === "human" &&
-          item.optimistic === "pending",
-      ));
+    (props.retryPreparing || runnerPreparing || pendingWorkMessage);
   const handleCancelRun = useMemo(() => {
     if (!onCancelRun || (liveRun ? tailEnded || tailHasFinalResponse : !optimisticRunnerStartup)) return undefined;
     return async () => {
@@ -5087,7 +5083,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const runlessRequestPending = !liveRun && hasAgentAssignee && !composerPause && !heldRequestVisible &&
     (retryStartup || (!recoveryOwnsStatus && (runnerSubmissionPending ||
       (!requestRun && issueStatus !== "blocked" && !startupBlocked &&
-        (requestPending || commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending"))))));
+        (requestPending || pendingWorkMessage)))));
   const requestAgentId = retryStartup ? issueAssigneeAgentId : submissionAgentId ?? issueAssigneeAgentId;
   const requestAgent = requestAgentId ? agentMap?.get(requestAgentId) : undefined;
   // Another device has no local submission. Only the server's admission for
@@ -6065,8 +6061,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}
                           modelRetryControl={props.modelRetryControl}
-                          deliveryRun={conversationMode && props.chatSteeringDisposition && onInterruptQueued && liveRun?.status === "running" && !tailBeforeTurn && !tailEnded && !stopPending && !stoppingReply
-                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition !== "unsupported", hasBacklog } : undefined}
+                          deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
+                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
