@@ -554,8 +554,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       logger.warn({ err: error, runId: input.runId, failureCode: failure.code, failureCause: cause?.label, phase: current!.phase }, "Workspace preservation deferred; source retained");
     } finally { clearInterval(observer); await observing; }
   };
+  // A remote save's owner that a restart killed is proven gone by its boot's lease, as on the live path.
+  // A host copyback keeps its child proof or the board confirmation.
   const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
-    retainedRepairActionId: input.actionId }, runAttempt);
+    retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true }, runAttempt);
   if (!owned.acquired && owned.reason === "owner_unverified") {
     await holdForUnverifiedCopybackOwner(db, input);
     await recheckStoppedWorkspaceRecovery(db, input, false);
@@ -567,7 +569,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
  * Retry cannot release its receipt (RC-50). Rechecking that receipt is not a
  * recovery attempt: the bounded recovery window still applies, but no attempt
  * is spent. Record the exact receipt so the board can confirm the stop through
- * `resumeNativeWorkspaceAfterOwnerStop`, and so Retry names this wait.
+ * `resumeNativeWorkspaceAfterOwnerStop`, and so Retry names this wait. For a
+ * remote save the recheck ends the wait by itself once the owner's boot is
+ * stopped, fenced, or past its lease and grace.
  */
 async function holdForUnverifiedCopybackOwner(db: Db, input: Source) {
   const current = await loadSystemRecovery(db, input);
