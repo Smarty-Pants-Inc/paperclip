@@ -247,6 +247,13 @@ function readLeaseState(lease: EnvironmentLease): LeaseReadState {
     leaseController: lease.metadata?.leaseController ?? null };
 }
 
+/** The provider attests on the lease that it renews this run's box while the run holds it. */
+function providerRenewsLeaseForRun(metadata: Record<string, unknown> | null | undefined, runId: string | null | undefined) {
+  const renewal = metadata?.runLeaseRenewal as { runId?: unknown; until?: unknown } | undefined;
+  return typeof runId === "string" && renewal?.runId === runId
+    && typeof renewal.until === "number" && Number.isFinite(renewal.until) && renewal.until > Date.now();
+}
+
 export function environmentRunOrchestrator(
   db: Db,
   options: {
@@ -584,14 +591,16 @@ export function environmentRunOrchestrator(
           lease.executionWorkspaceId !== (input.persistedExecutionWorkspace?.id ?? null) ||
           lease.metadata?.agentId !== input.agentId ? "lease_scope"
         : lease.status !== "active" || lease.releasedAt !== null || lease.cleanupStatus !== null ? "lease_status"
-        // A sandbox lease's stored expiry is the provider's deadline when the box
-        // was acquired. The provider renews the live box while its run holds it
-        // and does not write that back, so a long turn outlives the stored value.
-        // The exact resume below proves the allocation instead; its confirmed
-        // absence is still the named `lease_expired`. A plugin-task lease's
-        // expiry is the deadline the server requested, so it still decides.
-        : expected.kind === "plugin_task" && lease.expiresAt !== null
-          && new Date(lease.expiresAt).getTime() <= Date.now() ? "lease_expired"
+        // The stored expiry is the provider's deadline at acquire. A provider that
+        // renews the box while this run holds it says so on the lease
+        // (`runLeaseRenewal` naming this run, within its cap) and does not write
+        // the renewed deadline back, so a long turn outlives the stored value.
+        // For that lease only, the exact resume below proves the allocation; its
+        // confirmed absence is still the named `lease_expired`. Every other lease,
+        // including a plugin task's requested deadline, keeps the stored expiry.
+        : lease.expiresAt !== null && new Date(lease.expiresAt).getTime() <= Date.now()
+          && !(expected.kind !== "plugin_task" && providerRenewsLeaseForRun(lease.metadata, input.heartbeatRunId))
+          ? "lease_expired"
         : expected.kind === "plugin_task"
           ? environment.driver !== "plugin" ? "environment_driver"
             : input.adapterType !== "paperclip_runner" ? "adapter_type"
