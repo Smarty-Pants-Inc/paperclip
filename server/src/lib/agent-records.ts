@@ -101,6 +101,8 @@ export interface CreateAgentOptions {
   setupOnly?: boolean;
   setupAgentId?: string;
   runnerResolved?: boolean;
+  /** A server provisioning path supplied stock defaults, not a submitted model or reasoning choice. */
+  systemModelDefaults?: boolean;
   responsibleUserId?: string | null;
   createdByUserId?: string | null;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
