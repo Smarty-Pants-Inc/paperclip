@@ -69,6 +69,7 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { idleWorkSnapshot } from "../task-admission.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
+import { listExternalReviewWaits } from "./external-review-wait.js";
 import * as chatWaitAuthority from "./chat-attachment-reuse.js";
 import * as publishedReviewAuthority from "../chat-channels/github/review-wait.js";
 import { toolAccessService } from "../tool-access.js";
@@ -94,7 +95,6 @@ import { voiceCredentialFingerprint } from "../voice/voice-session-store.js";
 import { nativeSha256 } from "./canonical.js";
 import { questionResponseDeliveryValues } from "../question-response-delivery.js";
 import { resolveExternalChatQuestionResponse } from "./external-chat-question-response.js";
-import { listExternalReviewWaits } from "./external-review-wait.js";
 import { materializeExternalChatQuestionResponseInput } from "./external-chat-question-response-input.js";
 import * as nativeInteractionBridge from "./native-interaction-bridge.js";
 import { defaultGitHubReviewPolicy, type AskUserQuestionsInteraction } from "@paperclipai/shared";
@@ -6177,5 +6177,87 @@ describe("native external-chat response wait", () => {
           ),
         ),
     ).resolves.toEqual([]);
+  });
+  // Issue 24911 repro (scratch branch, not for merge). With
+  // PAPERCLIP_TEST_DATABASE_URL set to a TEST server's database the two TEST companies stay
+  // there, so that server's own GET /api/issues/{issueId} can be read afterwards.
+  // REPRO24911_WITH_FIX=1 expects the one-line change at external-review-wait.ts:73.
+  // Issue 24911 repro: Fork Reviewer's case, a published
+  // 3/5 review whose turn ends `yielded` with a response wake, on an `active` GitHub
+  // endpoint (Paperclip's own fixture) and on a `verifying` one (Paul's company's real
+  // endpoint b1f57c9b: setup step "test" since 2026-12-10T05:19:30Z, never activated).
+  it.each(["active", "verifying"] as const)("repro 24911: published 3/5 review, yielded, endpoint %s", async (endpointState) => {
+    const fixture = await seedWaitTurn("github", [], {
+      reportedWorkDisposition: "yielded",
+      summary: "Review published; waiting for the next PR update.",
+    });
+    await db.update(issues).set({ title: "Review the pull request", originKind: "chat_channel",
+      createdByUserId: fixture.userId, responsibleUserId: fixture.userId }).where(eq(issues.id, fixture.issueId));
+    const [review] = await db.insert(chatGitHubReviews).values({
+      companyId: fixture.companyId, endpointId: fixture.endpointId, issueId: fixture.issueId,
+      runId: fixture.runId, repositoryId: "1", repository: "paperclip/test-repository", pullNumber: 1,
+      headSha: "a".repeat(40), deliveryId: fixture.deliveryId, configurationRevision: 1,
+      policySnapshot: defaultGitHubReviewPolicy(), event: {
+        event: "opened", deliveryId: fixture.deliveryId, repositoryId: "1", repository: "paperclip/test-repository",
+        pullNumber: 1, title: "Review the pull request", body: "", baseSha: "b".repeat(40), headSha: "a".repeat(40),
+        baseBranch: "master", author: { id: "1", login: "author", isBot: false }, sender: { id: "1", login: "author" },
+        draft: false, labels: [],
+      },
+      state: "completed", assessment: { complete: true, score: 3, reviewedCommit: "a".repeat(40),
+        summary: "Review published", rationale: "Review complete", findings: [],
+        coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] },
+      },
+      checkId: "123",
+    }).returning();
+    await db.insert(chatActions).values({
+      companyId: fixture.companyId, endpointId: fixture.endpointId, kind: "github_review_publication",
+      providerActionId: `github_publication:${fixture.issueId}:assessment:${createHash("sha256").update(JSON.stringify(review!.id)).digest("hex")}`,
+      status: "processed", payload: { operation: "assessment", reviewId: review!.id },
+      result: { reviewId: review!.id, checkUrl: "https://github.com/paperclip/test-repository/runs/123" },
+    });
+    if (endpointState === "verifying") await placeWaitTurnInSetupTest(fixture, { generation: 4 });
+
+    // What the finalizer reads before it moves the task.
+    const finalizerAuthorization = await resolveExternalChatResponseWaitAuthorization({ db, binding: fixture });
+    const publishedExternalReview = await hasPublishedGitHubReview(db, fixture);
+    await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+
+    // Database read: each gate of listExternalReviewWaits for this task, evaluated separately.
+    const gates = await db.execute(sql`
+      select i.status as issue_status,
+        sd.to_status as decision_to_status, sd.reason_code as decision_reason, sd.application_state as decision_state,
+        (sd.id = i.last_status_decision_id) as decision_is_last,
+        r.status as run_status, (r.native_issue_id = i.id and r.agent_id = i.assignee_agent_id) as run_bound,
+        e.status as endpoint_status, (e.assigned_agent_id = i.assignee_agent_id) as endpoint_assigned_to_assignee,
+        e.setup->>'step' as endpoint_setup_step,
+        c.state as conversation_state,
+        (e.status = 'active') as gate_endpoint_active,
+        (c.state in ('active','waiting')) as gate_conversation_open,
+        (r.status = 'succeeded') as gate_run_succeeded
+      from issues i
+      join status_decisions sd on sd.issue_id = i.id and sd.company_id = i.company_id
+      join heartbeat_runs r on r.id = sd.run_id
+      join chat_conversations c on c.issue_id = i.id and c.company_id = i.company_id
+      join chat_endpoints e on e.id = c.endpoint_id
+      where i.id = ${fixture.issueId}`);
+    const waits = await listExternalReviewWaits(db, fixture.companyId, [fixture.issueId]);
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+    // The same call handleIssueReviewPathDisposition makes (run-lifecycle.ts:2256-2258).
+    const attention = (await issueService(db).listReviewAttention(fixture.companyId, [issueRow!])).get(fixture.issueId);
+    console.log(`REPRO24911 ${JSON.stringify({ endpointState, companyId: fixture.companyId, issueId: fixture.issueId,
+      endpointId: fixture.endpointId, runId: fixture.runId, finalizerAuthorization, publishedExternalReview,
+      gates: (gates as unknown as { rows?: unknown[] }).rows ?? gates, listExternalReviewWaits: waits.length,
+      issueStatus: issueRow!.status, reviewAttention: attention })}`);
+
+    expect(finalizerAuthorization).toBe("authorized");
+    expect(publishedExternalReview).toBe(true);
+    expect(issueRow).toMatchObject({ status: "in_review" });
+    if (endpointState === "active" || process.env.REPRO24911_WITH_FIX === "1") {
+      expect(waits).toHaveLength(1);
+      expect(attention).toMatchObject({ state: "covered", paths: [expect.objectContaining({ kind: "external_response" })] });
+    } else {
+      expect(waits).toEqual([]);
+      expect(attention).toMatchObject({ state: "stalled" });
+    }
   });
 });
