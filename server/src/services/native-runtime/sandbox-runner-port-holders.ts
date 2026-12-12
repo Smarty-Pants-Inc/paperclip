@@ -4,7 +4,8 @@ import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { persistActivity } from "../activity-log.js";
-import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
+import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { NativePredecessorRetirementUnprovenError, PORT_HOLDER_RECOVERY_BLOCKED_REASON } from "./predecessor-retirement.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
 
 export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
@@ -41,6 +42,9 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
 ].join("\n");
 
 const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "cancelled"]);
+/** A run that ended in failure can leave its Runner alive and unowned in the sandbox: restart
+ * recovery blocked it (native_restart_recovery_blocked) or could not reach the Runner again. */
+const FAILED_HOLDER_RUN_STATUSES = new Set(["failed", "timed_out", "interrupted"]);
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type SandboxRunnerHolder = {
@@ -235,10 +239,19 @@ export async function retireSandboxRunnerPortHolders(input: {
       continue;
     }
     if (!holder.runId || !RUN_ID_PATTERN.test(holder.runId)) throw unproven("unknown_owner");
-    const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+    const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
+      errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
     if (!owner) throw unproven("unknown_owner");
-    if (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle) {
+    // A failed run left this Runner unowned. Stop it only when its run never started provider work and the
+    // Runner holds nothing; otherwise the next attempt rechecks it later. (An idle-looking state file does not
+    // prove a started turn ended: an orphan's outbox can be empty while its provider is still alive.)
+    const failedOwner = FAILED_HOLDER_RUN_STATUSES.has(owner.status);
+    const blockedProof = !failedOwner || owner.agentId !== input.agentId || !holder.idle ? null
+      : !await hasNativeExecutionStartEvidence(input.db, { companyId: input.companyId, id: holder.runId })
+        ? "no_provider_work" : null;
+    if (failedOwner && !blockedProof) throw unproven(PORT_HOLDER_RECOVERY_BLOCKED_REASON);
+    if (!failedOwner && (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle)) {
       throw unproven("owner_not_settled");
     }
     let outcome: "stopped" | "killed" = "stopped";
@@ -254,6 +267,13 @@ export async function retireSandboxRunnerPortHolders(input: {
       companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
       action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: input.runId, runId: input.runId,
       details: { holderRunId: holder.runId, holderRunnerInstanceId: holder.runnerInstanceId, holderStatus: owner.status, outcome,
+        providerLeaseId: input.providerLeaseId, ...(blockedProof ? { holderErrorCode: owner.errorCode, proof: blockedProof } : {}) },
+    });
+    // The blocked run's own record names who stopped its Runner, and why that was safe.
+    if (blockedProof) await persistActivity(input.db, {
+      companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
+      action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: holder.runId, runId: holder.runId,
+      details: { retiredByRunId: input.runId, holderRunnerInstanceId: holder.runnerInstanceId, outcome, proof: blockedProof,
         providerLeaseId: input.providerLeaseId },
     });
     await input.onLog?.("stdout",

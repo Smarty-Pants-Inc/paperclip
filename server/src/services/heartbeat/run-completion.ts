@@ -1466,7 +1466,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const settled = await settlePredecessorRetirementFallback(run, fallback, defer ? run.issueId : null);
     if (settled && "run" in settled) {
       const schedule = async (cleanupSettled: boolean) => {
-        const result = cleanupSettled ? await schedulePredecessorRetirementContinuation(settled.run, agent) : null;
+        const result = cleanupSettled
+          ? await schedulePredecessorRetirementContinuation(settled.run, agent, fallback.recheckHolder ? fallback : null) : null;
         if (result?.outcome !== "scheduled") await recordPredecessorRetirementRetryRefusal(run);
         return result;
       };
@@ -1514,14 +1515,29 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     return { run };
   }
 
-  async function schedulePredecessorRetirementContinuation(run: Run, agent: Agent) {
+  /** A failed run's live Runner may still be in its turn: recheck it later, never at once. The wait is
+   * bounded by the holder run's own end, since retries through other lanes restart attempt counters. */
+  const FAILED_HOLDER_RECHECK = { delayMs: 5 * 60_000, maxAttempts: 12 };
+  const FAILED_HOLDER_RECHECK_BOUND_MS = 60 * 60_000;
+
+  async function schedulePredecessorRetirementContinuation(run: Run, agent: Agent,
+    recheckHolder: PredecessorRetirementFallback | null = null) {
+    if (recheckHolder) {
+      const [holder] = recheckHolder.predecessorRunId ? await db.select({ finishedAt: heartbeatRuns.finishedAt })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+          eq(heartbeatRuns.id, recheckHolder.predecessorRunId))) : [];
+      if (!holder?.finishedAt || Date.now() - holder.finishedAt.getTime() >= FAILED_HOLDER_RECHECK_BOUND_MS) {
+        return { outcome: "not_scheduled" as const,
+          reason: "An earlier run's Runner is still in this sandbox and has not settled within the recheck window." };
+      }
+    }
     // An answered interaction keeps its own wake, so the retry still carries
     // the answer as a resolved-interaction continuation, in the uncharged lane.
     const wakeReason = isResolvedInteractionContinuationWakeContext(run.contextSnapshot)
       || allowsIssueInteractionWake(parseObject(run.contextSnapshot), ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
       ? readNonEmptyString(parseObject(run.contextSnapshot).wakeReason) : null;
     return scheduleBoundedRetryForRun(run, agent, { retryReason: INTERRUPTED_PREPARATION_RETRY_REASON,
-      ...(wakeReason ? { wakeReason } : {}) }).catch((retryError) => {
+      ...(wakeReason ? { wakeReason } : {}), ...(recheckHolder ? FAILED_HOLDER_RECHECK : {}) }).catch((retryError) => {
       logger.warn({ err: retryError, runId: run.id }, "failed to re-queue a run whose predecessor could not be retired");
       return null;
     });
