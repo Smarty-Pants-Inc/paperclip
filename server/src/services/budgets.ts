@@ -480,6 +480,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         status: "active",
         pauseReason: null,
         pausedAt: null,
+        lastResumedAt: sql`clock_timestamp()`,
         updatedAt: now,
       })
       .where(and(eq(companies.id, policy.scopeId), eq(companies.status, "paused"), eq(companies.pauseReason, "budget")));

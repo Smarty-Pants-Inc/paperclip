@@ -29,6 +29,7 @@ import { companySkillService } from "./company-skills.js";
 import { routineService } from "./routines.js";
 import { accessService } from "./access.js";
 import { listAdapterModels } from "../adapters/registry.js";
+import { hasHireModelChoice } from "../adapters/adapter-hire-model-selection.js";
 import {
   resourceStatus,
   stableJson,
@@ -1841,6 +1842,7 @@ export function builtInAgentService(db: Db) {
         spentMonthlyCents: 0,
         lastHeartbeatAt: null,
       }, { allowBuiltInAgentMetadata: true, createdByUserId: options.createdByUserId ?? null,
+        systemModelDefaults: !hasHireModelChoice(input.adapterConfig),
         ...(options.createdByUserId && resolvedInput.budgetMonthlyCents ? { initialBudgetPolicyUserId: options.createdByUserId } : {}) }) as Agent;
     } catch (error) {
       // Lost the provisioning race: a concurrent writer inserted the row first
@@ -1931,6 +1933,7 @@ export function builtInAgentService(db: Db) {
     const reportsTo = definition.defaultManager === "single_root_agent"
       ? await findSingleRootManager(companyId)
       : null;
+    const systemModelDefaults = !hasHireModelChoice(input.adapterConfig);
     let pending: Agent;
     try {
       pending = await agentSvcLifecycle().requestHire(companyId, {
@@ -1948,7 +1951,7 @@ export function builtInAgentService(db: Db) {
         permissions: definition.defaultPermissions ?? {},
         spentMonthlyCents: 0,
         lastHeartbeatAt: null,
-      }, { allowBuiltInAgentMetadata: true, createdByUserId: actor.requestedByUserId ?? null }) as Agent;
+      }, { allowBuiltInAgentMetadata: true, createdByUserId: actor.requestedByUserId ?? null, systemModelDefaults }) as Agent;
     } catch (error) {
       // Lost the provisioning race: a concurrent writer inserted the row (and
       // its own hire approval) first, and the partial unique index rejected
@@ -1987,6 +1990,7 @@ export function builtInAgentService(db: Db) {
         agentId: pending.id,
         sourceBuiltInAgentKey: definition.key,
         featureKeys: definition.featureKeys,
+        ...(systemModelDefaults ? { systemModelDefaults } : {}),
       },
       decisionNote: null,
       decidedByUserId: null,

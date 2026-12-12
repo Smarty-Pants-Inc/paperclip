@@ -4,11 +4,6 @@ on:
   push:
     branches: [fix-line]
 
-# Serialize image builds without replacing pending runs.
-concurrency:
-  group: fix-line-image
-  queue: max
-
 jobs:
   build-and-push:
     if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.ref == 'refs/heads/fix-line'
@@ -81,8 +76,10 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+          # The last completed cache export replaces this manifest. It cannot change a release tag.
+          # A cache export failure must not prevent verification of a successfully pushed image.
           cache-from: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache
-          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
+          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
 
       - name: Verify and report published image
         shell: bash

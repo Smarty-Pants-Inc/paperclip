@@ -12,6 +12,7 @@ import {
   isProcessRunAdmissionClosed,
   isReattachPhaseEnabled,
   joinReattachPhase,
+  noteReattachRunAgents,
   onReattachPhaseEnd,
   pendingReattachRunIds,
   refineReattachClaimable,
@@ -38,10 +39,10 @@ export function reattachPhaseCapMs(env: NodeJS.ProcessEnv = process.env): number
   return Math.min(REATTACH_PHASE_MAX_CAP_MS, Math.max(REATTACH_PHASE_MIN_CAP_MS, Math.round(parsed)));
 }
 
-export type PreviousControllerRunLease = { runId: string; leaseExpiresAt: Date | null; recoveryState: string | null };
+export type PreviousControllerRunLease = { runId: string; agentId?: string; leaseExpiresAt: Date | null; recoveryState: string | null };
 
 export async function listPreviousControllerRunLeases(db: Db, bootId = currentControllerBootId()): Promise<PreviousControllerRunLease[]> {
-  const rows = await db.select({ runId: heartbeatRuns.id, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+  const rows = await db.select({ runId: heartbeatRuns.id, agentId: heartbeatRuns.agentId, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
     recoveryState: nativeRunFinalizations.recoveryState })
     .from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
@@ -68,7 +69,7 @@ export function claimableReattachRun(row: PreviousControllerRunLease, now = Date
   if (expiresAt !== null && expiresAt > now) return null;
   const reason: ReattachClaimableReason = row.recoveryState === "awaiting_runner_reattach" ? "handed_over"
     : expiresAt === null ? "owner_gone" : "lease_expired";
-  return { runId: row.runId, reason, claimableAt: expiresAt ?? now };
+  return { runId: row.runId, reason, claimableAt: expiresAt ?? now, agentId: row.agentId };
 }
 
 export async function settleFinishedReattachRuns(db: Db): Promise<number> {
@@ -174,7 +175,7 @@ export function noteReattachRunsClaimed(runIds: readonly string[], now = Date.no
   const joined = joinReattachPhase(runIds.map(runId => {
     const observed = current.leases.get(runId);
     const claimable = observed ? claimableReattachRun(observed, now) : null;
-    return claimable ?? { runId, reason: "owner_gone" as const, claimableAt: now };
+    return claimable ?? { runId, reason: "owner_gone" as const, claimableAt: now, agentId: observed?.agentId };
   }), { announce: false }, now);
   if (joined.length === 0) return;
   current.worker?.wake();
@@ -197,8 +198,13 @@ export function handOverMoment(history: readonly RecoveryHistoryEntry[], bootId:
 }
 
 async function classifyClaimedRuns(current: ReattachWatch, runIds: string[], now: number): Promise<void> {
-  const rows = await current.db.select({ runId: nativeRunFinalizations.runId, history: nativeRunFinalizations.recoveryHistory })
-    .from(nativeRunFinalizations).where(inArray(nativeRunFinalizations.runId, runIds));
+  const rows = await current.db.select({ runId: nativeRunFinalizations.runId, history: nativeRunFinalizations.recoveryHistory,
+    agentId: heartbeatRuns.agentId })
+    .from(nativeRunFinalizations)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+    .where(inArray(nativeRunFinalizations.runId, runIds));
+  noteReattachRunAgents(rows);
   refineReattachClaimable(rows.flatMap(row => {
     const at = handOverMoment(Array.isArray(row.history) ? row.history as RecoveryHistoryEntry[] : [], current.bootId);
     return at === null ? [] : [{ runId: row.runId, reason: "handed_over" as const, claimableAt: at }];

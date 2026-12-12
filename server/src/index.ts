@@ -243,6 +243,7 @@ import {
   finalizeServerShutdown,
   loadWithoutCoordinatedShutdownSignalHooks,
   runBoundedShutdownStep,
+  WORKSPACE_REPAIR_JOIN_TIMEOUT_MS,
 } from "./shutdown.js";
 import {
   releaseOwnedSettledNativeRunProcessesAtShutdown,
@@ -1420,6 +1421,7 @@ async function startServerWithDatabaseTeardown(
     skipDrain: boolean;
     drainRunIds?: string[];
   }>) | null = null;
+  let closeIdleWarmSessionsForShutdown: ((abort?: AbortSignal) => Promise<unknown>) | null = null;
   let heartbeatSchedulerStopped = false;
   const heartbeatSchedulerInFlight = new Set<Promise<void>>();
   const trackHeartbeatSchedulerWork = (work: Promise<unknown>) => {
@@ -1786,6 +1788,7 @@ async function startServerWithDatabaseTeardown(
     handOffNativeRunsForShutdown = signal => heartbeat.handOffNativeRunsForShutdown(signal);
     releaseSettledNativeProcessesForShutdown = () => releaseOwnedSettledNativeRunProcessesAtShutdown(db as any);
     prepareHotRestartShutdown = heartbeat.prepareHotRestartShutdown;
+    closeIdleWarmSessionsForShutdown = heartbeat.closeIdleWarmSessionsForShutdown;
     const routines = routineService(db as any, { pluginWorkerManager });
     const statusCardEvaluation = statusCardEvaluationService(db as any, heartbeat);
     const issues = issueService(db as any);
@@ -2386,47 +2389,52 @@ async function startServerWithDatabaseTeardown(
     },
       drainRequests: abort => drainHttpRequestWork(app, abort) });
     const preDrain = createPreDrainShutdownBudget({ signal, log: logger });
-    await preDrain.run("run_start_handover_release", async () => {
+    // Every step before the session close shares only preDrain.stops; the rest
+    // of the budget is kept for the close itself (hot_restart_prepare below).
+    await preDrain.stops.run("run_start_handover_release", async () => {
       await runStartRelease;
       // A failed clear is retried once more before the workers stop.
       await runStartHandover?.release();
     });
-    await preDrain.run("systemd_notify", () =>
+    await preDrain.stops.run("systemd_notify", () =>
       systemdNotify(["--stopping", `--status=Stopping after ${signal}`]));
     heartbeatSchedulerStopped = true;
     skillVersionRetentionWorker?.unsubscribe();
-    await preDrain.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
+    await preDrain.stops.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
-    await preDrain.run("skill_source_sync_stop", () => skillSourceSync.stop());
+    await preDrain.stops.run("skill_source_sync_stop", () => skillSourceSync.stop());
     unsubscribeChatCompletions?.();
     unsubscribeNativeResponsePresentation?.();
     unsubscribeNativeWorkspaceFinalization?.();
     unsubscribeRetainedNativeSessionCleanup?.();
     // B can accept Stop/answers while A still owns an execution. Preserve the
     // owner command workers and their transport until the handoff below ends.
-    const deliveryWorkStop = await preDrain.run("delivery_work_stop", () => deliveryWork.stop(ownsNativeCommands ? new Set([
+    const deliveryWorkStop = await preDrain.stops.run("delivery_work_stop", () => deliveryWork.stop(ownsNativeCommands ? new Set([
       DELIVERY_QUEUES.nativeCancellation, DELIVERY_QUEUES.nativeRuntimeResponses,
       ...(steeringDelivery ? [DELIVERY_QUEUES.nativeSteering, DELIVERY_QUEUES.nativeAutomaticSteering] : []),
       ...(deploymentHints ? [DELIVERY_QUEUES.question, DELIVERY_QUEUES.deploymentNotifications, DELIVERY_QUEUES.liveInvalidations] : []),
     ]) : undefined));
-    await afterStalledShutdownStep(deliveryWorkStop, () => abortStuckMultipartUploads(signal));
-    await preDrain.run("run_evidence_migration_stop", async () => {
+    // The aborts after a stalled stop share the slice too, so the close keeps its reserved time.
+    await afterStalledShutdownStep(deliveryWorkStop, async () => {
+      await preDrain.stops.run("multipart_abort_after_delivery_stop", () => abortStuckMultipartUploads(signal));
+    });
+    await preDrain.stops.run("run_evidence_migration_stop", async () => {
       await runEvidenceMigrationWork?.stop();
     });
-    await preDrain.run("provider_trace_retention_stop", () => providerTraceRetentionWork.stop());
-    await preDrain.run("tool_connection_content_deletion_stop", () => toolConnectionContentDeletionWork.stop());
-    await preDrain.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
-    await preDrain.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
-    await preDrain.run("skill_version_retention_dispose", async () => {
+    await preDrain.stops.run("provider_trace_retention_stop", () => providerTraceRetentionWork.stop());
+    await preDrain.stops.run("tool_connection_content_deletion_stop", () => toolConnectionContentDeletionWork.stop());
+    await preDrain.stops.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
+    await preDrain.stops.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
+    await preDrain.stops.run("skill_version_retention_dispose", async () => {
       await skillVersionRetentionWorker?.dispose();
     });
     const workspaceRecoveryStop = workspaceRecoveryWork.stop();
-    await afterStalledShutdownStep(await preDrain.run("workspace_recovery_stop", () => workspaceRecoveryStop),
-      () => abortStuckMultipartUploads(signal));
+    await afterStalledShutdownStep(await preDrain.stops.run("workspace_recovery_stop", () => workspaceRecoveryStop),
+      async () => { await preDrain.stops.run("multipart_abort_after_workspace_recovery_stop", () => abortStuckMultipartUploads(signal)); });
     unregisterTerminalWorkspaceProbe?.();
     unsubscribeNativeWorkspaceSyncRetention?.();
 
-    if (nativeHandOff) await preDrain.run("native_run_hand_off", () => nativeHandOff);
+    if (nativeHandOff) await preDrain.stops.run("native_run_hand_off", () => nativeHandOff);
     const prepareHotRestart = prepareHotRestartShutdown;
     const heartbeatShutdown = await coordinateHeartbeatSchedulerShutdown({
       signal,
@@ -2439,9 +2447,13 @@ async function startServerWithDatabaseTeardown(
           throw new Error("hot-restart shutdown preparation timed out");
         }
         : null,
-      waitForHeartbeatSchedulerIdle: async () => {
-        await preDrain.run("scheduler_idle", waitForHeartbeatSchedulerIdle);
-      },
+      // A scheduler that is still busy at the end of the slice gets no snapshot (see the coordinator);
+      // its idle sessions are still closed, in the close's own part of the budget.
+      waitForHeartbeatSchedulerIdle: async () =>
+        (await preDrain.stops.run("scheduler_idle", waitForHeartbeatSchedulerIdle)).outcome === "completed",
+      closeIdleSessions: closeIdleWarmSessionsForShutdown
+        ? async () => { await preDrain.run("idle_session_close", abort => closeIdleWarmSessionsForShutdown!(abort)); }
+        : null,
     });
     const skipHeartbeatDrain = heartbeatShutdown.hotRestart?.skipDrain === true;
     const selectiveDrainRunIds = heartbeatShutdown.hotRestart?.drainRunIds ?? null;
@@ -2485,7 +2497,9 @@ async function startServerWithDatabaseTeardown(
       });
     }
 
-    await workspaceRecoveryStop;
+    // Repairs are joined before teardown, as before, but bounded: a stalled one must not hold the exit.
+    await runBoundedShutdownStep({ step: "workspace_recovery_stop_join", signal, timeoutMs: WORKSPACE_REPAIR_JOIN_TIMEOUT_MS,
+      run: () => workspaceRecoveryStop, log: logger });
 
     const releaseSettledNativeProcesses = releaseSettledNativeProcessesForShutdown;
     if (releaseSettledNativeProcesses) {

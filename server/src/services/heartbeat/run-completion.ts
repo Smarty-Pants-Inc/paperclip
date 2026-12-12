@@ -25,6 +25,8 @@ import {
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
+import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
+import { acknowledgedSteering } from "../native-runtime/native-steered-chat-replies.js";
 import { retryNativeChatReviewPresentation } from "../native-runtime/native-chat-review-presentation.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -1074,8 +1076,23 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           presentationDecision.sourceEventId === candidate.sourceEventId &&
           hasConfirmedPiPersonStop(livenessRun, candidate.turnId) ? candidate : null;
         let presentationDecisionRecorded = false;
+        if (issueId && !skipRunIssueComment && !stopMarker && livenessRun.runtimeMode === "native" &&
+            livenessRun.status === "succeeded" && isConversation(issueContext) && !externalChatPresentationContext &&
+            acknowledgedSteering(livenessRun.resultJson).length) {
+          const scope = { companyId: livenessRun.companyId, issueId, runId: livenessRun.id };
+          await materializeCommittedSteeredChatReplies(db, scope);
+          // Recovery may have won the same transaction before live completion arrived.
+          const [current] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId),
+            eq(heartbeatRuns.nativeIssueId, scope.issueId)));
+          const saved = runPresentationDecisionSchema.safeParse(current?.resultJson?.presentationDecision);
+          if (saved.success && saved.data.commentId && saved.data.reasonCodes.includes("steered_chat_replies_materialized")) {
+            presentationDecision = saved.data;
+            presentationDecisionRecorded = true;
+          }
+        }
         // A same-run progress note that already says exactly the final answer is that answer: don't post it twice.
-        const sameRunAnswer = issueId && presentationDecision.commentAction === "create" && resolved.text
+        const sameRunAnswer = !presentationDecisionRecorded && issueId && presentationDecision.commentAction === "create" && resolved.text
           ? (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, livenessRun.companyId),
               eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, livenessRun.id),
               sql`btrim(${issueComments.body}) = ${resolved.text.trim()}`)).limit(1))[0] ?? null
