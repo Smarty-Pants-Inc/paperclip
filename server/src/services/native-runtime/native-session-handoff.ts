@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
@@ -83,6 +84,14 @@ export async function buildNativeSessionHandoff(input: {
     isNull(issueComments.conversationSessionGeneration),
     lte(issueComments.createdAt, input.before),
     input.excludeCommentIds?.length ? notInArray(issueComments.id, input.excludeCommentIds) : undefined,
+    // A message moved to a later slot may be older than the active prompt.
+    // Don't put still-waiting input in the handoff as if it were history.
+    issue.conversationAgentId ? sql`not exists (select 1 from ${agentWakeupRequests}
+      where ${agentWakeupRequests.companyId} = ${companyId} and ${agentWakeupRequests.agentId} = ${agentId}
+        and ${agentWakeupRequests.payload}->>'issueId' = ${issueId}
+        and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text
+        and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
+        and ${agentWakeupRequests.payload} ? ${WAKE_DISPATCH_SLOT}::text)` : undefined,
     boundary ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundary.createdAt.toISOString()}::timestamptz, ${boundary.id}::uuid)` : undefined,
     cutoff ? sql`(${issueComments.createdAt}, ${issueComments.id}) <= (${cutoff.createdAt.toISOString()}::timestamptz, ${cutoff.id}::uuid)` : undefined);
   const runIssueScope = or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId),
