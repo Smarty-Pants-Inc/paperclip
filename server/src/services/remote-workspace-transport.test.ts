@@ -2103,9 +2103,10 @@ return result};`);
     await fs.mkdir(repo, { recursive: true });
     await git(repo, "init", "-q");
     await git(repo, "fetch", "-q", "--depth", "1", "--filter=blob:none", pathToFileURL(origin).href, commit);
-    // Name the promisor by a made-up URL with a credential, as a fetch from a
-    // credentialed URL would. The refusal must name the key, never the URL.
-    const url = "https://SYNTHETIC_PRIVATE_USER:SYNTHETIC_PRIVATE_TOKEN@example.invalid/source.git";
+    // Name the promisor by a made-up URL with a credential. The refusal must name
+    // the key, never the URL. A file URL is not portable, so the save refuses it
+    // even where it keeps a promisor named by its own portable URL.
+    const url = "file://SYNTHETIC_PRIVATE_USER:SYNTHETIC_PRIVATE_TOKEN@example.invalid/source.git";
     await git(repo, "config", "--rename-section", `remote.${pathToFileURL(origin).href}`, `remote.${url}`);
     const config = (await git(repo, "config", "--local", "--list")).stdout;
     expect(config).toContain(`remote.${url}.promisor=true`);
