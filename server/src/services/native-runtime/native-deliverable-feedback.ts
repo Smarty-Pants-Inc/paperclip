@@ -166,22 +166,19 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
   let precedingFileOutput = false;
   return sentences.some((sentence, index) => {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
-    const outputs = sentence.split(/;|\bbut\b/iu).flatMap(part => part.split(",").flatMap((clause, item, items) => {
-      const listBefore = items.slice(0, item).join(",");
+    const negationPattern = /\b(?:do not|don['’]t|never|no need to)\b/iu;
+    const outputsForClause = (clause: string, prohibitionOpen: boolean) => {
       const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
         if (/\b(?:do not|don['’]t|never|no need to)\s*$/iu.test(before)) return [];
-        const negation = /\b(?:do not|don['’]t|never|no need to)\b/iu.exec(before);
+        const negation = negationPattern.exec(before);
         if (negation) {
           const rest = before.slice(negation.index + negation[0].length);
           if (!/\binstead\b/iu.test(rest) && /^(?:\s*|[\s\S]*\b(?:and|or|nor)\s*)$/iu.test(rest)) return [];
         }
-        // A prohibition opening a comma-joined list ("Do not run tools, change task status or write files") also
-        // covers the item the list joins with or/nor. The comma split must not turn that item into a request.
-        const listNegation = /\b(?:do not|don['’]t|never|no need to)\b/iu.exec(listBefore);
-        if (!negation && listNegation && /\b(?:or|nor)\s*$/iu.test(before)
-          && !/\binstead\b/iu.test(listBefore.slice(listNegation.index) + before)) return [];
+        // In "Do not run tools, change task status or write files", only or/nor carries the prohibition.
+        if (!negation && prohibitionOpen && /\b(?:or|nor)\s*$/iu.test(before) && !/\binstead\b/iu.test(before)) return [];
         // Bind each object to its own verb. A denied write or "create no files"
         // cannot suppress a separate requested report in this same clause.
         const output = clause.slice(create.index + create[0].length, creates[createIndex + 1]?.index);
@@ -232,7 +229,19 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
         return [{ namesFile: objects.length > 0, objects: objects.filter(match => !inlineOnly || !/\.json$/iu.test(match[0])).length, downloadable, publication, deniedAttempt,
           referencesOutput, publicationReference: referencesOutput && !inline }];
       });
-    }));
+    };
+    const outputs = sentence.split(/;|\bbut\b/iu).flatMap(part => {
+      // Carry the first prohibition until "instead" without rebuilding the prefix at every comma.
+      let prohibition: "none" | "open" | "closed" = "none";
+      return part.split(",").flatMap(clause => {
+        const inherited = prohibition === "open";
+        if (prohibition !== "closed") {
+          const start = inherited ? 0 : clause.search(negationPattern);
+          if (start >= 0) prohibition = /\binstead\b/iu.test(clause.slice(start)) ? "closed" : "open";
+        }
+        return outputsForClause(clause, inherited);
+      });
+    });
     // "This ..." qualifies a single requested file in the preceding sentence,
     // even when a later clause checks it. Multiple files cannot share this
     // exception and separate report requests still require publication.
