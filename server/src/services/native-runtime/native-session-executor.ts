@@ -168,6 +168,7 @@ import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifa
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
 import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
+import { nativeWorkspaceSaveCheck } from "./native-workspace-save-check.js";
 import { hasAcknowledgedNativeIssueCancelStopIntent, hasAcknowledgedNativeLifecycleStopIntent, hasAcknowledgedNativeReassignmentStopIntent, hasAcknowledgedNativeStopIntent, hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
@@ -21722,7 +21723,10 @@ async function createRunnerdBackendWithinSessionClaim(
       const current = sessionToolAuthorityEpochs.get(sessionScopeId);
       if (!current) throw new Error("native_session_tool_authority_unavailable");
       await current.definitions(); // Reject a revoked run authority before reading task state.
-      return nativeCompletionFeedback(input.db, current.runId, result);
+      return nativeCompletionFeedback(input.db, current.runId, result, !pluginTask && remoteTarget && remoteCommandRunner ? {
+        workspaceSaveCheck: () => nativeWorkspaceSaveCheck({ db: input.db, companyId: input.execution.binding.companyId,
+          workspaceId: input.execution.binding.executionWorkspaceId, leaseId: remoteTarget.leaseId, runner: remoteCommandRunner }),
+      } : {});
     },
     dynamicToolHandler: executeCurrentToolAuthority,
     acpxDynamicToolHandler: executeCurrentToolAuthority,

@@ -14,7 +14,12 @@ export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 3;
  * self-contained: the same implementation runs locally and in a sandbox.
  */
 export async function workspaceArchive(input: {
-  kind: "capture" | "restore";
+  /**
+   * `check` applies capture's own refusal rules to `cwd` without reading file
+   * bodies or writing anything, so an agent can repair its workspace before the
+   * save runs. It accepts and refuses exactly what capture does for these rules.
+   */
+  kind: "capture" | "restore" | "check";
   cwd?: string;
   archivePath: string;
   manifestPath?: string;
@@ -49,7 +54,7 @@ export async function workspaceArchive(input: {
   const child = await import("node:child_process");
   const schema = "paperclip.remote-workspace-archive.v1" as const;
   const magic = Buffer.from("PCWS1\n");
-  const singlePass = input.singlePass === true;
+  const singlePass = input.singlePass === true || input.kind === "check";
   type Entry = { path: string; type: "directory" | "file" | "symlink"; mode?: number; size?: number; sha256?: string; target?: string };
   const fail = (reason: string): never => { throw new Error(`remote_workspace_archive_${reason}`); };
   // Never attach raw source paths, stat values, or Git contents to a refusal. The
@@ -586,6 +591,43 @@ export async function workspaceArchive(input: {
     }
   };
   const manifestHash = (manifest: { schema: string; entries: Entry[] }) => crypto.createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
+  if (input.kind === "check") {
+    // Capture's walk (names, entry types, Git links and roots), then each
+    // repository's settings, unfinished Git operation and object store, in
+    // capture's order. A refusal also carries its repository's path in the
+    // workspace and, for an unfinished operation, which one.
+    if (!input.cwd) fail("source_missing");
+    const sourceEntry = await fs.lstat(input.cwd!);
+    if (!sourceEntry.isDirectory() || sourceEntry.isSymbolicLink()) fail("source_invalid");
+    const root = captureRoot = await fs.realpath(input.cwd!);
+    const entries = await walk(root, true);
+    for (const relative of new Set(directories)) {
+      const repo = path.join(root, relative);
+      repositoryNames.set(repo, relative || ".");
+      try {
+        const settings = await portableGitSettings(repo);
+        await assertGitOperationComplete(repo);
+        if (await gitStateHash(repo, "shallow") !== null
+          || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true")) await gitObjectFiles(repo);
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
+        let operation: string | null = null, linkedWorktree = false;
+        if (error.message.startsWith("remote_workspace_archive_git_operation_in_progress")) {
+          const gitDir = (await git(repo, ["rev-parse", "--absolute-git-dir"]).catch(() => "")).trim();
+          const commonDir = (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).catch(() => "")).trim();
+          linkedWorktree = Boolean(gitDir && commonDir && gitDir !== commonDir);
+          const has = (name: string) => gitDir ? fs.lstat(path.join(gitDir, name)).then(() => true, () => false) : Promise.resolve(false);
+          operation = await has("rebase-apply/applying") ? "am"
+            : await has("rebase-merge") || await has("rebase-apply") || await has("REBASE_HEAD") ? "rebase"
+            : await has("CHERRY_PICK_HEAD") ? "cherry-pick" : await has("REVERT_HEAD") ? "revert"
+            : await has("MERGE_HEAD") || await has("MERGE_AUTOSTASH") ? "merge" : await has("BISECT_START") ? "bisect"
+            : await has("sequencer") ? "sequencer" : null;
+        }
+        throw Object.assign(error, { repository: repositoryField(repo), operation, linkedWorktree });
+      }
+    }
+    return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length };
+  }
   if (input.kind === "capture") {
     if (!input.cwd) fail("source_missing");
     const sourceEntry = await fs.lstat(input.cwd!);
@@ -1016,6 +1058,43 @@ export function remoteWorkspaceFailureDetail(error: unknown): string {
     }
   }
   return fields.join(" ");
+}
+
+const REMOTE_WORKSPACE_CHECK_OPERATIONS = ["am", "rebase", "cherry-pick", "revert", "merge", "bisect", "sequencer"] as const;
+export type RemoteWorkspaceSaveCheck = {
+  refusal: string;
+  repository: string | null;
+  operation: typeof REMOTE_WORKSPACE_CHECK_OPERATIONS[number] | null;
+  linkedWorktree: boolean;
+};
+
+/**
+ * Runs in the sandbox: capture's refusal rules on one directory, without
+ * writing. Prints `{"ok":true}` or the refusal, its repository and operation.
+ */
+export function remoteWorkspaceCheckScript(): string {
+  const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS);\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs:Number.isSafeInteger(budget) && budget > 0 ? budget : undefined}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{process.stdout.write(JSON.stringify({ok:false,refusal:captureFailure(error),repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true}));});\n`;
+}
+
+/**
+ * Reads the check script's output. Sandbox text is untrusted: the refusal must
+ * be one capture can write, the repository must be in capture's closed
+ * grammar, and the operation one of a fixed set. Anything else reads as null.
+ */
+export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSaveCheck | null {
+  let value: unknown;
+  try { value = JSON.parse(stdout); } catch { return null; }
+  const record = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  if (record.ok !== false || typeof record.refusal !== "string") return null;
+  if (remoteWorkspaceCaptureFailureMessage({ message: record.refusal }) !== record.refusal) return null;
+  const repository = typeof record.repository === "string" && record.repository.length <= 300
+    && /^(?:repo=(?:\.|(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}(?:\/(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}){0,31})|repoHash=[a-f0-9]{12})$/.test(record.repository)
+    // Capture never names a repository through a `.` or `..` segment.
+    && (record.repository === "repo=." || !record.repository.slice("repo=".length).split("/").some(part => part === "." || part === ".."))
+    ? record.repository : null;
+  const operation = REMOTE_WORKSPACE_CHECK_OPERATIONS.find(name => name === record.operation) ?? null;
+  return { refusal: record.refusal, repository, operation, linkedWorktree: record.linkedWorktree === true };
 }
 
 export function remoteWorkspaceArchiveScript(): string {
