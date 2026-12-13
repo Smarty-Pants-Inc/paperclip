@@ -1079,13 +1079,12 @@ export type RemoteWorkspaceSaveCheck = {
  */
 export function remoteWorkspaceCheckScript(): string {
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
 }
 
 /**
- * The check script failed without a refusal after its budget ran out: a Git
- * child was cut at the budget's end. The check did not finish; nothing was
- * refused.
+ * The check script failed without a refusal because a Git child was killed
+ * after its budget ran out. The check did not finish; nothing was refused.
  */
 export function remoteWorkspaceSaveCheckTimedOut(stdout: string): boolean {
   try {

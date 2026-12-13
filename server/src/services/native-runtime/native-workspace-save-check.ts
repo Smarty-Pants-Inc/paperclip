@@ -49,7 +49,7 @@ export async function finishWorkspaceSaveCheck(input: {
  * The run's stop signal. A Stop aborts it, then cancels the session. When that
  * cancel fails, the run goes on and a later Stop may retry, but the signal stays
  * aborted: it then marks no stop, and the check runs without it. A later Stop
- * during that check is not seen, and the check ends at its wait.
+ * during that check is not seen: the check runs to its end, at most its wait.
  */
 function runStopSignal(session: { cancelRequested: boolean; admissionAbort?: AbortController } | undefined): AbortSignal | undefined {
   const signal = session?.admissionAbort?.signal;
@@ -163,7 +163,7 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
         + (root ? `.${keepRoot}` : ", or remove the directory.");
       break;
     case "unsafe_git_link":
-      repair = `${repoPath ? `The .git entry of ${where}` : "A .git entry, or a file inside one,"} is a symbolic link. Replace it with the real directory or file${root ? `.${keepRoot}` : ", or remove the repository."}`;
+      repair = `${repoPath ? `In ${where}, the .git entry or a file in the repository's Git directory` : "A .git entry, or a file inside one,"} is a symbolic link. Replace it with the real directory or file${root ? `.${keepRoot}` : ", or remove the repository."}`;
       break;
     case "unsupported_filename":
       repair = "A path in the workspace has a control character or a backslash in its name. Rename or remove it.";
