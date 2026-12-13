@@ -3,7 +3,7 @@ import { executionWorkspaces, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
-import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
+import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
 
 // Real checks take well under a second. A check cut at this time-out, or by a
 // stop of the run, lets the finish go on as when the check cannot run: the
@@ -25,14 +25,14 @@ export async function finishWorkspaceSaveCheck(input: {
   db: Db; binding: { companyId: string; agentId: string; executionWorkspaceId?: string | null }; runId: string;
   pluginTask: unknown; remoteTarget: { leaseId?: string | null } | null | undefined;
   runner: Pick<CommandManagedRuntimeRunner, "execute"> | null | undefined;
-  result: { reportedWorkDisposition?: string | null }; stop?: AbortSignal;
+  result: { reportedWorkDisposition?: string | null }; session?: { cancelRequested: boolean; admissionAbort?: AbortController };
 }): Promise<void> {
   if (input.pluginTask || !input.remoteTarget || !input.runner || input.result.reportedWorkDisposition === "blocked") return;
   const workspaceId = input.binding.executionWorkspaceId, leaseId = input.remoteTarget.leaseId;
   if (!workspaceId || !leaseId) return;
   const startedAt = Date.now();
   const checked = await nativeWorkspaceSaveCheck({ db: input.db, companyId: input.binding.companyId, workspaceId, leaseId,
-    runner: input.runner, stop: input.stop });
+    runner: input.runner, stop: runStopSignal(input.session) });
   const refusal = "refusal" in checked ? workspaceSaveCheckFeedback(checked) : null;
   const { outcome, reason } = "refusal" in checked
     ? { outcome: refusal ? "refused" as const : "skipped" as const, reason: refusalReason(checked.refusal) } : checked;
@@ -43,6 +43,17 @@ export async function finishWorkspaceSaveCheck(input: {
     payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString() },
   }).catch(() => undefined); // The record cannot change the finish.
   if (refusal) throw new Error(refusal);
+}
+
+/**
+ * The run's stop signal. A Stop aborts it, then cancels the session. When that
+ * cancel fails, the run goes on and a later Stop may retry, but the signal stays
+ * aborted: it then marks no stop, and the check runs without it. A later Stop
+ * during that check is not seen, and the check ends at its wait.
+ */
+function runStopSignal(session: { cancelRequested: boolean; admissionAbort?: AbortController } | undefined): AbortSignal | undefined {
+  const signal = session?.admissionAbort?.signal;
+  return signal?.aborted && !session!.cancelRequested ? undefined : signal;
 }
 
 /** The refusal's code, and a refused Git setting's reason: no path, no name. */
@@ -85,7 +96,8 @@ export async function nativeWorkspaceSaveCheck(input: {
     if (result.exitCode !== 0) return { outcome: "skipped", reason: "check_failed" };
     const stdout = result.stdout.trim();
     if (stdout === JSON.stringify({ ok: true })) return { outcome: "passed", reason: null };
-    return readRemoteWorkspaceSaveCheck(stdout) ?? { outcome: "skipped", reason: "check_unreadable" };
+    return readRemoteWorkspaceSaveCheck(stdout)
+      ?? (remoteWorkspaceSaveCheckTimedOut(stdout) ? { outcome: "timed_out", reason: "check_budget" } : { outcome: "skipped", reason: "check_unreadable" });
   } catch {
     return { outcome: "skipped", reason: "check_failed" };
   } finally {
@@ -151,7 +163,7 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
         + (root ? `.${keepRoot}` : ", or remove the directory.");
       break;
     case "unsafe_git_link":
-      repair = `A .git entry, or a file inside one, is a symbolic link. Replace it with the real directory or file${root ? `.${keepRoot}` : ", or remove the repository."}`;
+      repair = `${repoPath ? `The .git entry of ${where}` : "A .git entry, or a file inside one,"} is a symbolic link. Replace it with the real directory or file${root ? `.${keepRoot}` : ", or remove the repository."}`;
       break;
     case "unsupported_filename":
       repair = "A path in the workspace has a control character or a backslash in its name. Rename or remove it.";

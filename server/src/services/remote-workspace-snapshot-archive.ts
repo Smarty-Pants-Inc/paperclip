@@ -521,10 +521,12 @@ export async function workspaceArchive(input: {
       if (skipGit && names.includes(".git") && !excluded(relative ? `${relative}/.git` : ".git")) {
         if (input.requireNoGit) fail("online_source_git_requires_shared_fence");
         // Validate the repository before any Git read below, including the
-        // tracked check for node_modules, can use a damaged entry.
-        if ((await fs.lstat(path.join(directory, ".git"))).isSymbolicLink()) fail("unsafe_git_link");
-        // The finish check names the damaged repository in its feedback.
-        await assertRepositoryRoot(directory).catch((error: unknown) => {
+        // tracked check for node_modules, can use a damaged entry. The finish
+        // check names the linked or damaged repository in its feedback.
+        await (async () => {
+          if ((await fs.lstat(path.join(directory, ".git"))).isSymbolicLink()) fail("unsafe_git_link");
+          await assertRepositoryRoot(directory);
+        })().catch((error: unknown) => {
           throw error instanceof Error ? Object.assign(error, { repository: repositoryField(directory) }) : error;
         });
       }
@@ -1077,7 +1079,19 @@ export type RemoteWorkspaceSaveCheck = {
  */
 export function remoteWorkspaceCheckScript(): string {
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS);\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs:Number.isSafeInteger(budget) && budget > 0 ? budget : undefined}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{process.stdout.write(JSON.stringify({ok:false,refusal:captureFailure(error),repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true}));});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
+}
+
+/**
+ * The check script failed without a refusal after its budget ran out: a Git
+ * child was cut at the budget's end. The check did not finish; nothing was
+ * refused.
+ */
+export function remoteWorkspaceSaveCheckTimedOut(stdout: string): boolean {
+  try {
+    const record = JSON.parse(stdout) as Record<string, unknown> | null;
+    return record?.ok === false && record.refusal === null && record.timedOut === true;
+  } catch { return false; }
 }
 
 /**

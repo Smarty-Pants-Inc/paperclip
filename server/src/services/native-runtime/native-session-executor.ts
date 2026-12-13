@@ -21723,7 +21723,7 @@ async function createRunnerdBackendWithinSessionClaim(
       const current = sessionToolAuthorityEpochs.get(sessionScopeId);
       if (!current) throw new Error("native_session_tool_authority_unavailable");
       await current.definitions(); // Reject a revoked run authority before reading task state.
-      await finishWorkspaceSaveCheck({ db: input.db, binding: input.execution.binding, runId: current.runId, pluginTask, remoteTarget, runner: remoteCommandRunner, result, stop: activeNativeSessions.get(current.runId)?.admissionAbort?.signal });
+      await finishWorkspaceSaveCheck({ db: input.db, binding: input.execution.binding, runId: current.runId, pluginTask, remoteTarget, runner: remoteCommandRunner, result, session: activeNativeSessions.get(current.runId) });
       return nativeCompletionFeedback(input.db, current.runId, result);
     },
     dynamicToolHandler: executeCurrentToolAuthority,
