@@ -30,14 +30,22 @@ function handedOverThenSuspended(journal: DurablePrpCheckpoint, runId: string, i
       commands: seqs("command:").map(seq => JSON.parse(journal.records.get(`command:${seq}`)!)),
       committedEvents: seqs("event:").map(seq => JSON.parse(journal.records.get(`event:${seq}`)!)) });
   }
-  const handover = object(state.completedWarmTransition), receipt = object(handover.receipt);
-  if (object(state.identity).runId !== runId || object(handover.command).type !== "run.attach"
-    || object(receipt.oldIdentity).runId !== inherited || object(receipt.newIdentity).runId !== runId
-    || journal.workCommandIds.length > 0) return false;
+  if (!handedOverWithoutWork(journal, runId, inherited)) return false;
   return [...journal.records].some(([part, value]) => {
     const command = part.startsWith("command:") ? object(JSON.parse(value)) : {};
     return command.type === "runner.suspend" && command.status === "completed";
   });
+}
+
+/** A warm follower's own journal: the completed run.attach that handed the live Runner over from the inherited run
+ * to this one (the decoder has checked its receipt against the completed command), then no work command. The
+ * controller journals each turn command before it sends it, so no turn of this run reached the Runner. */
+export function handedOverWithoutWork(journal: DurablePrpCheckpoint, runId: string, inherited: string): boolean {
+  const state = object(object(JSON.parse(journal.records.get("header") ?? "null")).state);
+  const handover = object(state.completedWarmTransition), receipt = object(handover.receipt);
+  return object(state.identity).runId === runId && object(handover.command).type === "run.attach"
+    && object(receipt.oldIdentity).runId === inherited && object(receipt.newIdentity).runId === runId
+    && journal.workCommandIds.length === 0;
 }
 
 export type StoppedFollower = { issueId: string; inheritedFromRunId: string };

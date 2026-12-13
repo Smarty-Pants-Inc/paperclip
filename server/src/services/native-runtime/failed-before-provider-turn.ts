@@ -5,6 +5,10 @@ export const FAILED_BEFORE_PROVIDER_TURN_SCHEMA = "paperclip.failed-before-provi
 
 export type FailedBeforeProviderTurnProof = { source: "runner_ledger"; noProviderTurn: true; provenAt: string };
 
+/** The technical cause of a turn the controller refused as larger than its journal can carry, before journaling
+ * or sending it. Its run keeps the provider session it inherited (refused-turn-follower.ts). */
+export const REFUSED_TURN_COMMAND_CAUSE = "command_payload_too_large";
+
 export type FailedBeforeProviderTurnRecord = {
   schema: typeof FAILED_BEFORE_PROVIDER_TURN_SCHEMA; cause: typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
   proof: FailedBeforeProviderTurnProof; technicalCause?: string;

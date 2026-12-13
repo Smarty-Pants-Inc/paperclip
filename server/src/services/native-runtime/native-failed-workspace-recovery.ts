@@ -21,6 +21,7 @@ import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js"
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
 import { isSupersededWorkspaceExport, markSupersededWorkspaceExportHold } from "./native-superseded-workspace-export.js";
+import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js";
 
 const reusableLeasePolicies = ["reuse_by_environment", "reuse_by_execution_workspace"];
 
@@ -114,7 +115,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!coordinator || (coordinator.resultId && !exhaustedAcceptedCopyback
       && !(options.requireCancelledStop && stoppedAcceptedCopyback(coordinator)))
       || !(options.allowPreterminal ? ["observed", "terminal_failure"] : ["terminal_failure"]).includes(coordinator.phase)) return;
-    const [run] = await tx.select().from(heartbeatRuns).where(and(
+    let [run] = await tx.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, selected.id), eq(heartbeatRuns.companyId, selected.companyId),
     )).for("update");
     if (!run || run.runtimeMode !== "native" || (!options.allowPreterminal && run.status !== "failed")) return;
@@ -145,7 +146,10 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       if (!accepted) return;
     }
     // A run that ended without changing its files has nothing to keep: its
-    // workspace is handed on at the saved version it started from.
+    // workspace is handed on at the saved version it started from. A warm
+    // follow-up whose turn the controller refused unsent first records that proof.
+    if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
+      && run.runnerProfileJson?.nativeWorkspaceSync == null) run = await recordRefusedTurnBeforeProviderTurn(tx as unknown as Db, run);
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
       && run.runnerProfileJson?.nativeWorkspaceSync == null
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
