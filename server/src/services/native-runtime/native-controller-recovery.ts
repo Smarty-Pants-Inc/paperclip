@@ -16,6 +16,8 @@ import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { logger } from "../../middleware/logger.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
+import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
+import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
 
 export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT };
 
@@ -242,7 +244,7 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" }> {
+}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -274,7 +276,14 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   const stoppedFollower = !startFailureStopped && Boolean(owner && !owner.resultId && owner.phase === "terminal_failure"
     && owner.failureCode === "native_retry_cancelled" && (!owner.recoveryState || owner.recoveryState === "blocked")
     && await stoppedFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: input.runId }));
-  const stoppedWithoutResult = startFailureStopped || stoppedFollower;
+  // A warm follow-up whose turn the controller refused unsent ends the same way, after the same handover and a
+  // completed suspend (refusedTurnFollowerDidNoProviderWork). It too binds only this read of its sandbox: the
+  // Runner's own state must still say `suspended` for that run.
+  const refusedTurnFollower = !startFailureStopped && !stoppedFollower && Boolean(owner && !owner.resultId
+    && owner.phase === "terminal_failure" && owner.failureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
+    && (!owner.recoveryState || owner.recoveryState === "blocked")
+    && await refusedTurnFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: input.runId }));
+  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower;
   if (!owner || (!stoppedWithoutResult && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
@@ -293,7 +302,8 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
   return { remoteCwd: recordedCwd,
-    admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower" : "committed_result" };
+    admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower"
+      : refusedTurnFollower ? "refused_turn_follower" : "committed_result" };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards
