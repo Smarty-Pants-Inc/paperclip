@@ -113,7 +113,9 @@ export async function nativeCompletionFeedback(
   if (!issue) throw new Error("Completion task no longer exists.");
   // The workspace is saved after the turn; a state the save refuses then holds
   // the task for a person. Hand the refusal back while the agent can repair it.
-  const saveCheck = options.workspaceSaveCheck ? await options.workspaceSaveCheck() : null;
+  // A blocker report goes through: it hands the task to its owner unchanged.
+  const saveCheck = options.workspaceSaveCheck && result.reportedWorkDisposition !== "blocked"
+    ? await options.workspaceSaveCheck() : null;
   const saveRefusal = saveCheck ? workspaceSaveCheckFeedback(saveCheck) : null;
   if (saveRefusal) throw new Error(saveRefusal);
   const wakeScope = { companyId: run.companyId, issueId: issue.id, runId, agentId: run.agentId };

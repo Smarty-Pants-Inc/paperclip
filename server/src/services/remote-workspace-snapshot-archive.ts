@@ -611,9 +611,11 @@ export async function workspaceArchive(input: {
           || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true")) await gitObjectFiles(repo);
       } catch (error) {
         if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
-        let operation: string | null = null;
+        let operation: string | null = null, linkedWorktree = false;
         if (error.message.startsWith("remote_workspace_archive_git_operation_in_progress")) {
           const gitDir = (await git(repo, ["rev-parse", "--absolute-git-dir"]).catch(() => "")).trim();
+          const commonDir = (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).catch(() => "")).trim();
+          linkedWorktree = Boolean(gitDir && commonDir && gitDir !== commonDir);
           const has = (name: string) => gitDir ? fs.lstat(path.join(gitDir, name)).then(() => true, () => false) : Promise.resolve(false);
           operation = await has("rebase-apply/applying") ? "am"
             : await has("rebase-merge") || await has("rebase-apply") || await has("REBASE_HEAD") ? "rebase"
@@ -621,7 +623,7 @@ export async function workspaceArchive(input: {
             : await has("MERGE_HEAD") || await has("MERGE_AUTOSTASH") ? "merge" : await has("BISECT_START") ? "bisect"
             : await has("sequencer") ? "sequencer" : null;
         }
-        throw Object.assign(error, { repository: repositoryField(repo), operation });
+        throw Object.assign(error, { repository: repositoryField(repo), operation, linkedWorktree });
       }
     }
     return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length };
@@ -1063,6 +1065,7 @@ export type RemoteWorkspaceSaveCheck = {
   refusal: string;
   repository: string | null;
   operation: typeof REMOTE_WORKSPACE_CHECK_OPERATIONS[number] | null;
+  linkedWorktree: boolean;
 };
 
 /**
@@ -1071,7 +1074,7 @@ export type RemoteWorkspaceSaveCheck = {
  */
 export function remoteWorkspaceCheckScript(): string {
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS);\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs:Number.isSafeInteger(budget) && budget > 0 ? budget : undefined}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{process.stdout.write(JSON.stringify({ok:false,refusal:captureFailure(error),repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null}));});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS);\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs:Number.isSafeInteger(budget) && budget > 0 ? budget : undefined}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{process.stdout.write(JSON.stringify({ok:false,refusal:captureFailure(error),repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true}));});\n`;
 }
 
 /**
@@ -1087,9 +1090,11 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
   if (remoteWorkspaceCaptureFailureMessage({ message: record.refusal }) !== record.refusal) return null;
   const repository = typeof record.repository === "string" && record.repository.length <= 300
     && /^(?:repo=(?:\.|(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}(?:\/(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}){0,31})|repoHash=[a-f0-9]{12})$/.test(record.repository)
+    // Capture never names a repository through a `.` or `..` segment.
+    && (record.repository === "repo=." || !record.repository.slice("repo=".length).split("/").some(part => part === "." || part === ".."))
     ? record.repository : null;
   const operation = REMOTE_WORKSPACE_CHECK_OPERATIONS.find(name => name === record.operation) ?? null;
-  return { refusal: record.refusal, repository, operation };
+  return { refusal: record.refusal, repository, operation, linkedWorktree: record.linkedWorktree === true };
 }
 
 export function remoteWorkspaceArchiveScript(): string {

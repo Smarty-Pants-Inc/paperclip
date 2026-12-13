@@ -57,18 +57,21 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
   let repair: string;
   switch (reason) {
     case "git_operation_in_progress":
-      repair = `A Git operation is unfinished in ${where}. Run ${check.operation ? OPERATION_REPAIR[check.operation](repo) : `git -C ${repo} status to see which one, then finish or abort it`}. A linked worktree you no longer need can be removed instead with git worktree remove --force ${repo}.`;
+      repair = `A Git operation is unfinished in ${where}. Run ${check.operation ? OPERATION_REPAIR[check.operation](repo) : `git -C ${repo} status to see which one, then finish or abort it`}.`
+        + (check.linkedWorktree ? ` This linked worktree can be removed instead, if you no longer need it: git worktree remove --force ${repo}.` : "");
       break;
     case "unsupported_git_setting":
       repair = setting?.[2] === "promisor_remote_url_not_portable"
         ? `In ${where}, the partial-clone remote has a fetch or push URL that a restored copy cannot use. Give it a portable https or ssh URL; for a no-push guard use git -C ${repo} remote set-url --push <remote> https://no-push.invalid/<name>.git.`
         : setting?.[2] === "promisor_remote_without_url"
-          ? `In ${where}, a filtered fetch by URL recorded a partial-clone remote with no url setting. Name that URL: git -C ${repo} config remote.<URL>.url <URL>.`
+          ? `In ${where}, a filtered fetch by URL recorded a partial-clone remote with no url setting. If you fetched from an https or ssh URL, name it: git -C ${repo} config remote.<URL>.url <URL>. A local path or file:// URL is not carried; fetch from a portable URL instead.`
           : file?.[2] === "alternate_object_store"
             ? `In ${where}, the object store borrows objects from another store. Run git -C ${repo} repack -a -d, then remove its objects/info/alternates file.`
             : file
               ? `In ${where}, ${file[1]} is not a regular file. Remove it.`
-              : `In ${where}, the setting ${setting?.[1] ?? "named above"} has a value the save does not carry. Correct it, or remove it with git -C ${repo} config --unset-all ${setting?.[1] ?? "<key>"}.`;
+              : setting && !/\(/u.test(setting[1]!)
+                ? `In ${where}, the setting ${setting[1]} has a value the save does not carry. Correct it, or remove it with git -C ${repo} config --unset-all ${setting[1]}.`
+                : `In ${where}, a setting has a value the save does not carry; its remote or branch name is hidden here. Find it with git -C ${repo} config --local --list, then correct or remove it.`;
       repair += " A repository you do not need can be removed instead.";
       break;
     case "credential_in_git_remote":
