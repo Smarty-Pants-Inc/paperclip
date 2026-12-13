@@ -713,6 +713,31 @@ fn pi_context_usage(params: &Value) -> Option<Value> {
     Some(json!({"usedTokens": used, "windowTokens": window}))
 }
 
+// The generic Codex mapper fabricates a thread:turn id. For Pi, never
+// promote an unbound, malformed or content-bearing notification to a divider.
+fn pi_manual_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
+    let id = params.get("compactionId")?.as_str()?;
+    let suffix = id.strip_prefix("cmp_")?;
+    let before = params.get("preTokens")?.as_u64()?;
+    if params.as_object()?.len() != 4
+        || suffix.is_empty()
+        || id.len() > 128
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || before > 9_007_199_254_740_991
+    {
+        return None;
+    }
+    Some(NormalizedProviderEvent {
+        event_type: "context.compacted".into(),
+        priority: EventPriority::P1,
+        // Pi's post-compact estimate isn't a provider measurement.
+        payload: json!({"schema":"paperclip.context.compacted.v1", "reason":"manual",
+            "compactionId":id, "sameSession":true, "preTokens":before, "postTokens":null}),
+    })
+}
+
 fn normalize_provider_notification(
     state: &mut CodexProviderState,
     method: &str,
@@ -849,10 +874,42 @@ fn normalize_provider_notification(
     }
     if method != "paperclip/runResult" {
         let provider = state.config.provider.as_str();
+        let bound_pi_turn = provider == "pi_rpc"
+            && state.lifecycle == "turn_active"
+            && state
+                .thread_id
+                .as_ref()
+                .is_some_and(|id| params["threadId"] == *id)
+            && state
+                .active_provider_turn_id
+                .as_ref()
+                .is_some_and(|id| params["turnId"] == *id);
+        if provider == "pi_rpc" && method == "thread/compacted" {
+            return Ok(if bound_pi_turn {
+                pi_manual_compaction(params).into_iter().collect()
+            } else {
+                vec![]
+            });
+        }
         return Ok(
             normalize_codex_notification_in(method, params, Some(&state.config.cwd))
                 .into_iter()
                 .map(|mut event| {
+                    if bound_pi_turn
+                        && method == "warning"
+                        && event.event_type == "provider.notice.recorded"
+                    {
+                        if let Some(
+                            code @ ("pi_compact_declined"
+                            | "pi_compact_failed"
+                            | "pi_compact_unconfirmed"
+                            | "pi_compact_stopped"
+                            | "pi_compact_native_unavailable"),
+                        ) = params["code"].as_str()
+                        {
+                            event.payload["category"] = json!(code);
+                        }
+                    }
                     if provider == "pi_rpc" && event.event_type == "usage.reported" {
                         if let Some(context) = pi_context_usage(params) {
                             event.payload["context"] = context;
@@ -4384,16 +4441,18 @@ impl CodexCommandExecutor {
                 .and_then(Value::as_str)
                 .ok_or_else(|| DurableRunnerError::invalid("turn.start payload.text is required"))?
         };
-        if compact
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|state| state.config.provider != "codex")
-        {
-            return Err(DurableRunnerError::invalid(
-                "on-demand context compaction requires Codex",
-            ));
-        }
+        let codex_compaction = match (
+            compact,
+            self.state.as_ref().map(|s| s.config.provider.as_str()),
+        ) {
+            (true, Some("codex")) => true,
+            (false, _) | (true, Some("pi_rpc")) => false,
+            _ => {
+                return Err(DurableRunnerError::invalid(
+                    "unsupported on-demand compaction provider",
+                ))
+            }
+        };
         let cwd = self
             .state
             .as_ref()
@@ -4429,11 +4488,11 @@ impl CodexCommandExecutor {
             rejected_accepted_turn,
         ) = {
             let provider = self.ensure_provider()?;
-            let result = if compact {
+            let result = if codex_compaction {
                 provider.start_compaction_turn()
             } else {
                 provider.start_turn_with_options_and_effort(
-                    text,
+                    (!compact).then_some(text),
                     &cwd,
                     CodexTurnOptions {
                         skills: &skills,
@@ -7729,6 +7788,46 @@ done
         state.active_provider_turn_id = Some("turn-1".to_owned());
         state.lifecycle = "turn_active".to_owned();
         state
+    }
+
+    #[test]
+    fn pi_manual_notice_must_match_active_turn_and_carry_only_native_metadata() {
+        let mut state = opencode_result_state();
+        state.config.provider = "pi_rpc".into();
+        let params = json!({"threadId":"thread-1", "turnId":"turn-1", "compactionId":"cmp_abc",
+            "preTokens":42000});
+        let events =
+            normalize_provider_notification(&mut state, "thread/compacted", &params).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "context.compacted");
+        assert_eq!(
+            events[0].payload,
+            json!({"schema":"paperclip.context.compacted.v1", "compactionId":"cmp_abc",
+            "preTokens":42000, "postTokens":null, "reason":"manual", "sameSession":true})
+        );
+        for (key, wrong) in [
+            ("threadId", json!("other")),
+            ("turnId", json!("old")),
+            ("compactionId", json!("resp_abc")),
+            ("preTokens", json!(-2)),
+            ("summary", json!("not metadata")),
+        ] {
+            let mut invalid = params.clone();
+            invalid[key] = wrong;
+            assert!(
+                normalize_provider_notification(&mut state, "thread/compacted", &invalid)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let warning = normalize_provider_notification(
+            &mut state,
+            "warning",
+            &json!({"threadId":"thread-1",
+            "turnId":"turn-1", "code":"pi_compact_declined", "message":"No change."}),
+        )
+        .unwrap();
+        assert_eq!(warning[0].payload["category"], "pi_compact_declined");
     }
 
     #[test]

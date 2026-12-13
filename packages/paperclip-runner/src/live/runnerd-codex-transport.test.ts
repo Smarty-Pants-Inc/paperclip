@@ -6087,6 +6087,11 @@ it("projects current Pi model and thinking level onto turn.start without changin
 }, 30_000);
 
 describe("runnerd compaction turn payload", () => {
+  it("uses a typed control for Pi, never a text prompt to a retained runner", async () => {
+    const { runnerdCompactionTurnPayload } = await import("./runnerd-codex-transport.js");
+    expect(runnerdCompactionTurnPayload("pi_rpc")).toStrictEqual({ compact: true });
+  });
+
   it("asks Codex for its own compaction and Claude for its /compact command", async () => {
     const { runnerdCompactionTurnPayload } = await import("./runnerd-codex-transport.js");
     expect(runnerdCompactionTurnPayload("codex")).toEqual({ compact: true });

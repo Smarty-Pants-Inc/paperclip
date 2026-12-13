@@ -11,7 +11,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 describe("context compaction support", () => {
-  it("supports Codex and Claude on the Paperclip runner only", () => {
+  it("supports Codex and Claude on the Paperclip runner, not other adapters", () => {
     expect(contextCompactionSupport({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).supported).toBe(true);
     expect(contextCompactionSupport({ adapterType: "paperclip_runner", adapterConfig: {} }).supported).toBe(true);
     expect(contextCompactionSupport({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude" } }).supported).toBe(true);
@@ -66,6 +66,26 @@ suite("context compaction availability", () => {
         skipIssueComment: true,
       }),
     }));
+  });
+
+  it("admits only the managed Pi model for a board maintenance wake", async () => {
+    const wakeup = vi.fn(async () => ({ id: randomUUID() }));
+    const service = contextCompactionService(db, { wakeup });
+    for (const model of [undefined, "paperclip/claude-opus-5-5", "other/gpt-6.3-astra", "paperclip/gpt-6.3-astra"]) {
+      const { companyId, agentId, issue } = await fixture({ provider: "pi_rpc", model });
+      const available = await service.availability(companyId, issue);
+      if (model !== "paperclip/gpt-6.3-astra") {
+        expect(available.reasonCode).toBe("unsupported");
+        continue;
+      }
+      expect(available.status).toBe("available");
+      const queued = await service.request({ companyId, issue, userId: "board-user" });
+      expect(wakeup).toHaveBeenCalledWith(agentId, expect.objectContaining({
+        reason: "context_compaction", allowRunCoalescing: false, manualUserWake: true,
+        contextSnapshot: expect.objectContaining({ contextCompactionRequestId: queued.requestId, skipIssueComment: true }),
+      }));
+    }
+    expect(wakeup).toHaveBeenCalledOnce();
   });
 
   it("waits for an active run and reports a compaction already underway", async () => {

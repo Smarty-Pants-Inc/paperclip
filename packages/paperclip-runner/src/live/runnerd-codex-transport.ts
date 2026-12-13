@@ -2251,11 +2251,11 @@ const COMPACTION_TURN = "paperclipCompactionTurn";
 
 /**
  * Compaction runs as a provider turn so it keeps the normal turn binding.
- * Codex compacts through app-server `thread/compact/start`; Claude's ACP agent
- * compacts when prompted with its `/compact` command.
+ * Codex uses `thread/compact/start`. Pi also requires a typed control so an
+ * older runner cannot turn the request into a prompt. Only Claude uses text.
  */
 export function runnerdCompactionTurnPayload(provider: string): Record<string, unknown> {
-  if (provider === "codex") return { compact: true };
+  if (provider === "pi_rpc" || provider === "codex") return { compact: true };
   if (provider === "acpx") return { text: "/compact" };
   throw new Error(`Context compaction is not supported by the ${provider} provider`);
 }

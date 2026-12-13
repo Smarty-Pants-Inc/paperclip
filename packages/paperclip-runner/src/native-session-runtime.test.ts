@@ -2192,6 +2192,58 @@ describe("executeNativeSession recovery", () => {
       expect(validatePrpStructuredRunResult(completed.result)).toMatchObject({ ok: true });
     });
 
+    it.each(["verified", "none", "refused", "stale", "duplicate", "local", "receipt crash", "terminal crash"])(
+      "settles Pi maintenance from durable evidence only (%s)", async mode => {
+        const start = vi.fn(async () => ({ turnId: "turn-recovery" }));
+        const session = compactingSession(start);
+        const entry = runnerEvent(2, "context.compacted", {
+          schema: "paperclip.context.compacted.v1", reason: mode === "local" ? "provider" : "manual",
+          compactionId: "cmp_abc", sameSession: true, preTokens: 42000, postTokens: null,
+        });
+        if (mode === "stale") entry.turnId = "different";
+        const journal = [runnerEvent(1, "turn.started")];
+        if (mode === "refused") journal.push(runnerEvent(2, "provider.notice.recorded", { category: "pi_compact_failed" }));
+        else if (mode !== "none") journal.push(entry);
+        if (mode === "duplicate") journal.push(runnerEvent(3, entry.eventType, entry.payload));
+        if (mode !== "receipt crash") journal.push(runnerEvent(journal.length + 1, "turn.completed"));
+        const resumed = mode.endsWith("crash");
+        const committed = resumed ? [...journal] : [];
+        session.events = async function* () { yield* journal; };
+        const run = executeNativeSession({
+          input: { ...input, provider: { kind: "pi_rpc", model: "paperclip/gpt-6.3-astra" },
+            session: { ...input.session, driverKind: "pi_rpc" } },
+          backend: {
+            async descriptor() { return { kind: "mock", name: "compaction", version: "1", capabilities }; },
+            async openSession() { throw new Error("must resume"); },
+            async recoverSession() { return { recovered: true, session }; },
+          },
+          controlPlane: {
+            ...port,
+            async appendEvent(event) {
+              if (event.sourceKind === "runner") committed.push(event);
+              return port.appendEvent(event);
+            },
+            async replayEvents({ afterSourceSeq = 0, sourceInstanceId }) {
+              const events = committed.filter(e => e.sourceInstanceId === sourceInstanceId);
+              return { events: events.slice(afterSourceSeq, afterSourceSeq + 1), highestContiguousSourceSeq: highestContiguous(events) };
+            },
+          },
+          runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
+          persistedSession, sessionCompaction: { requestId: "test-compact" },
+        });
+        if (mode === "receipt crash") {
+          await expect(run).rejects.toThrow("native_context_compaction_indeterminate");
+        } else {
+          const { result } = await run;
+          expect(result.reportedWorkDisposition).toBe("yielded");
+          expect(result.continuation.kind).toBe("same_agent");
+          if (["verified", "terminal crash"].includes(mode)) expect(result.summary).toBe("Context compacted on request.");
+          else expect(result.summary).toContain(mode === "refused" ? "pi_compact_failed" : "pi_compact_unconfirmed");
+        }
+        expect(start).toHaveBeenCalledTimes(resumed ? 0 : 1);
+      },
+    );
+
     it("keeps waiting on its own compaction turn after a restart", async () => {
       const startTurn = vi.fn(async () => ({ turnId: "turn-recovery" }));
       const session = compactingSession(startTurn, "turn-recovery");

@@ -2091,8 +2091,9 @@ export async function applyNativeSessionGoalControl(
 export function sessionCompactionResult(
   input: NativeExecutionInput,
   requestId: string,
+  refusal?: string,
 ): PrpStructuredRunResult {
-  const summary = "Context compacted on request.";
+  const summary = refusal ? `Context not compacted: ${refusal}.` : "Context compacted on request.";
   return {
     schema: "paperclip.run_result.v1",
     reportedWorkDisposition: "yielded",
@@ -2114,7 +2115,7 @@ export function sessionCompactionResult(
     artifacts: [],
     continuation: {
       kind: "same_agent",
-      summary: "The agent's context was compacted; the task continues unchanged.",
+      summary: refusal ? `${summary} The task continues unchanged.` : "The agent's context was compacted; the task continues unchanged.",
       idempotencyKey: `context-compaction:${input.binding.issueId}:${requestId}`,
     },
   };
@@ -2369,6 +2370,52 @@ async function transcriptHighWaterAtOrBelow(
     if (afterSourceSeq === 0) return 0;
   }
   return null;
+}
+
+// A Pi maintenance run owns at most one turn. Its completed terminal keeps
+// the conversation reusable, but by itself says nothing about compaction.
+function indeterminatePiMaintenance(): never {
+  throw new NativeProviderTerminalFailure("native_context_compaction_indeterminate", false,
+    "native_context_compaction_indeterminate: no matching durable terminal; not repeating compaction");
+}
+
+async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourceInstanceId: string,
+  normalizedSessionId: string, signal?: AbortSignal) {
+  let cursor = 0;
+  let terminal: PrpEvent | null = null;
+  let receipt: PrpEvent | null = null;
+  let refusal: string | undefined;
+  let observed = false;
+  let ambiguous = false;
+  const turns = new Set<string>();
+  for (;;) {
+    const page = await port.replayEvents({ runId, sourceInstanceId, afterSourceSeq: cursor, limit: 1_000 }, signal && { signal });
+    if (!page.events.length) break;
+    for (const e of page.events) {
+      if (e.sourceSeq !== ++cursor || cursor > page.highestContiguousSourceSeq || e.sourceKind !== "runner" ||
+          e.sourceInstanceId !== sourceInstanceId || e.runId !== runId || e.normalizedSessionId !== normalizedSessionId) {
+        throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict");
+      }
+      const code = e.payload.category;
+      const warning = e.eventType === "provider.notice.recorded" && typeof code === "string" &&
+        /^pi_compact_(declined|failed|unconfirmed|stopped|native_unavailable)$/.test(code);
+      if (!warning && !isTurnTerminal(e) && !["turn.accepted", "turn.started", "context.compacted"].includes(e.eventType)) continue;
+      observed = true;
+      if (terminal || !e.turnId) ambiguous = true;
+      if (e.turnId) turns.add(e.turnId);
+      if (warning) refusal = code;
+      if (isTurnTerminal(e)) terminal = e;
+      if (e.eventType === "context.compacted") {
+        const p = e.payload;
+        if (receipt || p.schema !== "paperclip.context.compacted.v1" || p.reason !== "manual" || p.sameSession !== true ||
+            typeof p.compactionId !== "string" || !/^cmp_[a-zA-Z0-9_-]{1,124}$/.test(p.compactionId) ||
+            typeof p.preTokens !== "number" || !Number.isSafeInteger(p.preTokens) || p.preTokens < 0 || p.postTokens !== null) ambiguous = true;
+        receipt = e;
+      }
+    }
+  }
+  if (ambiguous || turns.size !== 1 || (!receipt && !refusal) || (receipt && refusal)) refusal = "pi_compact_unconfirmed";
+  return { terminal, observed, refusal };
 }
 
 async function replayCheckpointedTurnTerminal(input: {
@@ -2705,6 +2752,7 @@ export async function executeNativeSession(
       persistedSession.identity.sessionId !== input.session.normalizedSessionId)
   )
     throw new Error("native_session_checkpoint_binding_mismatch");
+  const piMaintenance = input.provider.kind === "pi_rpc" ? options.sessionCompaction : undefined;
   const existingIdentity = options.existingSession?.identity() ?? null;
   if (
     existingIdentity &&
@@ -2966,7 +3014,7 @@ export async function executeNativeSession(
         options.replaceAfterConfirmedProviderStateLoss === true &&
         !("homeMode" in input && input.homeMode === "preconfigured") &&
         runnerProvedSavedStateGone(providerRecoveryCheckpoint, recovery, Boolean(checkpointedInterruption));
-      if (!replacementAllowed && !governedWaitFollowUpLostState && !confirmedStateLoss) {
+      if (piMaintenance || (!replacementAllowed && !governedWaitFollowUpLostState && !confirmedStateLoss)) {
         if (recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE) {
           throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions));
         }
@@ -3018,6 +3066,7 @@ export async function executeNativeSession(
     }
   }
   if (session === null) {
+    if (piMaintenance) throw new Error("native_context_compaction_unavailable: cannot compact a new Pi session");
     // A fresh provider session is part of admission. Prove that it exists
     // before opening durable run state because ControlPlanePort intentionally
     // exposes no rollback for an admitted run.
@@ -3387,6 +3436,21 @@ export async function executeNativeSession(
               completedSemanticResultTurnId(completionSnapshot),
           }
         : null;
+    const journal = (signal?: AbortSignal) => piMaintenanceJournal(
+      options.controlPlane, input.binding.runId, options.runnerInstanceId, normalizedSessionId, signal,
+    );
+    const prior = piMaintenance ? await journal() : null;
+    let maintenanceTurn = recoveredActiveTurnId ?? persistedSession?.activeTurnId ?? persistedSession?.terminalTurns?.at(-1)?.turnId;
+    if (prior) {
+      // A saved semantic result is not a native receipt. An interrupted run
+      // either follows the original live turn, adopts its durable terminal,
+      // or stops here. Never submit a second compact across this cut.
+      if (governedWait || (!prior.terminal && !adoptedProviderTerminal && !recoveredActiveTurnId &&
+          (prior.observed || maintenanceTurn || completed))) {
+        indeterminatePiMaintenance();
+      }
+      completed = null;
+    }
     if (!completed) {
       // A recovered driver is authoritative about whether a provider turn is
       // still active. In particular, drivers normalize the checkpoint race
@@ -3477,7 +3541,7 @@ export async function executeNativeSession(
           (isNativePiConversation(input) || savedConversationResult !== null)
         ? replayedConversationTerminal : null;
       const recoveryTerminal =
-        replayedDisposition?.terminal ?? dispositionFallback ?? conversationTerminal;
+        prior?.terminal ?? replayedDisposition?.terminal ?? dispositionFallback ?? conversationTerminal;
       const awaitedTurnId = persistedSession?.terminalTurns?.at(-1)?.turnId ?? null;
       const awaitedTerminal = recovered && recoveredSnapshot.awaitingProviderTurn === true && !recoveredActiveTurnId &&
           !recoveredSnapshot.semanticResult && !governedWait && !checkpointedDispositionTerminal && awaitedTurnId !== null
@@ -3549,7 +3613,7 @@ export async function executeNativeSession(
       // that later rejection becomes process-fatal under Node's strict policy.
       void consuming.catch(() => undefined);
       try {
-        const shouldStartFreshTurn = !governedWait && (
+        const shouldStartFreshTurn = !prior?.terminal && !governedWait && (
           !recovered ||
           (!recoveredActiveTurnId &&
             !adoptedProviderTerminal &&
@@ -3575,14 +3639,17 @@ export async function executeNativeSession(
               "native_context_compaction_unavailable: the agent has no idle resumed session to compact",
             );
           }
-          if (shouldStartFreshTurn) await session.startTurn({
-            message: { role: "user", text: "" },
-            continuation: true,
-            compact: true,
-            ...(options.sessionCompaction.contextTokensBefore === undefined
-              ? {}
-              : { contextTokensBefore: options.sessionCompaction.contextTokensBefore }),
-          });
+          if (shouldStartFreshTurn) {
+            const turn = await session.startTurn({
+              message: { role: "user", text: "" },
+              continuation: true,
+              compact: true,
+              ...(options.sessionCompaction.contextTokensBefore === undefined
+                ? {}
+                : { contextTokensBefore: options.sessionCompaction.contextTokensBefore }),
+            });
+            maintenanceTurn = turn.turnId;
+          }
           await checkpoint();
         } else if (options.sessionGoalControl) {
           // Explicit controls remain authoritative after controller loss. In
@@ -3702,6 +3769,14 @@ export async function executeNativeSession(
     const preparedFinalization = await finalizeWithin({
       timeoutMs: finalizationTimeoutMs,
       operation: async (signal) => {
+        if (piMaintenance && consumed.event?.eventType === "turn.completed") {
+          const { terminal, refusal } = await journal(signal);
+          if (terminal?.eventType !== "turn.completed" || terminal.sourceEventId !== consumed.event.sourceEventId ||
+              !terminal.turnId || terminal.turnId !== consumed.event.turnId || (maintenanceTurn && terminal.turnId !== maintenanceTurn)) {
+            indeterminatePiMaintenance();
+          }
+          consumed.governedResult = sessionCompactionResult(input, piMaintenance.requestId, refusal);
+        }
         let settledCompletion = completed;
         if (settledCompletion === null) {
           const terminalEvent = consumed.event;
