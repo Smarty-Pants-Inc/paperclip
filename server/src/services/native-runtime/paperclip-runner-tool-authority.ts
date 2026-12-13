@@ -1374,8 +1374,13 @@ export class PaperclipRunnerToolAuthority {
       case "list_agents": {
         // One page in ascending ID order, so the result stays within one tool reply in a company of any size.
         const limit = boundedLimit(input.limit, 50, 200);
-        const cursor = input.cursor === undefined ? null : requiredUuid(input.cursor).toLowerCase();
+        // The cursor is an agent ID that this tool returned. Agent IDs can be any GUID, not only RFC versions 1-5.
+        const cursor = input.cursor === undefined ? null : requiredString(input.cursor).toLowerCase();
+        if (cursor !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(cursor)) {
+          throw new Error("paperclip_runner_tool_input_invalid");
+        }
         const query = typeof input.query === "string" ? input.query.trim() : "";
+        if (query.includes("\0")) throw new Error("paperclip_runner_tool_input_invalid");
         const pattern = `%${query.replace(/[\\%_]/g, "\\$&")}%`;
         const rows = await this.db.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
           role: agents.role, title: agents.title, status: agents.status, reportsTo: agents.reportsTo,
