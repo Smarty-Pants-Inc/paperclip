@@ -9,6 +9,7 @@ import type {
 import { issuesApi } from "@/api/issues";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { queryKeys } from "@/lib/queryKeys";
+import { invalidateAfterInFlightRead } from "@/lib/reread-after-joined-invalidation";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -79,7 +80,11 @@ export function useRunnerGoalControl(issueId: string | null, agentId: string | n
   });
 
   useCompanyLiveEvent((event) => {
-    if (event.type === "heartbeat.run.queued" || event.type === "heartbeat.run.status") {
+    // The server ties a run to this task (runtime selection) after the claim's
+    // status event, and publishes no run event for that. The agent's turn
+    // starting comes after it, so read once more then if the run is not shown.
+    const turnStarted = event.type === "heartbeat.run.startup_stage" && event.payload.stage === null;
+    if (event.type === "heartbeat.run.queued" || event.type === "heartbeat.run.status" || turnStarted) {
       // A run starting or ending changes `activeRunId` and the derived
       // "continuing" label without a goal revision. Queued and claimed events
       // carry no issue ID, so only another issue's ID rules a run out.
@@ -87,7 +92,9 @@ export function useRunnerGoalControl(issueId: string | null, agentId: string | n
       if (current?.goal?.status !== "active" || event.payload.agentId !== current.agentId) return;
       const runIssueId = event.payload.issueId;
       if (typeof runIssueId === "string" && runIssueId !== current.issueId) return;
-      void queryClient.invalidateQueries({ queryKey: key, exact: true }, { cancelRefetch: false });
+      if (turnStarted && event.payload.runId === current.activeRunId) return;
+      // A read already in flight can predate this run change: read again after it.
+      void invalidateAfterInFlightRead(queryClient, key);
       return;
     }
     if (event.type !== "agent.session.goal.changed") return;
