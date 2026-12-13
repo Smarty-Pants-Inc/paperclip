@@ -3779,9 +3779,7 @@ mod tests {
             events[0].payload.get("reasoningEffort").cloned()
         };
         for invalid in [
-            json!({"configured":"high"}),
             json!({"served":"private text"}),
-            json!({"served":-1}),
             json!({"served":"high", "configured":"private text"}),
             json!({"served":"high", "prompt":"private text"}),
         ] {

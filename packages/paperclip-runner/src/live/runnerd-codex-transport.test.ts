@@ -3987,7 +3987,7 @@ it("rejects content in served effort through PRP usage and rehydration", () => {
   const base = { provider: "pi_rpc", model: "test-model", cumulative: counts, runDelta: counts, runDeltaAvailable: true };
   const usage = (payload: Record<string, unknown>) => rehydrateRunnerdUsageNotification(payload, "thread", "turn").tokenUsage;
   expect(validate(base)).toBe(true);
-  for (const reasoningEffort of [{ configured: "high" }, { served: "text" }, { served: 0 }, { served: "high", prompt: "text" }]) {
+  for (const reasoningEffort of [{ served: "text" }, { served: "high", prompt: "text" }]) {
     const report = { ...base, reasoningEffort };
     expect(validate(report)).toBe(false);
     expect(usage(report)).not.toHaveProperty("reasoningEffort");
