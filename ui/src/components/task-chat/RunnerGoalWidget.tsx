@@ -7,7 +7,7 @@ import type {
   RunnerGoalProjection,
 } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
-import { useCompanyLiveEvent } from "@/context/LiveUpdatesProvider";
+import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -43,8 +43,9 @@ function formatTokens(tokens: number) {
   return tokens >= 1_000 ? `${(tokens / 1_000).toFixed(tokens >= 10_000 ? 0 : 1)}k` : String(tokens);
 }
 
-export function useRunnerGoalControl(issueId: string | null, agentId: string | null) {
+export function useRunnerGoalControl(issueId: string | null, agentId: string | null, companyId?: string | null) {
   const queryClient = useQueryClient();
+  const connected = useHasCompanyLiveConnection(companyId);
   const [expanded, setExpanded] = useState(false);
   const [dialog, setDialog] = useState<{
     action: "edit" | "replace";
@@ -64,7 +65,10 @@ export function useRunnerGoalControl(issueId: string | null, agentId: string | n
     enabled: Boolean(issueId),
     refetchOnReconnect: true,
     refetchOnWindowFocus: true,
-    refetchInterval: (state) => state.state.data?.goal?.status === "active" ? 30_000 : false,
+    // The socket pushes every revisioned goal change, socket open and reconnect
+    // reconcile this query, and run events below cover `activeRunId`. Poll only
+    // while the company socket is closed.
+    refetchInterval: (state) => !connected && state.state.data?.goal?.status === "active" ? 30_000 : false,
   });
   const mutation = useMutation({
     mutationFn: (request: RunnerGoalActionRequest) => issuesApi.actOnRunnerGoal(issueId!, request),
@@ -75,6 +79,17 @@ export function useRunnerGoalControl(issueId: string | null, agentId: string | n
   });
 
   useCompanyLiveEvent((event) => {
+    if (event.type === "heartbeat.run.queued" || event.type === "heartbeat.run.status") {
+      // A run starting or ending changes `activeRunId` and the derived
+      // "continuing" label without a goal revision. Queued and claimed events
+      // carry no issue ID, so only another issue's ID rules a run out.
+      const current = queryClient.getQueryData<RunnerGoalProjection>(key);
+      if (current?.goal?.status !== "active" || event.payload.agentId !== current.agentId) return;
+      const runIssueId = event.payload.issueId;
+      if (typeof runIssueId === "string" && runIssueId !== current.issueId) return;
+      void queryClient.invalidateQueries({ queryKey: key, exact: true }, { cancelRefetch: false });
+      return;
+    }
     if (event.type !== "agent.session.goal.changed") return;
     const next = event.payload as unknown as RunnerGoalProjection;
     if (next.issueId !== issueId || (agentId && next.agentId !== agentId)) return;
