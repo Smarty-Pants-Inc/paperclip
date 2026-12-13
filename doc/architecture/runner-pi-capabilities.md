@@ -3,10 +3,11 @@
 ## Current profile identity
 
 Pi runs as **profile 37** on `pi-acp` 0.0.33 with the source build
-`1.10.0-snapshot.50c8fb1c0bd2`. This is an unreleased upstream Pi snapshot
-at commit `50c8fb1c0bd216cc29052a6ef12db3efd4ff7e61`, past tag `v1.10.0`,
-not the npm 1.10.0 release. The archives retain their upstream package
-versions, but the `@earendil-works/pi-coding-agent` archive has a different
+`1.10.0-snapshot.50c8fb1c0bd2`. This unreleased snapshot is commit
+`50c8fb1c0bd216cc29052a6ef12db3efd4ff7e61`: upstream Pi `a7a798eb`
+(beyond the 1.10.0 tag) plus three changes on our fork. It is not the npm
+1.10.0 release. The archives retain their upstream package versions, but
+the `@earendil-works/pi-coding-agent` archive has a different
 SHA-512 checksum (`fz8SNyE6…` here, `9300XHCA…` on npm). The qualification
 ID identifies the snapshot. Its `commandDigest` attests the snapshot label,
 wrapper version, Node version and complete distribution closure for each
