@@ -180,6 +180,7 @@ async function main() {
       head: { type: 'string', multiple: true },
       'min-age-days': { type: 'string' },
       report: { type: 'string' },
+      'require-eligible': { type: 'boolean', default: false },
     },
   });
   const minAgeDays = Number(values['min-age-days']);
@@ -196,6 +197,7 @@ async function main() {
   console.log(report);
   if (values.report) writeFileSync(values.report, report);
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `eligible=${result.eligible}\n`);
+  if (values['require-eligible'] && !result.eligible) process.exitCode = 1;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
