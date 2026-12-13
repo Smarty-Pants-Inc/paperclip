@@ -3445,10 +3445,21 @@ mod tests {
     }
 
     #[test]
-    fn compaction_receipt_can_omit_unmeasured_counts() {
+    fn compaction_counts_allow_numbers_and_null_but_redact_content() {
         let mut payload = json!({"schema":"paperclip.context.compacted.v1", "reason":"manual",
             "compactionId":"cmp_one", "sameSession":true, "preTokens":100, "postTokens":25});
         for key in ["postTokens", "preTokens"] {
+            assert_eq!(sanitize_value(&json!({key: 12})), json!({key: 12}));
+            for value in [
+                json!("plain-provider-secret"),
+                json!({"value":"secret"}),
+                json!(["secret"]),
+            ] {
+                assert_eq!(
+                    sanitize_value(&json!({key: value})),
+                    json!({key: "[REDACTED]"})
+                );
+            }
             payload[key] = Value::Null;
             let stored = preserve_bounded_display_content(
                 "context.compacted",
@@ -3471,8 +3482,6 @@ mod tests {
             json!({"inputTokens": "[REDACTED]"})
         );
         for key in [
-            "preTokens",
-            "postTokens",
             "cachedReadTokens",
             "cachedWriteTokens",
             "thoughtTokens",
