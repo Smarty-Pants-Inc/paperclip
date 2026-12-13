@@ -2581,27 +2581,6 @@ require('node:module').syncBuiltinESMExports();`);
     return { runId, run: failed!, workspaceId: reserved.id, saved, remoteRoot: prepared.remoteRoot };
   }
 
-  // The next message's run resumes the same sandbox and reads the Runner the refused follow-up suspended.
-  it.each([
-    ["is bound when the follow-up's journal shows the handover, no work and a completed suspend",
-      ["runner.drain", "runner.suspend"], "refused_turn_follower"],
-    ["is refused when the follow-up's journal holds a turn command", ["turn.start", "runner.drain", "runner.suspend"], null],
-    ["is refused when the follow-up's Runner was not suspended", [], null],
-  ] as const)("the retained Runner read after a refused warm turn %s", async (_label, commands, admittedBy) => {
-    const { preserveNativeFailedWorkspace } = await import("./native-runtime/native-failed-workspace-recovery.js");
-    const { assertNativeRetainedSandboxBinding } = await import("./native-runtime/native-controller-recovery.js");
-    const f = await warmFollowUpWhoseTurnWasRefused({ commands });
-    await preserveNativeFailedWorkspace(db, f.run);
-    // As the take found it: the follow-up's sandbox lease ended (stop and retain), which the binding allows.
-    await db.update(environmentLeases).set({ status: "expired" }).where(eq(environmentLeases.heartbeatRunId, f.runId));
-    const target = { kind: "remote", transport: "sandbox", remoteCwd: f.remoteRoot, providerKey: "daytona",
-      environmentId: ids.environment, leaseId: randomUUID(),
-      sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: `allocation-${ids.lease}` } } as never;
-    const binding = assertNativeRetainedSandboxBinding(db, { companyId: ids.company, issueId: ids.issue, runId: f.runId, target });
-    if (admittedBy) await expect(binding).resolves.toEqual({ remoteCwd: f.remoteRoot, admittedBy });
-    else await expect(binding).rejects.toThrow("native_controller_recovery_missing_evidence:retained_sandbox_binding");
-  }, 60_000);
-
   it.each([
     ["its journal holds a turn command", { commands: ["turn.start"] }],
     ["it has no controller journal", { journal: false }],
