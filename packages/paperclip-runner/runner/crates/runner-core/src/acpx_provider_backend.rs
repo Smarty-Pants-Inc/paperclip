@@ -7114,10 +7114,7 @@ mod tests {
         };
         let mut state = AcpxDurableState::new(desc, tools, profile.canonical_digest().unwrap());
         state.lifecycle = "suspended".to_owned();
-        state.identity = Some(AcpxProviderSessionIdentity {
-            pi_thinking_level: state.descriptor.pi_thinking_level,
-            ..identity
-        });
+        state.identity = Some(identity);
         let config = test_config(&directory, Some(profile));
         let mut executor = AcpxCommandExecutor::with_runner_config(&directory, &config);
         executor.state = Some(state);
@@ -7255,15 +7252,8 @@ mod tests {
     fn interrupted_turn_after_runner_upgrade(
         label: &str,
     ) -> (PathBuf, DurableRunnerConfig, PathBuf) {
-        interrupted_agent_turn_after_upgrade(label, "claude")
-    }
-
-    #[cfg(unix)]
-    fn interrupted_agent_turn_after_upgrade(
-        label: &str,
-        agent: &str,
-    ) -> (PathBuf, DurableRunnerConfig, PathBuf) {
-        let (directory, mut config, _, saved) = settled_session_after_runner_upgrade(label, agent);
+        let (directory, mut config, _, saved) =
+            settled_session_after_runner_upgrade(label, "claude");
         config.run_id = "run-1".to_owned();
         config.turn_id = "turn-1".to_owned();
         config.item_id = "item-1".to_owned();
@@ -7620,7 +7610,7 @@ mod tests {
     #[test]
     fn a_session_saved_by_the_previous_agent_runtime_is_refused_by_name() {
         let mut cases = Vec::new();
-        for (agent, runtime) in [("claude", "0.3.286"), ("codex", "0.160.0"), ("pi", "1.7.0")] {
+        for (agent, runtime) in [("claude", "0.3.286"), ("codex", "0.160.0")] {
             let (directory, config, _, _) =
                 settled_session_after_runner_upgrade(&format!("previous-runtime-{agent}"), agent);
             cases.push((agent, runtime, directory, config));
@@ -7628,20 +7618,43 @@ mod tests {
         let (directory, config, _) =
             interrupted_turn_after_runner_upgrade("previous-runtime-mid-turn");
         cases.push(("claude mid-turn", "0.3.286", directory, config));
+
+        // Reuse the Claude fixtures' launch paths and lifecycle, but bind Pi's
+        // descriptor and session identity together before changing the release.
+        const PI: &str = "pi";
+        const PI_MID_TURN: &str = "pi mid-turn";
+        let (directory, config, _, _) =
+            settled_session_after_runner_upgrade("previous-runtime-pi", "claude");
+        cases.push((PI, "1.7.0", directory, config));
         let (directory, config, _) =
-            interrupted_agent_turn_after_upgrade("previous-pi-runtime-mid-turn", "pi");
-        cases.push(("pi mid-turn", "1.7.0", directory, config));
+            interrupted_turn_after_runner_upgrade("previous-pi-runtime-mid-turn");
+        cases.push((PI_MID_TURN, "1.7.0", directory, config));
+
         for (label, runtime, directory, config) in cases {
             let state_path = directory.join(ACPX_PROVIDER_STATE_FILE);
             let mut prior: AcpxDurableState =
                 serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-            prior.descriptor.agent_runtime_version = Some(runtime.into());
-            if prior.descriptor.agent == "pi" {
+            if matches!(label, PI | PI_MID_TURN) {
+                prior.descriptor = AcpxProviderDescriptor {
+                    sidecar_command: prior.descriptor.sidecar_command,
+                    sidecar_args: prior.descriptor.sidecar_args,
+                    runtime_directory: prior.descriptor.runtime_directory,
+                    cwd: prior.descriptor.cwd,
+                    ..serde_json::from_value(descriptor("pi")).unwrap()
+                };
+                let identity = prior.identity.as_mut().unwrap();
+                identity.pi_thinking_level = prior.descriptor.pi_thinking_level;
+                identity.profile_digest = prior.descriptor.command_digest.clone();
+                prior
+                    .validate(&context(), &prior.launch_profile_digest)
+                    .unwrap();
+
                 let digest =
                     "sha256:7ae4ee8a0428c609c529c731aff30ca51c77d4ec2f4f02629a4dfb14ee77aaab";
                 prior.descriptor.command_digest = digest.into();
                 prior.identity.as_mut().unwrap().profile_digest = digest.into();
             }
+            prior.descriptor.agent_runtime_version = Some(runtime.into());
             fs::write(&state_path, serde_json::to_vec(&prior).unwrap()).unwrap();
             let retained = fs::read(&state_path).unwrap();
 
