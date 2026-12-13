@@ -2196,7 +2196,7 @@ describe("executeNativeSession recovery", () => {
       ["verified"], ["attached"], ["gap"], ["none"], ["refused"], ["stale"], ["duplicate"], ["local"],
       ["receipt crash"], ["terminal crash"], ["own 3 terminal crash", "3"], ["own 1 gap", "1"],
       ["checkpoint"], ["checkpoint first gap"], ["checkpoint later gap"], ["checkpoint wrong session"],
-      ["checkpoint receipt crash"], ["checkpoint terminal crash"],
+      ["checkpoint receipt crash"], ["checkpoint terminal crash"], ["cold rebind"],
       ["checkpoint own 34 terminal crash", "34", "turn-recovery"], ["checkpoint own 36 terminal crash", "36"],
     ])(
       "settles Pi maintenance from durable evidence only (%s)", async (mode, own?: string, activeTurnId?: string) => {
@@ -2218,10 +2218,10 @@ describe("executeNativeSession recovery", () => {
         if (attached) journal.unshift(runnerEvent(offset, "run.attached", { runId: identity.runId, sameSession: true }));
         if (mode === "checkpoint first gap" || mode === "own 1 gap") journal.shift();
         if (mode === "gap" || mode === "checkpoint later gap") journal.splice(1, 1);
-        // Server restart: rebind at 33 without an attach. A second interruption
-        // restores this run's own cursor, not the previous run's checkpoint.
+        // A warm rebind starts at 33 even after another interruption. A cold rebind resets both cursors.
         const saved = {
           ...persistedSession, ...(checkpoint && { runStartCursor: "33" }),
+          ...(mode === "cold rebind" && { runStartCursor: null }),
           cursor: own ?? (checkpoint ? "33" : null), activeTurnId: activeTurnId ?? null,
         };
         const resumed = mode.endsWith("crash") || mode === "own 1 gap";
@@ -2270,7 +2270,7 @@ describe("executeNativeSession recovery", () => {
           if (checkpoint && own) expect([...starts]).toEqual(["33"]);
           expect(result.reportedWorkDisposition).toBe("yielded");
           expect(result.continuation?.kind).toBe("same_agent");
-          if (["verified", "attached", "checkpoint"].includes(mode) || mode.endsWith("terminal crash")) {
+          if (["verified", "attached", "checkpoint", "cold rebind"].includes(mode) || mode.endsWith("terminal crash")) {
             expect(result.summary).toBe("Context compacted on request.");
           } else expect(result.summary).toContain(mode === "refused" ? "pi_compact_failed" : "pi_compact_unconfirmed");
         }

@@ -1771,6 +1771,19 @@ const recoveryFakeCodex = resolve(
 );
 
 describe("rebindNativeSessionCheckpoint", () => {
+  it("starts a cold Pi run at event one after a warm compaction", () => {
+    const prior = previousRun(), current = execution(currentRunId);
+    for (const value of [prior.runnerProfileJson.nativeExecutionInput, current]) {
+      value.provider = { kind: "pi_rpc", model: "fixture/model" };
+      value.session.driverKind = "pi_rpc";
+    }
+    const checkpoint = prior.runnerProfileJson.sessionCheckpoint;
+    Object.assign(checkpoint, { driverKind: "pi_rpc", cursor: "36", runStartCursor: "33" });
+    const rebound = rebindNativeSessionCheckpoint({ previousRun: prior, currentExecution: current });
+    expect(rebound).toMatchObject({ identity: { runId: currentRunId }, cursor: null, runStartCursor: null });
+    expect(checkpoint).toMatchObject({ cursor: "36", runStartCursor: "33" });
+  });
+
   it.each([false, true])("continuous Pi MCP remains a capability-gated refresh (%s)", toolRefreshOnResume => {
     const prior = execution(previousRunId), current = execution(currentRunId);
     for (const value of [prior, current]) {
