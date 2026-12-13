@@ -45,7 +45,7 @@ import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
 import {
-  ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, resolveExecutionRunAdapterConfig,
+  ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
 } from "./run-preparation.js";
 import { buildExecutionWorkspaceConfigSnapshot, stripWorkspaceRuntimeFromExecutionRunConfig } from "./workspaces.js";
@@ -484,7 +484,19 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const [preparedSkills, preparedAssignments, preparedInstructions] = await Promise.allSettled([
     skillsPreparation,
     assignmentsPreparation,
-    assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
+    assignmentsPreparation.then(() => time("configuration_connection_instructions", async () => {
+      // Tell the run about a permitted connection the left-out rule drops for its health. Optional
+      // context: a failed read leaves the notice out and never stops the run.
+      const leftOutForHealth = preconfiguredHome ? [] : await connectionsLeftOutForHealth({ db, agent, runId: run.id })
+        .catch((error) => {
+          logger.warn({ err: error, runId: run.id }, "Connections left out for their health could not be read; the run continues without the notice");
+          return [];
+        });
+      const binding = { companyId: agent.companyId, agentId: agent.id, runId: run.id };
+      return leftOutForHealth.length
+        ? resolveAssignedConnectionInstructionsForRun(db, binding, { leftOutForHealth })
+        : resolveAssignedConnectionInstructionsForRun(db, binding);
+    })),
   ]);
   if (preparedSkills.status === "rejected") throw preparedSkills.reason;
   if (preparedAssignments.status === "rejected") throw preparedAssignments.reason;

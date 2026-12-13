@@ -43,6 +43,15 @@ export function composeConnectionInstructions(
   return { text, digest: createHash("sha256").update(text).digest("hex") };
 }
 
+/** The run's notice for a permitted connection the left-out rule dropped for its health at run start. */
+export function connectionLeftOutForHealthNotice(healthStatus: string, healthMessage: string | null): string {
+  const message = healthMessage?.trim();
+  const shown = message && message.length > 200 ? `${message.slice(0, 199)}…` : message;
+  return `left out of this run because its health read ${healthStatus} at run start${shown ? ` (${JSON.stringify(shown)})` : ""}. `
+    + "Its tools are not in this run. If connections_search now reports it ready, call connection_request for it; "
+    + "a continuation with its tools is queued.";
+}
+
 /** Freeze server-owned delivery for this turn, overwriting untrusted wake/config fields. */
 export async function prepareConnectionInstructionDelivery(input: {
   resolve: () => Promise<ConnectionInstructionsSnapshot | null>;
