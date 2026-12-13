@@ -33,7 +33,7 @@ import {
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
-import { resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
+import { hasAssignedMcpGateway, resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
 import { applyMcpConnectionSkills } from "../mcp-skill-runtime.js";
 import { recordFailedSkillPreparation, type NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
 import { collectRunFailureSecretValues } from "../run-failure-diagnostics.js";
@@ -487,15 +487,13 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     assignmentsPreparation.then(() => time("configuration_connection_instructions", async () => {
       // Tell the run about a permitted connection the left-out rule drops for its health. Optional
       // context: a failed read leaves the notice out and never stops the run.
-      const leftOutForHealth = preconfiguredHome ? [] : await connectionsLeftOutForHealth({ db, agent, runId: run.id })
+      const leftOutForHealth = preconfiguredHome || !hasAssignedMcpGateway(db) ? [] : await connectionsLeftOutForHealth({ db, agent, runId: run.id })
         .catch((error) => {
           logger.warn({ err: error, runId: run.id }, "Connections left out for their health could not be read; the run continues without the notice");
           return [];
         });
       const binding = { companyId: agent.companyId, agentId: agent.id, runId: run.id };
-      return leftOutForHealth.length
-        ? resolveAssignedConnectionInstructionsForRun(db, binding, { leftOutForHealth })
-        : resolveAssignedConnectionInstructionsForRun(db, binding);
+      return { snapshot: await resolveAssignedConnectionInstructionsForRun(db, binding), leftOutForHealth };
     })),
   ]);
   if (preparedSkills.status === "rejected") throw preparedSkills.reason;
@@ -535,7 +533,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     mcpAppContext: await mcpAppContextPreparation,
   };
   let runtimeConfig = await prepareConnectionInstructionDelivery({
-    resolve: async () => preparedInstructions.value,
+    resolve: async () => preparedInstructions.value.snapshot,
+    leftOutForHealth: preparedInstructions.value.leftOutForHealth,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
   const agentIdentity = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)

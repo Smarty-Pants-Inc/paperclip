@@ -37,7 +37,7 @@ import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
 import { currentConnectionToolDefinition } from "./connectors/paperclip-defined-tools.js";
-import { composeConnectionInstructions, connectionLeftOutForHealthNotice } from "./connection-instructions.js";
+import { composeConnectionInstructions } from "./connection-instructions.js";
 import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
 import {
@@ -11888,7 +11888,7 @@ export function createToolGatewayService(
             permittedNeedAttentionCount: needAttention.length,
             permittedNeedAttentionConnections: needAttention,
           },
-        });
+        }).catch(() => logger.warn({ runId: input.runId }, "Could not record the connection health diagnostic; continuing tool delivery"));
       }
     },
 
@@ -12457,19 +12457,12 @@ export function createToolGatewayService(
     },
 
     /** Standing instructions keep discovery policy and require the run's grant. */
-    async resolveConnectionInstructionsForRun(
-      binding: { companyId: string; agentId: string; runId: string },
-      options: { leftOutForHealth?: ReadonlyArray<{ id: string; name: string; healthStatus: string; healthMessage: string | null }> } = {},
-    ) {
-      // The run is told when the left-out rule dropped a permitted, installed connection for its health.
-      const healthOmissions = (options.leftOutForHealth ?? []).map(({ id, name, healthStatus, healthMessage }) => ({
-        id, name, reason: connectionLeftOutForHealthNotice(healthStatus, healthMessage),
-      }));
+    async resolveConnectionInstructionsForRun(binding: { companyId: string; agentId: string; runId: string }) {
       const candidates = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true),
         eq(toolConnections.status, "active"), sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
       ));
-      if (!candidates.length) return healthOmissions.length ? composeConnectionInstructions([], healthOmissions) : null;
+      if (!candidates.length) return null;
       const runContext = await resolveRunContext(binding);
       const session = await captureSessionIdentity({
         ...binding, ...runContext, id: randomUUID(), token: "", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
@@ -12510,7 +12503,7 @@ export function createToolGatewayService(
           }
         }
       }
-      return composeConnectionInstructions(sources, [...omissions, ...healthOmissions]);
+      return composeConnectionInstructions(sources, omissions);
     },
 
     /**

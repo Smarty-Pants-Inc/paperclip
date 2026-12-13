@@ -39,12 +39,15 @@ export function composeConnectionInstructions(
     sections.push(`## Unavailable connection instructions\n\n${notices.join("\n")}`);
   }
   if (!sections.length) return null;
-  const text = sections.join("\n\n");
+  return instructionSnapshot(sections.join("\n\n"));
+}
+
+function instructionSnapshot(text: string): ConnectionInstructionsSnapshot {
   return { text, digest: createHash("sha256").update(text).digest("hex") };
 }
 
 /** The run's notice for a permitted connection the left-out rule dropped for its health at run start. */
-export function connectionLeftOutForHealthNotice(healthStatus: string, healthMessage: string | null): string {
+function connectionLeftOutForHealthNotice(healthStatus: string, healthMessage?: string | null): string {
   const message = healthMessage?.trim();
   const shown = message && message.length > 200 ? `${message.slice(0, 199)}…` : message;
   return `left out of this run because its health read ${healthStatus} at run start${shown ? ` (${JSON.stringify(shown)})` : ""}. `
@@ -55,16 +58,25 @@ export function connectionLeftOutForHealthNotice(healthStatus: string, healthMes
 /** Freeze server-owned delivery for this turn, overwriting untrusted wake/config fields. */
 export async function prepareConnectionInstructionDelivery(input: {
   resolve: () => Promise<ConnectionInstructionsSnapshot | null>;
+  leftOutForHealth?: ReadonlyArray<Pick<ToolConnection, "name" | "healthStatus" | "healthMessage">>;
   context: Record<string, unknown>;
   config: Record<string, unknown>;
   native: boolean;
 }): Promise<Record<string, unknown>> {
   const snapshot = await input.resolve();
   const wake = input.context.paperclipWake;
-  input.context.connectionInstructions = snapshot;
+  // Only standing instructions identify the native session. Health changes belong
+  // to this turn's wake; legacy adapters also read the combined text directly.
+  let turn = input.native ? null : snapshot;
+  if (input.leftOutForHealth?.length) {
+    const notices = input.leftOutForHealth.map(({ name, healthStatus, healthMessage }) =>
+      `- ${JSON.stringify(name)}: ${connectionLeftOutForHealthNotice(healthStatus, healthMessage)}`);
+    turn = instructionSnapshot([turn?.text, `## Connections left out of this run\n\n${notices.join("\n")}`].filter(Boolean).join("\n\n"));
+  }
+  input.context.connectionInstructions = input.native ? snapshot : turn;
   input.context.paperclipWake = {
     ...(wake && typeof wake === "object" && !Array.isArray(wake) ? wake : {}),
-    connectionInstructions: input.native ? null : snapshot,
+    connectionInstructions: turn,
   };
   return { ...input.config, paperclipConnectionInstructions: snapshot };
 }
