@@ -715,12 +715,17 @@ fn pi_context_usage(params: &Value) -> Option<Value> {
 
 // The generic Codex mapper fabricates a thread:turn id. For Pi, never
 // promote an unbound, malformed or content-bearing notification to a divider.
-fn pi_manual_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
+fn pi_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
+    // The original four-field notification is reserved for confirmed manual RPCs.
+    let reason = match (params.as_object()?.len(), params.get("trigger")) {
+        (4, None) => "manual",
+        (5, Some(trigger)) if trigger == "automatic" => "context_window",
+        _ => return None,
+    };
     let id = params.get("compactionId")?.as_str()?;
     let suffix = id.strip_prefix("cmp_")?;
     let before = params.get("preTokens")?.as_u64()?;
-    if params.as_object()?.len() != 4
-        || suffix.is_empty()
+    if suffix.is_empty()
         || id.len() > 128
         || !suffix
             .bytes()
@@ -733,7 +738,7 @@ fn pi_manual_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
         event_type: "context.compacted".into(),
         priority: EventPriority::P1,
         // Pi's post-compact estimate isn't a provider measurement.
-        payload: json!({"schema":"paperclip.context.compacted.v1", "reason":"manual",
+        payload: json!({"schema":"paperclip.context.compacted.v1", "reason":reason,
             "compactionId":id, "sameSession":true, "preTokens":before, "postTokens":null}),
     })
 }
@@ -886,7 +891,7 @@ fn normalize_provider_notification(
                 .is_some_and(|id| params["turnId"] == *id);
         if provider == "pi_rpc" && method == "thread/compacted" {
             return Ok(if bound_pi_turn {
-                pi_manual_compaction(params).into_iter().collect()
+                pi_compaction(params).into_iter().collect()
             } else {
                 vec![]
             });
@@ -7790,6 +7795,35 @@ done
         state.active_provider_turn_id = Some("turn-1".to_owned());
         state.lifecycle = "turn_active".to_owned();
         state
+    }
+
+    #[test]
+    fn pi_automatic_compaction_keeps_native_identity_without_claiming_manual_success() {
+        let mut state = opencode_result_state();
+        state.config.provider = "pi_rpc".into();
+        let params = json!({"threadId":"thread-1", "turnId":"turn-1", "compactionId":"cmp_abc",
+            "preTokens":829905, "trigger":"automatic"});
+        let mut receive =
+            |p: &Value| normalize_provider_notification(&mut state, "thread/compacted", p).unwrap();
+        for (key, value) in [
+            ("turnId", json!("other")),
+            ("threadId", json!("other")),
+            ("trigger", json!("unknown")),
+            ("summary", json!("not public")),
+            ("preTokens", Value::Null),
+        ] {
+            let mut invalid = params.clone();
+            invalid[key] = value;
+            assert!(receive(&invalid).is_empty());
+        }
+        let events = receive(&params);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "context.compacted");
+        assert_eq!(
+            events[0].payload,
+            json!({"schema":"paperclip.context.compacted.v1", "reason":"context_window",
+                "compactionId":"cmp_abc", "sameSession":true, "preTokens":829905, "postTokens":null})
+        );
     }
 
     #[test]
