@@ -356,6 +356,9 @@ export interface NativeSessionGoalControl {
   tokenBudget?: number | null;
 }
 
+// The server sets runStartCursor on warm rebind. A driver snapshot only knows the moving cursor.
+type RunCheckpoint = PersistedNativeSession & { runStartCursor?: string | null };
+
 export interface ExecuteNativeSessionOptions {
   /** The control plane proved the old local runner stopped and charged a recovery attempt. */
   resumeInterruptedTurn?: boolean;
@@ -407,7 +410,7 @@ export interface ExecuteNativeSessionOptions {
   existingSession?: NativeSession;
   /** This run's rebuilt catalog, forwarded when attaching to an existing session. */
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
-  persistedSession?: PersistedNativeSession | null;
+  persistedSession?: RunCheckpoint | null;
   replaceAfterConfirmedProviderStateLoss?: boolean;
   keepSessionOpen?: boolean;
   /** Apply a structured session-goal control instead of starting an ordinary turn. */
@@ -430,7 +433,7 @@ export interface ExecuteNativeSessionOptions {
    * Requires requireSessionCloseBeforeReturn; never called for a live warm session. */
   onSessionClosed?: () => Promise<void>;
   onCheckpoint?: (
-    snapshot: PersistedNativeSession,
+    snapshot: RunCheckpoint,
     options?: CheckpointControlPlaneSessionOptions,
   ) => Promise<void> | void;
   /**
@@ -839,7 +842,7 @@ async function quarantineRetainedSession(
 }
 
 async function persistCheckpointWithin(input: {
-  snapshot: PersistedNativeSession;
+  snapshot: RunCheckpoint;
   controlPlane: ControlPlanePort;
   onCheckpoint: ExecuteNativeSessionOptions["onCheckpoint"];
   timeoutMs: number;
@@ -2380,7 +2383,7 @@ function indeterminatePiMaintenance(): never {
 }
 
 async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourceInstanceId: string,
-  normalizedSessionId: string, recoveryCursor: number, signal?: AbortSignal) {
+  normalizedSessionId: string, runStartCursor: number, signal?: AbortSignal) {
   let cursor = 0;
   let terminal: PrpEvent | null = null;
   let receipt: PrpEvent | null = null;
@@ -2391,15 +2394,14 @@ async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourc
   for (;;) {
     const page = await port.replayEvents({ runId, sourceInstanceId, afterSourceSeq: cursor, limit: 1_000 }, signal && { signal });
     if (!page.events.length) break;
-    // Always read from zero so a same-run checkpoint cannot hide a receipt.
-    // A live harness attaches; after restart a warm session instead continues
-    // exactly at its bound checkpoint. The server counts from the requested
-    // cursor, so check that first page ourselves from the proven boundary.
+    // Read from zero, then check the first page from the live attach or
+    // warm rebind. This run's own progress never excuses a missing prefix.
     const first = page.events[0]!;
-    const continued = cursor === 0 && first.sourceSeq > 1 && (first.eventType === "run.attached"
-      ? first.payload.sameSession === true && first.payload.runId === runId
-      : first.sourceSeq === recoveryCursor + 1);
-    if (continued) cursor = first.sourceSeq - 1;
+    const start = first.eventType === "run.attached"
+      ? (first.payload.sameSession === true && first.payload.runId === runId ? first.sourceSeq - 1 : 0)
+      : runStartCursor;
+    const continued = cursor === 0 && start > 0;
+    if (continued) cursor = start;
     for (const e of page.events) {
       if (e.sourceSeq !== ++cursor || (!continued && cursor > page.highestContiguousSourceSeq) || e.sourceKind !== "runner" ||
           e.sourceInstanceId !== sourceInstanceId || e.runId !== runId || e.normalizedSessionId !== normalizedSessionId) {
@@ -2746,7 +2748,7 @@ export async function executeNativeSession(
         `native_runtime_context_unsupported: ${descriptor.name} does not natively realize ${unsupported.join(", ")}`,
       );
   }
-  let persistedSession = options.existingSession
+  let persistedSession: RunCheckpoint | null = options.existingSession
     ? null
     : (options.persistedSession ??
       (await options.controlPlane.loadSessionCheckpoint?.()) ??
@@ -2762,8 +2764,7 @@ export async function executeNativeSession(
   )
     throw new Error("native_session_checkpoint_binding_mismatch");
   const piMaintenance = input.provider.kind === "pi_rpc" ? options.sessionCompaction : undefined;
-  // Reconciliation can advance the cursor past this run's own events.
-  const maintenanceRecoveryCursor = piMaintenance ? checkpointCursor(persistedSession?.cursor) : 0;
+  const runStartCursor = typeof persistedSession?.runStartCursor === "string" ? persistedSession.runStartCursor : null;
   const existingIdentity = options.existingSession?.identity() ?? null;
   if (
     existingIdentity &&
@@ -3222,7 +3223,11 @@ export async function executeNativeSession(
       externalSignal?: AbortSignal,
     ) =>
       persistCheckpointWithin({
-        snapshot: governedWait ? { ...snapshot, governedWait } : snapshot,
+        snapshot: piMaintenance || governedWait ? {
+          ...snapshot,
+          ...(piMaintenance && { runStartCursor }),
+          ...(governedWait && { governedWait }),
+        } : snapshot,
         controlPlane: options.controlPlane,
         onCheckpoint: options.onCheckpoint,
         timeoutMs: checkpointTimeoutMs,
@@ -3448,7 +3453,7 @@ export async function executeNativeSession(
           }
         : null;
     const journal = (signal?: AbortSignal) => piMaintenanceJournal(
-      options.controlPlane, input.binding.runId, options.runnerInstanceId, normalizedSessionId, maintenanceRecoveryCursor, signal,
+      options.controlPlane, input.binding.runId, options.runnerInstanceId, normalizedSessionId, checkpointCursor(runStartCursor), signal,
     );
     const prior = piMaintenance ? await journal() : null;
     let maintenanceTurn = recoveredActiveTurnId ?? persistedSession?.activeTurnId ?? persistedSession?.terminalTurns?.at(-1)?.turnId;
@@ -3650,17 +3655,14 @@ export async function executeNativeSession(
               "native_context_compaction_unavailable: the agent has no idle resumed session to compact",
             );
           }
-          if (shouldStartFreshTurn) {
-            const turn = await session.startTurn({
-              message: { role: "user", text: "" },
-              continuation: true,
-              compact: true,
-              ...(options.sessionCompaction.contextTokensBefore === undefined
-                ? {}
-                : { contextTokensBefore: options.sessionCompaction.contextTokensBefore }),
-            });
-            maintenanceTurn = turn.turnId;
-          }
+          if (shouldStartFreshTurn) maintenanceTurn = (await session.startTurn({
+            message: { role: "user", text: "" },
+            continuation: true,
+            compact: true,
+            ...(options.sessionCompaction.contextTokensBefore === undefined
+              ? {}
+              : { contextTokensBefore: options.sessionCompaction.contextTokensBefore }),
+          })).turnId;
           await checkpoint();
         } else if (options.sessionGoalControl) {
           // Explicit controls remain authoritative after controller loss. In

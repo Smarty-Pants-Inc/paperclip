@@ -2193,42 +2193,40 @@ describe("executeNativeSession recovery", () => {
     });
 
     it.each([
-      "verified", "attached", "gap", "none", "refused", "stale", "duplicate", "local", "receipt crash", "terminal crash",
-      "checkpoint", "checkpoint first gap", "checkpoint later gap", "checkpoint wrong session",
-      "checkpoint receipt crash", "checkpoint terminal crash",
+      ["verified"], ["attached"], ["gap"], ["none"], ["refused"], ["stale"], ["duplicate"], ["local"],
+      ["receipt crash"], ["terminal crash"], ["own 3 terminal crash", "3"], ["own 1 gap", "1"],
+      ["checkpoint"], ["checkpoint first gap"], ["checkpoint later gap"], ["checkpoint wrong session"],
+      ["checkpoint receipt crash"], ["checkpoint terminal crash"],
+      ["checkpoint own 34 terminal crash", "34", "turn-recovery"], ["checkpoint own 36 terminal crash", "36"],
     ])(
-      "settles Pi maintenance from durable evidence only (%s)", async mode => {
+      "settles Pi maintenance from durable evidence only (%s)", async (mode, own?: string, activeTurnId?: string) => {
         const start = vi.fn(async () => ({ turnId: "turn-recovery" }));
         const session = compactingSession(start);
-        const entry = runnerEvent(2, "context.compacted", {
+        const checkpoint = mode.startsWith("checkpoint");
+        const attached = mode === "attached" || mode === "gap";
+        const offset = checkpoint || attached ? 33 : 0;
+        const entry = runnerEvent(offset + 2, "context.compacted", {
           schema: "paperclip.context.compacted.v1", reason: mode === "local" ? "provider" : "manual",
           compactionId: "cmp_abc", sameSession: true, preTokens: 42000, postTokens: null,
         });
         if (mode === "stale") entry.turnId = "different";
-        const journal = [runnerEvent(1, "turn.started")];
+        const journal = [runnerEvent(offset + 1, "turn.started")];
         if (mode === "refused") journal.push(runnerEvent(2, "provider.notice.recorded", { category: "pi_compact_failed" }));
         else if (mode !== "none") journal.push(entry);
         if (mode === "duplicate") journal.push(runnerEvent(3, entry.eventType, entry.payload));
-        if (!mode.endsWith("receipt crash")) journal.push(runnerEvent(journal.length + 1, "turn.completed"));
-        const checkpoint = mode.startsWith("checkpoint");
-        const attached = mode === "attached" || mode === "gap";
-        if (attached) {
-          // A retained harness continues its sequence across run.attach;
-          // replay is scoped to the new run, with no events 1..32.
-          journal.unshift(runnerEvent(0, "run.attached", { runId: identity.runId, sameSession: true }));
-        }
-        if (checkpoint || attached) {
-          // After a server restart the new run resumes the warm checkpoint
-          // at 33 without a live harness to emit run.attached.
-          for (const e of journal) {
-            e.sourceSeq += 33;
-            e.sourceEventId = `${e.sourceInstanceId}:${e.runId}:${e.sourceSeq}`;
-          }
-          if (mode === "checkpoint first gap") journal.shift();
-          if (mode === "gap" || mode === "checkpoint later gap") journal.splice(1, 1);
-        }
-        const resumed = mode.endsWith("crash");
+        if (!mode.endsWith("receipt crash")) journal.push(runnerEvent(offset + journal.length + 1, "turn.completed"));
+        if (attached) journal.unshift(runnerEvent(offset, "run.attached", { runId: identity.runId, sameSession: true }));
+        if (mode === "checkpoint first gap" || mode === "own 1 gap") journal.shift();
+        if (mode === "gap" || mode === "checkpoint later gap") journal.splice(1, 1);
+        // Server restart: rebind at 33 without an attach. A second interruption
+        // restores this run's own cursor, not the previous run's checkpoint.
+        const saved = {
+          ...persistedSession, ...(checkpoint && { runStartCursor: "33" }),
+          cursor: own ?? (checkpoint ? "33" : null), activeTurnId: activeTurnId ?? null,
+        };
+        const resumed = mode.endsWith("crash") || mode === "own 1 gap";
         const committed = resumed ? [...journal] : [];
+        const starts = new Set<string | null | undefined>();
         session.events = async function* () { yield* journal; };
         const run = executeNativeSession({
           input: { ...input, provider: { kind: "pi_rpc", model: "paperclip/gpt-6.3-astra" },
@@ -2241,7 +2239,7 @@ describe("executeNativeSession recovery", () => {
           controlPlane: {
             ...port,
             async appendEvent(event) {
-              if (event.sourceKind === "runner") committed.push(event);
+              if ("sourceKind" in event && event.sourceKind === "runner") committed.push(event);
               return port.appendEvent(event);
             },
             async replayEvents({ afterSourceSeq = 0, sourceInstanceId, limit }) {
@@ -2259,7 +2257,8 @@ describe("executeNativeSession recovery", () => {
             },
           },
           runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
-          persistedSession: checkpoint ? { ...persistedSession, cursor: "33" } : persistedSession,
+          persistedSession: saved,
+          async onCheckpoint(snapshot) { starts.add(snapshot.runStartCursor); },
           sessionCompaction: { requestId: "test-compact" },
         }).finally(() => expect(start).toHaveBeenCalledTimes(resumed ? 0 : 1));
         if (mode.endsWith("gap") || mode === "checkpoint wrong session") {
@@ -2268,8 +2267,9 @@ describe("executeNativeSession recovery", () => {
           await expect(run).rejects.toThrow("native_context_compaction_indeterminate");
         } else {
           const { result } = await run;
+          if (checkpoint && own) expect([...starts]).toEqual(["33"]);
           expect(result.reportedWorkDisposition).toBe("yielded");
-          expect(result.continuation.kind).toBe("same_agent");
+          expect(result.continuation?.kind).toBe("same_agent");
           if (["verified", "attached", "checkpoint"].includes(mode) || mode.endsWith("terminal crash")) {
             expect(result.summary).toBe("Context compacted on request.");
           } else expect(result.summary).toContain(mode === "refused" ? "pi_compact_failed" : "pi_compact_unconfirmed");
