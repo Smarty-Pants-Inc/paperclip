@@ -17,6 +17,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Compute tool cache epoch
@@ -86,14 +87,50 @@ jobs:
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
 
-      - name: Build and push
-        id: build
+      # Even a cache-only export can unpack the compiler and Cargo layers.
+      # Limit that work to native changes, or an unavailable push base. This
+      # only selects the extra export; BuildKit checks all inputs on every build.
+      - name: Check native Runner inputs
+        id: native
+        env:
+          BASE: ${{ github.event.before }}
+        run: |
+          if ! git diff --quiet "$BASE" HEAD -- Dockerfile .dockerignore \
+            packages/paperclip-runner/{runner,rust-toolchain.toml,acpx-profiles.json,antigravity-distributions.json} \
+            packages/paperclip-runner/protocol/{schemas,fixtures/replay} \
+            'packages/paperclip-runner/protocol/fixtures/conformance-*.json'; then
+            echo 'export=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      # Share the native build without waiting for the application image. Keep
+      # its manifest separate so a full cache export cannot overwrite it.
+      - name: Export native Runner cache
+        if: steps.native.outputs.export == 'true'
         uses: &build-action docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        continue-on-error: true
+        env: &cache-env
+          DOCKER_BUILD_SUMMARY: 'false'
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
         with:
           builder: &build-instance ${{ steps.builder.outputs.name }}
           context: &build-context .
-          target: &build-target production
+          target: runner-artifacts-runnerd
           platforms: &build-platforms linux/amd64
+          cache-from: &cache-import |
+            type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache-runnerd
+            type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache
+          outputs: type=cacheonly
+          provenance: false
+          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache-runnerd,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
+
+      - name: Build and push
+        id: build
+        uses: *build-action
+        with:
+          builder: *build-instance
+          context: *build-context
+          target: &build-target production
+          platforms: *build-platforms
           build-args: &build-args |
             PAPERCLIP_BUILD_COMMIT=${{ github.sha }}
             CLI_TOOLS_CACHE_EPOCH=${{ steps.tools-epoch.outputs.epoch }}
@@ -102,7 +139,7 @@ jobs:
           labels: &build-labels |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: &cache-import type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache
+          cache-from: *cache-import
 
       - name: Verify and report published image
         shell: bash
@@ -128,9 +165,7 @@ jobs:
       - name: Export build cache
         uses: *build-action
         continue-on-error: true
-        env:
-          DOCKER_BUILD_SUMMARY: 'false'
-          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        env: *cache-env
         with:
           builder: *build-instance
           context: *build-context
