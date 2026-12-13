@@ -9943,8 +9943,6 @@ function loadWarmNativeCheckpoint(
     ? structuredClone(envelope.snapshot)
     : {
         ...envelope.snapshot,
-        // Only a new run inherits the prior cursor as its replay boundary.
-        ...(execution.provider.kind === "pi_rpc" && { runStartCursor: envelope.snapshot.cursor ?? null }),
         identity: {
           runId: execution.binding.runId,
           sessionId: nativeSessionKey(execution),

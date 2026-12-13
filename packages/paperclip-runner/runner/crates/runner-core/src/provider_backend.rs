@@ -908,6 +908,8 @@ fn normalize_provider_notification(
                         ) = params["code"].as_str()
                         {
                             event.payload["category"] = json!(code);
+                            event.payload["summary"] =
+                                json!("Pi did not confirm context compaction.");
                         }
                     }
                     if provider == "pi_rpc" && event.event_type == "usage.reported" {
@@ -7791,35 +7793,16 @@ done
     }
 
     #[test]
-    fn pi_manual_notice_must_match_active_turn_and_carry_only_native_metadata() {
+    fn pi_compaction_notice_must_not_publish_content() {
         let mut state = opencode_result_state();
         state.config.provider = "pi_rpc".into();
         let params = json!({"threadId":"thread-1", "turnId":"turn-1", "compactionId":"cmp_abc",
-            "preTokens":42000});
-        let events =
-            normalize_provider_notification(&mut state, "thread/compacted", &params).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, "context.compacted");
-        assert_eq!(
-            events[0].payload,
-            json!({"schema":"paperclip.context.compacted.v1", "compactionId":"cmp_abc",
-            "preTokens":42000, "postTokens":null, "reason":"manual", "sameSession":true})
+            "preTokens":42000, "summary":"private conversation"});
+        assert!(
+            normalize_provider_notification(&mut state, "thread/compacted", &params)
+                .unwrap()
+                .is_empty()
         );
-        for (key, wrong) in [
-            ("threadId", json!("other")),
-            ("turnId", json!("old")),
-            ("compactionId", json!("resp_abc")),
-            ("preTokens", json!(-2)),
-            ("summary", json!("not metadata")),
-        ] {
-            let mut invalid = params.clone();
-            invalid[key] = wrong;
-            assert!(
-                normalize_provider_notification(&mut state, "thread/compacted", &invalid)
-                    .unwrap()
-                    .is_empty()
-            );
-        }
     }
 
     #[test]

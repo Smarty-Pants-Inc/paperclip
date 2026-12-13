@@ -356,9 +356,6 @@ export interface NativeSessionGoalControl {
   tokenBudget?: number | null;
 }
 
-// The server sets runStartCursor on warm rebind. A driver snapshot only knows the moving cursor.
-type RunCheckpoint = PersistedNativeSession & { runStartCursor?: string | null };
-
 export interface ExecuteNativeSessionOptions {
   /** The control plane proved the old local runner stopped and charged a recovery attempt. */
   resumeInterruptedTurn?: boolean;
@@ -410,7 +407,7 @@ export interface ExecuteNativeSessionOptions {
   existingSession?: NativeSession;
   /** This run's rebuilt catalog, forwarded when attaching to an existing session. */
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
-  persistedSession?: RunCheckpoint | null;
+  persistedSession?: PersistedNativeSession | null;
   replaceAfterConfirmedProviderStateLoss?: boolean;
   keepSessionOpen?: boolean;
   /** Apply a structured session-goal control instead of starting an ordinary turn. */
@@ -433,7 +430,7 @@ export interface ExecuteNativeSessionOptions {
    * Requires requireSessionCloseBeforeReturn; never called for a live warm session. */
   onSessionClosed?: () => Promise<void>;
   onCheckpoint?: (
-    snapshot: RunCheckpoint,
+    snapshot: PersistedNativeSession,
     options?: CheckpointControlPlaneSessionOptions,
   ) => Promise<void> | void;
   /**
@@ -842,7 +839,7 @@ async function quarantineRetainedSession(
 }
 
 async function persistCheckpointWithin(input: {
-  snapshot: RunCheckpoint;
+  snapshot: PersistedNativeSession;
   controlPlane: ControlPlanePort;
   onCheckpoint: ExecuteNativeSessionOptions["onCheckpoint"];
   timeoutMs: number;
@@ -2096,7 +2093,7 @@ export function sessionCompactionResult(
   requestId: string,
   refusal?: string,
 ): PrpStructuredRunResult {
-  const summary = refusal ? `Context not compacted: ${refusal}.` : "Context compacted on request.";
+  const summary = refusal ? piCompactionRefusals.get(refusal) ?? unconfirmedCompaction : "Context compacted on request.";
   return {
     schema: "paperclip.run_result.v1",
     reportedWorkDisposition: "yielded",
@@ -2382,15 +2379,23 @@ function indeterminatePiMaintenance(): never {
     "native_context_compaction_indeterminate: no matching durable terminal; not repeating compaction");
 }
 
+const unconfirmedCompaction = "Pi could not confirm whether the context was compacted.";
+const piCompactionRefusals = new Map([
+  ["pi_compact_declined", "Nothing to compact: the conversation is too short or was already compacted."],
+  ["pi_compact_failed", "Context compaction failed."],
+  ["pi_compact_unconfirmed", unconfirmedCompaction],
+  ["pi_compact_stopped", "Context compaction was stopped."],
+  ["pi_compact_native_unavailable", "This Pi session does not support on-demand context compaction."],
+]);
+
 async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourceInstanceId: string,
   normalizedSessionId: string, runStartCursor: number, signal?: AbortSignal) {
   let cursor = 0;
   let terminal: PrpEvent | null = null;
   let receipt: PrpEvent | null = null;
   let refusal: string | undefined;
-  let observed = false;
   let ambiguous = false;
-  const turns = new Set<string>();
+  const turns = new Set<PrpEvent["turnId"]>();
   for (;;) {
     const page = await port.replayEvents({ runId, sourceInstanceId, afterSourceSeq: cursor, limit: 1_000 }, signal && { signal });
     if (!page.events.length) break;
@@ -2408,12 +2413,10 @@ async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourc
         throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict");
       }
       const code = e.payload.category;
-      const warning = e.eventType === "provider.notice.recorded" && typeof code === "string" &&
-        /^pi_compact_(declined|failed|unconfirmed|stopped|native_unavailable)$/.test(code);
+      const warning = e.eventType === "provider.notice.recorded" && typeof code === "string" && piCompactionRefusals.has(code);
       if (!warning && !isTurnTerminal(e) && !["turn.accepted", "turn.started", "context.compacted"].includes(e.eventType)) continue;
-      observed = true;
       if (terminal || !e.turnId) ambiguous = true;
-      if (e.turnId) turns.add(e.turnId);
+      turns.add(e.turnId);
       if (warning) refusal = code;
       if (isTurnTerminal(e)) terminal = e;
       if (e.eventType === "context.compacted") {
@@ -2426,7 +2429,7 @@ async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourc
     }
   }
   if (ambiguous || turns.size !== 1 || (!receipt && !refusal) || (receipt && refusal)) refusal = "pi_compact_unconfirmed";
-  return { terminal, observed, refusal };
+  return { terminal, observed: turns.size > 0, refusal, empty: cursor === 0 };
 }
 
 async function replayCheckpointedTurnTerminal(input: {
@@ -2748,7 +2751,7 @@ export async function executeNativeSession(
         `native_runtime_context_unsupported: ${descriptor.name} does not natively realize ${unsupported.join(", ")}`,
       );
   }
-  let persistedSession: RunCheckpoint | null = options.existingSession
+  let persistedSession = options.existingSession
     ? null
     : (options.persistedSession ??
       (await options.controlPlane.loadSessionCheckpoint?.()) ??
@@ -2764,7 +2767,6 @@ export async function executeNativeSession(
   )
     throw new Error("native_session_checkpoint_binding_mismatch");
   const piMaintenance = input.provider.kind === "pi_rpc" ? options.sessionCompaction : undefined;
-  const runStartCursor = typeof persistedSession?.runStartCursor === "string" ? persistedSession.runStartCursor : null;
   const existingIdentity = options.existingSession?.identity() ?? null;
   if (
     existingIdentity &&
@@ -3218,6 +3220,18 @@ export async function executeNativeSession(
     await options.onSession?.(session);
     const checkpointTimeoutMs =
       options.checkpointTimeoutMs ?? DEFAULT_NATIVE_CHECKPOINT_TIMEOUT_MS;
+    const saved = piMaintenance && persistedSession && "runStartCursor" in persistedSession && persistedSession.runStartCursor;
+    let runStartCursor = typeof saved === "string" ? saved : null;
+    const journal = (signal?: AbortSignal) => piMaintenanceJournal(
+      options.controlPlane, input.binding.runId, options.runnerInstanceId, normalizedSessionId, checkpointCursor(runStartCursor), signal,
+    );
+    const prior = piMaintenance ? await journal() : null;
+    // Only an idle warm hand-off with an empty run journal can supply a new boundary.
+    // Capture it before the first checkpoint; never use reconciled progress to skip a gap.
+    const warm = options.existingSession ? null : options.persistedSession;
+    if (prior?.empty && warm && !warm.activeTurnId && !warm.terminalTurns?.length && !warm.terminal) {
+      runStartCursor = warm.cursor ?? null;
+    }
     const persistCheckpoint = (
       snapshot: PersistedNativeSession,
       externalSignal?: AbortSignal,
@@ -3452,15 +3466,9 @@ export async function executeNativeSession(
               completedSemanticResultTurnId(completionSnapshot),
           }
         : null;
-    const journal = (signal?: AbortSignal) => piMaintenanceJournal(
-      options.controlPlane, input.binding.runId, options.runnerInstanceId, normalizedSessionId, checkpointCursor(runStartCursor), signal,
-    );
-    const prior = piMaintenance ? await journal() : null;
     let maintenanceTurn = recoveredActiveTurnId ?? persistedSession?.activeTurnId ?? persistedSession?.terminalTurns?.at(-1)?.turnId;
     if (prior) {
-      // A saved semantic result is not a native receipt. An interrupted run
-      // either follows the original live turn, adopts its durable terminal,
-      // or stops here. Never submit a second compact across this cut.
+      // Follow or adopt the original turn. Never trust a semantic result or repeat the compact.
       if (governedWait || (!prior.terminal && !adoptedProviderTerminal && !recoveredActiveTurnId &&
           (prior.observed || maintenanceTurn || completed))) {
         indeterminatePiMaintenance();
