@@ -390,9 +390,18 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "list_agents",
     title: "List company agents",
-    description: "List redacted actor profiles in the run company.",
+    description: "List redacted actor profiles in the run company, one page at a time.",
     placement: "optional",
     requiredClaims: ["discovery:agents:read"],
+    inputSchema: object({
+      query: { type: "string", maxLength: 200, description: "Optional text to match in an agent's name or title." },
+      limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+      cursor: {
+        type: "string",
+        pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+        description: "The nextCursor from the previous page. Keep query unchanged. Omit for the first page.",
+      },
+    }),
   }),
   descriptor({
     operationId: "hire_agent",
