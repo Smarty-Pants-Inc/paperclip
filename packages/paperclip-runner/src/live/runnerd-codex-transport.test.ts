@@ -6,6 +6,8 @@ import {
 } from "./runner-provider-launch.js";
 import { coldAdmissionTimeoutMs, describeRunnerCommandStall, revertUnattachedRelaunchRotation, RUNNER_MAX_STOPPED_CREDIT_MS, RUNNER_POST_STOP_GRACE_MS, RunnerStallLedger, waitForRunnerCommand } from "./runnerd-codex-transport.js";
 import { runnerRecoveryFailureClass } from "../contracts/harness-driver.js";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { usageSchema } from "../protocol/generated/schema-bundle.js";
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -3976,6 +3978,25 @@ it("keeps reported context-window occupancy on rehydrated usage", () => {
   for (const context of [undefined, { usedTokens: -1, windowTokens: 10 }, { usedTokens: 1, windowTokens: 0 }]) {
     const rehydrated = rehydrateRunnerdUsageNotification({ ...base, context }, "opened-thread-1", "active-turn-1");
     expect(rehydrated.tokenUsage).not.toHaveProperty("context");
+  }
+});
+
+it("carries only content-free served effort through PRP usage and rehydration", () => {
+  const validate = new Ajv2020({ strict: true }).compile(usageSchema);
+  const counts = { inputTokens: 7, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0, activeSeconds: 1, requests: 1, providerCostUsd: 0 };
+  const base = { provider: "pi_rpc", model: "test-model", cumulative: counts, runDelta: counts, runDeltaAvailable: true };
+  const usage = (payload: Record<string, unknown>) => rehydrateRunnerdUsageNotification(payload, "thread", "turn").tokenUsage;
+  expect(validate(base)).toBe(true);
+  expect(usage(base)).not.toHaveProperty("reasoningEffort");
+  for (const reasoningEffort of [{ served: "high", configured: "xhigh" }, { served: "max" }, { served: 8192, configured: "high" }]) {
+    const report = { ...base, reasoningEffort };
+    expect(validate(report), JSON.stringify(validate.errors)).toBe(true);
+    expect(usage(report)).toMatchObject({ reasoningEffort, runDelta: counts, runDeltaComplete: true });
+  }
+  for (const reasoningEffort of [{ configured: "high" }, { served: "text" }, { served: 0 }, { served: "high", prompt: "text" }]) {
+    const report = { ...base, reasoningEffort };
+    expect(validate(report)).toBe(false);
+    expect(usage(report)).not.toHaveProperty("reasoningEffort");
   }
 });
 
