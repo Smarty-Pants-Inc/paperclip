@@ -8,13 +8,11 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { runOwnerFenceHeldSql } from "./remote-workspace-writer-hold.js";
 import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherited-runner-retry.js";
-import { readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
+import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
+import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
-
-const PROVIDER_TURN_EVENT_TYPES = ["turn.started", "turn.completed", "turn.failed", "provider.event", "provider.rpc_result",
-  "tool.execution.started", "item.started", "item.completed"];
 
 export { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA, type UnchangedBaseline };
 
@@ -80,9 +78,10 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   const beforeProviderTurn = failedBeforeTurn !== null
     // A follow-up stopped before its first turn has the same proof in its own journal.
     || await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
-  // A recorded provider session is the run's own, except the inherited one of a warm
-  // follow-up whose turn the controller refused before it was sent (refused-turn-follower.ts).
-  if (run.sessionIdAfter !== null && failedBeforeTurn?.technicalCause !== REFUSED_TURN_COMMAND_CAUSE)
+  // A recorded provider session is the run's own, except the session a warm follow-up
+  // inherited when the controller refused its turn before sending it (refused-turn-follower.ts).
+  if (run.sessionIdAfter !== null && (failedBeforeTurn?.technicalCause !== REFUSED_TURN_COMMAND_CAUSE
+    || run.sessionIdAfter !== await inheritedSessionId(tx, workspace.companyId, runId, run.runnerProfileJson)))
     return { proven: false, reason: "process_recorded" };
   if (!beforeProviderTurn && (run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null)
     && !await carriesInheritedRunnerIdentity(tx, run)) return { proven: false, reason: "process_recorded" };

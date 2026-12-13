@@ -30,7 +30,11 @@ function handedOverThenSuspended(journal: DurablePrpCheckpoint, runId: string, i
       commands: seqs("command:").map(seq => JSON.parse(journal.records.get(`command:${seq}`)!)),
       committedEvents: seqs("event:").map(seq => JSON.parse(journal.records.get(`event:${seq}`)!)) });
   }
-  if (!handedOverWithoutWork(journal, runId, inherited)) return false;
+  return handedOverWithoutWork(journal, runId, inherited) && journalSuspendCompleted(journal);
+}
+
+/** The journal holds a completed runner.suspend: the Runner settled suspended under this run. */
+export function journalSuspendCompleted(journal: DurablePrpCheckpoint): boolean {
   return [...journal.records].some(([part, value]) => {
     const command = part.startsWith("command:") ? object(JSON.parse(value)) : {};
     return command.type === "runner.suspend" && command.status === "completed";

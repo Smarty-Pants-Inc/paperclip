@@ -2534,7 +2534,8 @@ require('node:module').syncBuiltinESMExports();`);
   // A warm follow-up re-attached the live Runner on the same sandbox, then the
   // controller refused its turn command as too large to journal, so the provider never saw it. Its files were
   // still the saved version it started from.
-  async function warmFollowUpWhoseTurnWasRefused(options: { commands?: readonly string[]; journal?: boolean; event?: string; inherited?: boolean } = {}) {
+  async function warmFollowUpWhoseTurnWasRefused(options: { commands?: readonly string[]; journal?: boolean; event?: string; inherited?: boolean;
+    error?: string; setupRecord?: boolean; sessionIdAfter?: string } = {}) {
     const reserved = await reserve({ kind: "empty" }), box = await target("payload-warm-box");
     const first = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: box });
     await fs.writeFile(path.join(first.remoteRoot, "notes.txt"), "step 1\n");
@@ -2562,24 +2563,53 @@ require('node:module').syncBuiltinESMExports();`);
     if (options.journal !== false) await insertWarmHandoverJournal({ runId, inheritedRunId: ids.run, commands: options.commands ?? [] });
     const [running] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const [failed] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(),
-      errorCode: "native_run_payload_too_large", error: "Durable PRP command journal bound exceeded: command_payload_too_large.",
-      nativePhase: "terminal_failure", sessionIdAfter: "pi-session-1",
+      errorCode: options.setupRecord ? "native_failed_before_provider_turn" : "native_run_payload_too_large",
+      error: options.error ?? "Durable PRP command journal bound exceeded: command_payload_too_large.",
+      nativePhase: "terminal_failure", sessionIdAfter: options.sessionIdAfter ?? "pi-session-1",
       runnerProfileJson: { ...running!.runnerProfileJson, ...(options.inherited === false ? {} : { inheritedProcessIdentityRunId: ids.run }),
+        // A failed setup records the same proof, and its technical cause can carry the same name.
+        ...(options.setupRecord ? { failedBeforeProviderTurn: { schema: "paperclip.failed-before-provider-turn.v1",
+          cause: "native_failed_before_provider_turn", technicalCause: "command_payload_too_large",
+          proof: { source: "runner_ledger", noProviderTurn: true, provenAt: new Date().toISOString() } } } : {}),
         sessionCheckpoint: { identity: { runId, companyId: ids.company, issueId: ids.issue, agentId: ids.agent, sessionId },
           providerSessionId: "pi-session-1", activeTurnId: null, pendingRuntimeRequests: [], terminalTurns: [], terminal: null,
           semanticResult: null } },
     }).where(eq(heartbeatRuns.id, runId)).returning();
     await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId, issueId: ids.issue, phase: "terminal_failure",
-      failureCode: "native_run_payload_too_large" });
+      recoveryState: "blocked", failureCode: options.setupRecord ? "native_failed_before_provider_turn" : "native_run_payload_too_large" });
     if (options.event) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId, agentId: ids.agent, eventType: options.event, stream: "system" });
     return { runId, run: failed!, workspaceId: reserved.id, saved, remoteRoot: prepared.remoteRoot };
   }
+
+  // The next message's run resumes the same sandbox and reads the Runner the refused follow-up suspended.
+  it.each([
+    ["is bound when the follow-up's journal shows the handover, no work and a completed suspend",
+      ["runner.drain", "runner.suspend"], "refused_turn_follower"],
+    ["is refused when the follow-up's journal holds a turn command", ["turn.start", "runner.drain", "runner.suspend"], null],
+    ["is refused when the follow-up's Runner was not suspended", [], null],
+  ] as const)("the retained Runner read after a refused warm turn %s", async (_label, commands, admittedBy) => {
+    const { preserveNativeFailedWorkspace } = await import("./native-runtime/native-failed-workspace-recovery.js");
+    const { assertNativeRetainedSandboxBinding } = await import("./native-runtime/native-controller-recovery.js");
+    const f = await warmFollowUpWhoseTurnWasRefused({ commands });
+    await preserveNativeFailedWorkspace(db, f.run);
+    // As the take found it: the follow-up's sandbox lease ended (stop and retain), which the binding allows.
+    await db.update(environmentLeases).set({ status: "expired" }).where(eq(environmentLeases.heartbeatRunId, f.runId));
+    const target = { kind: "remote", transport: "sandbox", remoteCwd: f.remoteRoot, providerKey: "daytona",
+      environmentId: ids.environment, leaseId: randomUUID(),
+      sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: `allocation-${ids.lease}` } } as never;
+    const binding = assertNativeRetainedSandboxBinding(db, { companyId: ids.company, issueId: ids.issue, runId: f.runId, target });
+    if (admittedBy) await expect(binding).resolves.toEqual({ remoteCwd: f.remoteRoot, admittedBy });
+    else await expect(binding).rejects.toThrow("native_controller_recovery_missing_evidence:retained_sandbox_binding");
+  }, 60_000);
 
   it.each([
     ["its journal holds a turn command", { commands: ["turn.start"] }],
     ["it has no controller journal", { journal: false }],
     ["a provider turn event was recorded", { event: "turn.started" }],
     ["it did not inherit the Runner", { inherited: false }],
+    ["another payload bound refused it", { error: "durable_prp_canonical_json_too_large" }],
+    ["a setup failure's record names the same cause for a session of its own",
+      { inherited: false, setupRecord: true, sessionIdAfter: "pi-session-own" }],
   ] as const)("keeps a warm follow-up's full save when %s", async (_label, options) => {
     const { preserveNativeFailedWorkspace } = await import("./native-runtime/native-failed-workspace-recovery.js");
     const f = await warmFollowUpWhoseTurnWasRefused(options);
@@ -2588,5 +2618,7 @@ require('node:module').syncBuiltinESMExports();`);
     expect(after!.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
     expect(await getExecutionBlocker(db, ids.company, ids.issue)).not.toBeNull();
     expect(readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata)).toMatchObject({ dirty: true, writerRunId: f.runId });
+    // No refused-turn proof is recorded for a run the evidence does not clear.
+    if (!("setupRecord" in options)) expect(after!.runnerProfileJson).not.toHaveProperty("failedBeforeProviderTurn");
   }, 60_000);
 });

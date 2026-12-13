@@ -8,6 +8,12 @@ export type FailedBeforeProviderTurnProof = { source: "runner_ledger"; noProvide
 /** The technical cause of a turn the controller refused as larger than its journal can carry, before journaling
  * or sending it. Its run keeps the provider session it inherited (refused-turn-follower.ts). */
 export const REFUSED_TURN_COMMAND_CAUSE = "command_payload_too_large";
+/** The controller's own refusal of that command (durable-prp-control-plane.ts CommandJournalLimitError). */
+export const REFUSED_TURN_COMMAND_MESSAGE = "Durable PRP command journal bound exceeded: command_payload_too_large.";
+
+/** Events that show a run's provider turn started or worked. */
+export const PROVIDER_TURN_EVENT_TYPES = ["turn.started", "turn.completed", "turn.failed", "provider.event", "provider.rpc_result",
+  "tool.execution.started", "item.started", "item.completed"];
 
 export type FailedBeforeProviderTurnRecord = {
   schema: typeof FAILED_BEFORE_PROVIDER_TURN_SCHEMA; cause: typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
