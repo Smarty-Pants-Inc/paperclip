@@ -1639,7 +1639,12 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
     if normalized == "tokenbudgetcontrol" {
         return !value.is_boolean();
     }
-    if matches!(normalized.as_str(), "tokenbudget" | "tokensused") {
+    // The context.compacted schema uses null for an unmeasured token count.
+    // A redaction string here would invalidate the entire durable receipt.
+    if matches!(
+        normalized.as_str(),
+        "tokenbudget" | "tokensused" | "pretokens" | "posttokens"
+    ) {
         return !value.is_number() && !value.is_null();
     }
     if matches!(
@@ -1654,8 +1659,6 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
             | "cachedwritetokens"
             | "thoughttokens"
             | "totaltokens"
-            | "pretokens"
-            | "posttokens"
     ) {
         return !value.is_number();
     }
@@ -3442,6 +3445,22 @@ mod tests {
     }
 
     #[test]
+    fn compaction_receipt_can_omit_unmeasured_counts() {
+        let mut payload = json!({"schema":"paperclip.context.compacted.v1", "reason":"manual",
+            "compactionId":"cmp_one", "sameSession":true, "preTokens":100, "postTokens":25});
+        for key in ["postTokens", "preTokens"] {
+            payload[key] = Value::Null;
+            let stored = preserve_bounded_display_content(
+                "context.compacted",
+                &payload,
+                sanitize_value(&payload),
+            )
+            .unwrap();
+            assert_eq!(stored, payload);
+        }
+    }
+
+    #[test]
     fn usage_count_keys_only_bypass_redaction_for_numbers() {
         assert_eq!(
             sanitize_value(&json!({"inputTokens": 12, "outputTokens": 3})),
@@ -3452,6 +3471,8 @@ mod tests {
             json!({"inputTokens": "[REDACTED]"})
         );
         for key in [
+            "preTokens",
+            "postTokens",
             "cachedReadTokens",
             "cachedWriteTokens",
             "thoughtTokens",
