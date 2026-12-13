@@ -76,6 +76,10 @@ const argsSchema = z
   .strict();
 const terminalSessions = ["closed", "failed"];
 const liveSessions = ["starting", "running", "idle", "stopping"];
+// The browser-list fields last announced per session, shared by every service
+// instance in this process: the tool gateway builds one per call, while the
+// sweeper keeps its own.
+const announcedLists = new Map<string, string>();
 const requestMarker = (invocationId: string) => `\n\n[Paperclip request: ${invocationId}]`;
 type BrowserBudgetHold = { invocationId: string; amountCents: string; projectId: string | null;
   state: "held" | "released" | "settled"; uncapped?: boolean;
@@ -326,7 +330,6 @@ export function browserUseService(
   // socket is healthy. The reconciler writes run progress, status and cost
   // without task activity, so after each reconcile compare the fields `list`
   // shows with the last announced ones, and announce a change once.
-  const announcedLists = new Map<string, string>();
   async function announceListChange(s: Session) {
     try {
       const [row] = await db.select().from(sessions).where(eq(sessions.id, s.id));
