@@ -5454,7 +5454,7 @@ export function issueRoutes(
   /** A low-trust assignee's run starts only for a task inside its trust boundary or one a person directed to it;
    * any other run is refused at start (`low_trust_boundary_mismatch`). Refuse an agent's create or assignment of
    * such a task here, before a task, a wake or a failed run exists. Board requests keep stock behavior: a person's
-   * own assignment lets the run start. */
+   * own assignment lets the run start. The refusal names only boundary projects the caller may read. */
   async function assertAgentTaskInAssigneeTrustBoundary(req: Request, companyId: string,
     assigneeAgentId: string | null | undefined,
     task: { id?: string | null; projectId: string | null; parentId: string | null; executionPolicy?: unknown },
@@ -5464,25 +5464,25 @@ export function issueRoutes(
       { companyId, projectId: task.projectId, executionPolicy: task.executionPolicy });
     if (trust?.kind !== "low_trust_review") return;
     if (await isTaskWithinLowTrustBoundary(db, trust.boundary, { companyId, ...task })) return;
-    const [assignee, allowedProjects] = await Promise.all([
+    const [assignee, boundaryProjects] = await Promise.all([
       agentsSvc.getById(assigneeAgentId),
-      Promise.all((trust.boundary.projectIds ?? []).slice(0, 5).map((id) => projectsSvc.getById(id))),
+      Promise.all((trust.boundary.projectIds ?? []).map((id) => projectsSvc.getById(id))),
     ]);
-    const projectNames = allowedProjects
-      .filter((project) => project?.companyId === companyId)
-      .map((project) => `"${project!.name}"`);
-    const where = projectNames.length > 0
-      ? `project ${projectNames.join(" or ")}`
-      : "the tasks its trust boundary lists";
-    const has = task.projectId ? "is in another project" : "has no project";
+    const readableProjects: Array<{ id: string; name: string }> = [];
+    for (const project of boundaryProjects) {
+      if (project?.companyId === companyId && (await canActorReadProject(req, project))) readableProjects.push(project);
+    }
+    const where = readableProjects.length > 0
+      ? `project ${readableProjects.slice(0, 5).map((project) => `"${project.name}"`).join(" or ")}`
+      : "the tasks its trust boundary allows";
     throw unprocessable(
-      `${assignee?.name ?? "This agent"} may work only in ${where}, and this task ${has}, so its run would be ` +
-        `refused at start. The task was not ${point}. A review starts from the pull request on GitHub, which makes ` +
-        "its task in that project; do not create a review task by hand.",
+      `${assignee?.name ?? "This agent"} may work only in ${where}, and this task is outside that boundary, so ` +
+        `its run would be refused at start unless a person directs the task to it. The task was not ${point}. ` +
+        "If this is a review, it starts from the pull request on GitHub; do not create a review task by hand.",
       {
         code: "low_trust_assignee_outside_boundary",
         assigneeAgentId,
-        allowedProjectIds: trust.boundary.projectIds ?? [],
+        allowedProjectIds: readableProjects.map((project) => project.id),
       },
     );
   }
