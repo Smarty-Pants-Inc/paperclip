@@ -18,7 +18,7 @@ export const EFFORT_LABELS: Record<string, string> = {
 };
 
 const MODEL_ADAPTERS = new Set([
-  "claude_local", "codex_local", "opencode_local", "pi_local", "pi_rpc", "kimi_local",
+  "claude_local", "codex_local", "opencode_local", "pi_local", "kimi_local",
   "gemini_local", "cursor", "cursor_cloud", "grok_local", "hermes_local", "paperclip_runner",
 ]);
 
@@ -54,7 +54,6 @@ export function composerDefaultModel(agent: Agent | undefined): string {
 
 export function composerCatalogProvider(agent: Agent | undefined): string | undefined {
   if (!agent) return undefined;
-  if (agent.adapterType === "pi_rpc") return "pi_rpc";
   if (agent.adapterType === "paperclip_runner") return String(agent.adapterConfig.provider ?? "codex");
   if (agent.adapterType !== "opencode_local") return undefined;
   const binding = aiConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).data;
@@ -131,7 +130,7 @@ export function readComposerRunSettings(overrides: IssueAssigneeAdapterOverrides
 }
 
 function composerEffortKey(adapterType: string | undefined, adapterConfig?: Agent["adapterConfig"]): string | null {
-  if (adapterType === "pi_rpc" || (adapterType === "paperclip_runner" && adapterConfig?.provider === "pi_rpc")) return "piRpcThinkingLevel";
+  if (adapterType === "paperclip_runner" && adapterConfig?.provider === "pi_rpc") return "piRpcThinkingLevel";
   if (adapterType === "codex_local" || adapterType === "paperclip_runner") return "modelReasoningEffort";
   if (adapterType === "claude_local" || adapterType === "kimi_local") return "effort";
   if (adapterType === "grok_local") return "reasoningEffort";
