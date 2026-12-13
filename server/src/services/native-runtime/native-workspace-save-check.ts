@@ -51,14 +51,15 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
   const reason = /^remote_workspace_archive_([a-z_]+)/.exec(check.refusal)?.[1];
   const repoPath = check.repository?.startsWith("repo=") ? check.repository.slice("repo=".length) : null;
   const repo = repoPath ?? "<repository>";
-  const where = repoPath ? `the Git repository at ${repoPath}` : "a Git repository in the workspace";
+  const where = repoPath === "." ? "the Git repository at the workspace root"
+    : repoPath ? `the Git repository at ${repoPath}` : "a Git repository in the workspace";
   const setting = /\bkey=(\S+) reason=([a-z_]+)$/.exec(check.refusal);
   const file = /\bfile=(\S+) reason=([a-z_]+)$/.exec(check.refusal);
   let repair: string;
   switch (reason) {
     case "git_operation_in_progress":
       repair = `A Git operation is unfinished in ${where}. Run ${check.operation ? OPERATION_REPAIR[check.operation](repo) : `git -C ${repo} status to see which one, then finish or abort it`}.`
-        + (check.linkedWorktree ? ` This linked worktree can be removed instead, if you no longer need it: git worktree remove --force ${repo}.` : "");
+        + (check.linkedWorktree ? ` If you no longer need this linked worktree, git -C ${repo} worktree remove --force . removes it instead.` : "");
       break;
     case "unsupported_git_setting":
       repair = setting?.[2] === "promisor_remote_url_not_portable"
@@ -92,7 +93,9 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
     default:
       return null;
   }
+  const paths = repoPath ? " Paths here are relative to the workspace root." : "";
   return `Paperclip saves this workspace when your turn ends, and the save would refuse it as it is now (${check.refusal}). `
-    + `${repair} Then check that your work is still in place and submit the same report again in this turn. `
+    + `${repair}${paths} Then check that your work is still in place and submit the same report again in this turn. `
+    + "If you cannot repair it, report it with paperclip_block. "
     + "Unrepaired, the save is refused after your turn and the task waits on the board.";
 }
