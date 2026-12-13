@@ -459,6 +459,7 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "../services/trust-preset-resolver.js";
+import { isTaskWithinLowTrustBoundary } from "../services/low-trust-runtime-containment.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
@@ -5448,6 +5449,42 @@ export function issueRoutes(
     // Under a deployment model policy, the agent names both choices for a native Pi assignee (none inherited).
     assertAgentTaskModelPolicy(assignee, overrides, point);
     if (overrides != null) assertAgentPiTaskLevel(assignee, overrides);
+  }
+
+  /** A low-trust assignee's run starts only for a task inside its trust boundary or one a person directed to it;
+   * any other run is refused at start (`low_trust_boundary_mismatch`). Refuse an agent's create or assignment of
+   * such a task here, before a task, a wake or a failed run exists. Board requests keep stock behavior: a person's
+   * own assignment lets the run start. */
+  async function assertAgentTaskInAssigneeTrustBoundary(req: Request, companyId: string,
+    assigneeAgentId: string | null | undefined,
+    task: { id?: string | null; projectId: string | null; parentId: string | null; executionPolicy?: unknown },
+    point: "created" | "assigned" = "created") {
+    if (req.actor.type !== "agent" || !assigneeAgentId) return;
+    const trust = await resolveAgentTrustForIssue({ agentId: assigneeAgentId }, companyId,
+      { companyId, projectId: task.projectId, executionPolicy: task.executionPolicy });
+    if (trust?.kind !== "low_trust_review") return;
+    if (await isTaskWithinLowTrustBoundary(db, trust.boundary, { companyId, ...task })) return;
+    const [assignee, allowedProjects] = await Promise.all([
+      agentsSvc.getById(assigneeAgentId),
+      Promise.all((trust.boundary.projectIds ?? []).slice(0, 5).map((id) => projectsSvc.getById(id))),
+    ]);
+    const projectNames = allowedProjects
+      .filter((project) => project?.companyId === companyId)
+      .map((project) => `"${project!.name}"`);
+    const where = projectNames.length > 0
+      ? `project ${projectNames.join(" or ")}`
+      : "the tasks its trust boundary lists";
+    const has = task.projectId ? "is in another project" : "has no project";
+    throw unprocessable(
+      `${assignee?.name ?? "This agent"} may work only in ${where}, and this task ${has}, so its run would be ` +
+        `refused at start. The task was not ${point}. A review starts from the pull request on GitHub, which makes ` +
+        "its task in that project; do not create a review task by hand.",
+      {
+        code: "low_trust_assignee_outside_boundary",
+        assigneeAgentId,
+        allowedProjectIds: trust.boundary.projectIds ?? [],
+      },
+    );
   }
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
@@ -14077,6 +14114,11 @@ export function issueRoutes(
       // task as before, a new task is refused there before any insert, and the named channel below is created only
       // after the service replays (smarty-dev#22761).
       const piLevelRefusalForNewIssue = await assertAgentTaskPiLevel(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides)
+        .then(() => assertAgentTaskInAssigneeTrustBoundary(req, companyId, createBody.assigneeAgentId, {
+          projectId: createAssignmentScope.projectId,
+          parentId: createAssignmentScope.parentIssueId,
+          executionPolicy: createBody.executionPolicy,
+        }))
         .then(() => null, (error: unknown) => {
           if (!(error instanceof HttpError && error.status === 422 && createBody.idempotencyKey?.trim())) throw error;
           return error;
@@ -14524,6 +14566,11 @@ export function issueRoutes(
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
       await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
+      await assertAgentTaskInAssigneeTrustBoundary(req, parent.companyId, createBody.assigneeAgentId, {
+        projectId: childAssignmentScope.projectId,
+        parentId: childAssignmentScope.parentIssueId ?? parent.id,
+        executionPolicy: createBody.executionPolicy,
+      });
       await assertIssueEnvironmentSelection(
         parent.companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -14793,6 +14840,11 @@ export function issueRoutes(
           });
         }
         piLevelRefusalForNewClaim ??= await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides)
+          .then(() => assertAgentTaskInAssigneeTrustBoundary(req, sourceIssue.companyId, childBody.assigneeAgentId, {
+            projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
+            parentId: sourceIssue.id,
+            executionPolicy: childBody.executionPolicy,
+          }))
           .then(() => null, (error: unknown) => {
             if (!(error instanceof HttpError && error.status === 422)) throw error;
             return error;
@@ -16634,6 +16686,16 @@ export function issueRoutes(
             assigneeUserId: nextAssigneeUserId,
           });
         }
+        await assertAgentTaskInAssigneeTrustBoundary(req, existing.companyId, nextAssigneeAgentId, {
+          id: existing.id,
+          projectId: (updateFields.projectId === undefined
+            ? existing.projectId
+            : updateFields.projectId) as string | null,
+          parentId: (plannedParentId === undefined ? existing.parentId : plannedParentId) as string | null,
+          executionPolicy: updateFields.executionPolicy === undefined
+            ? existing.executionPolicy
+            : updateFields.executionPolicy,
+        }, "assigned");
       }
 
       if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");

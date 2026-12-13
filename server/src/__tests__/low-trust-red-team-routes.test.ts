@@ -1007,6 +1007,61 @@ describeEmbeddedPostgres(
 
     });
 
+    it("refuses an agent's task for a project-bound low-trust assignee outside its project before any wake or run", async () => {
+      const fixture = await seedLowTrustFixture(db);
+      const [reviewer] = await db.insert(agents).values({
+        companyId: fixture.company.id,
+        name: "Project Reviewer",
+        role: "engineer",
+        adapterType: "process",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId: fixture.company.id,
+              projectIds: [fixture.projects.allowed.id],
+            },
+          },
+        },
+      }).returning();
+      const lead = createApp(db, agentActor(fixture, fixture.agents.standard.id));
+      const expectRefused = (res: request.Response, point: "created" | "assigned") => {
+        expect(res.status, JSON.stringify(res.body)).toBe(422);
+        expect(res.body.error).toContain(`Project Reviewer may work only in project "${fixture.projects.allowed.name}"`);
+        expect(res.body.error).toContain(`The task was not ${point}.`);
+        expect(res.body.error).toContain("A review starts from the pull request on GitHub");
+      };
+      const create = (body: Record<string, unknown>) => request(lead)
+        .post(`/api/companies/${fixture.company.id}/issues`)
+        .send({ title: "Review the pull request", status: "todo", assigneeAgentId: reviewer!.id, ...body });
+
+      const noProject = await create({});
+      expectRefused(noProject, "created");
+      expect(noProject.body.error).toContain("this task has no project");
+      const otherProject = await create({ projectId: fixture.projects.outOfScope.id });
+      expectRefused(otherProject, "created");
+      expect(otherProject.body.error).toContain("this task is in another project");
+      expectRefused(await request(lead).post(`/api/issues/${fixture.issues.siblingOutOfScope.id}/children`)
+        .send({ title: "Review child", status: "todo", assigneeAgentId: reviewer!.id }), "created");
+      expectRefused(await request(lead).patch(`/api/issues/${fixture.issues.siblingOutOfScope.id}`)
+        .send({ assigneeAgentId: reviewer!.id }), "assigned");
+      // Nothing exists for the refused requests: no task, no wake, no run to fail.
+      expect(await db.select().from(issues).where(eq(issues.assigneeAgentId, reviewer!.id))).toEqual([]);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, reviewer!.id))).toEqual([]);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, reviewer!.id))).toEqual([]);
+
+      // A task in the agent's own project, and a person's own assignment, pass as before.
+      const inProject = await create({ projectId: fixture.projects.allowed.id, status: "backlog" });
+      expect(inProject.status, JSON.stringify(inProject.body)).toBe(201);
+      expect(inProject.body).toMatchObject({ assigneeAgentId: reviewer!.id, projectId: fixture.projects.allowed.id });
+      const byBoard = await request(createApp(db, boardActor(fixture))).post(`/api/companies/${fixture.company.id}/issues`)
+        .send({ title: "Human directed", status: "backlog", assigneeAgentId: reviewer!.id });
+      expect(byBoard.status, JSON.stringify(byBoard.body)).toBe(201);
+    });
+
     it("retains a board backlog assignment and rejects plugin-attributed wakes with forged board payloads", async () => {
       const fixture = await seedLowTrustFixture(db);
       await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
