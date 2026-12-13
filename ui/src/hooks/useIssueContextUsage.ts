@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { hashKey, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { issuesApi } from "@/api/issues";
 import { useCompanyLiveEvent } from "@/context/LiveUpdatesProvider";
 import { queryKeys } from "@/lib/queryKeys";
@@ -51,21 +51,22 @@ export function useIssueContextUsage({
   useCompanyLiveEvent((event) => {
     if (issueId === null || !hasActiveRun || event.type !== "heartbeat.run.event") return;
     if (event.payload.issueId !== issueId || typeof event.payload.runId !== "string") return;
-    const cached = queryClient.getQueryCache().find({ queryKey, exact: true });
+    // Every surface records the run, so one that takes over from a closed surface does not read again.
+    if (subscribedRuns.current.issueId !== issueId) subscribedRuns.current = { issueId, runIds: new Set() };
+    const firstEvent = !subscribedRuns.current.runIds.has(event.payload.runId);
+    subscribedRuns.current.runIds.add(event.payload.runId);
+    const cached = queryClient.getQueryCache().get(hashKey(queryKey));
     if (!cached) return;
     const reads = usageReadsFor(cached);
     if (reads.lastEvent === event) return;
     reads.lastEvent = event;
-    if (subscribedRuns.current.issueId !== issueId) subscribedRuns.current = { issueId, runIds: new Set() };
-    const firstEvent = !subscribedRuns.current.runIds.has(event.payload.runId);
-    subscribedRuns.current.runIds.add(event.payload.runId);
     const item = record(record(record(event.payload.payload)?.prpEvent)?.payload);
     if (!firstEvent && (event.payload.eventType !== "item.completed" || item?.kind !== "usage")) return;
     if (cached.state.fetchStatus !== "fetching" && !reads.readAfterFetch) void refetch({ cancelRefetch: false });
     else reads.readAfterFetch = true;
   });
   useEffect(() => {
-    const cached = queryClient.getQueryCache().find({ queryKey, exact: true });
+    const cached = queryClient.getQueryCache().get(hashKey(queryKey));
     const reads = cached && usageReads.get(cached);
     if (fetchStatus !== "idle" || !reads?.readAfterFetch) return;
     reads.readAfterFetch = false;

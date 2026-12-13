@@ -50,6 +50,9 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       ...config.configuration.repositories[event.repositoryId],
     };
     if (policy.ratingThreshold === null && !admitted) return;
+    // GitHub does not merge a draft, and marking it ready sends a new event
+    // that is admitted on its own. A refused draft gets no check.
+    if (event.draft && !admitted) return;
     await db.transaction(async tx => {
       await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
         repositoryId: event.repositoryId, number: event.pullNumber });
