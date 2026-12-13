@@ -987,6 +987,39 @@ fn codex_activity_item_fields(item_type: &str, provider_item: &Value) -> Option<
     }
 }
 
+/// Optional, content-free evidence from a provider proxy. Unknown effort must not
+/// discard the usage counters, or turn a configured level into a measurement.
+fn proxy_reasoning_effort(params: &Value) -> Option<Value> {
+    let effort = params.pointer("/tokenUsage/reasoningEffort")?;
+    if effort
+        .as_object()?
+        .keys()
+        .any(|key| !matches!(key.as_str(), "served" | "configured"))
+    {
+        return None;
+    }
+    let level = |value: &Value| {
+        matches!(
+            value.as_str(),
+            Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+        )
+    };
+    let served = effort.get("served")?;
+    if !level(served)
+        && served != "none"
+        && !matches!(served.as_u64(), Some(1..=9_007_199_254_740_991))
+    {
+        return None;
+    }
+    if effort
+        .get("configured")
+        .is_some_and(|configured| !level(configured) || configured == served)
+    {
+        return None;
+    }
+    Some(effort.clone())
+}
+
 pub fn normalize_codex_notification(method: &str, params: &Value) -> Vec<NormalizedProviderEvent> {
     normalize_codex_notification_in(method, params, None)
 }
@@ -1177,6 +1210,9 @@ pub fn normalize_codex_notification_in(
                 "runDeltaAvailable": run_delta.is_some(),
                 "runDelta": measurement(run_delta.unwrap_or(&Value::Null)),
             });
+            if let Some(effort) = proxy_reasoning_effort(params) {
+                payload["reasoningEffort"] = effort;
+            }
             if let Some(upstream_provider) = usage_text("upstreamProvider") {
                 payload["upstreamProvider"] = Value::String(upstream_provider);
             }
@@ -3727,6 +3763,28 @@ mod tests {
         assert_eq!(usage[0].payload["runDelta"]["inputTokens"], 7);
         assert_eq!(usage[0].payload["runDelta"]["outputTokens"], 4);
         assert_eq!(usage[0].payload["runDelta"]["providerCostUsd"], 0.004);
+    }
+
+    #[test]
+    fn rejects_content_in_reasoning_effort_on_proxy_usage() {
+        let report = |effort: Value| {
+            let events = normalize_codex_notification(
+                "thread/tokenUsage/updated",
+                &json!({"model":"test-model", "tokenUsage": {
+                    "total":{"inputTokens":7}, "last":{"inputTokens":3}, "reasoningEffort":effort
+                }}),
+            );
+            assert_eq!(events[0].event_type, "usage.reported");
+            assert_eq!(events[0].payload["runDelta"]["inputTokens"], 3);
+            events[0].payload.get("reasoningEffort").cloned()
+        };
+        for invalid in [
+            json!({"served":"private text"}),
+            json!({"served":"high", "configured":"private text"}),
+            json!({"served":"high", "prompt":"private text"}),
+        ] {
+            assert!(report(invalid).is_none());
+        }
     }
 
     #[test]
