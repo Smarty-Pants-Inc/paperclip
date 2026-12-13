@@ -110,6 +110,11 @@ describe("guard against whole-environment prints", () => {
     // An expansion the guard cannot read runs as written (here it names a command).
     const runs = await bash(file, "env $(echo /bin/echo) ran");
     expect(runs.stdout).toBe("ran\n");
+    // A command text over 4096 characters runs unread, at once (the character scan is not linear in bash).
+    const started = Date.now();
+    const long = await bash(file, `X='${"a".repeat(20_000)} set env'; echo \${#X}`);
+    expect(long.stdout).toBe("20008\n");
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 
   it("runs the duplex gateway's exec env launch unchanged", async () => {
