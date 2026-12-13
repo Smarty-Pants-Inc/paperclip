@@ -1570,7 +1570,8 @@ export class PaperclipRunnerToolAuthority {
       const resultJson = record(locked.run.resultJson);
       const receipts = record(resultJson.apiToolReceipts);
       const inherited = await priorRecoveryApiReceipt(tx as unknown as Db, { companyId: this.binding.companyId,
-        issueId: this.binding.issueId, runId: this.binding.runId, operationId: operation.operationId, digest });
+        issueId: this.binding.issueId, runId: this.binding.runId, operationId: operation.operationId, digest,
+        pathParams: input.pathParams });
       if (inherited) return { result: await this.#apiReceiptResult(inherited) };
       const existing = record(receipts[key]);
       if (receipts[key]) {

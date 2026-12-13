@@ -1,5 +1,6 @@
 import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
-import { activityLog, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
+import { activityLog, heartbeatRuns, issues, toolInvocations, type Db } from "@paperclipai/db";
+import { isUuidLike, issueDocumentKeySchema, normalizeIssueIdentifier } from "@paperclipai/shared";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 
@@ -58,10 +59,60 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   return prior?.id ?? null;
 }
 
+/** The route target of a runner API call, as its routes resolve it: issues by
+ * id or identifier, document keys normalized, the default company filled in,
+ * and any other parameter only as a UUID. Null when any part is unresolvable. */
+async function canonicalApiTarget(db: Db, companyId: string, operationId: string,
+  pathParams: unknown): Promise<string | null> {
+  if (!pathParams || typeof pathParams !== "object" || Array.isArray(pathParams)) return null;
+  const path = operationId.slice(operationId.indexOf(" ") + 1);
+  const params: Record<string, unknown> = { ...(pathParams as Record<string, unknown>) };
+  if (path.includes("{companyId}")) params.companyId ??= companyId;
+  const names = [...path.matchAll(/(?:^|\/)([^/{}]*)\/\{([^}]+)\}/g)].map(match => ({ resource: match[1], name: match[2] }));
+  if (Object.keys(params).some(name => !names.some(entry => entry.name === name))) return null;
+  const target: Record<string, string> = {};
+  for (const { resource, name } of names) {
+    const raw = params[name];
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const value = raw.trim();
+    if (resource === "issues") {
+      const identifier = isUuidLike(value) ? null : normalizeIssueIdentifier(value);
+      if (!identifier && !isUuidLike(value)) return null;
+      const [issue] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
+        identifier ? eq(issues.identifier, identifier) : eq(issues.id, value.toLowerCase()))).limit(1);
+      if (!issue) return null;
+      target[name] = issue.id;
+    } else if (resource === "documents" && name === "key") {
+      const key = issueDocumentKeySchema.safeParse(value.toLowerCase());
+      if (!key.success) return null;
+      target[name] = key.data;
+    } else if (isUuidLike(value)) {
+      target[name] = value.toLowerCase();
+    } else {
+      return null;
+    }
+  }
+  return JSON.stringify(Object.entries(target).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+/** The runner's own call record names the target of an uncertain receipt; a
+ * receipt reserved before a crash has none. */
+async function recordedApiTarget(db: Db, companyId: string, runId: string, operationId: string,
+  digest: unknown): Promise<string | null> {
+  if (typeof digest !== "string") return null;
+  const [called] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.runId, runId), eq(activityLog.action, "runner.api_called"),
+    sql`${activityLog.details}->>'operationId' = ${operationId}`,
+    sql`${activityLog.details}->>'requestFingerprint' = ${digest}`,
+  )).limit(1);
+  return called ? canonicalApiTarget(db, companyId, operationId, record(called.details).pathParams) : null;
+}
+
 /** Keep the mutation fence across provider/session replacement. Read operations
  * and unrelated operations remain available for authoritative reconciliation. */
 export async function priorRecoveryApiReceipt(db: Db, input: {
   companyId: string; issueId: string; runId: string; operationId: string; digest: string;
+  pathParams?: Record<string, unknown>;
 }): Promise<Record<string, unknown> | null> {
   // Start at the current run so persisted automatic retry edges inherit the
   // same protection as a deliberate Retry or explicit continuation receipt.
@@ -77,6 +128,19 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
     ne(heartbeatRuns.id, input.runId),
     or(inArray(heartbeatRuns.id, [...ancestry]),
       sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs where id = ${input.runId})`)));
+  // An uncertain call from outside the retry's ancestry fences only a call to
+  // its own route target. Its arguments are not stored, so a call to the same
+  // target stays fenced; a target that cannot be resolved on either side too.
+  // Uncertainty inside the ancestry keeps the whole operation fenced.
+  let currentTarget: Promise<string | null> | undefined;
+  const otherTarget = async (sourceId: string, digest: unknown) => {
+    if (ancestry.has(sourceId) || !input.pathParams) return false;
+    currentTarget ??= canonicalApiTarget(db, input.companyId, input.operationId, input.pathParams);
+    const current = await currentTarget;
+    if (!current) return false;
+    const prior = await recordedApiTarget(db, input.companyId, sourceId, input.operationId, digest);
+    return prior !== null && prior !== current;
+  };
   let completed: Record<string, unknown> | null = null;
   for (const source of sources) {
     for (const [callKey, value] of Object.entries(record(source.result?.apiToolReceipts))) {
@@ -87,7 +151,10 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
         : record(receipt.result);
       if (receipt.state !== "completed" || result.outcome === "unknown" || result.error === "api_outcome_unknown") {
         const settlement = await settleUnknownApiReceipt(db, input, source, callKey);
-        if (settlement === "fenced") return { state: "pending", result: UNKNOWN_API_OUTCOME };
+        if (settlement === "fenced") {
+          if (await otherTarget(source.id, receipt.digest)) continue;
+          return { state: "pending", result: UNKNOWN_API_OUTCOME };
+        }
         if (typeof settlement === "object" && ancestry.has(source.id) && receipt.digest === input.digest) {
           completed = { digest: receipt.digest, operationId: receipt.operationId, state: "completed",
             result: { ok: true, status: settlement.status, operationId: receipt.operationId, outcome: "applied",
@@ -100,7 +167,10 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
       // Preserve the transport owner's uncertainty classification above.
       if (result.ok === false && typeof result.status === "number" &&
           result.status >= 400 && result.status < 500 && result.status !== 408) continue;
-      if (result.ok !== true) return { state: "pending", result: UNKNOWN_API_OUTCOME };
+      if (result.ok !== true) {
+        if (await otherTarget(source.id, receipt.digest)) continue;
+        return { state: "pending", result: UNKNOWN_API_OUTCOME };
+      }
       // Successful effects belong to their original intent, not every later
       // request on this task. Uncertain effects above retain their wider fence.
       if (ancestry.has(source.id) && receipt.digest === input.digest) completed = receipt;
