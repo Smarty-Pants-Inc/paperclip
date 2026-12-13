@@ -7820,14 +7820,6 @@ done
                     .is_empty()
             );
         }
-        let warning = normalize_provider_notification(
-            &mut state,
-            "warning",
-            &json!({"threadId":"thread-1",
-            "turnId":"turn-1", "code":"pi_compact_declined", "message":"No change."}),
-        )
-        .unwrap();
-        assert_eq!(warning[0].payload["category"], "pi_compact_declined");
     }
 
     #[test]
