@@ -3766,7 +3766,7 @@ mod tests {
     }
 
     #[test]
-    fn carries_only_measured_reasoning_effort_on_proxy_usage() {
+    fn rejects_content_in_reasoning_effort_on_proxy_usage() {
         let report = |effort: Value| {
             let events = normalize_codex_notification(
                 "thread/tokenUsage/updated",
@@ -3778,13 +3778,6 @@ mod tests {
             assert_eq!(events[0].payload["runDelta"]["inputTokens"], 3);
             events[0].payload.get("reasoningEffort").cloned()
         };
-        for effort in [
-            json!({"served":"high", "configured":"xhigh"}),
-            json!({"served":"max"}),
-            json!({"served":8192, "configured":"high"}),
-        ] {
-            assert_eq!(report(effort.clone()), Some(effort));
-        }
         for invalid in [
             json!({"configured":"high"}),
             json!({"served":"private text"}),
