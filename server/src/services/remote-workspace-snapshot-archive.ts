@@ -523,7 +523,10 @@ export async function workspaceArchive(input: {
         // Validate the repository before any Git read below, including the
         // tracked check for node_modules, can use a damaged entry.
         if ((await fs.lstat(path.join(directory, ".git"))).isSymbolicLink()) fail("unsafe_git_link");
-        await assertRepositoryRoot(directory);
+        // The finish check names the damaged repository in its feedback.
+        await assertRepositoryRoot(directory).catch((error: unknown) => {
+          throw error instanceof Error ? Object.assign(error, { repository: repositoryField(directory) }) : error;
+        });
       }
       for (const name of names) {
         checkWalk();
