@@ -340,7 +340,8 @@ export function setupLiveEventsWebSocketServer(
     }
     async function authorizeVisibleEvent(event: LiveEvent, reads: LiveDeliveryReads, useSessionReads: boolean): Promise<LiveEvent | null> {
       // Issue-scoped notices carry only the task ID; the page reads the content itself.
-      const issueIdOnlyNotice = event.type === "issue.queued_comments.updated" || event.type === "email.thread.updated";
+      const issueIdOnlyNotice = event.type === "issue.queued_comments.updated" || event.type === "email.thread.updated"
+        || event.type === "browser.task.updated";
       if (issueIdOnlyNotice && (typeof event.payload.issueId !== "string" || !event.payload.issueId)) return null;
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
