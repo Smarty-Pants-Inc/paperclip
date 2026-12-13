@@ -19,7 +19,7 @@ const rows: [string, TaskStatusPresentationInput, string, string][] = [
   ["A2 todo", { status: "todo" }, "todo", "Todo"],
   ["A3 missing attention", { status: "blocked" }, "in_queue", "Blocked · waiting"],
   ["A4 none", { status: "blocked", blockerAttention: attention("none") }, "in_queue", "Blocked · waiting on 1 task"],
-  ["A5 covered", { status: "blocked", blockerAttention: attention("covered") }, "in_queue", "Blocked · waiting on sub-tasks"],
+  ["A5 covered", { status: "blocked", blockerAttention: attention("covered") }, "in_queue", "Blocked · waiting on 1 active sub-task"],
   ["A6 stalled", { status: "blocked", blockerAttention: attention("stalled") }, "in_queue", "Blocked · waiting on 1 task"],
   ["A7 needs attention", { status: "blocked", blockerAttention: attention("needs_attention") }, "in_queue", "Blocked · waiting on 1 task"],
   ["A8 board", { status: "blocked", unblockDescriptor: { owner: "board", action: "Read traces" } }, "in_queue", "Blocked · waiting"],
