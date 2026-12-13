@@ -2218,11 +2218,14 @@ impl CodexCommandExecutor {
     fn rebinds_settled_opencode_session(&self, state: &CodexProviderState) -> bool {
         state.opencode_release_digest.is_some()
             && state.opencode_release_digest == self.opencode_release_digest(&state.config)
-            && matches!(
-                state.lifecycle.as_str(),
-                "prepared" | "session_open" | "provider_exited"
-            )
-            && state.active_provider_turn_id.is_none()
+            && Self::settled_for_rebind(state)
+    }
+
+    fn settled_for_rebind(state: &CodexProviderState) -> bool {
+        matches!(
+            state.lifecycle.as_str(),
+            "prepared" | "session_open" | "provider_exited"
+        ) && state.active_provider_turn_id.is_none()
             && !state.ambiguous_turn_start_pending
             && state.startup_attempt.is_none()
             && !state.receipt_limit_interrupt_pending
@@ -3692,6 +3695,70 @@ impl CodexCommandExecutor {
 
     /// Returns the calls a closed turn left pending that this attachment
     /// settled as expired.
+    // A new controller-authenticated run, never restoration of the same run or
+    // an in-place attach, can present a successor for the same settled Pi thread.
+    // Derive both roots here. A path in the saved state is not launch authority.
+    fn admits_pi_successor(
+        &self,
+        state: &CodexProviderState,
+        config: &CodexProviderConfig,
+        grant: &Value,
+    ) -> bool {
+        let digest = |key: &str| {
+            grant
+                .get(key)?
+                .as_str()?
+                .strip_prefix("sha256:")
+                .filter(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+        };
+        let (Some(old), Some(new), Some(launcher)) = (
+            digest("previousDigest"),
+            digest("digest"),
+            digest("launcherSha256"),
+        ) else {
+            return false;
+        };
+        let Some(thread) = grant.get("threadId").and_then(Value::as_str) else {
+            return false;
+        };
+        let cwd = PathBuf::from(&state.config.cwd);
+        let runtime = cwd.join(".paperclip-runtime/paperclip-runner");
+        let command = "dist/cli/pi-rpc-command.sh";
+        let root = runtime.join(format!("provider-pack-{new}"));
+        self.awaiting_new_run_attach
+            && self.provider.is_none()
+            && state.config.provider == "pi_rpc"
+            && config.provider == "pi_rpc"
+            && state.config.args.is_empty()
+            && state.config.model == config.model
+            && state.provider_process_generation > 0
+            && state.completed_turn_authoritative
+            && Self::settled_for_rebind(state)
+            && !thread.is_empty()
+            && state.thread_id.as_deref() == Some(thread)
+            && state.provider_session_id.as_deref() == Some(thread)
+            && old != new
+            && cwd.is_absolute()
+            && grant.get("previousCommand").and_then(Value::as_str) == state.config.command.to_str()
+            && [
+                PathBuf::from("/opt/paperclip-runner/provider-pack"),
+                runtime.join("provider-pack"),
+                runtime.join(format!("provider-pack-{old}")),
+            ]
+            .iter()
+            .any(|p| p.join(command) == state.config.command)
+            && config.command == root.join(command)
+            && std::env::var_os("PAPERCLIP_PI_RESOURCES_DIR").map(PathBuf::from)
+                == Some(root.join("pi-resources"))
+            && fs::canonicalize(&config.command).is_ok_and(|p| p == config.command)
+            && fs::read(&config.command)
+                .is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == launcher)
+    }
+
     fn attach_run(&mut self, payload: &Value) -> Result<Vec<ToolResult>, DurableRunnerError> {
         self.retain_completed_accounting_tail()?;
         let mut next_state = self
@@ -3721,6 +3788,16 @@ impl CodexCommandExecutor {
         }
         if next_state.ambiguous_turn_start_pending {
             blockers.push("durable_ambiguous_turn_start");
+        }
+        // A pack transition cannot use ordinary attachment's orphan expiry
+        // as proof of an idle boundary. Leave any unsettled work untouched.
+        if payload.get("piPackReadmission").is_some()
+            && (!self.awaiting_new_run_attach
+                || self.provider.is_some()
+                || !Self::settled_for_rebind(&next_state)
+                || payload.get("provider").is_none())
+        {
+            return Err(DurableRunnerError::invalid("pi_pack_readmission_unsettled"));
         }
         // A call left pending by a closed provider turn can never be answered:
         // the provider stopped waiting when its turn ended, and the new run's
@@ -3802,6 +3879,12 @@ impl CodexCommandExecutor {
             {
                 next_state.config.include_skill_instructions = config.include_skill_instructions;
                 upgraded_skill_config = true;
+            }
+            if let Some(grant) = payload.get("piPackReadmission") {
+                if !self.admits_pi_successor(&next_state, &config, grant) {
+                    return Err(DurableRunnerError::invalid("pi_pack_readmission_refused"));
+                }
+                next_state.config.command = config.command.clone();
             }
             if matches!(
                 next_state.config.provider.as_str(),

@@ -1887,6 +1887,9 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   opencodeProxySha256?: string;
   opencodeRuntimeDirectory?: string;
   piProxyPath?: string;
+  /** Controller-verified cold successor only. Never copy this grant to a subsequent run template. */
+  piPackReadmission?: { source: DurableRecoveryIdentity; targetRun: string; previousCommand: string; previousDigest: string;
+    digest: string; launcherSha256: string; threadId: string };
   piRuntimeDirectory?: string;
   piResourcesDirectory?: string;
   environment?: NodeJS.ProcessEnv;
@@ -7464,6 +7467,28 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         new Error("PRP provider resume state is unavailable"),
       );
     }
+    // Check the saved owner and both launch paths before archiving anything.
+    // Exact recovery and live attachment cannot consume a successor grant.
+    const grant = this.options.piPackReadmission;
+    if (grant || (this.options.provider === "pi_rpc" && this.options.piProxyPath &&
+        !this.options.prepareLaunch && !this.options.adoptExistingRunner)) {
+      const saved = this.options.resumeProviderSession;
+      const profile = record(record((rotationSource ?? controlPlaneState)?.runAttachTemplate).provider);
+      const launcher = this.options.piProxyPath;
+      const resources = this.options.piResourcesDirectory;
+      if (!launcher || !resources || launcher !== posix.join(resources, "../dist/cli/pi-rpc-command.sh")) {
+        throw new Error("pi_pack_readmission_mixed_roots");
+      }
+      if (grant) {
+        if (!rotationSource || this.options.provider !== "pi_rpc" || this.options.prepareLaunch || this.options.adoptExistingRunner ||
+            !recoveryIdentityMatches(controlPlaneIdentity(rotationSource), grant.source) || grant.targetRun !== desiredIdentity.runId ||
+            grant.source.runId === grant.targetRun || grant.threadId !== saved?.driverSessionId || grant.threadId !== saved.providerSessionId ||
+            profile.kind !== "pi_rpc" || profile.provider !== "pi_rpc" || profile.command !== grant.previousCommand ||
+            grant.digest !== this.options.providerPackAuthorityDigest || !/^sha256:[a-f0-9]{64}$/.test(grant.digest) ||
+            typeof profile.cwd !== "string" || resources !== posix.join(profile.cwd, ".paperclip-runtime/paperclip-runner",
+              `provider-pack-${grant.digest.slice(7)}`, "pi-resources")) throw new Error("pi_pack_readmission_identity_mismatch");
+      } else if (profile.command !== launcher) throw new Error("pi_pack_readmission_required");
+    }
     if (rotationSource) {
       try {
         controlPlaneState = await rotateAuthorityEpoch(
@@ -7723,6 +7748,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const profile = record(runAttachTemplate.provider);
         if (profile.kind === "pi_rpc" && profile.provider === "pi_rpc") profile.model = this.options.piRpcModel;
       }
+      if (grant) {
+        if (!rotatedAuthority || sourceAttachmentTarget || environmentPrepared) throw new Error("pi_pack_readmission_identity_mismatch");
+        record(runAttachTemplate.provider).command = this.options.piProxyPath;
+      }
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
       if (sourceAttachmentTarget) {
         await this.options.onStagedRunAttachment?.(core, { sourceIdentity: desiredIdentity,
@@ -7730,7 +7759,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         core.stageRunAttachment(sourceAttachmentTarget, runAttachTemplate);
       } else {
         core.persistRunAttachTemplate(runAttachTemplate);
-        core.queueCommand("run.attach", runAttachTemplate);
+        core.queueCommand("run.attach", grant ? { ...runAttachTemplate, piPackReadmission: grant } : runAttachTemplate);
       }
     }
     const committedEvents = core.store.state.committedEvents;
