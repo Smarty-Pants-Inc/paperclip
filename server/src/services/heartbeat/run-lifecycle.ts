@@ -54,6 +54,8 @@ import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import {
+  acknowledgedNativeGitHubSupersessionStopSql,
+  hasAcknowledgedNativeGitHubSupersessionStopIntent,
   hasAcknowledgedNativeReassignmentStopIntent,
   hasAcknowledgedNativeLifecycleStopIntent,
   hasAcknowledgedNativeStopIntent,
@@ -1517,8 +1519,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
       // Teardown can beat the cancellation finalizer. Preserve the acknowledged
       // user intent instead of reporting an infrastructure interruption.
+      const acknowledgedGitHubSupersession = hasAcknowledgedNativeGitHubSupersessionStopIntent(run);
       const stopRequested = hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
-        || hasAcknowledgedNativeLifecycleStopIntent(run);
+        || hasAcknowledgedNativeLifecycleStopIntent(run) || acknowledgedGitHubSupersession;
       if (stopRequested) terminalStatus = "cancelled";
 
       // Match both "running" and "queued". A queued run has released its lease but
@@ -1534,13 +1537,17 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             ? `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` : null),
           errorCode:
             run.errorCode ??
-            (terminalStatus === "interrupted"
-              ? "lease_released_before_terminal"
-              : !stopRequested || run.runtimeMode !== "native" ? null
-                : hasAcknowledgedNativeReassignmentStopIntent(run) ? "issue_reassigned" : "cancelled"),
+            (acknowledgedGitHubSupersession
+              ? "github_review_superseded"
+              : terminalStatus === "interrupted"
+                ? "lease_released_before_terminal"
+                : !stopRequested || run.runtimeMode !== "native" ? null
+                  : hasAcknowledgedNativeReassignmentStopIntent(run) ? "issue_reassigned" : "cancelled"),
         },
         undefined,
-        terminalStatus === "cancelled" ? undefined : not(recordedUserStopRequestSql()),
+        terminalStatus === "cancelled"
+          ? undefined
+          : and(not(recordedUserStopRequestSql()), not(acknowledgedNativeGitHubSupersessionStopSql())),
       );
       if (write.updated) break;
       if (!write.run || isHeartbeatRunTerminalStatus(write.run.status)) break;
