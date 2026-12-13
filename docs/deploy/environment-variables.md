@@ -30,6 +30,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_RUNNER_REMOTE_CODEX_PATH` | (unset) | Optional host-local path to a Codex executable built for the remote target OS and architecture. For remote Codex-backed runners, Paperclip stages and verifies this executable beside `paperclip-runnerd`. |
 | `PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC` | (unset) | Optional pinned npm package spec (for example, `@openai/codex@0.170.0`) installed inside each fresh remote lease when its Codex harness is not baked into the sandbox image. Mutually exclusive with `PAPERCLIP_RUNNER_REMOTE_CODEX_PATH`; Paperclip verifies the installed executable before starting `runnerd`. |
 | `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` | `/opt/paperclip-runner/provider-pack` in Docker; otherwise unset | Host-local path to the immutable provider pack built by `pnpm --filter @paperclipai/paperclip-runner build:provider-pack`. Stamped standard Docker images include the pack; downstream compositions and the `cloud` target inherit it. Unstamped local Docker builds skip pack generation. The pack includes its target-built Node 24.11+ runtime, locked production dependencies, OpenCode proxy/executable, and ACPX sidecar. Remote OpenCode and ACPX fail closed without it. A preinstalled pack is accepted only when its complete digested manifest matches this build-owned pack; otherwise Paperclip stages this pack into the sandbox. |
+| `PAPERCLIP_PI_PACK_READMISSION_EXCLUDE` | (unset) | Comma-separated IDs to exclude from [Pi pack changes](#changing-the-pack-for-a-saved-pi-session). A nonempty list and an explicit nondefault pack path enable changes for other eligible sessions. |
 | `PAPERCLIP_HIDDEN_SETTINGS` | (unset) | Comma-separated settings surfaces to hide from the UI and floor at the API, for operators hosting Paperclip for others (managed cloud, internal shared server). See [Hiding settings surfaces](#hiding-settings-surfaces). |
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
@@ -179,6 +180,44 @@ The Daytona environment editor's **Configure image** action can create this
 image without a separate container registry: install the executables in its
 setup sandbox, finish setup, and Paperclip captures and promotes the resulting
 Daytona snapshot for future leases.
+
+### Changing the pack for a saved Pi session
+
+To switch a settled Pi session in a remote sandbox, configure the controller:
+
+1. Select a compatible pack with `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH`.
+   A matching entry in `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT`
+   (a JSON object mapping environment IDs to absolute paths) takes precedence.
+2. Set `PAPERCLIP_PI_PACK_READMISSION_EXCLUDE` to the IDs to protect, separated
+   by commas. Each entry must be a lowercase hexadecimal UUID (`8-4-4-4-12`)
+   or `bx_` followed by one or more lowercase ASCII letters or digits. Paperclip
+   trims each entry and matches it exactly against the issue, execution workspace,
+   agent, source run, normalized session, sandbox provider lease or environment ID.
+   A match defers the switch for that session. Any invalid entry, including an
+   empty one from a trailing comma, defers the switch for **every** session
+   (`pi_pack_deferred:operator_hold`). Do not use a boolean or wildcard.
+
+Leave the list unset or blank to keep ordinary resume. A missing pack path or
+one that normalizes to the Docker default `/opt/paperclip-runner/provider-pack`
+has the same effect. Paperclip prefers the saved pack. If its record is missing,
+ordinary resume can fall back to checking the configured pack. An explicit
+switch requires the saved record. Disabling changes does not undo a switch.
+
+**Confirm the switch.** Check the follow-up run's `pi_pack_admitted` log for
+`source=configured`, the selected manifest digest and `receipt=true`. In the
+run's `runner_profile_json`, `nativePiPackReadmission.grant.digest` must match
+that digest. Check that `nativePiPackReadmission.state` reached `verified`
+before `turn.start`. Confirm that the Pi thread ID is unchanged and the resumed
+history starts with the exact saved bytes: hash that prefix using the record's
+`bytes` count and compare it with `sha256`. A reply alone proves neither.
+
+**If interrupted**, preserve both packs and the checkpoint. Do not replay the
+grant, edit the record or resubmit work. Let Paperclip reconcile a `pending`
+record on a separate dispatch for the same session. A matching run must have
+failed, been cancelled, been interrupted or timed out, and its lease must be
+released or expired. Paperclip marks the record `interrupted`, not `verified`.
+If it stays `pending`, check the run and lease owner and use normal recovery
+rather than forcing a restart.
 
 ### Hiding settings surfaces
 
