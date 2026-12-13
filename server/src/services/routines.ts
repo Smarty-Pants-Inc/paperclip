@@ -542,6 +542,16 @@ function createRoutineEnvFingerprint(env: unknown) {
   return crypto.createHash("sha256").update(canonical).digest("hex");
 }
 
+// A webhook key returns only its own caller's receipt. A delivery from another
+// agent run, or from no run, must not get it: that event would be joined to
+// another run's task and would wake nobody.
+function assertSameWebhookCaller(source: string, existing: { createdByRunId: string | null },
+  createdByRunId: string | null | undefined) {
+  if (source === "webhook" && existing.createdByRunId !== (createdByRunId ?? null)) {
+    throw conflict("Idempotency key was already used by a different caller run");
+  }
+}
+
 // UUIDv5 gives routine-wide receipts a stable primary key without scanning run
 // history or depending on a trigger that can be deleted. This is an identity,
 // never a secret or an authentication proof (RFC 9562, section 5.5).
@@ -1541,6 +1551,7 @@ export function routineService(
           if (input.rejectIdempotencyReplay) {
             throw conflict("Webhook replay detected");
           }
+          assertSameWebhookCaller(input.source, existing, input.createdByRunId);
           return existing;
         }
       }
@@ -1953,6 +1964,7 @@ export function routineService(
           if (input.rejectIdempotencyReplay) {
             throw conflict("Webhook replay detected");
           }
+          assertSameWebhookCaller(input.source, existing, input.createdByRunId);
           reusedExistingRun = true;
           return existing;
         }
