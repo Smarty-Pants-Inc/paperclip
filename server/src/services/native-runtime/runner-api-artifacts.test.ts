@@ -106,7 +106,8 @@ describe("busy response capture receipts", () => {
     const result = await executeRunnerApi({ operationId: createProject, body: { name: "Once" } }, context, {
       ...io(fetcher), reserveResponseCapture,
     });
-    expect(result).toMatchObject({ ok: false, error: RUNNER_API_CAPTURE_BUSY, outcome: "unknown" });
+    expect(result).toMatchObject({ ok: true, status: 201, responseCaptureError: RUNNER_API_CAPTURE_BUSY,
+      guidance: expect.stringContaining("Do not repeat the mutation") });
     expect(result).not.toHaveProperty("retryAfter");
     expect(reserveResponseCapture).toHaveBeenCalledExactlyOnceWith(undefined);
     expect(fetcher).toHaveBeenCalledOnce();
