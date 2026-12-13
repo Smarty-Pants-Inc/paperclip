@@ -14797,6 +14797,8 @@ export function issueRoutes(
       // request is new. A child's Pi level refusal goes to the service, which raises it for a new claim before any
       // write; an exact existing claim (same request) resumes or replays as before (smarty-dev#22761).
       let piLevelRefusalForNewClaim: HttpError | null = null;
+      // The service writes each child under the agent depth limit, so the boundary test uses that placed parent.
+      const { effectiveParentId: placedChildParentId } = await resolveRouteParentPlacement(sourceIssue.companyId, sourceIssue.id, "flatten");
       const requestedChildren = [];
       for (const child of req.body.children as Array<
         (typeof req.body.children)[number]
@@ -14842,7 +14844,7 @@ export function issueRoutes(
         piLevelRefusalForNewClaim ??= await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides)
           .then(() => assertAgentTaskInAssigneeTrustBoundary(req, sourceIssue.companyId, childBody.assigneeAgentId, {
             projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
-            parentId: sourceIssue.id,
+            parentId: placedChildParentId,
             executionPolicy: childBody.executionPolicy,
           }))
           .then(() => null, (error: unknown) => {
