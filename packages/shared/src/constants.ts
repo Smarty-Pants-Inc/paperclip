@@ -1149,6 +1149,7 @@ export const LIVE_EVENT_TYPES = [
   "agent.status",
   "agent.runtime_state.updated",
   "issue.queued_comments.updated",
+  "email.thread.updated",
   "activity.logged",
   "external_object.updated",
   "plugin.ui.updated",

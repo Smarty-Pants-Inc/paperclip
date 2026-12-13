@@ -2597,6 +2597,17 @@ function handleLiveEvent(
     return;
   }
 
+  if (event.type === "email.thread.updated") {
+    // A committed change to the task's email messages or sends (`useEmailThread`).
+    const issueId = readString(payload.issueId);
+    if (issueId) {
+      for (const ref of resolveIssueQueryRefs(queryClient, expectedCompanyId, issueId, payload)) {
+        void invalidateAfterInFlightRead(queryClient, ["email-thread", expectedCompanyId, ref]);
+      }
+    }
+    return;
+  }
+
   if (event.type === "cloud_trial.status.updated") {
     queryClient.invalidateQueries({
       queryKey: queryKeys.cloudInference.status(expectedCompanyId),
