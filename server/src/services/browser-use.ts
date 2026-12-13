@@ -729,6 +729,9 @@ export function browserUseService(
           updatedAt: new Date(),
         }).where(eq(sessions.id, s.id));
       });
+      // A rejected new session ends here as failed, outside any reconcile pass
+      // and with no task activity; announce it, which also drops its entry.
+      await announceListChange(s);
       throw new BrowserUseError(
         error instanceof BrowserUseError ? error.status : 502,
         message,
