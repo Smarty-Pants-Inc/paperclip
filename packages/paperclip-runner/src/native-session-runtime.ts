@@ -2380,7 +2380,7 @@ function indeterminatePiMaintenance(): never {
 }
 
 async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourceInstanceId: string,
-  normalizedSessionId: string, signal?: AbortSignal) {
+  normalizedSessionId: string, recoveryCursor: number, signal?: AbortSignal) {
   let cursor = 0;
   let terminal: PrpEvent | null = null;
   let receipt: PrpEvent | null = null;
@@ -2391,15 +2391,17 @@ async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourc
   for (;;) {
     const page = await port.replayEvents({ runId, sourceInstanceId, afterSourceSeq: cursor, limit: 1_000 }, signal && { signal });
     if (!page.events.length) break;
-    // run.attach resets the run binding, not the live harness sequence. The
-    // server's contiguous cursor counts from the requested position (zero
-    // on the first page), so only an explicit attachment can start above 1.
+    // Always read from zero so a same-run checkpoint cannot hide a receipt.
+    // A live harness attaches; after restart a warm session instead continues
+    // exactly at its bound checkpoint. The server counts from the requested
+    // cursor, so check that first page ourselves from the proven boundary.
     const first = page.events[0]!;
-    const attached = cursor === 0 && first.eventType === "run.attached" &&
-      first.payload.sameSession === true && first.payload.runId === runId && first.sourceSeq > 1;
-    if (attached) cursor = first.sourceSeq - 1;
+    const continued = cursor === 0 && first.sourceSeq > 1 && (first.eventType === "run.attached"
+      ? first.payload.sameSession === true && first.payload.runId === runId
+      : first.sourceSeq === recoveryCursor + 1);
+    if (continued) cursor = first.sourceSeq - 1;
     for (const e of page.events) {
-      if (e.sourceSeq !== ++cursor || (!attached && cursor > page.highestContiguousSourceSeq) || e.sourceKind !== "runner" ||
+      if (e.sourceSeq !== ++cursor || (!continued && cursor > page.highestContiguousSourceSeq) || e.sourceKind !== "runner" ||
           e.sourceInstanceId !== sourceInstanceId || e.runId !== runId || e.normalizedSessionId !== normalizedSessionId) {
         throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict");
       }
@@ -2760,6 +2762,8 @@ export async function executeNativeSession(
   )
     throw new Error("native_session_checkpoint_binding_mismatch");
   const piMaintenance = input.provider.kind === "pi_rpc" ? options.sessionCompaction : undefined;
+  // Reconciliation can advance the cursor past this run's own events.
+  const maintenanceRecoveryCursor = piMaintenance ? checkpointCursor(persistedSession?.cursor) : 0;
   const existingIdentity = options.existingSession?.identity() ?? null;
   if (
     existingIdentity &&
@@ -3444,7 +3448,7 @@ export async function executeNativeSession(
           }
         : null;
     const journal = (signal?: AbortSignal) => piMaintenanceJournal(
-      options.controlPlane, input.binding.runId, options.runnerInstanceId, normalizedSessionId, signal,
+      options.controlPlane, input.binding.runId, options.runnerInstanceId, normalizedSessionId, maintenanceRecoveryCursor, signal,
     );
     const prior = piMaintenance ? await journal() : null;
     let maintenanceTurn = recoveredActiveTurnId ?? persistedSession?.activeTurnId ?? persistedSession?.terminalTurns?.at(-1)?.turnId;

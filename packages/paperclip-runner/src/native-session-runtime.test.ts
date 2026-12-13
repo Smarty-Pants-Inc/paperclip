@@ -2192,7 +2192,11 @@ describe("executeNativeSession recovery", () => {
       expect(validatePrpStructuredRunResult(completed.result)).toMatchObject({ ok: true });
     });
 
-    it.each(["verified", "attached", "gap", "none", "refused", "stale", "duplicate", "local", "receipt crash", "terminal crash"])(
+    it.each([
+      "verified", "attached", "gap", "none", "refused", "stale", "duplicate", "local", "receipt crash", "terminal crash",
+      "checkpoint", "checkpoint first gap", "checkpoint later gap", "checkpoint wrong session",
+      "checkpoint receipt crash", "checkpoint terminal crash",
+    ])(
       "settles Pi maintenance from durable evidence only (%s)", async mode => {
         const start = vi.fn(async () => ({ turnId: "turn-recovery" }));
         const session = compactingSession(start);
@@ -2205,16 +2209,23 @@ describe("executeNativeSession recovery", () => {
         if (mode === "refused") journal.push(runnerEvent(2, "provider.notice.recorded", { category: "pi_compact_failed" }));
         else if (mode !== "none") journal.push(entry);
         if (mode === "duplicate") journal.push(runnerEvent(3, entry.eventType, entry.payload));
-        if (mode !== "receipt crash") journal.push(runnerEvent(journal.length + 1, "turn.completed"));
-        if (mode === "attached" || mode === "gap") {
+        if (!mode.endsWith("receipt crash")) journal.push(runnerEvent(journal.length + 1, "turn.completed"));
+        const checkpoint = mode.startsWith("checkpoint");
+        const attached = mode === "attached" || mode === "gap";
+        if (attached) {
           // A retained harness continues its sequence across run.attach;
           // replay is scoped to the new run, with no events 1..32.
           journal.unshift(runnerEvent(0, "run.attached", { runId: identity.runId, sameSession: true }));
+        }
+        if (checkpoint || attached) {
+          // After a server restart the new run resumes the warm checkpoint
+          // at 33 without a live harness to emit run.attached.
           for (const e of journal) {
             e.sourceSeq += 33;
             e.sourceEventId = `${e.sourceInstanceId}:${e.runId}:${e.sourceSeq}`;
           }
-          if (mode === "gap") journal.splice(1, 1);
+          if (mode === "checkpoint first gap") journal.shift();
+          if (mode === "gap" || mode === "checkpoint later gap") journal.splice(1, 1);
         }
         const resumed = mode.endsWith("crash");
         const committed = resumed ? [...journal] : [];
@@ -2233,27 +2244,36 @@ describe("executeNativeSession recovery", () => {
               if (event.sourceKind === "runner") committed.push(event);
               return port.appendEvent(event);
             },
-            async replayEvents({ afterSourceSeq = 0, sourceInstanceId }) {
-              const events = committed.filter(e => e.sourceInstanceId === sourceInstanceId && e.sourceSeq > afterSourceSeq).slice(0, 1);
-              const advances = events[0]?.sourceSeq === afterSourceSeq + 1;
-              return { events, highestContiguousSourceSeq: afterSourceSeq + Number(advances) };
+            async replayEvents({ afterSourceSeq = 0, sourceInstanceId, limit }) {
+              const events = committed.filter(e => e.sourceInstanceId === sourceInstanceId && e.sourceSeq > afterSourceSeq)
+                .slice(0, checkpoint ? limit : 1);
+              if (mode === "checkpoint wrong session" && events[0]) {
+                events[0] = { ...events[0], normalizedSessionId: "another-session" };
+              }
+              let cursor = afterSourceSeq;
+              for (const event of events) {
+                if (event.sourceSeq !== cursor + 1) break;
+                cursor++;
+              }
+              return { events, highestContiguousSourceSeq: cursor };
             },
           },
           runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
-          persistedSession, sessionCompaction: { requestId: "test-compact" },
-        });
-        if (mode === "gap") {
+          persistedSession: checkpoint ? { ...persistedSession, cursor: "33" } : persistedSession,
+          sessionCompaction: { requestId: "test-compact" },
+        }).finally(() => expect(start).toHaveBeenCalledTimes(resumed ? 0 : 1));
+        if (mode.endsWith("gap") || mode === "checkpoint wrong session") {
           await expect(run).rejects.toThrow("native_event_replay_conflict");
-        } else if (mode === "receipt crash") {
+        } else if (mode.endsWith("receipt crash")) {
           await expect(run).rejects.toThrow("native_context_compaction_indeterminate");
         } else {
           const { result } = await run;
           expect(result.reportedWorkDisposition).toBe("yielded");
           expect(result.continuation.kind).toBe("same_agent");
-          if (["verified", "attached", "terminal crash"].includes(mode)) expect(result.summary).toBe("Context compacted on request.");
-          else expect(result.summary).toContain(mode === "refused" ? "pi_compact_failed" : "pi_compact_unconfirmed");
+          if (["verified", "attached", "checkpoint"].includes(mode) || mode.endsWith("terminal crash")) {
+            expect(result.summary).toBe("Context compacted on request.");
+          } else expect(result.summary).toContain(mode === "refused" ? "pi_compact_failed" : "pi_compact_unconfirmed");
         }
-        expect(start).toHaveBeenCalledTimes(resumed ? 0 : 1);
       },
     );
 
