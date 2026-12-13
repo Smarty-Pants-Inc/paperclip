@@ -2192,7 +2192,7 @@ describe("executeNativeSession recovery", () => {
       expect(validatePrpStructuredRunResult(completed.result)).toMatchObject({ ok: true });
     });
 
-    it.each(["verified", "none", "refused", "stale", "duplicate", "local", "receipt crash", "terminal crash"])(
+    it.each(["verified", "attached", "gap", "none", "refused", "stale", "duplicate", "local", "receipt crash", "terminal crash"])(
       "settles Pi maintenance from durable evidence only (%s)", async mode => {
         const start = vi.fn(async () => ({ turnId: "turn-recovery" }));
         const session = compactingSession(start);
@@ -2206,6 +2206,16 @@ describe("executeNativeSession recovery", () => {
         else if (mode !== "none") journal.push(entry);
         if (mode === "duplicate") journal.push(runnerEvent(3, entry.eventType, entry.payload));
         if (mode !== "receipt crash") journal.push(runnerEvent(journal.length + 1, "turn.completed"));
+        if (mode === "attached" || mode === "gap") {
+          // A retained harness continues its sequence across run.attach;
+          // replay is scoped to the new run, with no events 1..32.
+          journal.unshift(runnerEvent(0, "run.attached", { runId: identity.runId, sameSession: true }));
+          for (const e of journal) {
+            e.sourceSeq += 33;
+            e.sourceEventId = `${e.sourceInstanceId}:${e.runId}:${e.sourceSeq}`;
+          }
+          if (mode === "gap") journal.splice(1, 1);
+        }
         const resumed = mode.endsWith("crash");
         const committed = resumed ? [...journal] : [];
         session.events = async function* () { yield* journal; };
@@ -2224,20 +2234,23 @@ describe("executeNativeSession recovery", () => {
               return port.appendEvent(event);
             },
             async replayEvents({ afterSourceSeq = 0, sourceInstanceId }) {
-              const events = committed.filter(e => e.sourceInstanceId === sourceInstanceId);
-              return { events: events.slice(afterSourceSeq, afterSourceSeq + 1), highestContiguousSourceSeq: highestContiguous(events) };
+              const events = committed.filter(e => e.sourceInstanceId === sourceInstanceId && e.sourceSeq > afterSourceSeq).slice(0, 1);
+              const advances = events[0]?.sourceSeq === afterSourceSeq + 1;
+              return { events, highestContiguousSourceSeq: afterSourceSeq + Number(advances) };
             },
           },
           runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
           persistedSession, sessionCompaction: { requestId: "test-compact" },
         });
-        if (mode === "receipt crash") {
+        if (mode === "gap") {
+          await expect(run).rejects.toThrow("native_event_replay_conflict");
+        } else if (mode === "receipt crash") {
           await expect(run).rejects.toThrow("native_context_compaction_indeterminate");
         } else {
           const { result } = await run;
           expect(result.reportedWorkDisposition).toBe("yielded");
           expect(result.continuation.kind).toBe("same_agent");
-          if (["verified", "terminal crash"].includes(mode)) expect(result.summary).toBe("Context compacted on request.");
+          if (["verified", "attached", "terminal crash"].includes(mode)) expect(result.summary).toBe("Context compacted on request.");
           else expect(result.summary).toContain(mode === "refused" ? "pi_compact_failed" : "pi_compact_unconfirmed");
         }
         expect(start).toHaveBeenCalledTimes(resumed ? 0 : 1);

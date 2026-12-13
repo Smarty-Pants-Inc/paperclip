@@ -2391,8 +2391,15 @@ async function piMaintenanceJournal(port: ControlPlanePort, runId: string, sourc
   for (;;) {
     const page = await port.replayEvents({ runId, sourceInstanceId, afterSourceSeq: cursor, limit: 1_000 }, signal && { signal });
     if (!page.events.length) break;
+    // run.attach resets the run binding, not the live harness sequence. The
+    // server's contiguous cursor counts from the requested position (zero
+    // on the first page), so only an explicit attachment can start above 1.
+    const first = page.events[0]!;
+    const attached = cursor === 0 && first.eventType === "run.attached" &&
+      first.payload.sameSession === true && first.payload.runId === runId && first.sourceSeq > 1;
+    if (attached) cursor = first.sourceSeq - 1;
     for (const e of page.events) {
-      if (e.sourceSeq !== ++cursor || cursor > page.highestContiguousSourceSeq || e.sourceKind !== "runner" ||
+      if (e.sourceSeq !== ++cursor || (!attached && cursor > page.highestContiguousSourceSeq) || e.sourceKind !== "runner" ||
           e.sourceInstanceId !== sourceInstanceId || e.runId !== runId || e.normalizedSessionId !== normalizedSessionId) {
         throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict");
       }
