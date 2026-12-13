@@ -25,6 +25,8 @@ import {
   githubReviewAllowsBoardMetadata,
   githubReviewCheckCandidates,
   githubReviewCheckTarget,
+  githubReviewLegacyCheckOwner,
+  githubReviewLegacyCheckResult,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
 
@@ -111,13 +113,17 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
         let checkReceipt = typeof fresh.result?.checkReceipt === "string" ? fresh.result.checkReceipt : null;
+        // A result from the pre-change code proves this attempt may own a head-only check.
+        // Keep that evidence until the attempt has a receipt, whatever this pass writes.
+        const legacyCheck = githubReviewLegacyCheckResult(fresh.result);
+        const receiptResult = () => ({ checkReceipt, ...(legacyCheck && checkReceipt === null ? { legacyCheck: true } : {}) });
         try {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
             await lease.commit(async tx => {
               await tx.update(chatActions).set({
                 status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
-                result: { code: currentState.disposition, checkReceipt,
+                result: { code: currentState.disposition, ...receiptResult(),
                   ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),
               }).where(eq(chatActions.id, id));
@@ -174,7 +180,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 .update(chatActions)
                 .set({
                   status: "cancelled",
-                  result: { code: "stale_head", checkReceipt },
+                  result: { code: "stale_head", ...receiptResult() },
                   updatedAt: new Date(),
                 })
                 .where(eq(chatActions.id, id));
@@ -188,10 +194,12 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               runtimeGeneration: Number(fresh.payload.runtimeGeneration) };
             checkReceipt ??= review?.checkId ?? null;
             const candidates = await githubReviewCheckCandidates(request, attempt.headSha, checkReceipt);
+            const legacyOwner = checkReceipt === null &&
+              await githubReviewLegacyCheckOwner(db, { ...attempt, companyId: action.companyId });
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
               ...attempt, appId: source.endpoint.botExternalId,
-            }, candidates, checkReceipt);
+            }, candidates, checkReceipt, legacyOwner);
             let detailsUrl: string | null = nonPrivateDetailsUrl;
             if (allowBoardMetadata) {
               const origin = runtimePublicOrigin();
@@ -245,7 +253,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 status: status === "completed" ? "processed" : "received",
                 result: {
                   state,
-                  checkReceipt,
+                  ...receiptResult(),
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
@@ -266,7 +274,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 status: "failed",
                 result: {
                   attempts,
-                  checkReceipt,
+                  ...receiptResult(),
                   ...(providerStatus ? { providerStatus } : {}),
                   retryable: attempts < 8 && !(checkReceipt !== null && providerStatus === 404),
                   retryAt: new Date(

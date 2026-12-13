@@ -17,6 +17,7 @@ import {
   githubReviewCheckCandidates,
   githubReviewCheckReceipt,
   githubReviewCheckTarget,
+  githubReviewLegacyCheckOwner,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
@@ -1503,10 +1504,12 @@ export function githubChatReviewService(
               runtimeGeneration: Number(action.payload.runtimeGeneration) };
             const checkId = review.checkId ?? await githubReviewCheckReceipt(db, { ...attempt, companyId: action.companyId });
             const candidates = await githubReviewCheckCandidates(api.request, attempt.headSha, checkId);
+            const legacyOwner = checkId === null &&
+              await githubReviewLegacyCheckOwner(db, { ...attempt, companyId: action.companyId });
             const { allowBoardMetadata } = await currentHead(review.headSha);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
               ...attempt, appId: source.endpoint.botExternalId,
-            }, candidates, checkId);
+            }, candidates, checkId, legacyOwner);
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
             const postedCheck = await api.request<{
               id: number;

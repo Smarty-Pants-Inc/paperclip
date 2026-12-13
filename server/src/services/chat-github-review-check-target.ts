@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { chatActions, type Db } from "@paperclipai/db";
 
 // Omitting non-private Details can default to the App homepage on POST or retain an old URL on PATCH.
@@ -44,6 +44,29 @@ export async function githubReviewCheckReceipt(db: Db, attempt: CheckAttempt & {
   return typeof action?.result?.checkReceipt === "string" ? action.result.checkReceipt : null;
 }
 
+/** True when the action's result came from the pre-change code: it wrote no checkReceipt
+ * key. The status writer keeps that evidence as legacyCheck until the attempt has a receipt. */
+export function githubReviewLegacyCheckResult(result: Record<string, unknown> | null | undefined) {
+  if (!result || typeof result !== "object") return false;
+  return !("checkReceipt" in result) || (result.legacyCheck === true && result.checkReceipt === null);
+}
+
+/** The pre-change code marked its check by head only. Its open check belongs to this
+ * attempt only when this attempt's action is the newest check action for the head and
+ * its result came from that code (githubReviewLegacyCheckResult). */
+export async function githubReviewLegacyCheckOwner(db: Db, attempt: CheckAttempt & { companyId: string }) {
+  const [newest] = await db.select({ providerActionId: chatActions.providerActionId, result: chatActions.result })
+    .from(chatActions).where(and(
+      eq(chatActions.companyId, attempt.companyId), eq(chatActions.endpointId, attempt.endpointId),
+      eq(chatActions.kind, "github_review_check"),
+      sql`${chatActions.payload}->'event'->>'repositoryId' = ${attempt.repositoryId}`,
+      sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(attempt.number)}`,
+      sql`${chatActions.payload}->'event'->>'headSha' = ${attempt.headSha}`,
+    )).orderBy(desc(chatActions.createdAt)).limit(1);
+  return newest?.providerActionId === `github-check:${attempt.deliveryId}` &&
+    githubReviewLegacyCheckResult(newest.result);
+}
+
 export async function githubReviewCheckCandidates(
   request: <T>(path: string) => Promise<T>, headSha: string, confirmedId: string | null,
 ) {
@@ -66,6 +89,7 @@ export function githubReviewCheckTarget(
   binding: CheckAttempt & { appId: string | null },
   checks: readonly GitHubReviewCheckRun[],
   confirmedId: string | null,
+  legacyOwner = false,
 ) {
   const { repositoryId, endpointId, number, headSha, deliveryId, runtimeGeneration, appId } = binding;
   const head = [repositoryId, endpointId, number, headSha];
@@ -73,11 +97,17 @@ export function githubReviewCheckTarget(
     .update(JSON.stringify([`paperclip.github.review-check.${version}`, ...head, ...suffix]))
     .digest("hex");
   const externalId = marker("v2", deliveryId, runtimeGeneration);
-  // Head-only markers have no attempt identity. Use them only with a confirmed receipt.
-  const acceptedMarkers = confirmedId === null ? [externalId] : [externalId, marker("v1"), `${endpointId}:${number}:${headSha}`];
+  // Head-only markers have no attempt identity. Use them only with a confirmed receipt,
+  // or for the attempt that proves it owns the open check (legacyOwner).
+  const headOnly = [marker("v1"), `${endpointId}:${number}:${headSha}`];
+  const acceptedMarkers = confirmedId === null ? [externalId] : [externalId, ...headOnly];
   const check = checks.find(item =>
     String(item.app?.id) === appId && acceptedMarkers.includes(item.external_id ?? "") &&
-    (confirmedId === null || String(item.id) === confirmedId));
+    (confirmedId === null || String(item.id) === confirmedId)) ??
+    // Without a receipt, adopt an open head-only check only for its provable owner.
+    (confirmedId === null && legacyOwner ? checks.find(item =>
+      String(item.app?.id) === appId && headOnly.includes(item.external_id ?? "") &&
+      (item.status === "queued" || item.status === "in_progress")) : undefined);
   if (confirmedId !== null && !check) throw new Error("GitHub Review check receipt does not match the bound App and review");
   return { check, externalId, nonPrivateDetailsUrl: GITHUB_REVIEW_SETUP_GUIDE_URL };
 }
