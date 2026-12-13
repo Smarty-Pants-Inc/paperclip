@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,7 +46,6 @@ export function loadNightlyOnlySuites(manifestPath, env = process.env) {
 
 // A pull request still runs a nightly-only suite that it changes, or whose own
 // source file it changes (`x.test.ts` and `x.integration.test.ts` -> `x.ts`).
-// Any failure to read the change keeps today's exclusion.
 export function withoutSuitesChangedByPullRequest(suites, env = process.env) {
   if (suites.size === 0 || env.GITHUB_EVENT_NAME !== "pull_request" || !isNightlyExclusionEnabled(env)) return suites;
   const changed = pullRequestChangedFiles(env);
@@ -60,25 +59,34 @@ export function withoutSuitesChangedByPullRequest(suites, env = process.env) {
 
 // The job checks out its merge commit at depth 1. Read the names it changes
 // against its first parent (the base) from a blobless fetch in a scratch
-// repository, once per job: later processes read the saved list.
+// repository, once per job: later processes read the saved list. Every shard job
+// partitions the same suite list, so a job that cannot read the change fails
+// instead of partitioning a different list from the other jobs.
 export function pullRequestChangedFiles(env = process.env) {
   const sha = env.GITHUB_SHA?.trim() ?? "";
   if (!/^[0-9a-f]{40}$/.test(sha) || !env.GITHUB_REPOSITORY) return null;
   const saved = path.join(os.tmpdir(), `paperclip-pr-changed-files-${sha}`);
   if (existsSync(saved)) return new Set(readFileSync(saved, "utf8").split("\n").filter(Boolean));
-  const directory = mkdtempSync(path.join(os.tmpdir(), "nightly-suites-"));
-  const git = (...args) => execFileSync("git", ["-C", directory, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30_000 });
-  try {
-    git("init", "--quiet", "--bare");
-    git("fetch", "--quiet", "--no-tags", "--filter=blob:none", "--depth=2", `${env.GITHUB_SERVER_URL || "https://github.com"}/${env.GITHUB_REPOSITORY}.git`, sha);
-    const names = git("diff", "--name-only", "--no-renames", `${sha}^1`, sha);
-    writeFileSync(saved, names);
-    return new Set(names.split("\n").filter(Boolean));
-  } catch {
-    return null;
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    if (attempt > 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000 * (attempt - 1));
+    const directory = mkdtempSync(path.join(os.tmpdir(), "nightly-suites-"));
+    const git = (...args) => execFileSync("git", ["-C", directory, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 20_000 });
+    try {
+      git("init", "--quiet", "--bare");
+      git("fetch", "--quiet", "--no-tags", "--filter=blob:none", "--depth=2", `${env.GITHUB_SERVER_URL || "https://github.com"}/${env.GITHUB_REPOSITORY}.git`, sha);
+      const names = git("diff", "--name-only", "--no-renames", `${sha}^1`, sha);
+      writeFileSync(`${saved}.${process.pid}`, names);
+      renameSync(`${saved}.${process.pid}`, saved);
+      return new Set(names.split("\n").filter(Boolean));
+    } catch (error) {
+      lastError = error;
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   }
+  const reason = String(lastError?.stderr || lastError?.message || lastError).trim().split("\n").pop();
+  throw new Error(`Could not read the files pull request merge ${sha} changes (3 attempts), so this job cannot choose the nightly-only suites as the other jobs do: ${reason}`);
 }
 
 export function isNightlyExclusionEnabled(env = process.env) {
