@@ -412,6 +412,7 @@ import {
 import {
   loadParentChainWith,
   placeTaskParent,
+  confirmPlacement,
   planParentChange,
   type IssueParentDepthPolicy,
   type ParentPlacement,
@@ -14797,8 +14798,10 @@ export function issueRoutes(
       // request is new. A child's Pi level refusal goes to the service, which raises it for a new claim before any
       // write; an exact existing claim (same request) resumes or replays as before (smarty-dev#22761).
       let piLevelRefusalForNewClaim: HttpError | null = null;
-      // The service writes each child under the agent depth limit, so the boundary test uses that placed parent.
-      const { effectiveParentId: placedChildParentId } = await resolveRouteParentPlacement(sourceIssue.companyId, sourceIssue.id, "flatten");
+      // The boundary test uses the parent each child is written with: the service places it under the agent depth
+      // limit and, with no `expectedParentId`, writes a child that placement moves as standalone work.
+      const { effectiveParentId: placedChildParentId } = confirmPlacement(
+        await resolveRouteParentPlacement(sourceIssue.companyId, sourceIssue.id, "flatten"), undefined);
       const requestedChildren = [];
       for (const child of req.body.children as Array<
         (typeof req.body.children)[number]
