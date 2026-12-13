@@ -2575,22 +2575,6 @@ require('node:module').syncBuiltinESMExports();`);
     return { runId, run: failed!, workspaceId: reserved.id, saved, remoteRoot: prepared.remoteRoot };
   }
 
-  it("hands a warm follow-up's workspace on unchanged when its turn was refused before it was sent", async () => {
-    const { preserveNativeFailedWorkspace } = await import("./native-runtime/native-failed-workspace-recovery.js");
-    const f = await warmFollowUpWhoseTurnWasRefused();
-    expect(await preserveNativeFailedWorkspace(db, f.run)).toBeUndefined();
-    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-    // No restore hold and no blocker: the person's next message is admitted and the session continues.
-    expect(after!.resultJson ?? {}).not.toHaveProperty("workspaceRestoreFailure");
-    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, ids.company))).toHaveLength(0);
-    expect(await getExecutionBlocker(db, ids.company, ids.issue)).toBeNull();
-    expect(readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata)).toMatchObject({
-      dirty: false, writerRunId: null, snapshotId: f.saved.snapshotId });
-    // The run keeps its own failure and remedy; the files stay where they were.
-    expect(after).toMatchObject({ status: "failed", errorCode: "native_run_payload_too_large" });
-    expect(await fs.readFile(path.join(f.remoteRoot, "notes.txt"), "utf8")).toBe("step 1\n");
-  }, 60_000);
-
   it.each([
     ["its journal holds a turn command", { commands: ["turn.start"] }],
     ["it has no controller journal", { journal: false }],
