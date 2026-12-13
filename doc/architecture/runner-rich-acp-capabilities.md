@@ -2,9 +2,11 @@
 
 ## Current profile identity
 
-Every ACPX provider's `commandDigest` attests only its own upstream release.
-Copilot (profile 92), Grok (20) and Pi (37) bind their upstream package
+Each ACPX provider's `commandDigest` attests its own release or source snapshot.
+Copilot (profile 92), Grok (20) and Pi (37) bind their distribution
 versions, their platform closure pins and, for Grok, the launcher bytes.
+[Pi snapshot `50c8fb1c`](runner-pi-capabilities.md#current-profile-identity)
+is upstream Pi `a7a798eb` (beyond the 1.10.0 tag) plus three changes on our fork.
 `scripts/acpx-release-attestations.mjs` computes these digests,
 `generate:acpx-profiles` writes them to `acpx-profiles.json`, and
 `check:acpx-profiles` refuses drift. Cursor (17) attests the release declaration

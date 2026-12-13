@@ -4540,7 +4540,7 @@ mod tests {
         value["agentServerPackage"] = json!("pi-acp");
         value["agentServerVersion"] = json!("0.0.33");
         value["agentRuntimePackage"] = json!("@earendil-works/pi-coding-agent");
-        value["agentRuntimeVersion"] = json!("1.7.0");
+        value["agentRuntimeVersion"] = json!("1.10.0-snapshot.50c8fb1c0bd2");
         value["piThinkingLevel"] = json!("low");
         value["providerPolicy"] = json!({"readOnly": true});
         value["commandDigest"] = json!(current_digest);
@@ -7114,7 +7114,10 @@ mod tests {
         };
         let mut state = AcpxDurableState::new(desc, tools, profile.canonical_digest().unwrap());
         state.lifecycle = "suspended".to_owned();
-        state.identity = Some(identity);
+        state.identity = Some(AcpxProviderSessionIdentity {
+            pi_thinking_level: state.descriptor.pi_thinking_level,
+            ..identity
+        });
         let config = test_config(&directory, Some(profile));
         let mut executor = AcpxCommandExecutor::with_runner_config(&directory, &config);
         executor.state = Some(state);
@@ -7252,8 +7255,15 @@ mod tests {
     fn interrupted_turn_after_runner_upgrade(
         label: &str,
     ) -> (PathBuf, DurableRunnerConfig, PathBuf) {
-        let (directory, mut config, _, saved) =
-            settled_session_after_runner_upgrade(label, "claude");
+        interrupted_agent_turn_after_upgrade(label, "claude")
+    }
+
+    #[cfg(unix)]
+    fn interrupted_agent_turn_after_upgrade(
+        label: &str,
+        agent: &str,
+    ) -> (PathBuf, DurableRunnerConfig, PathBuf) {
+        let (directory, mut config, _, saved) = settled_session_after_runner_upgrade(label, agent);
         config.run_id = "run-1".to_owned();
         config.turn_id = "turn-1".to_owned();
         config.item_id = "item-1".to_owned();
@@ -7610,7 +7620,7 @@ mod tests {
     #[test]
     fn a_session_saved_by_the_previous_agent_runtime_is_refused_by_name() {
         let mut cases = Vec::new();
-        for (agent, runtime) in [("claude", "0.3.286"), ("codex", "0.160.0")] {
+        for (agent, runtime) in [("claude", "0.3.286"), ("codex", "0.160.0"), ("pi", "1.7.0")] {
             let (directory, config, _, _) =
                 settled_session_after_runner_upgrade(&format!("previous-runtime-{agent}"), agent);
             cases.push((agent, runtime, directory, config));
@@ -7618,11 +7628,20 @@ mod tests {
         let (directory, config, _) =
             interrupted_turn_after_runner_upgrade("previous-runtime-mid-turn");
         cases.push(("claude mid-turn", "0.3.286", directory, config));
+        let (directory, config, _) =
+            interrupted_agent_turn_after_upgrade("previous-pi-runtime-mid-turn", "pi");
+        cases.push(("pi mid-turn", "1.7.0", directory, config));
         for (label, runtime, directory, config) in cases {
             let state_path = directory.join(ACPX_PROVIDER_STATE_FILE);
             let mut prior: AcpxDurableState =
                 serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
             prior.descriptor.agent_runtime_version = Some(runtime.into());
+            if prior.descriptor.agent == "pi" {
+                let digest =
+                    "sha256:7ae4ee8a0428c609c529c731aff30ca51c77d4ec2f4f02629a4dfb14ee77aaab";
+                prior.descriptor.command_digest = digest.into();
+                prior.identity.as_mut().unwrap().profile_digest = digest.into();
+            }
             fs::write(&state_path, serde_json::to_vec(&prior).unwrap()).unwrap();
             let retained = fs::read(&state_path).unwrap();
 
