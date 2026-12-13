@@ -2,10 +2,15 @@
 
 ## Current profile identity
 
-Pi runs as **profile 37** on `pi-acp` 0.0.33 and
-`@earendil-works/pi-coding-agent` 1.10.0. Its `commandDigest` attests the
-upstream release: the package versions, the Node version and the complete
-distribution closure for each qualified platform. The closure includes the
+Pi runs as **profile 37** on `pi-acp` 0.0.33 with the source build
+`1.10.0-snapshot.50c8fb1c0bd2`. This is an unreleased upstream Pi snapshot
+at commit `50c8fb1c0bd216cc29052a6ef12db3efd4ff7e61`, past tag `v1.10.0`,
+not the npm 1.10.0 release. The archives retain their upstream package
+versions, but the `@earendil-works/pi-coding-agent` archive has a different
+SHA-512 checksum (`fz8SNyE6…` here, `9300XHCA…` on npm). The qualification
+ID identifies the snapshot. Its `commandDigest` attests the snapshot label,
+wrapper version, Node version and complete distribution closure for each
+qualified platform. The closure includes the
 patched wrapper, the runtime helper and the Paperclip extension, so a change to
 those files changes the closure pins and the digest. Other Paperclip source does
 not. Every ACPX harness binds the shared ACPX layer the same way: saved inputs must
@@ -17,8 +22,9 @@ recovery can refuse them.
 The [source manifest](../../packages/paperclip-runner/scripts/pi-distribution/source.json)
 identifies the source tree and the eight archives in the coding agent's dependency
 closure. The other three source packages are not installation inputs. Both the
-provider pack build and the host setup tool stage only the selected archives,
-check their integrity against the manifest and lock, run `npm ci` and verify the
+provider pack build and the host setup tool verify the consumer lock's SHA-256
+against the manifest, stage only the selected archives, check their integrity
+against the manifest and lock, run `npm ci` and verify the
 installed closure. The published version alone does not identify these bytes.
 Pi pins minimatch 11.0.9 directly. No override is needed.
 

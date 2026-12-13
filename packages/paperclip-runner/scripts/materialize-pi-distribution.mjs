@@ -24,6 +24,8 @@ export const PI_DISTRIBUTION_PINS = Object.freeze({
   wrapperSha256: "9d129b3d38772e93e97080aa6c4e574ac5df4e47ce5bc331a484a9fbf8188b36",
   helperSha256: "41e0490b617da0d60e0c8ec58ef311236f945129d99f816cff6897f78da7f91d",
 });
+// The source archives retain their package versions; only the distribution identifies the snapshot.
+const piPackageVersion = piSource.packages.find(item => item.name === acpxProfiles.profiles.pi.agentRuntimePackage).version;
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 /** Install the Pi graph exactly as the committed lock pins it. */
@@ -38,6 +40,7 @@ function supports(list, current) {
 /** Only the direct, content-addressed Pi tarballs may be local. In particular
  * a nested registry copy of the same version is not the same build. */
 export function lockedPiTarballs(lock) {
+  if (PI_DISTRIBUTION_PINS.runtime !== `${piPackageVersion}-snapshot.${piSource.source.slice(0, 12)}`) throw new Error("Pi profile does not identify the pinned source snapshot");
   if (lock.lockfileVersion !== 3 || !lock.packages || typeof lock.packages !== "object") throw new Error("Pi distribution lock is invalid");
   const tarballs = [];
   for (const [path, entry] of Object.entries(lock.packages)) {
@@ -50,7 +53,7 @@ export function lockedPiTarballs(lock) {
     const name = path.slice("node_modules/".length);
     const input = piSource.packages.find(item => item.name === name);
     if (!input || !/^tarballs\/earendil-works-pi-[a-z-]+-\d+\.\d+\.\d+-[a-f0-9]{12}\.tgz$/.test(input.local) ||
-      entry.version !== PI_DISTRIBUTION_PINS.runtime || entry.version !== input.version || entry.integrity !== input.integrity ||
+      entry.version !== piPackageVersion || entry.version !== input.version || entry.integrity !== input.integrity ||
       entry.resolved !== `file:${input.local}` || lock.packages[""]?.dependencies?.[name] !== entry.resolved) {
       throw new Error(`Pi distribution requires a pinned local package: ${path}`);
     }
@@ -61,7 +64,9 @@ export function lockedPiTarballs(lock) {
 }
 
 /** Check the bytes even if npm already has the same integrity in its cache. */
-export async function stagePiTarballs(lock, source, destination) {
+export async function stagePiTarballs(lockBytes, source, destination) {
+  if (hash(lockBytes) !== piSource.consumerLockSha256) throw new Error("Pi distribution lock differs from its source manifest");
+  const lock = JSON.parse(lockBytes.toString("utf8"));
   const tarballs = lockedPiTarballs(lock);
   await mkdir(join(destination, "tarballs"));
   for (const { tarball, integrity } of tarballs) {
@@ -71,6 +76,7 @@ export async function stagePiTarballs(lock, source, destination) {
     if (`sha512-${createHash("sha512").update(bytes).digest("base64")}` !== integrity) throw new Error(`Pi package integrity mismatch: ${tarball}`);
     await writeFile(join(destination, tarball), bytes, { flag: "wx" });
   }
+  return lock;
 }
 
 /** Prove installed package versions and the complete locked Pi graph. */
@@ -93,7 +99,7 @@ export async function verifyLockedPiPackageGraph(root, lock, target = { platform
   // Every pin Pi declares must be the version the committed lock installs.
   const piPath = "node_modules/@earendil-works/pi-coding-agent";
   const runtime = JSON.parse(await readFile(join(root, piPath, "package.json"), "utf8"));
-  if (runtime.version !== PI_DISTRIBUTION_PINS.runtime) throw new Error("Pi runtime package differs from its pin");
+  if (runtime.version !== piPackageVersion) throw new Error("Pi runtime package differs from its pin");
   for (const [name, version] of Object.entries(runtime.dependencies ?? {})) {
     const pinned = lock.packages[`${piPath}/node_modules/${name}`] ?? lock.packages[`node_modules/${name}`];
     if (!pinned || pinned.version !== version) throw new Error(`Pi distribution does not install Pi's pinned dependency ${name}`);
@@ -255,8 +261,7 @@ export async function materializePiDistribution({ outputRoot, nodeExecutable, np
     await mkdir(runtimeRoot);
     await Promise.all(["package.json", "package-lock.json"].map((name) => copyFile(join(inputLockDirectory, name), join(runtimeRoot, name))));
     const lockBytes = await readFile(join(runtimeRoot, "package-lock.json"));
-    const lock = JSON.parse(lockBytes.toString("utf8"));
-    await stagePiTarballs(lock, inputLockDirectory, runtimeRoot);
+    const lock = await stagePiTarballs(lockBytes, inputLockDirectory, runtimeRoot);
     await writeFile(join(runtimeRoot, ".npmrc"), "registry=https://registry.npmjs.org/\nignore-scripts=true\naudit=false\nfund=false\n");
     await writeFile(join(runtimeRoot, ".npmrc-global"), "");
     const buildHome = join(staging, "build-home"); await mkdir(buildHome);

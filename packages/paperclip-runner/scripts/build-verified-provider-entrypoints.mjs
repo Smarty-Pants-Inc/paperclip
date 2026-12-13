@@ -170,10 +170,10 @@ export async function bundlePiProvisioner({ write = true, outputRoot = resolve(p
       ["src/drivers/acpx/pi-runtime-extension.ts", "pi-runtime-extension.ts"],
     ]) await cp(resolve(packageRoot, source), resolve(inputs, name));
     const { stagePiTarballs } = await import("./materialize-pi-distribution.mjs");
-    const lock = JSON.parse(await readFile(resolve(inputs, "package-lock.json"), "utf8"));
+    const lockBytes = await readFile(resolve(inputs, "package-lock.json"));
     // Incremental builds must not retain a previous package set.
     await rm(resolve(inputs, "tarballs"), { recursive: true, force: true });
-    await stagePiTarballs(lock, resolve(packageRoot, "scripts/pi-distribution"), inputs);
+    await stagePiTarballs(lockBytes, resolve(packageRoot, "scripts/pi-distribution"), inputs);
   }
   return result;
 }

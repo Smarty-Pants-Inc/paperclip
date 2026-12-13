@@ -1,7 +1,7 @@
 /**
  * Candidate closure pins from the isolated npm lock and official Node 24.21.0.
  * The non-Node graph is identical across targets, including platform resources.
- * Pi 1.10.0's lock has no os/cpu-specific packages, so the darwin pins are the
+ * The Pi snapshot lock has no os/cpu-specific packages, so the darwin pins are the
  * linux-x64 closure with each target's pinned Node executable (method checked
  * by reproducing all three Pi 1.0.0 pins).
  * Native platform execution and paid qualification remain separately required.

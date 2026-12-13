@@ -187,9 +187,9 @@ describe("Pi controls catalog admission", () => {
     // Current profile identity and native/control coverage retain their own fingerprints.
     // Pi profile 37 is the deliberate one-time reset when release attestation landed (#18325).
     // Extended v3 states the strict file oracle's task-wide Bash limit.
-    // Pi 1.10.0 changes the qualification ID, so prior evidence does not carry over.
+    // The source snapshot has its own qualification ID, distinct from the npm release.
     const pi = runnerMatrix.find(c => c.profile.qualificationCandidate === "pi")!.profile;
-    expect(pi.modelQualification?.qualificationId).toBe("pi:0.0.33:1.10.0:openrouter");
+    expect(pi.modelQualification?.qualificationId).toBe("pi:0.0.33:1.10.0-snapshot.50c8fb1c0bd2:openrouter");
     expect(runnerSuites.find(s => s.id === "pi-native")!.definitionMetadata).toMatchObject({ version: 23, remoteProcExit: "separately-confirmed-absence-after-read-failure", taskCreation: "explicit-title-and-creation-response-id", agentMemoryParent: "public-managed-file-seed-before-admission", incompleteTerminalCleanup: "retirement-retained-with-failed-watch", profileVersion: 37, agentMemoryContent: "utf8-nonce-plus-final-lf", agentMemoryPrompt: "single-json-write-and-content-bound-native-read-both-runs", agentMemoryReadAuthority: "local-withheld-or-exact-remote-agent-run-file", taskPromptTransport: "fenced-markdown-paste-and-multiline-literal-escapes", nativeFinish: "current-contract-objective-evidence-refs", providerFaultExecutable: "stable-preinstalled-runner-link-and-snapshot-node-inode-with-held-bootstrap-fd-3-or-7" });
     expect(runnerSuites.find(s => s.id === "pi-controls")!.definitionMetadata).toMatchObject({ version: 10, remoteProcExit: "separately-confirmed-absence-after-read-failure", taskCreation: "explicit-title-and-creation-response-id", profileVersion: 37,
       remoteProcessIdentity: "observer-pid-startTicks-bootId",
@@ -201,10 +201,10 @@ describe("Pi controls catalog admission", () => {
     }
     const hashes = Object.fromEntries(runnerSuites.filter(s => ["pi-native", "native-active-stop", "extended-harnesses", "rich-acp-warm-continuity"].includes(s.id)).map(s => [s.id, suiteDefinitionHash(s)]));
     expect(hashes).toEqual({
-      "pi-native": "305afaf5029cfbc59dab2fef53626e19e2b2791768d506af80686efdcd33b5a0",
+      "pi-native": "e3ec531141c13ff07e9a984f52d81a3f10ab33cb96fd11f6aae18ab73f6273ab",
       "native-active-stop": "4654a2169bff96cf8377fdd62441f5cabea5c613f447e518830f6b1efd82c051",
-      "rich-acp-warm-continuity": "972e4dd2052d9702e1f309809b890144c059b46f9ec3d6a86039d0480e994274",
-      "extended-harnesses": "1986319eae4bcaccc71013879a3afbccd60dac4cc314f977eada0547115c19e5",
+      "rich-acp-warm-continuity": "8509019015f87b88ca186e4ecc3283c7d0296f728c8a7994d3624f28c366ddde",
+      "extended-harnesses": "9b05eacc09b00dd5ccfb1a185f48e8b0c1ee5c61f429c14bf5f0071b0cbc6de8",
     });
     expect(runnerMatrix.filter(c => c.profile.qualificationCandidate === "pi" && c.suite.id !== "pi-controls")).toHaveLength(22);
   });
