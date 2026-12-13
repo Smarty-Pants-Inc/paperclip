@@ -1887,6 +1887,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   opencodeProxySha256?: string;
   opencodeRuntimeDirectory?: string;
   piProxyPath?: string;
+  /** For a selected transition or its saved digest slot, reject ungranted launcher changes. */
+  requirePiPackBinding?: boolean;
   /** Controller-verified cold successor only. Never copy this grant to a subsequent run template. */
   piPackReadmission?: { source: DurableRecoveryIdentity; targetRun: string; previousCommand: string; previousDigest: string;
     digest: string; launcherSha256: string; threadId: string };
@@ -7470,7 +7472,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Check the saved owner and both launch paths before archiving anything.
     // Exact recovery and live attachment cannot consume a successor grant.
     const grant = this.options.piPackReadmission;
-    if (grant || (this.options.provider === "pi_rpc" && this.options.piProxyPath &&
+    if (grant || (this.options.requirePiPackBinding && this.options.provider === "pi_rpc" && this.options.piProxyPath &&
         !this.options.prepareLaunch && !this.options.adoptExistingRunner)) {
       const saved = this.options.resumeProviderSession;
       const profile = record(record((rotationSource ?? controlPlaneState)?.runAttachTemplate).provider);

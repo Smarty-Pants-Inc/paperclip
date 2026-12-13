@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
@@ -12,12 +12,41 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import type { ProviderPackIdentity } from "./provider-pack-compatibility.js";
 import type { resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 
+// The image sets this path even when no operator has selected a pack.
+export function piPackSelected(path?: string | null) {
+  const configured = path?.trim();
+  return Boolean(process.env.PAPERCLIP_PI_PACK_READMISSION_EXCLUDE?.trim() && configured &&
+    posix.resolve(configured) !== "/opt/paperclip-runner/provider-pack");
+}
+
 const digestPattern = /^sha256:[0-9a-f]{64}$/;
 const command = "dist/cli/pi-rpc-command.sh";
 export const piPackSlot = (digest: string) => {
   if (!digestPattern.test(digest)) throw Error("pi_pack_readmission_invalid_digest");
   return `provider-pack-${digest.slice(7)}`;
 };
+
+/** Publish only a complete, verified upload. A failed attempt owns exactly
+ * its scratch basename; published slots may still back another checkpoint. */
+export async function publishPiPack(runner: CommandManagedRuntimeRunner, cwd: string, digest: string,
+  upload: (root: string) => Promise<void>) {
+  if (!posix.isAbsolute(cwd) || posix.normalize(cwd) !== cwd || cwd === "/") throw Error("pi_pack_readmission_invalid_root");
+  const parent = posix.join(cwd, ".paperclip-runtime/paperclip-runner");
+  const slot = piPackSlot(digest);
+  const pending = `${slot}.pending-${randomUUID()}`;
+  const run = (script: string) => runner.execute({ command: "sh", args: ["-ec",
+    `cd -P -- "$1" && test "$PWD" = "$1" && ${script}`, "pi-pack-publish", parent, pending, slot],
+    cwd, bypassSession: true, timeoutMs: 10_000 });
+  try {
+    await upload(posix.join(parent, pending));
+    const published = await run('test ! -e "$3" && test ! -L "$3" && mv -Tn -- "$2" "$3" && test ! -e "$2"');
+    if (published.exitCode !== 0 || published.timedOut) throw Error("pi_pack_readmission_publish_failed");
+  } catch (error) {
+    // After a lost rename reply the private name is gone. Never remove the destination.
+    await run('rm -rf -- "$2"').catch(() => undefined);
+    throw error;
+  }
+}
 
 /** The managed proxy rewrites paperclip/<id> to the connection's native provider. */
 export function piPackModelSupported(manifest: ProviderPackIdentity, model: string | undefined, protocol?: string, effort = "medium") {
@@ -83,14 +112,51 @@ export type PiPackOwner = { bootId: string; generation: number; leaseOwner: stri
 export type PiPackDecision = { schema: "paperclip.pi-pack-successor.v1"; source: PiSource;
   grant: PiPackGrant; owner: PiPackOwner; targetRun: string; bytes: number; sha256: string };
 
-/** A controller cut between the two stores has no automatic retry path. Never
- * infer completion from a newer default, a changed command or an old receipt. */
+/** Resolve only the claim minted by this execution. Never borrow the current
+ * owner's lease on a stale controller. Both writes fence this tuple again. */
+export async function piPackOwner(db: Db, binding: Binding, bootId: string, epoch: string): Promise<PiPackOwner> {
+  const [row] = await db.select({ generation: nativeRunFinalizations.controllerGeneration,
+    leaseOwner: nativeRunFinalizations.leaseOwner, attempt: nativeRunFinalizations.attempt })
+    .from(nativeRunFinalizations).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId)).where(and(
+      eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId),
+      eq(nativeRunFinalizations.controllerBootId, bootId), eq(heartbeatRuns.companyId, binding.companyId),
+      eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.id, binding.runId),
+      sql`${heartbeatRuns.runnerProfileJson} #>> '{nativeProviderPackAdmissionState,admissionEpoch}' = ${epoch}`));
+  if (!row?.leaseOwner) throw Error("pi_pack_readmission_held:owner");
+  return { ...row, bootId, leaseOwner: row.leaseOwner };
+}
+
+/** A reservation is single-run, not a second session lease. Once that run
+ * failed and relinquished ownership its verification fence cannot commit.
+ * Preserve the decision as interrupted; never infer success, replay its grant,
+ * change the saved authority or bypass ordinary checkpoint/command checks. */
 export async function assertNoPendingPiPack(db: Db, binding: Binding, session: string) {
-  const [pending] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+  const pending = and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
     eq(heartbeatRuns.nativeSessionId, session),
-    sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,state}' = 'pending'`)).limit(1);
-  if (pending) throw Error("pi_pack_readmission_held:pending");
+    sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,state}' = 'pending'`);
+  const [candidate] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(pending).limit(1);
+  if (!candidate) return;
+  await db.transaction(async tx => {
+    const stale = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(
+        pending, ne(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+        eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId),
+        inArray(heartbeatRuns.status, ["cancelled", "failed", "interrupted", "timed_out"]), isNotNull(heartbeatRuns.finishedAt),
+        or(isNull(nativeRunFinalizations.leaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} <= clock_timestamp()`),
+        sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,schema}' = 'paperclip.pi-pack-successor.v1'`,
+        sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,targetRun}' = ${heartbeatRuns.id}::text`,
+        sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,source,normalizedSessionId}' = ${session}`,
+      )).for("update", { noWait: true });
+    if (stale.length) await tx.update(heartbeatRuns).set({
+      runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativePiPackReadmission,state}', '"interrupted"')`,
+      updatedAt: new Date(),
+    }).where(and(pending, inArray(heartbeatRuns.id, stale.map(row => row.id))));
+    const [active] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(pending).limit(1);
+    if (active) throw Error("pi_pack_readmission_held:pending");
+  }).catch(error => {
+    if (isTransientLockContention(error)) throw Error("pi_pack_readmission_held:contended");
+    throw error;
+  });
 }
 
 /** Reserve before the one process-start request. Re-fence at commit after the

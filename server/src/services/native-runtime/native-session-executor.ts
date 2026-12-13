@@ -64,8 +64,8 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
-import { admitPiPackSuccessor, assertNoPendingPiPack, fencePiPack, piPackModelSupported, piPackBlocker, piPackHasRoom,
-  piPackSlot, provePiPackCheckpoint, type PiPackDecision, type PiPackOwner } from "./pi-pack-readmission.js";
+import { admitPiPackSuccessor, fencePiPack, piPackOwner, piPackSelected, piPackBlocker, piPackHasRoom,
+  piPackSlot, provePiPackCheckpoint, publishPiPack, type PiPackDecision, type PiPackOwner } from "./pi-pack-readmission.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority, type PackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
@@ -13168,10 +13168,6 @@ async function executePaperclipNativeSessionAttempt(
     // must prove its same-controller successor. Shared staging stays after
     // strict predecessor suspension; it cannot run on a failed claim/Stop.
     const ingress = nativeWarmIngressIdentity(input.execution, input.runnerExecutionTarget);
-    if (input.useRunnerd && !claimedStopCleanup && input.execution.provider.kind === "pi_rpc" &&
-        input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox") {
-      await assertNoPendingPiPack(input.db, input.execution.binding, nativeSessionKey(input.execution));
-    }
     if (input.useRunnerd && !claimedStopCleanup) await retireSupersededWarmNativeSessions(
       nativeSessionOwnerScope(input.execution, input.runnerExecutionTarget?.environmentId ?? null),
       nativeSessionScopeKey(input.execution), nativeSessionKey(input.execution), input.execution.binding.runId,
@@ -13299,48 +13295,6 @@ async function executePaperclipNativeSessionAttempt(
           ),
         );
     }
-  };
-  // A retained Pi normally skips pack preparation altogether. Close only a
-  // proven idle predecessor, through the ordinary suspend + backup path. The
-  // cold admission below checks the resulting save before granting anything.
-  const retireForPiPack = async (priorRun: string) => {
-    const target = input.runnerExecutionTarget, { execution } = input;
-    const configured = input.runnerRemoteProviderPackPath?.trim();
-    if (execution.provider.kind !== "pi_rpc" || target?.kind !== "remote" || target.transport !== "sandbox" ||
-        !target.runner || input.restartRecovery || claimedStopCleanup || !configured) return false;
-    const defer = async (reason: string) => {
-      await input.onLog?.("stderr", `[paperclip-runner] pi_pack_deferred:${reason}\n`);
-      return false;
-    };
-    try {
-      const root = runnerdStateRoot(execution);
-      const source = readRunnerdDurableIdentity(root, true);
-      if (!durableIdentityMatchesSession(source, execution) || source.runId !== priorRun) return defer("unbound_predecessor");
-      const { companyId, agentId, runId, executionWorkspaceId } = execution.binding;
-      const missing = (): never => { throw Error("pi_pack_missing_authority"); };
-      const prior = resolveRemoteProviderPackAuthority<RemoteProviderPackManifest>({ stateDirectory: root, reattach: true,
-        current: missing, runnerArtifact: missing, binding: { companyId, agentId, remoteCwd: target.remoteCwd,
-          workspaceId: providerPackWorkspaceId(executionWorkspaceId, runId, source.environmentLeaseId), sessionId: nativeSessionKey(execution),
-          runnerInstanceId: source.runnerInstanceId, environmentLeaseId: source.environmentLeaseId, providerDigest: nativeSha256(execution.provider) } });
-      const next = resolveRemoteProviderPackSource(configured).manifest;
-      if (next.digest === prior.manifest.digest) {
-        await input.onLog?.("stdout", `[paperclip-runner] pi_pack_admitted source=saved digest=${prior.manifest.digest} receipt=true\n`);
-        return false;
-      }
-      const held = await piPackBlocker(input.db, execution.binding, source, sandboxProviderLeaseId(target), target.environmentId);
-      if (held) return defer(held);
-      if (!await piPackHasRoom(target.runner, target.remoteCwd)) return defer("disk_headroom");
-      if (!piPackModelSupported(next, execution.provider.model, input.runnerEnvironment?.PAPERCLIP_AI_PROVIDER_PROTOCOL,
-          execution.provider.piRpcThinkingLevel)) return defer("unsupported_model_or_effort");
-      if ((await verifyRemoteProviderPackManifest(configured)).digest !== next.digest) return defer("admission_failed");
-      const stateDirectory = remoteRunnerStateDirectory(target.remoteCwd, source.normalizedSessionId);
-      const runner = await readRemoteRunnerState({ runner: target.runner, stateDirectory });
-      const provider = await readRemoteRunnerProviderState({ runner: target.runner, stateDirectory, execution });
-      if (REMOTE_RUNNER_IDENTITY_FIELDS.some(key => runner[key] !== source[key]) || provider.startupAttempt != null ||
-          !idleReadyHarnessStateIsSettled(runner, provider)) return defer("unsettled");
-      const changed = await piPackBlocker(input.db, execution.binding, source, sandboxProviderLeaseId(target), target.environmentId);
-      return changed ? defer(changed) : true;
-    } catch { return defer("predecessor_or_pack_unproven"); }
   };
   const retireWarmEntry = async (scope: string, entry: WarmNativeSession) => {
     if (entry.preparingRunId && entry.preparingRunId !== input.execution.binding.runId) {
@@ -14029,11 +13983,6 @@ async function executePaperclipNativeSessionAttempt(
         if (startupForAdmission!.stopRequested) executionContext.abort(new Error("native_session_cancelled"));
       }
       if (entry?.preparingRunId && entry.preparingRunId !== input.execution.binding.runId) throw new Error("native_session_supervisor_busy");
-      if (entry && !entry.busy && !entry.released && !entry.instructionPreparationRunId && input.execution.provider.kind === "pi_rpc") {
-        entry.preparingRunId = input.execution.binding.runId;
-        if (await retireForPiPack(entry.runId)) entry.closeOnReleaseReason = "Pi successor requires a verified close-save";
-        if (warmNativeSessions.get(warmSessionId) !== entry || entry.busy) throw new Error("native_session_supervisor_busy");
-      }
       if (entry) entry.preparingRunId = undefined;
       const taskTarget=input.runnerExecutionTarget;
       if ((entry?.pluginTaskId || remoteWarmRecovery?.releasedSource) && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask) {
@@ -14253,7 +14202,6 @@ async function executePaperclipNativeSessionAttempt(
       ...input,
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
-      piPackOwner: { bootId: controller.bootId, generation: controllerGeneration, leaseOwner, attempt },
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
       executionContext,
       onAccountingEvent: producerUsage?.capture,
@@ -14357,7 +14305,7 @@ async function executePaperclipNativeSessionAttempt(
       const movedSession = remoteWarmRecovery.portableSourceTaskId !== undefined;
       // A portable resume already starts a new Runner. Its run attachment
       // prepares the current tools and runtime on the verified target.
-      if (movedSession || (remoteWarmRecovery.reuseProcess && !await retireForPiPack(remoteWarmRecovery.identity.runId))) {
+      if (movedSession || remoteWarmRecovery.reuseProcess) {
         existingWarmSession = recovered.session;
         await emitStartupReuse(input.onEvent, "runner", movedSession
           ? { state: "fresh", reason: "replacement" } : { state: "reused", reason: "verified_reuse" });
@@ -14385,7 +14333,6 @@ async function executePaperclipNativeSessionAttempt(
           pluginTaskDescription: undefined,
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
-          piPackOwner: { bootId: controller.bootId, generation: controllerGeneration, leaseOwner, attempt },
           recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
           onAccountingEvent: producerUsage?.capture,
           runnerInstanceId: effectiveRunnerInstanceId,
@@ -17303,10 +17250,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
           "runner_remote_provider_artifact_incompatible: this remote transport cannot stage a provider pack; preinstall the exact manifest-matched pack",
         );
       }
-      // Never publish a half-written successor or clear a sibling's launcher.
-      // An interrupted transfer has a unique, non-launchable scratch name.
-      const uploadRoot = input.piDigestSlot ? `${stagedRemoteProviderPackRoot}.pending-${randomUUID()}` : stagedRemoteProviderPackRoot;
-      await uploadVerifiedProviderPack({
+      const upload = (uploadRoot: string) => uploadVerifiedProviderPack({
         root: configuredProviderPackRoot,
         sourceDigest: readRemoteProviderPackIdentity(configuredProviderPackRoot, false).digest,
         expectedDigest: expectedProviderPackManifest.digest,
@@ -17353,10 +17297,9 @@ export async function prepareRemoteProviderPackOnTarget(input: {
         verifyUploaded: async () => { await verifyRemoteProviderPack(uploadRoot); },
       });
       if (input.piDigestSlot) {
-        const published = await remoteCommandRunner.execute({ command: "sh", args: ["-ec",
-          'test ! -e "$2" && test ! -L "$2" && mv -Tn -- "$1" "$2" && test ! -e "$1"',
-          "pi-pack-publish", uploadRoot, stagedRemoteProviderPackRoot], cwd: remoteTarget.remoteCwd, bypassSession: true, timeoutMs: 10_000 });
-        if (published.exitCode !== 0 || published.timedOut) throw Error("pi_pack_readmission_publish_failed");
+        await publishPiPack(remoteCommandRunner, remoteTarget.remoteCwd, expectedProviderPackManifest.digest, upload);
+      } else {
+        await upload(stagedRemoteProviderPackRoot);
       }
       activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
       selectedProviderPackManifest = expectedProviderPackManifest;
@@ -17372,10 +17315,14 @@ export async function prepareRemoteProviderPackOnTarget(input: {
   return { root: activeRemoteProviderPackRoot!, manifest: selectedProviderPackManifest, source: packSource };
 }
 
-/** Read selection identity only; verify controller contents only if upload is needed.
- * An optional-provider probe returns a stock manifest without admitting its
- * execution identity when that provider is absent. Execution must omit the probe.
- */
+/** The same durable identity used by the backend; never a live owner handle. */
+export function readPiPackPredecessor(execution: NativeExecutionInput, cwd: string) {
+  const root = runnerdStateRoot(execution);
+  const source = releasedDurableIdentity(readRunnerdDurableIdentity(root, true));
+  if (!source || source.normalizedSessionId !== nativeSessionKey(execution) || source.runId === execution.binding.runId) return null;
+  return { root, source, stateDirectory: remoteRunnerStateDirectory(cwd, source.normalizedSessionId) };
+}
+
 /** Called only for an ordinary Pi successor. Unlike normal compatible-image
  * selection, admission here always requires the exact operator digest. */
 export async function preparePiSuccessorOnTarget(input: {
@@ -17386,6 +17333,7 @@ export async function preparePiSuccessorOnTarget(input: {
   signal?: AbortSignal; trace?: NativeRunTrace; onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }) {
   const { db, execution, owner, target, runner, root, remoteStateDirectory, configuredProviderPackRoot, prior } = input;
+  if (!piPackSelected(configuredProviderPackRoot)) return "not_selected" as const;
   const source = releasedDurableIdentity(input.predecessor);
   if (!source || source.runId === execution.binding.runId || source.normalizedSessionId !== nativeSessionKey(execution) ||
       execution.provider.kind !== "pi_rpc" || !prior.saved) return "unbound_predecessor" as const;
@@ -17427,6 +17375,10 @@ export async function preparePiSuccessorOnTarget(input: {
   return { ...result, decision };
 }
 
+/** Read selection identity only; verify controller contents only if upload is needed.
+ * An optional-provider probe returns a stock manifest without admitting its
+ * execution identity when that provider is absent. Execution must omit the probe.
+ */
 export function resolveRemoteProviderPackSource(configuredPath?: string | null, optionalProvider?: "pi_rpc"): {
   configuredRoot: string; manifest: RemoteProviderPackManifest;
 } {
@@ -18966,7 +18918,6 @@ export async function createRunnerdBackend(input: {
   toolRefreshOnResume?: boolean;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
-  piPackOwner?: PiPackOwner;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
     /** This attempt's loss handler: its close was refused the Runner stop. */
     onOwnerLost?: () => void };
@@ -19926,6 +19877,8 @@ async function createRunnerdBackendWithinSessionClaim(
     runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
     remoteCwd: remoteTarget!.remoteCwd, providerDigest: nativeSha256(input.execution.provider),
   });
+  const piReadmission = input.execution.provider.kind === "pi_rpc" && remoteTarget?.transport === "sandbox"
+    && !input.restartRecovery && input.recoveryPurpose !== "stop_cleanup" && piPackSelected(input.runnerRemoteProviderPackPath);
   const selectProviderPackAuthority = (reattach: boolean) => {
     providerPackAuthorityFromFallback = false;
     return requiresRemoteProviderPack ? resolveRemoteProviderPackAuthority({
@@ -19937,8 +19890,7 @@ async function createRunnerdBackendWithinSessionClaim(
         matchesNativeSessionProviderLevelVariant(input.execution.provider, provider => nativeSha256(provider) === digest),
       reattach,
       retainProviderPack: !providerArtifacts && (reattach || retainProviderPack),
-      requireSaved: input.execution.provider.kind === "pi_rpc" && remoteTarget?.transport === "sandbox"
-        && !reattach && retainProviderPack && !input.restartRecovery && input.recoveryPurpose !== "stop_cleanup",
+      requireSaved: piReadmission && !reattach && retainProviderPack,
       runnerArtifact: () => readRunnerdArtifactBinding(controllerRunnerBinary),
       current: () => {
         if (providerArtifacts?.manifest) return providerArtifacts.manifest as RemoteProviderPackManifest;
@@ -20097,7 +20049,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // A custom operator-selected pack is an explicit runtime selection. The
   // standard app-image path is the default transport source, not an upgrade request.
   const explicitProviderPackSelection = Boolean(input.runnerRemoteProviderPackPath?.trim()
-    && (input.execution.provider.kind === "pi_rpc" || input.runnerRemoteProviderPackPath.trim() !== "/opt/paperclip-runner/provider-pack"));
+    && input.runnerRemoteProviderPackPath.trim() !== "/opt/paperclip-runner/provider-pack");
   const loadAdmittedProviderPackReceipt = async (): Promise<AdmittedProviderPackReceipt | undefined> => {
     if (!retainProviderPack || !providerPackAuthorityFromFallback || explicitProviderPackSelection) return undefined;
     const candidateRunIds = [...new Set([
@@ -20236,10 +20188,11 @@ async function createRunnerdBackendWithinSessionClaim(
       remotePrepared = true;
       return;
     }
-    if (input.execution.provider.kind === "pi_rpc" && remoteTarget.transport === "sandbox" && piPackPredecessor &&
-        !input.restartRecovery && !input.remoteWarmRecovery && input.recoveryPurpose !== "stop_cleanup" &&
-        explicitProviderPackSelection && configuredProviderPackRoot && remoteStateDirectory && providerPackAuthority?.saved && input.piPackOwner) {
-      const result = await preparePiSuccessorOnTarget({ db: input.db, execution: input.execution, owner: input.piPackOwner,
+    if (piReadmission && piPackPredecessor && !input.remoteWarmRecovery && configuredProviderPackRoot &&
+        remoteStateDirectory && providerPackAuthority?.saved && input.controllerPersistence && input.providerPackAdmissionSource?.claimEpoch) {
+      const owner = await piPackOwner(input.db, input.execution.binding, input.controllerPersistence.bootId,
+        input.providerPackAdmissionSource.claimEpoch);
+      const result = await preparePiSuccessorOnTarget({ db: input.db, execution: input.execution, owner,
         predecessor: piPackPredecessor, target: remoteTarget, runner: remoteCommandRunner, root, remoteStateDirectory,
         configuredProviderPackRoot, prior: providerPackAuthority, protocol: input.runnerEnvironment?.PAPERCLIP_AI_PROVIDER_PROTOCOL,
         trace: input.trace, onLog: input.onLog, signal: input.executionContext?.signal });
@@ -21953,7 +21906,8 @@ async function createRunnerdBackendWithinSessionClaim(
             }
           : {}),
         ...(input.execution.provider.kind === "pi_rpc" && expectedProviderPackManifest?.payload.pi_rpc && activeRemoteProviderPackRoot ? {
-          piPackReadmission: piDecision && { ...piDecision.grant, source: piDecision.source, targetRun: piDecision.targetRun },
+          ...(piReadmission || providerPackAuthority?.piDigestSlot ? { requirePiPackBinding: true } : {}),
+          ...(piDecision ? { piPackReadmission: { ...piDecision.grant, source: piDecision.source, targetRun: piDecision.targetRun } } : {}),
           piProxyPath: posix.join(activeRemoteProviderPackRoot, "dist/cli/pi-rpc-command.sh"),
           piResourcesDirectory: posix.join(activeRemoteProviderPackRoot, expectedProviderPackManifest.payload.pi_rpc.resources.path),
         } : {}),
@@ -22198,10 +22152,11 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId });
     }
     if (providerPackVerified && providerPackAuthority) {
+      if (piDecision && (await session.snapshot()).providerSessionId !== piDecision.grant.threadId) throw Error("pi_pack_readmission_held:receipt");
       const written = await recordAdmittedRemoteProviderPack(providerPackAuthority, message => input.onLog?.("stderr", message));
-      if (input.execution.provider.kind === "pi_rpc") {
+      if (piReadmission) {
         if (piDecision) {
-          if (!written || (await session.snapshot()).providerSessionId !== piDecision.grant.threadId) throw Error("pi_pack_readmission_held:receipt");
+          if (!written) throw Error("pi_pack_readmission_held:receipt");
           await fencePiPack(input.db, input.execution.binding, piDecision, "verified");
         }
         await input.onLog?.("stdout", `[paperclip-runner] pi_pack_admitted source=${providerPackAuthority.saved ? "saved" : "configured"} digest=${providerPackAuthority.manifest.digest} receipt=${written}\n`);

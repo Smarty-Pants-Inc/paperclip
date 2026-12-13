@@ -37,7 +37,9 @@ export type NativeProviderPackAdmissionRefusal = "session_identity_unavailable" 
   | "source_state_pending" | "source_state_unknown" | "source_state_missing" | "receipt_missing"
   | "runner_instance_differs" | "environment_lease_differs" | "receipt_invalid";
 
-export type NativeProviderPackAdmissionSource ={ runId: string; receipt: unknown; state: unknown; artifacts?: unknown };
+export type NativeProviderPackAdmissionSource = { runId: string; receipt: unknown; state: unknown; artifacts?: unknown;
+  /** The fresh claim's nonce, distinct from the inherited receipt's epoch. */
+  claimEpoch?: string };
 
 export function nativeProviderPackAdmissionPending(admissionEpoch: string) {
   return { schema: "paperclip.native-provider-pack-admission-state.v1" as const, state: "pending" as const, admissionEpoch };
@@ -61,7 +63,7 @@ export function prepareNativeProviderPackAdmission(runId: string, profile: Recor
   const recovery = receiptDigest !== null && verifiedState(state)
     ? { schema: "paperclip.native-provider-pack-admission-recovery.v1", runId, receiptDigest, state } : null;
   return {
-    source: { runId, receipt, state, artifacts: profile?.nativeProviderArtifacts },
+    source: { runId, receipt, state, artifacts: profile?.nativeProviderArtifacts, claimEpoch: admissionEpoch },
     patch: { nativeProviderPackAdmissionState: nativeProviderPackAdmissionPending(admissionEpoch),
       nativeProviderPackAdmissionRecovery: recovery },
   };
