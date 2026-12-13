@@ -38,6 +38,7 @@ import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeart
   type AppendHeartbeatRunEventResult, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { REASONING_EFFORT_LABELS } from "../heartbeat/run-model.js";
 import { createFreshSessionStartNotice } from "./fresh-session-start.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -107,6 +108,30 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
+}
+
+const reasoningEffortLabels: ReadonlySet<unknown> = new Set(REASONING_EFFORT_LABELS);
+
+/**
+ * The runner's served-effort measurement on a usage report (`usage.reported`
+ * payload.reasoningEffort, or an `item.completed` usage item's
+ * payload.usage.reasoningEffort). `served` is an effort label or a positive
+ * thinking-token budget, kept as the number; `configured` is a label and only
+ * present on a difference. Anything else is not a measurement, so the run keeps
+ * whatever it had, and a run that never measured reads unknown.
+ */
+export function providerReasoningEffortReport(event: Pick<PrpEvent, "eventType" | "payload">):
+  { served: string | number; configured?: string } | null {
+  const payload = record(event.payload);
+  const raw = event.eventType === "usage.reported" ? payload.reasoningEffort
+    : event.eventType === "item.completed" && payload.kind === "usage" ? record(payload.usage).reasoningEffort : undefined;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const { served, configured } = raw as Record<string, unknown>;
+  const label = typeof served === "string" && reasoningEffortLabels.has(served);
+  const budget = typeof served === "number" && Number.isSafeInteger(served) && served > 0;
+  if (!label && !budget) return null;
+  if (configured !== undefined && !(typeof configured === "string" && reasoningEffortLabels.has(configured))) return null;
+  return { served: served as string | number, ...(configured === undefined ? {} : { configured: configured as string }) };
 }
 
 function assertTerminal(value: unknown): asserts value is PrpTerminalState {
@@ -552,6 +577,25 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         sql`case when ${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,sourceInstanceId}' = ${event.sourceInstanceId}
           then coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,sourceSeq}')::bigint, -1) < ${event.sourceSeq}::bigint
           else coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,eventSeq}')::bigint, -1) < ${persisted.row.seq}::bigint end`,
+      ));
+    }
+    const effort = event.sourceKind === "runner" ? providerReasoningEffortReport(event) : null;
+    if (effort) {
+      // Served effort is the runner's own measurement, never launch configuration.
+      // A report without one leaves the run's value as it was, so a run that
+      // never measured reads unknown. Same order and replay repair as the model.
+      const report = { ...effort, sourceInstanceId: event.sourceInstanceId, sourceSeq: event.sourceSeq, eventSeq: persisted.row.seq };
+      this.#assertActive(options);
+      await this.#db.update(heartbeatRuns).set({
+        runnerProfileJson: sql`jsonb_set(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb),
+          '{providerReasoningEffort}', ${JSON.stringify(report)}::jsonb)`,
+      }).where(and(
+        eq(heartbeatRuns.id, this.#binding.runId),
+        eq(heartbeatRuns.companyId, this.#binding.companyId),
+        eq(heartbeatRuns.agentId, this.#binding.agentId),
+        sql`case when ${heartbeatRuns.runnerProfileJson} #>> '{providerReasoningEffort,sourceInstanceId}' = ${event.sourceInstanceId}
+          then coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerReasoningEffort,sourceSeq}')::bigint, -1) < ${event.sourceSeq}::bigint
+          else coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerReasoningEffort,eventSeq}')::bigint, -1) < ${persisted.row.seq}::bigint end`,
       ));
     }
     if (event.eventType === "session.started") {

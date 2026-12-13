@@ -10,7 +10,7 @@ import {
   stripLiveRunProjectionInternals,
 } from "./live-run-projection-columns.js";
 import type { IssueLiveRunsReadTiming } from "./live-runs-timing.js";
-import { runModelColumn } from "./heartbeat/run-model.js";
+import { runModelColumn, runReasoningEffortColumn } from "./heartbeat/run-model.js";
 import type { heartbeatService } from "./heartbeat.js";
 
 type HeartbeatReads = Pick<
@@ -75,6 +75,7 @@ export function issueRunPresenceService(
         id: heartbeatRuns.id,
         runtimeMode: heartbeatRuns.runtimeMode,
         runModel: runModelColumn,
+        runReasoningEffort: runReasoningEffortColumn,
         wakeupRequestId: heartbeatRuns.wakeupRequestId,
         status: heartbeatRuns.status,
         invocationSource: heartbeatRuns.invocationSource,
