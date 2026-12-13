@@ -102,7 +102,7 @@ async function hasCurrentPublicationReceipt(db: Db, companyId: string, receipts:
  * an output requirement or erase a user's request for a file.
  */
 export function explicitlyRequestsFileOutput(objective: string): boolean {
-  return deliverableLabelNamesFile(objective) || explicitlyRequestsFileOutputBySentence(objective);
+  return fileOutputIntent(objective) === "explicit";
 }
 
 function deliverableLabelNamesFile(objective: string): boolean {
@@ -119,6 +119,11 @@ function deliverableLabelNamesFile(objective: string): boolean {
   const conjunction = /\b(?:and|plus|then|alongside|as well as|with)\b/giu;
   const sameOutput = /^\s*(?:(?:its|their|the)\s+(?:full\s+)?(?:contents?|source|code|markup|text)|it|them)\s*$/iu;
   const namesFile = (text: string) => {
+    // A heading does not turn a prohibition in its body into a request.
+    if (prohibition.test(text)) {
+      text = text.split(sentenceBoundary).flatMap(sentence => fileInstructionClauses(sentence))
+        .filter(clause => !clause.ambiguous).map(clause => clause.text).join(", ");
+    }
     const matches = [...text.matchAll(named)];
     if (matches.length === 0 || noFiles.test(text) || repositoryChange.test(text.replace(named, " "))) return false;
     const publishes = (name: string) => {
@@ -161,43 +166,110 @@ function deliverableLabelNamesFile(objective: string): boolean {
   return false;
 }
 
-function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
-  const sentences = objective.replaceAll("\\_", "_").split(/(?:[.!?](?:\s|$)|\n)/iu);
+const sentenceBoundary = /(?:[.!?](?:\s|$)|\n)/iu;
+const prohibition = /\b(?:do not|don['’]t|never|no need to)\b/iu;
+const outputVerb = /\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu;
+
+/** Decide scope before looking for files. A filename cannot end a prohibition.
+ * A comma continues a negative list unless it introduces a new directive or
+ * contrasts an explicitly rejected inline presentation with delivery. */
+function fileInstructionClauses(sentence: string, competingResponse = false) {
+  const clauses: { text: string; ambiguous: boolean }[] = [];
+  // An explicit substitute takes precedence over an *inferred* one. It
+  // cannot suppress a separate imperative or an explicit format contrast.
+  const parts = sentence.split(/\binstead\b(?!\s+of\b)/iu);
+  for (const [index, group] of parts.entries()) {
+    const allowInference = index === parts.length - 1;
+    for (const part of group.split(/;|\bbut\b/iu)) {
+      let prohibited = false;
+      let previousDenial = "";
+      for (const clause of part.split(",")) {
+        const denial = prohibition.exec(clause);
+        const text = clause.slice(0, denial?.index);
+        // A local contrast licenses this instruction, not the rest of the list.
+        if (text.trim()) {
+          const request = !prohibited ? text : deliveryInstruction(text, previousDenial, allowInference, competingResponse);
+          clauses.push({ text: request ?? text, ambiguous: request === null });
+        }
+        previousDenial = denial ? clause.slice(denial.index + denial[0].length).trim() : "";
+        if (denial) prohibited = true;
+      }
+    }
+  }
+  return clauses;
+}
+
+// Bound the object to one command. A recipient, destination, or another
+// coordinated action makes it unsafe to infer a replacement from this item.
+function directObject(text: string): string | null {
+  if (/\b(?:and|or|nor|then|to|into|on|in|at|from|with|for)\b/iu.test(text)) return null;
+  return /^(?:the|this|that|these|those|my|our|your)\s+(.+)$/iu.exec(text)?.[1]?.toLowerCase().replace(/\s+/gu, " ") ?? null;
+}
+
+function deliveryInstruction(text: string, denied: string, allowInference: boolean, competingResponse: boolean): string | null {
+  const restart = /^\s*(?:then|and|please)\s+/iu.exec(text);
+  const instruction = text.slice(restart?.[0].length ?? 0).trimStart().replace(/^(?:either|just)\s+/iu, "");
+  const inline = (/^(?:paste|post|display|reply|answer|respond|use)\b/iu.test(denied)
+    && /\b(?:here|inline|in (?:the )?chat|use chat)$/iu.test(denied))
+    || (/^paste\b/iu.test(denied) && !/\b(?:to|into|in|on)\b/iu.test(denied));
+  if (restart || inline) return startsDeliveryInstruction(instruction, inline ? denied : "") ? text : null;
+
+  // A new input command can bind its own output: consult a different
+  // source AND produce something. The original constraint needs an object.
+  const ban = /^(\w+)\s+(.+)$/u.exec(denied);
+  if (!allowInference || !ban) return null;
+  const original = directObject(ban[2]!);
+  if (!original) return null;
+  const [input, output, further] = instruction.split(/\s+and\s+/iu);
+  if (!competingResponse && output && !further && startsDeliveryInstruction(output, "")) {
+    const source = /^(?:read|inspect|consult|review|analy[sz]e|summari[sz]e|look\s+at)\s+(.+)$/iu.exec(input!);
+    const replacement = source && directObject(source[1]!);
+    if (replacement && replacement !== original) return output;
+  }
+
+  // Changing how the same object is presented needs an explicit destination.
+  // Do not infer delivery from a pronoun or a display verb alone.
+  if (!/^(?:display|show|render|print)$/iu.test(ban[1]!)) return null;
+  const methods = instruction.split(/\s+or\s+/iu);
+  const last = methods.pop()!;
+  const destination = /^(?:export|save|write)\s+(it|them)\s+(?:as|to|into)\s+\S/iu.exec(last);
+  if (!destination) return null;
+  const sameObject = methods.every(method =>
+    /^(?:export|save|write)\s+(it|them)$/iu.exec(method)?.[1]?.toLowerCase() === destination[1]!.toLowerCase());
+  return sameObject ? last : null;
+}
+
+function startsDeliveryInstruction(instruction: string, rejectedPresentation: string): boolean {
+  // Only an imperative at the boundary can start a new request. A sequence
+  // inside a prohibited action, or a shared object alone, cannot do so.
+  if (/^(?:save|export|send|attach|publish|put)\b/iu.test(instruction)) return true;
+  const verbs = [...instruction.matchAll(outputVerb)];
+  return verbs[0]?.index === 0 && verbs.slice(1).every((verb, i) => {
+    const prior = verbs[i]!;
+    const between = instruction.slice(prior.index + prior[0].length, verb.index).trim();
+    if (/^or$/iu.test(between) || /\band$/iu.test(between)) return true;
+    // Two methods for the same content, not a list of independent actions.
+    const object = /^(\S.*)\s+or$/iu.exec(between)?.[1];
+    return !!object && rejectedPresentation.toLowerCase().includes(object.toLowerCase());
+  });
+}
+
+/** Mixed scopes are visible to readers but cannot by themselves mandate a file. */
+export function fileOutputIntent(objective: string): "explicit" | "ambiguous" | "absent" {
+  if (deliverableLabelNamesFile(objective)) return "explicit";
+  const sentences = objective.replaceAll("\\_", "_").split(sentenceBoundary);
+  // An exclusive response competes only with the implicit input/output
+  // reading. It cannot suppress a separately requested file or format.
+  const exclusiveResponse = /(?:^|;)\s*(?:please\s+)?(?:reply|answer|respond)\s+(?:exactly\b|(?:inline|here|in chat)\s+only\b)|;\s*(?:just|only)\s+(?:reply|answer|respond)\b/iu;
   let precedingFileOutput = false;
-  return sentences.some((sentence, index) => {
+  let ambiguous = false;
+  const requested = sentences.some((sentence, index) => {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
-    const negationPattern = /\b(?:do not|don['’]t|never|no need to)\b/iu;
     const inputReference = /\b(?:of|about|on|from|using|for|with)\b/iu;
-    // An instruction to answer inline or with exact text makes a following
-    // prohibited list a constraint on that answer, not a choice of formats.
-    const replyOnly = /^\s*(?:please\s+)?(?:only\s+)?(?:answer|reply|respond|return|say|give)\b[^;.!?]*\b(?:only|exactly|inline|in chat)\b/iu;
-    const inlineAnswer = replyOnly.test(sentences[index - 1] ?? "") || replyOnly.test(sentence.split(negationPattern, 1)[0]);
-    type Prohibition = "none" | "action" | "presentation";
-    const outputsForClause = (clause: string, prohibition: Prohibition) => {
-      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
-      // A rejected presentation ("don't paste it here") can introduce a new
-      // delivery instruction. Rejecting a tool or action cannot do that.
-      const lead = clause.slice(0, creates[0]?.index);
-      const alternativeDelivery = (prohibition === "presentation" && /^\s*(?:(?:please|just|either)\s+)*$/iu.test(lead))
-        || /^\s*then\s+$/iu.test(lead);
-      // A request to deliberate can offer a written alternative. A pronoun
-      // modified by an adverb ("run it locally") is not such a request.
-      let deliveryChoice = (/^\s*(?:think|consider|decide|weigh)\b/iu.test(lead) && !/\b(?:then|and)\b/iu.test(lead))
-        || (prohibition === "presentation" && /\b(?:in|into|as)\s+(?:an?\s+)?files?\s+or\s*$/iu.test(lead));
+    const outputsForClause = (clause: string) => {
+      const creates = [...clause.matchAll(outputVerb)];
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
-        if (/\b(?:do not|don['’]t|never|no need to)\s*$/iu.test(before)) return [];
-        const negation = negationPattern.exec(before);
-        if (negation) {
-          const rest = before.slice(negation.index + negation[0].length);
-          if (!/\binstead\b/iu.test(rest) && /^(?:\s*|[\s\S]*\b(?:and|or|nor)\s*)$/iu.test(rest)) return [];
-        }
-        // "then" within a forbidden action sequences its steps. Only an
-        // adjacent delivery choice can admit a linked "or", never "nor".
-        const inherited = prohibition !== "none" && !negation && !/\binstead\b/iu.test(before);
-        if (inherited && inlineAnswer) return [];
-        const linked = inherited && /\b(?:or|nor)\s*$/iu.test(before);
-        if (linked && (!deliveryChoice || /\bnor\s*$/iu.test(before))) return [];
         // Bind each object to its own verb. A denied write or "create no files"
         // cannot suppress a separate requested report in this same clause.
         const output = clause.slice(create.index + create[0].length, creates[createIndex + 1]?.index);
@@ -232,8 +304,6 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           if (comparison) return false;
           const destination = destinationMatch !== null && (!json || !/^(?:to|named|called)$/iu.test(destinationMatch[1])
             || !inputReference.test(beforeDestination));
-          // A destination qualifies the file, never the preceding action.
-          if (linked && !alternativeDelivery && !destination && /^(?:files?|attachments?|downloads?)$/iu.test(match[0])) return false;
           if (json) {
             const directObject = /^\s*(?:(?:a|an|the|my|your|our|their|his|her|its|this|that)\s+(?:(?:new|separate|downloadable|attached)\s+)*([\p{L}\p{N}_-]+\s+)?|(?:(?:new|separate|downloadable|attached)\s+)*)["'`*]*(?:[^\s]*\/)?$/iu.exec(prefix);
             if (!destination && (!directObject || inputReference.test(directObject[1] ?? ""))) return false;
@@ -241,15 +311,6 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           if (/^files?$/iu.test(match[0]) && /^\s+(?:tools?|permissions?|systems?|formats?|names?|paths?|types?|sizes?|descriptors?)\b/iu.test(suffix)) return false;
           return true;
         });
-        // Share a trailing object ("export or save"), or a requested plan or
-        // decision. A content noun on its own does not establish intent.
-        deliveryChoice = /^\s*or\s*$/iu.test(output)
-          || (alternativeDelivery && /\bor\s*$/iu.test(output) && !/\b(?:and|then)\b/iu.test(output)
-            && (/^(?:export|save|send|attach|publish)$/iu.test(create[0])
-              || (prohibition === "presentation" && /^(?:create|generate|prepare|produce|write)$/iu.test(create[0])
-                && /^\s+(?:the|this|that)\s+/iu.test(output))))
-          || (/^(?:create|make|prepare|produce)$/iu.test(create[0]) && /^\s+(?:a|the)\s+(?:plan|decision|choice)\s+or\s*$/iu.test(output));
-        if (linked && objects.length === 0 && !(alternativeDelivery && downloadable)) return [];
         const publication = /\b(?:downloadable|attached|attach|export|send|provide|return|give|publish)\b/iu.test(create[0] + output);
         const deniedAttempt = create[0].toLowerCase() === "write" && objects.length === 1
           && /\b(?:attempt|try)\s+(?:the\s+)?native\s*$/iu.test(before)
@@ -259,19 +320,12 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           referencesOutput, publicationReference: referencesOutput && !inline }];
       });
     };
-    const outputs = sentence.split(/;|\bbut\b/iu).flatMap(part => {
-      // Only the next comma item can contrast with a rejected presentation.
-      let prohibition: Prohibition = "none";
-      return part.split(",").flatMap(clause => {
-        const outputs = outputsForClause(clause, prohibition);
-        const start = negationPattern.exec(clause);
-        if (start) {
-          const forbidden = clause.slice(start.index + start[0].length);
-          prohibition = /^\s*(?:paste|reply|answer|respond|post|display|use chat)\b/iu.test(forbidden) ? "presentation" : "action";
-        } else if (prohibition === "presentation") prohibition = "action";
-        if (/\binstead\b/iu.test(clause.slice(start?.index ?? 0))) prohibition = "none";
-        return outputs;
-      });
+    const competingResponse = exclusiveResponse.test(sentence) || exclusiveResponse.test(sentences[index - 1] ?? "");
+    const outputs = fileInstructionClauses(sentence, competingResponse).flatMap(({ text, ambiguous: mixed }) => {
+      const candidates = outputsForClause(text);
+      if (!mixed) return candidates;
+      if (candidates.some(output => output.objects > 0 || output.downloadable)) ambiguous = true;
+      return [];
     });
     // "This ..." qualifies a single requested file in the preceding sentence,
     // even when a later clause checks it. Multiple files cannot share this
@@ -285,6 +339,7 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
         && (output.publication || (!internal && !output.deniedAttempt));
     });
   });
+  return requested ? "explicit" : ambiguous ? "ambiguous" : "absent";
 }
 
 /** An explicitly requested document on the task must be published there. */
