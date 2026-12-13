@@ -85,7 +85,7 @@ import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runne
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
-import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { enqueueWake } from "./status-decision-committer.js";
@@ -1371,8 +1371,38 @@ export class PaperclipRunnerToolAuthority {
           { revisions: await this.#projectDocumentContent(context.issue, revisions, document ? [document] : []) });
       }
       case "write_document": return this.#writeDocument(input);
-      case "list_agents":
-        return { actors: (await agentService(this.db).list(this.binding.companyId)).map(redactedActor) };
+      case "list_agents": {
+        // One page in ascending ID order, so the result stays within one tool reply in a company of any size.
+        const limit = boundedLimit(input.limit, 50, 200);
+        // The cursor is an agent ID that this tool returned. Agent IDs can be any GUID, not only RFC versions 1-5.
+        const cursor = input.cursor === undefined ? null : requiredString(input.cursor).toLowerCase();
+        if (cursor !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(cursor)) {
+          throw new Error("paperclip_runner_tool_input_invalid");
+        }
+        const query = typeof input.query === "string" ? input.query.trim() : "";
+        if (query.includes("\0")) throw new Error("paperclip_runner_tool_input_invalid");
+        const pattern = `%${query.replace(/[\\%_]/g, "\\$&")}%`;
+        const rows = await this.db.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
+          role: agents.role, title: agents.title, status: agents.status, reportsTo: agents.reportsTo,
+          capabilities: agents.capabilities }).from(agents)
+          .where(and(eq(agents.companyId, this.binding.companyId), ne(agents.status, "terminated"),
+            cursor ? sql`${agents.id} > ${cursor}::uuid` : undefined,
+            query ? sql`(${agents.name} ilike ${pattern} or ${agents.title} ilike ${pattern})` : undefined))
+          .orderBy(agents.id).limit(limit + 1);
+        // Long profile text can fill one reply before the row limit does, so the page also stops at the byte limit.
+        const actors: ReturnType<typeof redactedActor>[] = [];
+        let bytes = 0;
+        for (const row of rows.slice(0, limit)) {
+          const actor = redactedActor(row);
+          const size = Buffer.byteLength(JSON.stringify(actor)) + 1;
+          if (actors.length > 0 && bytes + size > RUNNER_TOOL_RESULT_MAX_BYTES - 1_000) break;
+          actors.push(actor);
+          bytes += size;
+        }
+        const hasMore = rows.length > actors.length;
+        return boundedDocumentRead(call.tool, { actors, limit, returnedCount: actors.length, hasMore,
+          nextCursor: hasMore ? actors[actors.length - 1]!.id : null });
+      }
       case "get_agent": {
         const actorId = requiredString(input.actorId);
         const actor = await agentService(this.db).getById(actorId);

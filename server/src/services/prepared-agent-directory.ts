@@ -84,8 +84,15 @@ if data is None:
 # name refuses any existing directory, file or alias instead of replacing it.
 parent = os.open('/', flags)
 try:
-    for name in cwd.split('/')[1:]:
-        parent = descend(parent, name)
+    # Nothing is written yet. A workspace path that cannot be walked without
+    # following links (such as an alias) is ineligible, not a failure: the
+    # ordinary transfer handles that location.
+    try:
+        for name in cwd.split('/')[1:]:
+            parent = descend(parent, name)
+    except OSError:
+        print('MISS')
+        sys.exit(0)
     for name in ('.paperclip-runtime', 'agent-files', agent):
         try:
             os.mkdir(name, dir_fd=parent)
