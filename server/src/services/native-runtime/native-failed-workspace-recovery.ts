@@ -149,7 +149,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     // workspace is handed on at the saved version it started from. A warm
     // follow-up whose turn the controller refused unsent first records that proof.
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
-      && run.runnerProfileJson?.nativeWorkspaceSync == null) run = await recordRefusedTurnBeforeProviderTurn(tx as unknown as Db, run);
+      && run.runnerProfileJson?.nativeWorkspaceSync == null) run = await recordRefusedTurnBeforeProviderTurn(tx, run);
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
       && run.runnerProfileJson?.nativeWorkspaceSync == null
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,

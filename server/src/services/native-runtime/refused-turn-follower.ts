@@ -31,7 +31,7 @@ async function journalShowsNoTurn(db: Pick<Db, "select">, run: Run, issueId: str
  * hold blocks the task and the next message continues the same session. The run keeps its own failure and
  * remedy. Anything missing or contrary records nothing.
  */
-export async function recordRefusedTurnBeforeProviderTurn(tx: Db, run: Run): Promise<Run> {
+export async function recordRefusedTurnBeforeProviderTurn(tx: Pick<Db, "select" | "update">, run: Run): Promise<Run> {
   if (run.status !== "failed" || run.errorCode !== NATIVE_RUN_PAYLOAD_TOO_LARGE || !run.nativeIssueId
     || readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null) return run;
   const profile = object(run.runnerProfileJson);
