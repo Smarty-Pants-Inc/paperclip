@@ -51,9 +51,11 @@ export function githubReviewLegacyCheckResult(result: Record<string, unknown> | 
   return !("checkReceipt" in result) || (result.legacyCheck === true && result.checkReceipt === null);
 }
 
-/** The pre-change code marked its check by head only. Its open check belongs to this
- * attempt only when this attempt's action is the newest check action for the head and
- * its result came from that code (githubReviewLegacyCheckResult). */
+/** The pre-change code marked its check by head only and shared it across the head's
+ * attempts, so its open check belongs to the newest attempt that code served. It belongs to
+ * this attempt only when this attempt's action is the newest check action for the head whose
+ * result came from that code (githubReviewLegacyCheckResult). An attempt queued after the
+ * upgrade never has such a result, so it neither owns nor displaces the old check. */
 export async function githubReviewLegacyCheckOwner(db: Db, attempt: CheckAttempt & { companyId: string }) {
   const [newest] = await db.select({ providerActionId: chatActions.providerActionId, result: chatActions.result })
     .from(chatActions).where(and(
@@ -62,6 +64,9 @@ export async function githubReviewLegacyCheckOwner(db: Db, attempt: CheckAttempt
       sql`${chatActions.payload}->'event'->>'repositoryId' = ${attempt.repositoryId}`,
       sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(attempt.number)}`,
       sql`${chatActions.payload}->'event'->>'headSha' = ${attempt.headSha}`,
+      sql`jsonb_typeof(${chatActions.result}) = 'object'`,
+      sql`((${chatActions.result}->'checkReceipt') is null or (${chatActions.result}->>'legacyCheck' = 'true'
+        and ${chatActions.result}->'checkReceipt' = 'null'::jsonb))`,
     )).orderBy(desc(chatActions.createdAt)).limit(1);
   return newest?.providerActionId === `github-check:${attempt.deliveryId}` &&
     githubReviewLegacyCheckResult(newest.result);

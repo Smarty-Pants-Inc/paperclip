@@ -1,8 +1,8 @@
 // A check queued by the pre-change code (head-only marker, no stored receipt) must not be
 // left open beside a fresh check after the upgrade. Embedded Postgres and a stateful fake
 // GitHub App; no live GitHub calls.
-import { createHash } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { and, eq, inArray, ne } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { chatActions, chatGitHubReviews, heartbeatRuns } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
@@ -23,6 +23,10 @@ describeEmbeddedPostgres("GitHub review check across the per-delivery marker upg
     legacyStatus: "queued" | "completed" = "queued", preChange = true,
     firstPass: "none" | "unchanged" | "outage" = "none") {
     const f = await rev.reviewCheckWorkerFixture(runStatus);
+    // processPending is company-wide; earlier cases' open actions must not take its batch.
+    await h.db.update(chatActions).set({ status: "cancelled" }).where(and(
+      eq(chatActions.kind, "github_review_check"), ne(chatActions.endpointId, f.endpoint.id),
+      inArray(chatActions.status, ["received", "failed"])));
     // The client retries a GET three times inline; fail every one of them.
     let listOutages = firstPass === "outage" ? 3 : 0;
     const appId = Number(f.endpoint.botExternalId);
@@ -188,6 +192,49 @@ describeEmbeddedPostgres("GitHub review check across the per-delivery marker upg
         expect(checks.map(c => `${c.id}:${c.status}`)).toEqual(["701:completed"]);
       });
     }
+    it("completes the pre-change check although a newer same-head attempt has only queued", async () => {
+      const f = await rev.publicationRetryFixture();
+      const [review] = await h.db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      const appId = Number(f.endpoint.botExternalId);
+      const checks: Check[] = [{ id: 701, name: "Paperclip Review", head_sha: f.head, status: "queued",
+        external_id: `${f.endpoint.id}:${review!.pullNumber}:${f.head}`, app: { id: appId },
+        html_url: "https://github.com/checks/701" }];
+      let next = 702;
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.includes("/check-runs?")) return Response.json({ check_runs: checks });
+        const byId = url.match(/\/check-runs\/(\d+)$/);
+        if (byId && method === "PATCH") {
+          const body = JSON.parse(String(init!.body));
+          const c = checks.find(x => String(x.id) === byId[1])!;
+          Object.assign(c, { status: body.status ?? c.status, external_id: body.external_id ?? c.external_id });
+          return Response.json(c);
+        }
+        if (url.endsWith("/check-runs") && method === "POST") {
+          const body = JSON.parse(String(init!.body));
+          const c: Check = { id: next++, name: body.name, head_sha: body.head_sha, status: body.status,
+            external_id: body.external_id, app: { id: appId }, html_url: `https://github.com/checks/${next - 1}` };
+          checks.push(c);
+          return Response.json(c);
+        }
+        return f.provider(input, init);
+      });
+      const [checkAction] = await h.db.select().from(chatActions).where(and(
+        eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check")));
+      await h.db.update(chatActions).set({ status: "received", result: { state: "running", attempts: 0,
+        retryable: true, unchangedPolls: 0, retryAt: new Date(Date.now() + 600_000).toISOString() } })
+        .where(eq(chatActions.id, checkAction!.id));
+      // After the upgrade, an authorized reopen of the same head queues a newer check action.
+      const deliveryId = randomUUID();
+      const payload = checkAction!.payload as { event: Record<string, unknown> };
+      await h.db.insert(chatActions).values({ companyId: checkAction!.companyId, endpointId: checkAction!.endpointId,
+        kind: "github_review_check", providerActionId: `github-check:${deliveryId}`, status: "received",
+        payload: { ...payload, event: { ...payload.event, deliveryId } },
+        createdAt: new Date(checkAction!.createdAt.getTime() + 1000) });
+      await f.service.execute(f.session, "submit_review", f.assessment, "upgrade-assessment");
+      expect(checks.map(c => `${c.id}:${c.status}`)).toEqual(["701:completed"]);
+    });
     it("completes the pre-change check after the status writer has handed it to the assessment", async () => {
       const f = await rev.publicationRetryFixture();
       const [review] = await h.db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
