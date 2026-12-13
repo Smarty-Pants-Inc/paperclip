@@ -13857,13 +13857,28 @@ export function issueService(db: Db) {
         }
 
         if (matchingKeyVal) {
+          // Create never renames or recolors a label that tasks may already
+          // carry; PATCH /labels/:id does that. Replaying the same create
+          // returns the existing row unchanged.
+          const sameLabel =
+            matchingKeyVal.name === name &&
+            matchingKeyVal.color.toLowerCase() === data.color.toLowerCase();
+          if (!sameLabel) {
+            throw conflict(
+              `Label "${matchingKeyVal.name}" already exists for this key and value; use PATCH /api/labels/${matchingKeyVal.id} to rename or recolor it`,
+            );
+          }
+          if (
+            matchingKeyVal.labelKey === labelKey &&
+            matchingKeyVal.labelValue === labelValue
+          ) {
+            return matchingKeyVal;
+          }
           const [updated] = await tx
             .update(labels)
             .set({
-              name,
               labelKey,
               labelValue,
-              color: data.color,
               updatedAt: new Date(),
             })
             .where(eq(labels.id, matchingKeyVal.id))

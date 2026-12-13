@@ -66,11 +66,13 @@ import {
   ROUTINE_TRIGGER_KINDS,
   ROUTINE_TRIGGER_SIGNING_MODES,
   deriveProjectUrlKey,
+  effectiveLabelCatalogKey,
   envConfigSchema,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
   normalizeAgentUrlKey,
+  normalizeLabelNameToKvKey,
   PERMISSION_KEYS,
 } from "@paperclipai/shared";
 import { sha256HexOfBytes } from "@paperclipai/shared/portability-hash";
@@ -6062,10 +6064,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         if (referencedLabelNames.size > 0 || hasLegacyLabelIds) {
           const targetLabels = await issues.listLabels(targetCompany.id);
           const targetLabelByName = new Map(targetLabels.map((label) => [label.name, label]));
+          // A name that differs only in form ("Needs Review", "needs-review") is the same tag.
+          const targetTagByKey = new Map(targetLabels.filter((label) => !label.labelValue).map((label) => [effectiveLabelCatalogKey(label), label]));
           for (const label of targetLabels) existingTargetLabelIds.add(label.id);
           const keptColorNames: string[] = [];
           for (const name of Array.from(referencedLabelNames).sort((left, right) => left.localeCompare(right))) {
-            const existing = targetLabelByName.get(name);
+            const existing = targetLabelByName.get(name) ?? targetTagByKey.get(normalizeLabelNameToKvKey(name));
             if (existing) {
               labelIdByName.set(name, existing.id);
               const exportedColor = labelColorByName.get(name);
