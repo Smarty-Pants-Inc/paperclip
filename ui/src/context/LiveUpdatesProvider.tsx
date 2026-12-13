@@ -953,6 +953,8 @@ function shouldDeferIssueRefetchForVisibleAgentActivity(
   if (actorType !== "agent" && actorType !== "system") return false;
   if (action !== "issue.updated") return false;
   if (readString(details?.source) === "comment") return false;
+  // Defer only for the reader in front of the task; an unfocused window reads the change now.
+  if (!(options?.isForegrounded ?? isPageForegrounded())) return false;
 
   const context = resolveVisibleIssueRouteContext(
     queryClient,
