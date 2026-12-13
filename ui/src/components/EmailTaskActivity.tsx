@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { emailApi } from "@/api/email";
 import { useEmailThread } from "@/hooks/useEmailThread";
+import { useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { describeError } from "@/api/errors";
@@ -24,6 +25,9 @@ export function EmailTaskActivity({
   const threadKey = ["email-thread", companyId, issueId];
   const queryEnabled = Boolean(companyId && issueId) && !issueId.startsWith("chat:");
   const thread = useEmailThread(companyId, issueId);
+  // A socket open or reconnect can invalidate a read already in flight, which
+  // may predate the subscription; with no timer on a healthy socket, read again.
+  useRereadAfterJoinedInvalidation(cache, threadKey, queryEnabled);
   const threadView = useQueryView(thread);
   if (!queryEnabled) return null;
   if (threadView.kind === "stale" || threadView.kind === "ready") {
