@@ -10,6 +10,7 @@ import { PI_DISTRIBUTION_CLOSURE_SHA256 } from "../src/drivers/acpx/pi-closure-p
 import { PI_NODE_DISTRIBUTIONS, PI_NODE_VERSION } from "../src/drivers/acpx/pi-node-pins.ts";
 import { buildNodeStartupTimeout } from "./build-node-startup-timeout.mjs";
 import acpxProfiles from "../acpx-profiles.json" with { type: "json" };
+import piSource from "./pi-distribution/source.json" with { type: "json" };
 import { inventoryPiRuntimeFiles, verifyPiRuntimeManifest } from "../src/drivers/acpx/pi-verified-runtime.ts";
 
 const run = promisify(execFile);
@@ -19,22 +20,13 @@ const lockDirectory = join(packageRoot, "scripts/pi-distribution");
 const patchPath = join(workspaceRoot, "patches/pi-acp@0.0.33.patch");
 const supportedTargets = new Set(["darwin-arm64", "darwin-x64", "linux-x64"]);
 export const PI_DISTRIBUTION_PINS = Object.freeze({
-  wrapper: "0.0.33", runtime: "1.7.0", sdk: "0.26.0", zod: "3.25.76", nodeVersion: PI_NODE_VERSION, undici: "8.12.4", braceExpansion: "5.0.12", minimatch: "11.0.8", nodeBundledUndici: "7.29.1",
+  wrapper: "0.0.33", runtime: acpxProfiles.profiles.pi.agentRuntimeVersion, sdk: "0.26.0", zod: "3.25.76", nodeVersion: PI_NODE_VERSION, undici: "8.12.4", braceExpansion: "5.0.12", minimatch: "11.0.9", nodeBundledUndici: "7.29.1",
   wrapperSha256: "9d129b3d38772e93e97080aa6c4e574ac5df4e47ce5bc331a484a9fbf8188b36",
   helperSha256: "41e0490b617da0d60e0c8ec58ef311236f945129d99f816cff6897f78da7f91d",
 });
-/**
- * Reviewed npm overrides of an exact Pi dependency pin, for advisories fixed
- * after the Pi release. `upstream` must still be Pi's pin, so a Pi upgrade
- * forces a fresh review instead of silently keeping the override.
- * minimatch 11.0.8 fixes GHSA-cf2h-pxjq-68xw, GHSA-hqmv-qgp3-jx75 and GHSA-c859-jr93-m5j4.
- */
-export const PI_SECURITY_OVERRIDES = Object.freeze({
-  minimatch: Object.freeze({ upstream: "11.0.3", version: PI_DISTRIBUTION_PINS.minimatch }),
-});
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-/** Install the published Pi graph exactly as the committed lock pins it. */
+/** Install the Pi graph exactly as the committed lock pins it. */
 export function piDistributionInstallCommand() {
   return ["ci", "--ignore-scripts", "--include=optional", "--omit=dev", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org", "--userconfig=.npmrc", "--globalconfig=.npmrc-global"];
 }
@@ -43,13 +35,50 @@ function supports(list, current) {
   return !Array.isArray(list) || (list.includes(current) || !list.some((value) => !value.startsWith("!"))) && !list.includes(`!${current}`);
 }
 
-/** Prove installed package versions and the complete published Pi graph. */
-export async function verifyLockedPiPackageGraph(root, lock, target = { platform: process.platform, architecture: process.arch }) {
+/** Only the direct, content-addressed Pi tarballs may be local. In particular
+ * a nested registry copy of the same version is not the same build. */
+export function lockedPiTarballs(lock) {
   if (lock.lockfileVersion !== 3 || !lock.packages || typeof lock.packages !== "object") throw new Error("Pi distribution lock is invalid");
+  const tarballs = [];
+  for (const [path, entry] of Object.entries(lock.packages)) {
+    if (!path) continue;
+    if (!path.startsWith("node_modules/") || path.split("/").some((part) => part === ".." || part === "." || !part) || path.includes("\\") || entry.link || typeof entry.version !== "string" || !/^sha512-[A-Za-z0-9+/]+=*$/.test(entry.integrity ?? "")) throw new Error("Pi distribution lock contains an unpinned package");
+    if (!path.includes("/@earendil-works/")) {
+      if (!/^https:\/\/registry\.npmjs\.org\//.test(entry.resolved ?? "") || entry.name?.startsWith("@earendil-works/") || entry.resolved.includes("/@earendil-works/")) throw new Error("Pi distribution lock contains an unpinned package");
+      continue;
+    }
+    const name = path.slice("node_modules/".length);
+    const input = piSource.packages.find(item => item.name === name);
+    if (!input || !/^tarballs\/earendil-works-pi-[a-z-]+-\d+\.\d+\.\d+-[a-f0-9]{12}\.tgz$/.test(input.local) ||
+      entry.version !== PI_DISTRIBUTION_PINS.runtime || entry.version !== input.version || entry.integrity !== input.integrity ||
+      entry.resolved !== `file:${input.local}` || lock.packages[""]?.dependencies?.[name] !== entry.resolved) {
+      throw new Error(`Pi distribution requires a pinned local package: ${path}`);
+    }
+    tarballs.push({ tarball: input.local, integrity: input.integrity });
+  }
+  if (tarballs.length !== piSource.packages.length) throw new Error("Pi distribution lock is missing a source package");
+  return tarballs;
+}
+
+/** Check the bytes even if npm already has the same integrity in its cache. */
+export async function stagePiTarballs(lock, source, destination) {
+  const tarballs = lockedPiTarballs(lock);
+  await mkdir(join(destination, "tarballs"));
+  for (const { tarball, integrity } of tarballs) {
+    const path = join(source, tarball);
+    if (!(await lstat(path)).isFile()) throw new Error(`Pi archive must be a regular file: ${tarball}`);
+    const bytes = await readFile(path);
+    if (`sha512-${createHash("sha512").update(bytes).digest("base64")}` !== integrity) throw new Error(`Pi package integrity mismatch: ${tarball}`);
+    await writeFile(join(destination, tarball), bytes, { flag: "wx" });
+  }
+}
+
+/** Prove installed package versions and the complete locked Pi graph. */
+export async function verifyLockedPiPackageGraph(root, lock, target = { platform: process.platform, architecture: process.arch }) {
+  lockedPiTarballs(lock);
   let verified = 0;
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (!path) continue;
-    if (!path.startsWith("node_modules/") || path.split("/").some((part) => part === ".." || part === "." || !part) || path.includes("\\") || entry.link || typeof entry.version !== "string" || !/^https:\/\/registry\.npmjs\.org\//.test(entry.resolved ?? "") || !/^sha512-[A-Za-z0-9+/]+=*$/.test(entry.integrity ?? "")) throw new Error("Pi distribution lock contains an unpinned package");
     const compatible = supports(entry.os, target.platform) && supports(entry.cpu, target.architecture);
     let metadata;
     try { metadata = JSON.parse(await readFile(join(root, path, "package.json"), "utf8")); }
@@ -67,9 +96,7 @@ export async function verifyLockedPiPackageGraph(root, lock, target = { platform
   if (runtime.version !== PI_DISTRIBUTION_PINS.runtime) throw new Error("Pi runtime package differs from its pin");
   for (const [name, version] of Object.entries(runtime.dependencies ?? {})) {
     const pinned = lock.packages[`${piPath}/node_modules/${name}`] ?? lock.packages[`node_modules/${name}`];
-    const override = Object.hasOwn(PI_SECURITY_OVERRIDES, name) ? PI_SECURITY_OVERRIDES[name] : undefined;
-    if (override && version !== override.upstream) throw new Error(`Pi changed its ${name} pin; review the security override again`);
-    if (!pinned || pinned.version !== (override?.version ?? version)) throw new Error(`Pi distribution does not install Pi's pinned dependency ${name}`);
+    if (!pinned || pinned.version !== version) throw new Error(`Pi distribution does not install Pi's pinned dependency ${name}`);
   }
   // Reviewed security floors: every copy in the graph must be the reviewed release.
   for (const [name, version] of [["undici", PI_DISTRIBUTION_PINS.undici], ["brace-expansion", PI_DISTRIBUTION_PINS.braceExpansion], ["minimatch", PI_DISTRIBUTION_PINS.minimatch]]) {
@@ -227,6 +254,9 @@ export async function materializePiDistribution({ outputRoot, nodeExecutable, np
     if ((await runOwned(node, ["-p", "process.versions.undici"], { env: {}, timeout: buildNodeStartupTimeout() })).stdout.trim() !== PI_DISTRIBUTION_PINS.nodeBundledUndici) throw new Error("Pi Node bundled Undici differs from its reviewed security pin");
     await mkdir(runtimeRoot);
     await Promise.all(["package.json", "package-lock.json"].map((name) => copyFile(join(inputLockDirectory, name), join(runtimeRoot, name))));
+    const lockBytes = await readFile(join(runtimeRoot, "package-lock.json"));
+    const lock = JSON.parse(lockBytes.toString("utf8"));
+    await stagePiTarballs(lock, inputLockDirectory, runtimeRoot);
     await writeFile(join(runtimeRoot, ".npmrc"), "registry=https://registry.npmjs.org/\nignore-scripts=true\naudit=false\nfund=false\n");
     await writeFile(join(runtimeRoot, ".npmrc-global"), "");
     const buildHome = join(staging, "build-home"); await mkdir(buildHome);
@@ -238,9 +268,8 @@ export async function materializePiDistribution({ outputRoot, nodeExecutable, np
     // 11.19.0 used to qualify this complete closure. Public setup must use the
     // npm pinned by the verified Node archive, never whichever npm is on PATH.
     await runOwned(bundledNpm ? node : npmExecutable, [...(bundledNpm ? [bundledNpm] : []), ...piDistributionInstallCommand()], { cwd: runtimeRoot, env: environment, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 });
-    const installedLockBytes = await readFile(join(runtimeRoot, "package-lock.json"));
-    if (!installedLockBytes.equals(await readFile(join(inputLockDirectory, "package-lock.json")))) throw new Error("Pi installation changed its committed lock");
-    const lock = JSON.parse(installedLockBytes.toString("utf8"));
+    await rm(join(runtimeRoot, "tarballs"), { recursive: true });
+    if (!lockBytes.equals(await readFile(join(runtimeRoot, "package-lock.json"))) || !lockBytes.equals(await readFile(join(inputLockDirectory, "package-lock.json")))) throw new Error("Pi installation changed its committed lock");
     const packageCount = await verifyLockedPiPackageGraph(runtimeRoot, lock);
     const wrapper = join(runtimeRoot, "node_modules/pi-acp");
     await runOwned("git", ["apply", "--check", inputPatchPath], { cwd: wrapper, env: environment, timeout: 10_000 });

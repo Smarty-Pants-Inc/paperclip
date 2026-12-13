@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { assertPiNodeSystemDependencies, downloadPinnedPiNodeArchive, PI_DISTRIBUTION_PINS, PI_SECURITY_OVERRIDES, materializePiDistribution, resolvePiBundledNpm, piDistributionInstallCommand, verifyLockedPiPackageGraph, writePiDistributionManifest } from "./materialize-pi-distribution.mjs";
+import { assertPiNodeSystemDependencies, downloadPinnedPiNodeArchive, PI_DISTRIBUTION_PINS, lockedPiTarballs, stagePiTarballs, materializePiDistribution, resolvePiBundledNpm, piDistributionInstallCommand, verifyLockedPiPackageGraph, writePiDistributionManifest } from "./materialize-pi-distribution.mjs";
 import { verifyPiRuntimeManifest } from "../src/drivers/acpx/pi-verified-runtime.ts";
 
 async function fixture(t) {
@@ -30,21 +30,36 @@ test("distribution lock closes exact wrapper, SDK and upstream Pi graph with int
   const pkg = JSON.parse(await readFile(new URL("./pi-distribution/package.json", import.meta.url), "utf8"));
   const lock = JSON.parse(await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url), "utf8"));
   assert.deepEqual(lock.packages[""].dependencies, pkg.dependencies);
-  // Only reviewed security overrides may replace one of Pi's exact pins.
-  assert.deepEqual(pkg.overrides, Object.fromEntries(Object.entries(PI_SECURITY_OVERRIDES).map(([name, { version }]) => [name, version])));
-  assert.equal(lock.packages["node_modules/minimatch"].version, "11.0.8");
+  assert.equal(pkg.overrides, undefined);
+  assert.equal(lock.packages["node_modules/minimatch"].version, "11.0.9");
   assert.equal(lock.packages["node_modules/brace-expansion"].version, "5.0.12");
   assert.equal(lock.packages["node_modules/undici"].version, "8.12.4");
   assert.equal(PI_DISTRIBUTION_PINS.undici, "8.12.4");
   assert.equal(PI_DISTRIBUTION_PINS.braceExpansion, "5.0.12");
   assert.equal(PI_DISTRIBUTION_PINS.nodeVersion, "24.21.0");
   assert.equal(PI_DISTRIBUTION_PINS.nodeBundledUndici, "7.29.1");
-  assert.deepEqual(pkg.dependencies, { "@agentclientprotocol/sdk": "0.26.0", "@earendil-works/pi-coding-agent": "1.7.0", "pi-acp": "0.0.33", zod: "3.25.76" });
+  const nonPi = Object.entries(pkg.dependencies).filter(([name]) => !name.startsWith("@earendil-works/"));
+  assert.deepEqual(Object.fromEntries(nonPi), { "@agentclientprotocol/sdk": "0.26.0", "pi-acp": "0.0.33", zod: "3.25.76" });
+  assert.equal(PI_DISTRIBUTION_PINS.runtime, "1.10.0");
+  // The source stage includes three packages outside the coding agent's graph.
+  const source = JSON.parse(await readFile(new URL("./pi-distribution/source.json", import.meta.url), "utf8"));
+  const inputs = new Map(source.packages.map(entry => [entry.name, entry]));
+  assert.equal(inputs.size, 8);
+  assert.deepEqual(source.excluded.map(entry => entry.name), ["@earendil-works/chord", "@earendil-works/pi-durable", "@earendil-works/pi-env"]);
+  assert.equal(lockedPiTarballs(lock).length, inputs.size);
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (!path) continue;
     assert.match(entry.integrity, /^sha512-[A-Za-z0-9+/]+=*$/);
-    assert.match(entry.resolved, /^https:\/\/registry\.npmjs\.org\//);
-    if (/node_modules\/@earendil-works\/pi-[^/]+$/.test(path)) assert.equal(entry.version, PI_DISTRIBUTION_PINS.runtime);
+    if (path.includes("/@earendil-works/")) {
+      const input = inputs.get(path.slice("node_modules/".length));
+      assert.equal(entry.version, PI_DISTRIBUTION_PINS.runtime);
+      assert.equal(entry.resolved, `file:${input.local}`);
+      assert.equal(entry.integrity, input.integrity);
+      const bytes = await readFile(new URL(`./pi-distribution/${input.local}`, import.meta.url));
+      assert.equal(bytes.length, input.bytes);
+      assert.equal(createHash("sha256").update(bytes).digest("hex"), input.sha256);
+      assert.equal(entry.integrity, `sha512-${createHash("sha512").update(bytes).digest("base64")}`);
+    } else assert.match(entry.resolved, /^https:\/\/registry\.npmjs\.org\//);
   }
   assert.ok(lock.packages["node_modules/@earendil-works/pi-telemetry"]);
   assert.ok(piDistributionInstallCommand().includes("--ignore-scripts"));
@@ -56,18 +71,22 @@ test("package verification requires Pi's declared pins and the reviewed security
   const { root, write } = await fixture(t);
   const pi = "node_modules/@earendil-works/pi-coding-agent";
   const entry = (name, version) => ({ version, resolved: `https://registry.npmjs.org/${name}/-/${name}-${version}.tgz`, integrity: "sha512-YWJjZA==" });
+  const { packages } = JSON.parse(await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url), "utf8"));
   const lock = { lockfileVersion: 3, packages: {
-    [pi]: entry("pi-coding-agent", PI_DISTRIBUTION_PINS.runtime),
+    "": packages[""], ...Object.fromEntries(Object.entries(packages).filter(([path]) => path.startsWith("node_modules/@earendil-works/"))),
     "node_modules/undici": entry("undici", PI_DISTRIBUTION_PINS.undici),
     "node_modules/brace-expansion": entry("brace-expansion", PI_DISTRIBUTION_PINS.braceExpansion),
     "node_modules/minimatch": entry("minimatch", PI_DISTRIBUTION_PINS.minimatch),
   } };
+  for (const path of Object.keys(packages).filter(path => path.startsWith("node_modules/@earendil-works/"))) {
+    await write(`${path}/package.json`, JSON.stringify({ version: packages[path].version }));
+  }
   await write(`${pi}/package.json`, JSON.stringify({ version: PI_DISTRIBUTION_PINS.runtime, dependencies: { undici: PI_DISTRIBUTION_PINS.undici, "brace-expansion": PI_DISTRIBUTION_PINS.braceExpansion } }));
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /missing locked package/);
   await write("node_modules/undici/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.undici }));
   await write("node_modules/brace-expansion/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.braceExpansion }));
   await write("node_modules/minimatch/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.minimatch }));
-  assert.equal(await verifyLockedPiPackageGraph(root, lock), 4);
+  assert.equal(await verifyLockedPiPackageGraph(root, lock), 11);
   await write("node_modules/undici/package.json", JSON.stringify({ version: "8.10.2" }));
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /differs from its lock/);
   await write("node_modules/undici/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.undici }));
@@ -80,16 +99,38 @@ test("package verification requires Pi's declared pins and the reviewed security
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /Pi's pinned dependency undici/);
   await write(`${pi}/package.json`, JSON.stringify({ version: "1.0.0" }));
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /differs from its lock|Pi runtime package differs from its pin/);
-  // A reviewed override is accepted only while Pi still pins the reviewed upstream version.
-  const overridden = structuredClone(lock);
-  await write(`${pi}/package.json`, JSON.stringify({ version: PI_DISTRIBUTION_PINS.runtime, dependencies: { minimatch: PI_SECURITY_OVERRIDES.minimatch.upstream } }));
-  assert.equal(await verifyLockedPiPackageGraph(root, overridden), 4);
   await write(`${pi}/package.json`, JSON.stringify({ version: PI_DISTRIBUTION_PINS.runtime, dependencies: { minimatch: "11.0.9" } }));
-  await assert.rejects(verifyLockedPiPackageGraph(root, overridden), /review the security override again/);
-  const vulnerable = structuredClone(overridden); vulnerable.packages["node_modules/minimatch"] = entry("minimatch", "11.0.3");
-  await write("node_modules/minimatch/package.json", JSON.stringify({ version: "11.0.3" }));
-  await write(`${pi}/package.json`, JSON.stringify({ version: PI_DISTRIBUTION_PINS.runtime, dependencies: { minimatch: PI_SECURITY_OVERRIDES.minimatch.upstream } }));
-  await assert.rejects(verifyLockedPiPackageGraph(root, vulnerable), /Pi's pinned dependency minimatch/);
+  const lower = structuredClone(lock); lower.packages["node_modules/minimatch"] = entry("minimatch", "11.0.8");
+  await write("node_modules/minimatch/package.json", JSON.stringify({ version: "11.0.8" }));
+  await assert.rejects(verifyLockedPiPackageGraph(root, lower), /Pi's pinned dependency minimatch/);
+});
+
+test("rejects mixed, nested or redirected Pi tarballs before installation", async () => {
+  const lock = JSON.parse(await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url), "utf8"));
+  const path = "node_modules/@earendil-works/pi-ai";
+  for (const change of [{ version: "1.7.0" }, { resolved: "https://registry.npmjs.org/pi-ai.tgz" }, { resolved: "file:../pi-ai.tgz" }]) {
+    const changed = structuredClone(lock);
+    Object.assign(changed.packages[path], change);
+    assert.throws(() => lockedPiTarballs(changed), /pinned local package/);
+  }
+  const mixed = structuredClone(lock);
+  mixed.packages[path].integrity = lock.packages["node_modules/@earendil-works/pi-tui"].integrity;
+  assert.throws(() => lockedPiTarballs(mixed), /pinned local package/);
+  const missing = structuredClone(lock);
+  delete missing.packages[path];
+  assert.throws(() => lockedPiTarballs(missing), /missing a source package/);
+  const extra = structuredClone(lock);
+  extra.packages["node_modules/@earendil-works/chord"] = lock.packages[path];
+  assert.throws(() => lockedPiTarballs(extra), /pinned local package/);
+  lock.packages[`node_modules/other/${path}`] = lock.packages[path];
+  assert.throws(() => lockedPiTarballs(lock), /pinned local package/);
+});
+
+test("staging rejects changed input bytes before invoking npm", async (t) => {
+  const { root, write } = await fixture(t);
+  const lock = JSON.parse(await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url), "utf8"));
+  await write(`inputs/${lockedPiTarballs(lock)[0].tarball}`, "wrong package set");
+  await assert.rejects(stagePiTarballs(lock, join(root, "inputs"), root), /integrity mismatch/);
 });
 
 test("manifest includes resources and emitted extension and rejects byte changes or links escaping the graph", async (t) => {

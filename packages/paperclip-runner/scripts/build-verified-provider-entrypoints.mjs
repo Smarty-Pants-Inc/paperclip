@@ -1,4 +1,4 @@
-import { chmod, copyFile, cp, mkdir } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, readFile, rm } from "node:fs/promises";
 import { builtinModules } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -147,7 +147,7 @@ export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
   return results;
 }
 
-/** Explicit setup tooling; no provider payload is included in the npm tarball. */
+/** Ship the locked source archives for explicit setup, not an installed provider. */
 export async function bundlePiProvisioner({ write = true, outputRoot = resolve(packageRoot, "dist/cli") } = {}) {
   const entrypoint = { name: "provision-pi", source: resolve(packageRoot, "scripts/provision-pi.mjs") };
   const result = await build({
@@ -169,6 +169,11 @@ export async function bundlePiProvisioner({ write = true, outputRoot = resolve(p
       ["src/drivers/acpx/pi-acp-runtime.ts", "pi-acp-runtime.ts"],
       ["src/drivers/acpx/pi-runtime-extension.ts", "pi-runtime-extension.ts"],
     ]) await cp(resolve(packageRoot, source), resolve(inputs, name));
+    const { stagePiTarballs } = await import("./materialize-pi-distribution.mjs");
+    const lock = JSON.parse(await readFile(resolve(inputs, "package-lock.json"), "utf8"));
+    // Incremental builds must not retain a previous package set.
+    await rm(resolve(inputs, "tarballs"), { recursive: true, force: true });
+    await stagePiTarballs(lock, resolve(packageRoot, "scripts/pi-distribution"), inputs);
   }
   return result;
 }

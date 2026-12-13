@@ -8,7 +8,7 @@ import test from "node:test";
 import { build } from "esbuild";
 import { bundlePiProvisioner } from "./build-verified-provider-entrypoints.mjs";
 
-test("public server tar layout carries a self-contained host provisioner and exact small inputs", async t => {
+test("server tar layout carries a self-contained host provisioner and only the locked Pi inputs", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-pi-public-layout-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const pkg = join(root, "package"); const cli = join(pkg, "dist/vendor/paperclip-runner/cli");
@@ -16,9 +16,11 @@ test("public server tar layout carries a self-contained host provisioner and exa
   await writeFile(join(pkg, "package.json"), '{"name":"@paperclipai/server","type":"module"}');
   await writeFile(join(pkg, "dist/index.js"), 'throw new Error("do not start the server");');
   await writeFile(join(cli, "acpx-runtime-sidecar.cjs"), "// layout fixture only");
-  await bundlePiProvisioner({ outputRoot: cli });
   const inputs = join(cli, "pi-provision-inputs");
-  assert.deepEqual((await readdir(inputs)).sort(), ["package-lock.json", "package.json", "pi-acp-runtime.ts", "pi-acp.patch", "pi-runtime-extension.ts"]);
+  await mkdir(join(inputs, "tarballs"), { recursive: true });
+  await writeFile(join(inputs, "tarballs/obsolete.tgz"), "obsolete");
+  await bundlePiProvisioner({ outputRoot: cli });
+  assert.deepEqual((await readdir(inputs)).sort(), ["package-lock.json", "package.json", "pi-acp-runtime.ts", "pi-acp.patch", "pi-runtime-extension.ts", "tarballs"]);
   const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
   for (const [source, destination] of [
     ["scripts/pi-distribution/package.json", "package.json"], ["scripts/pi-distribution/package-lock.json", "package-lock.json"],
@@ -32,6 +34,14 @@ test("public server tar layout carries a self-contained host provisioner and exa
   const installed = join(root, "installed"); await mkdir(installed);
   execFileSync("tar", ["-xzf", archive, "-C", installed], { env: { PATH: "/usr/bin:/bin" }, timeout: 10_000 });
   const installedPackage = join(installed, "package"); const entry = join(installedPackage, "dist/vendor/paperclip-runner/cli/provision-pi.cjs");
+  const installedInputs = join(dirname(entry), "pi-provision-inputs");
+  const lock = JSON.parse(await readFile(join(installedInputs, "package-lock.json"), "utf8"));
+  const tarballs = Object.values(lock.packages[""].dependencies).filter(spec => spec.startsWith("file:tarballs/")).map(spec => spec.slice(5));
+  assert.equal(tarballs.length, 8);
+  assert.deepEqual((await readdir(join(installedInputs, "tarballs"))).sort(), tarballs.map(path => path.slice("tarballs/".length)).sort());
+  for (const tarball of tarballs) {
+    assert.deepEqual(await readFile(join(installedInputs, tarball)), await readFile(join(packageRoot, "scripts/pi-distribution", tarball)));
+  }
   const api = createRequire(import.meta.url)(entry);
   const layout = await api.provisionPackageRoot(entry);
   assert.equal(layout.root, installedPackage);

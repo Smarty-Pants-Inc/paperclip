@@ -3,7 +3,7 @@
 ## Current profile identity
 
 Pi runs as **profile 37** on `pi-acp` 0.0.33 and
-`@earendil-works/pi-coding-agent` 1.7.0. Its `commandDigest` attests the
+`@earendil-works/pi-coding-agent` 1.10.0. Its `commandDigest` attests the
 upstream release: the package versions, the Node version and the complete
 distribution closure for each qualified platform. The closure includes the
 patched wrapper, the runtime helper and the Paperclip extension, so a change to
@@ -13,6 +13,19 @@ match the current ACPX version, and the provider pack's `contractDigest` binds
 the Runner's ACPX patch with the other Runner contracts. Launch and recovery admission require the exact current profile
 and digest. Saved inputs with an earlier profile version still decode, so
 recovery can refuse them.
+
+The [source manifest](../../packages/paperclip-runner/scripts/pi-distribution/source.json)
+identifies the source tree and the eight archives in the coding agent's dependency
+closure. The other three source packages are not installation inputs. Both the
+provider pack build and the host setup tool stage only the selected archives,
+check their integrity against the manifest and lock, run `npm ci` and verify the
+installed closure. The published version alone does not identify these bytes.
+Pi pins minimatch 11.0.9 directly. No override is needed.
+
+For a source change, verify the archive set and consumer lock together, update
+all platform closure pins and run `pnpm --filter @paperclipai/paperclip-runner generate:acpx-profiles`.
+A session saved with the 1.7.0 digest, including an interrupted turn, is retained
+but refused as `provider_state_incompatible`. Use a fresh Pi session.
 
 ## Profile chronology
 

@@ -72,9 +72,9 @@ pub(crate) fn acpx_release_profile(agent: &str) -> Option<AcpxReleaseProfile> {
             agent_server_package: "pi-acp",
             agent_server_version: "0.0.33",
             agent_runtime_package: Some("@earendil-works/pi-coding-agent"),
-            agent_runtime_version: Some("1.7.0"),
+            agent_runtime_version: Some("1.10.0"),
             command_digest:
-                "sha256:7ae4ee8a0428c609c529c731aff30ca51c77d4ec2f4f02629a4dfb14ee77aaab",
+                "sha256:a2bef52e7e0871e3c1d0d53ff6383c51d11deeeeb343ae8ec5fc90ddf51b9b49",
             requires_provider_policy: true,
             qualification_pending: false,
         },
