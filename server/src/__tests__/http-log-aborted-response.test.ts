@@ -96,4 +96,24 @@ describe("HTTP response completion logging", () => {
       msg: "PATCH /api/issues/synthetic-task 200", res: { statusCode: 200 } });
     expect(logs[0].res).not.toHaveProperty("responseCompleted");
   });
+
+  it("applies the success-log policy to the full path under a mounted /api router", async () => {
+    const logs: Array<Record<string, any>> = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) {
+      logs.push(JSON.parse(chunk.toString()));
+      callback();
+    } });
+    const app = express();
+    app.use(createHttpLogger(pino(stream)));
+    const api = express.Router();
+    api.get("/assets/:assetId/content", (_req, res) => res.status(206).end("partial"));
+    api.get("/health", (_req, res) => res.json({ ok: true }));
+    app.use("/api", api);
+    app.get("/assets/app.js", (_req, res) => res.type("js").send("1"));
+    await request(app).get("/api/assets/synthetic-asset/content").expect(206);
+    await request(app).get("/api/health").expect(200);
+    await request(app).get("/assets/app.js").expect(200);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({ level: 30, req: { url: "/api/assets/synthetic-asset/content" }, res: { statusCode: 206 } });
+  });
 });
