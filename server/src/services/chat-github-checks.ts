@@ -25,7 +25,7 @@ import {
   githubReviewAllowsBoardMetadata,
   githubReviewCheckCandidates,
   githubReviewCheckTarget,
-  githubReviewLegacyCheckOwner,
+  githubReviewCheckReceiptMissing,
   githubReviewLegacyCheckResult,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
@@ -113,13 +113,33 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
         let checkReceipt = typeof fresh.result?.checkReceipt === "string" ? fresh.result.checkReceipt : null;
-        // A result from the pre-change code proves this attempt may own a head-only check.
+        // A check write by the pre-change code lets this attempt adopt its head-only check.
         // Keep that evidence until the attempt has a receipt, whatever this pass writes.
         const legacyCheck = githubReviewLegacyCheckResult(fresh.result);
         const receiptResult = () => ({ checkReceipt, ...(legacyCheck && checkReceipt === null ? { legacyCheck: true } : {}) });
         try {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
+            if (currentState.disposition === "superseded_attempt" && checkReceipt !== null) {
+              // A newer same-head attempt owns the review. Retire only this attempt's own
+              // confirmed check, so no check of a settled attempt stays open.
+              const github = await githubBotRepositoryClient(db, action.companyId, action.endpointId,
+                event.repositoryId, lease.fetch);
+              const prefix = `/repos/${event.repository.split("/").map(encodeURIComponent).join("/")}`;
+              const request = <T>(path: string, options?: Parameters<typeof githubBotRequest>[3]) =>
+                github<T>(`${prefix}${path}`, options);
+              const [own] = await githubReviewCheckCandidates(request, event.headSha, checkReceipt).catch(error => {
+                if (githubReviewCheckReceiptMissing(error)) return [];
+                throw error;
+              });
+              if (own && own.status !== "completed") await request(`/check-runs/${own.id}`, {
+                method: "PATCH",
+                body: { status: "completed", conclusion: "cancelled", output: {
+                  title: "Superseded by a newer review request",
+                  summary: `A newer review request for this commit replaced this one.\n\nCommit: ${event.headSha}`,
+                } },
+              });
+            }
             await lease.commit(async tx => {
               await tx.update(chatActions).set({
                 status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
@@ -194,8 +214,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               runtimeGeneration: Number(fresh.payload.runtimeGeneration) };
             checkReceipt ??= review?.checkId ?? null;
             const candidates = await githubReviewCheckCandidates(request, attempt.headSha, checkReceipt);
-            const legacyOwner = checkReceipt === null &&
-              await githubReviewLegacyCheckOwner(db, { ...attempt, companyId: action.companyId });
+            const legacyOwner = checkReceipt === null && legacyCheck;
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
               ...attempt, appId: source.endpoint.botExternalId,
@@ -276,7 +295,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   attempts,
                   ...receiptResult(),
                   ...(providerStatus ? { providerStatus } : {}),
-                  retryable: attempts < 8 && !(checkReceipt !== null && providerStatus === 404),
+                  // Only a missing confirmed check is final; any other 404 is retried, as before.
+                  retryable: attempts < 8 && !githubReviewCheckReceiptMissing(error),
                   retryAt: new Date(
                     Date.now() + Math.min(300000, 1000 * 2 ** attempts),
                   ).toISOString(),

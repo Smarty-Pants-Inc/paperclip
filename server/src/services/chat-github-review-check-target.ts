@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { chatActions, type Db } from "@paperclipai/db";
+import { githubPublicationRetry } from "./chat-channels/github/retry.js";
 
 // Omitting non-private Details can default to the App homepage on POST or retain an old URL on PATCH.
 const GITHUB_REVIEW_SETUP_GUIDE_URL = "https://docs.paperclip.ing/connectors/github-review-bot-setup/";
@@ -44,32 +45,36 @@ export async function githubReviewCheckReceipt(db: Db, attempt: CheckAttempt & {
   return typeof action?.result?.checkReceipt === "string" ? action.result.checkReceipt : null;
 }
 
-/** True when the action's result came from the pre-change code: it wrote no checkReceipt
- * key. The status writer keeps that evidence as legacyCheck until the attempt has a receipt. */
+/** True when the pre-change code wrote this attempt's check: its result has a state and no
+ * checkReceipt key (its failure result has neither, so a failure is no evidence). The status
+ * writer keeps that evidence as legacyCheck until the attempt has a receipt. */
 export function githubReviewLegacyCheckResult(result: Record<string, unknown> | null | undefined) {
   if (!result || typeof result !== "object") return false;
-  return !("checkReceipt" in result) || (result.legacyCheck === true && result.checkReceipt === null);
+  return (!("checkReceipt" in result) && typeof result.state === "string") ||
+    (result.legacyCheck === true && result.checkReceipt === null);
 }
 
-/** The pre-change code marked its check by head only and shared it across the head's
- * attempts, so its open check belongs to the newest attempt that code served. It belongs to
- * this attempt only when this attempt's action is the newest check action for the head whose
- * result came from that code (githubReviewLegacyCheckResult). An attempt queued after the
- * upgrade never has such a result, so it neither owns nor displaces the old check. */
+/** The pre-change code marked its check by head only and shared it across the head's attempts.
+ * An attempt may adopt that open check only with its own evidence of a pre-change write. An
+ * attempt queued after the upgrade never has it, so it neither takes the old check nor keeps
+ * the attempt the old code served from finishing it. */
 export async function githubReviewLegacyCheckOwner(db: Db, attempt: CheckAttempt & { companyId: string }) {
-  const [newest] = await db.select({ providerActionId: chatActions.providerActionId, result: chatActions.result })
-    .from(chatActions).where(and(
-      eq(chatActions.companyId, attempt.companyId), eq(chatActions.endpointId, attempt.endpointId),
-      eq(chatActions.kind, "github_review_check"),
-      sql`${chatActions.payload}->'event'->>'repositoryId' = ${attempt.repositoryId}`,
-      sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(attempt.number)}`,
-      sql`${chatActions.payload}->'event'->>'headSha' = ${attempt.headSha}`,
-      sql`jsonb_typeof(${chatActions.result}) = 'object'`,
-      sql`((${chatActions.result}->'checkReceipt') is null or (${chatActions.result}->>'legacyCheck' = 'true'
-        and ${chatActions.result}->'checkReceipt' = 'null'::jsonb))`,
-    )).orderBy(desc(chatActions.createdAt)).limit(1);
-  return newest?.providerActionId === `github-check:${attempt.deliveryId}` &&
-    githubReviewLegacyCheckResult(newest.result);
+  const [action] = await db.select({ result: chatActions.result }).from(chatActions).where(and(
+    eq(chatActions.companyId, attempt.companyId), eq(chatActions.endpointId, attempt.endpointId),
+    eq(chatActions.kind, "github_review_check"),
+    eq(chatActions.providerActionId, `github-check:${attempt.deliveryId}`),
+    sql`${chatActions.payload}->>'runtimeGeneration' = ${String(attempt.runtimeGeneration)}`,
+    sql`${chatActions.payload}->'event'->>'repositoryId' = ${attempt.repositoryId}`,
+    sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(attempt.number)}`,
+    sql`${chatActions.payload}->'event'->>'headSha' = ${attempt.headSha}`,
+  )).limit(1);
+  return githubReviewLegacyCheckResult(action?.result);
+}
+
+const missingReceipts = new WeakSet<object>();
+/** True only for a 404 on reading the confirmed check by ID. Other 404s stay retryable. */
+export function githubReviewCheckReceiptMissing(error: unknown) {
+  return typeof error === "object" && error !== null && missingReceipts.has(error);
 }
 
 export async function githubReviewCheckCandidates(
@@ -83,7 +88,12 @@ export async function githubReviewCheckCandidates(
   if (listed) return [listed];
   // Lists can omit a confirmed check. Propagate a by-ID 404 rather than
   // treating it as permission to create or selecting a different run.
-  const check = await request<GitHubReviewCheckRun>(`/check-runs/${encodeURIComponent(confirmedId)}`);
+  const check = await request<GitHubReviewCheckRun>(`/check-runs/${encodeURIComponent(confirmedId)}`).catch((error: unknown) => {
+    if (typeof error === "object" && error !== null && githubPublicationRetry(error, 1).providerStatus === 404) {
+      missingReceipts.add(error);
+    }
+    throw error;
+  });
   if (String(check.id) !== confirmedId || check.head_sha !== headSha || check.name !== "Paperclip Review") {
     throw new Error("GitHub Review check receipt does not match the bound head");
   }
