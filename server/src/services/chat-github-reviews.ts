@@ -89,6 +89,7 @@ type Pull = GitHubReviewPullHead & {
   title: string;
   body: string | null;
   state: string;
+  merged?: boolean;
   draft: boolean;
   base: { sha: string; ref: string };
   user: { id: number; login: string; type: string };
@@ -721,7 +722,9 @@ export function githubChatReviewService(
     const pull = await api.request<Pull>(`/pulls/${source.number}`);
     const automatic = source.delivery.normalizedEvent.githubAutomatic as
       { context: GitHubReviewEventContext } | undefined;
-    if (automatic && (automatic.context.headSha !== pull.head.sha || pull.state === "closed"))
+    // A repository can merge a change before its review finishes. The merged
+    // head is the reviewed head, so its review still finishes and publishes.
+    if (automatic && (automatic.context.headSha !== pull.head.sha || (pull.state === "closed" && pull.merged !== true)))
       throw await supersededAutomaticReview(source, automatic.context.headSha, pull);
     if (name === "read_pull_request") {
       const parsed = readSchema.parse(input);
