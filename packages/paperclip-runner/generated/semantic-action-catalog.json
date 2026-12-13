@@ -1372,11 +1372,28 @@
       "planning",
       "skill_test"
     ],
-    "description": "List redacted actor profiles in the run company.",
+    "description": "List redacted actor profiles in the run company, one page at a time.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
-      "properties": {},
+      "properties": {
+        "cursor": {
+          "description": "The nextCursor from the previous page. Keep query unchanged. Omit for the first page.",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+          "type": "string"
+        },
+        "limit": {
+          "default": 50,
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Optional text to match in an agent's name or title.",
+          "maxLength": 200,
+          "type": "string"
+        }
+      },
       "required": [],
       "type": "object"
     },
