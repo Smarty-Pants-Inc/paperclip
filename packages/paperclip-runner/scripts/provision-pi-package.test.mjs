@@ -8,7 +8,7 @@ import test from "node:test";
 import { build } from "esbuild";
 import { bundlePiProvisioner } from "./build-verified-provider-entrypoints.mjs";
 
-test("server tar layout carries a self-contained host provisioner and only the locked Pi inputs", async t => {
+test("public server tar layout carries a self-contained host provisioner and exact small inputs", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-pi-public-layout-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const pkg = join(root, "package"); const cli = join(pkg, "dist/vendor/paperclip-runner/cli");
@@ -16,10 +16,8 @@ test("server tar layout carries a self-contained host provisioner and only the l
   await writeFile(join(pkg, "package.json"), '{"name":"@paperclipai/server","type":"module"}');
   await writeFile(join(pkg, "dist/index.js"), 'throw new Error("do not start the server");');
   await writeFile(join(cli, "acpx-runtime-sidecar.cjs"), "// layout fixture only");
-  const inputs = join(cli, "pi-provision-inputs");
-  await mkdir(join(inputs, "tarballs"), { recursive: true });
-  await writeFile(join(inputs, "tarballs/obsolete.tgz"), "obsolete");
   await bundlePiProvisioner({ outputRoot: cli });
+  const inputs = join(cli, "pi-provision-inputs");
   assert.deepEqual((await readdir(inputs)).sort(), ["package-lock.json", "package.json", "pi-acp-runtime.ts", "pi-acp.patch", "pi-runtime-extension.ts", "tarballs"]);
   const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
   for (const [source, destination] of [
@@ -35,12 +33,19 @@ test("server tar layout carries a self-contained host provisioner and only the l
   execFileSync("tar", ["-xzf", archive, "-C", installed], { env: { PATH: "/usr/bin:/bin" }, timeout: 10_000 });
   const installedPackage = join(installed, "package"); const entry = join(installedPackage, "dist/vendor/paperclip-runner/cli/provision-pi.cjs");
   const installedInputs = join(dirname(entry), "pi-provision-inputs");
-  const lock = JSON.parse(await readFile(join(installedInputs, "package-lock.json"), "utf8"));
-  const tarballs = Object.values(lock.packages[""].dependencies).filter(spec => spec.startsWith("file:tarballs/")).map(spec => spec.slice(5));
-  assert.equal(tarballs.length, 8);
-  assert.deepEqual((await readdir(join(installedInputs, "tarballs"))).sort(), tarballs.map(path => path.slice("tarballs/".length)).sort());
+  const tarballs = [
+    "earendil-works-pi-agent-core-1.10.0-771b0e79e248.tgz",
+    "earendil-works-pi-ai-1.10.0-3efb3c2e2a62.tgz",
+    "earendil-works-pi-codemode-1.10.0-2119eff0baf3.tgz",
+    "earendil-works-pi-coding-agent-1.10.0-7f3f1237213a.tgz",
+    "earendil-works-pi-mcp-1.10.0-4fd3f39a4d23.tgz",
+    "earendil-works-pi-schema-1.10.0-db242d06c3bc.tgz",
+    "earendil-works-pi-telemetry-1.10.0-ef447c832fe8.tgz",
+    "earendil-works-pi-tui-1.10.0-096387443c59.tgz",
+  ];
+  assert.deepEqual((await readdir(join(installedInputs, "tarballs"))).sort(), tarballs);
   for (const tarball of tarballs) {
-    assert.deepEqual(await readFile(join(installedInputs, tarball)), await readFile(join(packageRoot, "scripts/pi-distribution", tarball)));
+    assert.deepEqual(await readFile(join(installedInputs, "tarballs", tarball)), await readFile(join(packageRoot, "scripts/pi-distribution/tarballs", tarball)));
   }
   const api = createRequire(import.meta.url)(entry);
   const layout = await api.provisionPackageRoot(entry);

@@ -187,7 +187,7 @@ describe("Pi controls catalog admission", () => {
     // Current profile identity and native/control coverage retain their own fingerprints.
     // Pi profile 37 is the deliberate one-time reset when release attestation landed (#18325).
     // Extended v3 states the strict file oracle's task-wide Bash limit.
-    // The source snapshot has its own qualification ID, distinct from the npm release.
+    // Pi 1.7.0 changes the qualification ID, so 1.0.0 evidence does not carry over.
     const pi = runnerMatrix.find(c => c.profile.qualificationCandidate === "pi")!.profile;
     expect(pi.modelQualification?.qualificationId).toBe("pi:0.0.33:1.10.0-snapshot.50c8fb1c0bd2:openrouter");
     expect(runnerSuites.find(s => s.id === "pi-native")!.definitionMetadata).toMatchObject({ version: 23, remoteProcExit: "separately-confirmed-absence-after-read-failure", taskCreation: "explicit-title-and-creation-response-id", agentMemoryParent: "public-managed-file-seed-before-admission", incompleteTerminalCleanup: "retirement-retained-with-failed-watch", profileVersion: 37, agentMemoryContent: "utf8-nonce-plus-final-lf", agentMemoryPrompt: "single-json-write-and-content-bound-native-read-both-runs", agentMemoryReadAuthority: "local-withheld-or-exact-remote-agent-run-file", taskPromptTransport: "fenced-markdown-paste-and-multiline-literal-escapes", nativeFinish: "current-contract-objective-evidence-refs", providerFaultExecutable: "stable-preinstalled-runner-link-and-snapshot-node-inode-with-held-bootstrap-fd-3-or-7" });

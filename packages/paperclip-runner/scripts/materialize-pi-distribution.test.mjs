@@ -28,9 +28,14 @@ test("plain Node loads the source materializer without a TypeScript import resol
 
 test("distribution lock closes exact wrapper, SDK and upstream Pi graph with integrity", async () => {
   const pkg = JSON.parse(await readFile(new URL("./pi-distribution/package.json", import.meta.url), "utf8"));
-  const lock = JSON.parse(await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url), "utf8"));
+  const lockBytes = await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url));
+  assert.equal(createHash("sha256").update(lockBytes).digest("hex"), "54a0050f7fbaac9b94221e7315c4775c7da3033d1c7a2f49c38aeb8e1aa5549b");
+  const lock = JSON.parse(lockBytes.toString("utf8"));
   assert.deepEqual(lock.packages[""].dependencies, pkg.dependencies);
+  // Pi now declares the reviewed release directly. No override is authorized.
   assert.equal(pkg.overrides, undefined);
+  assert.equal(lock.packages["node_modules/@earendil-works/pi-coding-agent"].dependencies.minimatch, "11.0.9");
+  assert.equal(PI_DISTRIBUTION_PINS.minimatch, "11.0.9");
   assert.equal(lock.packages["node_modules/minimatch"].version, "11.0.9");
   assert.equal(lock.packages["node_modules/brace-expansion"].version, "5.0.12");
   assert.equal(lock.packages["node_modules/undici"].version, "8.12.4");
@@ -46,13 +51,14 @@ test("distribution lock closes exact wrapper, SDK and upstream Pi graph with int
   const inputs = new Map(source.packages.map(entry => [entry.name, entry]));
   assert.equal(inputs.size, 8);
   assert.deepEqual(source.excluded.map(entry => entry.name), ["@earendil-works/chord", "@earendil-works/pi-durable", "@earendil-works/pi-env"]);
-  assert.equal(lockedPiTarballs(lock).length, inputs.size);
+  assert.equal(lockedPiTarballs(lock).length, 8);
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (!path) continue;
     assert.match(entry.integrity, /^sha512-[A-Za-z0-9+/]+=*$/);
     if (path.includes("/@earendil-works/")) {
       const input = inputs.get(path.slice("node_modules/".length));
-      assert.equal(entry.version, input.version);
+      assert.equal(entry.version, "1.10.0");
+      assert.equal(input.version, "1.10.0");
       assert.equal(entry.resolved, `file:${input.local}`);
       assert.equal(entry.integrity, input.integrity);
       const bytes = await readFile(new URL(`./pi-distribution/${input.local}`, import.meta.url));
@@ -76,17 +82,17 @@ test("package verification requires Pi's declared pins and the reviewed security
     "": packages[""], ...Object.fromEntries(Object.entries(packages).filter(([path]) => path.startsWith("node_modules/@earendil-works/"))),
     "node_modules/undici": entry("undici", PI_DISTRIBUTION_PINS.undici),
     "node_modules/brace-expansion": entry("brace-expansion", PI_DISTRIBUTION_PINS.braceExpansion),
-    "node_modules/minimatch": entry("minimatch", PI_DISTRIBUTION_PINS.minimatch),
+    "node_modules/minimatch": entry("minimatch", "11.0.9"),
   } };
+  const packageVersion = "1.10.0";
   for (const path of Object.keys(packages).filter(path => path.startsWith("node_modules/@earendil-works/"))) {
-    await write(`${path}/package.json`, JSON.stringify({ version: packages[path].version }));
+    await write(`${path}/package.json`, JSON.stringify({ version: packageVersion }));
   }
-  const packageVersion = packages[pi].version;
   await write(`${pi}/package.json`, JSON.stringify({ version: packageVersion, dependencies: { undici: PI_DISTRIBUTION_PINS.undici, "brace-expansion": PI_DISTRIBUTION_PINS.braceExpansion } }));
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /missing locked package/);
   await write("node_modules/undici/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.undici }));
   await write("node_modules/brace-expansion/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.braceExpansion }));
-  await write("node_modules/minimatch/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.minimatch }));
+  await write("node_modules/minimatch/package.json", JSON.stringify({ version: "11.0.9" }));
   assert.equal(await verifyLockedPiPackageGraph(root, lock), 11);
   await write("node_modules/undici/package.json", JSON.stringify({ version: "8.10.2" }));
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /differs from its lock/);
@@ -100,6 +106,11 @@ test("package verification requires Pi's declared pins and the reviewed security
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /Pi's pinned dependency undici/);
   await write(`${pi}/package.json`, JSON.stringify({ version: "1.0.0" }));
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /differs from its lock|Pi runtime package differs from its pin/);
+  // Both the declaration and the install must match the reviewed pin.
+  await write(`${pi}/package.json`, JSON.stringify({ version: packageVersion, dependencies: { minimatch: "11.0.9" } }));
+  assert.equal(await verifyLockedPiPackageGraph(root, lock), 11);
+  await write(`${pi}/package.json`, JSON.stringify({ version: packageVersion, dependencies: { minimatch: "11.0.3" } }));
+  await assert.rejects(verifyLockedPiPackageGraph(root, lock), /Pi's pinned dependency minimatch/);
   await write(`${pi}/package.json`, JSON.stringify({ version: packageVersion, dependencies: { minimatch: "11.0.9" } }));
   const lower = structuredClone(lock); lower.packages["node_modules/minimatch"] = entry("minimatch", "11.0.8");
   await write("node_modules/minimatch/package.json", JSON.stringify({ version: "11.0.8" }));
