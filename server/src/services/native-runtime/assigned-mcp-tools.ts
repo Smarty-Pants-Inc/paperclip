@@ -64,6 +64,10 @@ export function getAssignedMcpGateway(db: Db): ToolGatewayService {
 }
 
 /** No configured gateway means no authorized connection tools or instructions. */
+export function hasAssignedMcpGateway(db: Db): boolean {
+  return assignedMcpGateways.has(db);
+}
+
 export async function resolveAssignedConnectionInstructionsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
   const gateway = assignedMcpGateways.get(db);
   return gateway ? gateway.resolveConnectionInstructionsForRun(binding) : null;
