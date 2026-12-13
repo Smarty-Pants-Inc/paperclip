@@ -189,23 +189,23 @@ async function runReleaseDrain(
       candidate.payload.mutation === "interaction" &&
       candidate.payload.resumeIntent !== true && candidate.deferredContextSeed.resumeIntent !== true &&
       (!Array.isArray(interactionIds) || interactionIds.every(id => id === candidate.payload.interactionId)) &&
-      [...candidate.queuedCommentIds, ...candidate.deferredCommentIds].every(id => id === sourceCommentId) &&
-      await ports.transaction.hasConsumedInteractionResponse({ companyId: run.companyId, issueId: issue.id,
-        runId: run.id, agentId: run.agentId, payload: candidate.payload })
+      [...candidate.queuedCommentIds, ...candidate.deferredCommentIds].every(id => id === sourceCommentId)
     ) {
-      const commentIds = [...new Set([
-        ...(sourceCommentId ? [sourceCommentId] : []), ...candidate.queuedCommentIds, ...candidate.deferredCommentIds,
-      ])];
-      const sourceDelivery = commentIds.length ? await ports.transaction.getQueuedCommentLiveness({
+      const sourceDelivery = sourceCommentId ? await ports.transaction.getQueuedCommentLiveness({
         companyId: run.companyId,
         issueId: issue.id,
         wakeAgentId: candidate.agentId,
         finishingRunId: run.id,
         finishingRunAgentId: run.agentId,
-        queuedCommentIds: commentIds,
+        queuedCommentIds: [sourceCommentId],
         retainDeliveredCommentBindings: true,
       }) : null;
-      if (commentIds.every(id => sourceDelivery?.deliveredCommentIds?.includes(id))) {
+      const parkedSource = sourceCommentId && !sourceDelivery?.deliveredCommentIds?.includes(sourceCommentId)
+        ? { wakeId: candidate.id, commentId: sourceCommentId } : undefined;
+      if ((!parkedSource || (issue.status === "in_progress" && !locked.handoffAssigneeAgentId &&
+        !input.resumeStrandedQueue)) &&
+        await ports.transaction.hasConsumedInteractionResponse({ companyId: run.companyId, issueId: issue.id,
+          runId: run.id, agentId: run.agentId, payload: candidate.payload, ...(parkedSource ? { parkedSource } : {}) })) {
         // Consuming the answer replaces its continuation's checkout as well as
         // its delivery. Otherwise the answered card leaves a false review wait.
         if (issue.status === "in_review") {

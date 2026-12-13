@@ -65,6 +65,10 @@ Prompt assembly checks access to candidate connections’ cached tools directly,
 using the same task restrictions and policy decisions as discovery. It does not
 enter the discovery queue, so queue saturation neither drops guidance nor replaces
 an otherwise compatible session. Revocation is still checked on every turn.
+If an otherwise visible GitHub connection cannot use the run’s managed GitHub
+identity, the prompt names the connection and explains why its instructions were
+omitted. The server logs the connection ID, run ID, and reason code. The notice
+does not include the omitted guidance or grant any access.
 
 Eligible blocks are sorted by connection ID. Each block identifies its
 connection, selected grant, optional template provenance, and declared public

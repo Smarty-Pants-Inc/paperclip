@@ -367,6 +367,16 @@ impl ProviderBridgeError {
                         jsonschema::error::ValidationErrorKind::MaxLength { limit } => {
                             format!("{location} (maximum {limit} characters)")
                         }
+                        jsonschema::error::ValidationErrorKind::Maximum { limit }
+                            if limit.is_number() =>
+                        {
+                            format!("{location} (maximum {limit})")
+                        }
+                        jsonschema::error::ValidationErrorKind::Minimum { limit }
+                            if limit.is_number() =>
+                        {
+                            format!("{location} (minimum {limit})")
+                        }
                         _ => location,
                     }
                 })

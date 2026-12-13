@@ -13,7 +13,6 @@ import { noteReattachRunsClaimed, notifyReattachHandOver } from "./reattach-phas
 import { NATIVE_RETAINED_OWNER_WAIT } from "../native-runtime/native-controller-recovery.js";
 import { nativeEnvironmentSettlementDisposition, nativeEnvironmentSettlementWork } from "../native-runtime/native-environment-settlement-work.js";
 import { nativeWorkspaceFinalizationWork } from "../native-runtime/native-workspace-finalization-work.js";
-import { attemptNativeWorkspaceFinalization } from "../native-runtime/native-workspace-finalizer.js";
 import { retainedNativeSessionCleanupWork } from "../native-runtime/retained-native-session-cleanup-work.js";
 import { reconcileRetainedNativeSessionCleanups } from "../native-runtime/retained-native-session-cleanup.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
@@ -93,6 +92,7 @@ import { logger } from "../../middleware/logger.js";
 import {
   claimNativeRestartRecoveries,
   closeIdleWarmNativeSessionsForRestart,
+  warnIdleWarmNativeSessionsLeftAtShutdown,
   currentNativeControllerIdentity,
   dispatchNativeSessionResumptions,
   detachNativeSessionsForRestart,
@@ -518,16 +518,24 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     );
   }
 
-  async function prepareHotRestartShutdown(
-    signal: "SIGINT" | "SIGTERM",
-    now = new Date(),
-    abort?: AbortSignal,
-  ) {
+  /** Closes idle warm sessions with their saves. Shutdown runs it even when no hot-restart snapshot is taken. */
+  async function closeIdleWarmSessionsForShutdown(abort?: AbortSignal) {
     enterShutdown();
     const idleSessions = await closeIdleWarmNativeSessionsForRestart({ abort });
     if (idleSessions.failed > 0) {
       logger.warn({ idleSessions }, "idle native session cleanup failed before controller shutdown");
     }
+    // A sweep cut by its deadline already named the owners it did not reach.
+    if (!abort?.aborted) warnIdleWarmNativeSessionsLeftAtShutdown();
+    return idleSessions;
+  }
+
+  async function prepareHotRestartShutdown(
+    signal: "SIGINT" | "SIGTERM",
+    now = new Date(),
+    abort?: AbortSignal,
+  ) {
+    await closeIdleWarmSessionsForShutdown(abort);
     abort?.throwIfAborted();
     let intent: Awaited<ReturnType<typeof readHotRestartIntent>>;
     try {
@@ -1414,9 +1422,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (await suspendNativeRunForShutdown(run, signal, now, nativeController.bootId)) restartSuspendedRunIds.push(run.id);
         return;
       }
+      // A portable task's setup keeps its preparation lease and is reclaimed by
+      // the next controller. With cross-process work (a separate controller takes
+      // over), any other setup that has not reached provider work (still legacy
+      // and preparing, as a person's just-claimed message is) is handed over too,
+      // not interrupted: there the interrupted setup's continuation is left to
+      // this draining process. The next controller's recovery revokes it and
+      // continues it in the server-restart lane, as after a crash.
       if (agent.adapterType === "paperclip_runner" && run.runtimeMode === "legacy" && run.scopeKind === "issue" &&
           run.issueId && run.executionStage === "preparing" && run.controllerBootId === legacyControllerBootId &&
-          await handoffLegacyControllerPreparation(db, run, portableTaskPreparationLeaseId(db, run),
+          await handoffLegacyControllerPreparation(db, run, crossProcessWorkEnabled()
+            ? sql<string>`coalesce((${portableTaskPreparationLeaseId(db, run)})::text, 'setup_before_provider_work')`
+            : portableTaskPreparationLeaseId(db, run),
             () => markHandedOffByThisController(run.id))) {
         restartSuspendedRunIds.push(run.id);
         return;
@@ -2316,12 +2333,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   const nativeWorkspaceFinalization = nativeWorkspaceFinalizationWork(db, {
     environmentRuntime, pluginWorkerManager: dependencies.pluginWorkerManager,
     onWorkspaceSettled: settleRecoveredNativeWorkspace,
-    attempt: input => {
-      const operation = attemptNativeWorkspaceFinalization(input);
-      const tracked = operation.then(() => undefined, () => undefined);
+    // The shutdown drain waits for each attempt with its failure record and run settlement, not only the attempt.
+    track: work => {
+      const tracked = work.then(() => undefined, () => undefined);
       activeRunExecutionPromises.add(tracked);
       void tracked.then(() => activeRunExecutionPromises.delete(tracked));
-      return operation;
     },
   });
 
@@ -3302,6 +3318,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     sweepPendingCleanupLeases,
     markNativeOwnershipUnverified,
     prepareHotRestartShutdown,
+    closeIdleWarmSessionsForShutdown,
     reconcileHotRestartAdoption,
     recoverNativeRunsAfterRestart,
     reapOrphanedRuns,

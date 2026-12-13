@@ -1,4 +1,4 @@
-import { deferManualPauseForAcceptedResult } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, notKeptByCompanyPauseSql, saveCompanyPauseMessages } from "../pause-turn-before-cancel.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -155,7 +155,7 @@ import {
 } from "../budgets.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { deriveCommentId } from "../../modules/run-dispatch/index.js";
-import { WakeQueueApplicationError } from "../../modules/wake-queue/index.js";
+import { WakeQueueApplicationError, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { isUuidLike } from "@paperclipai/shared";
 import {
   type ProviderResourceDisposition,
@@ -315,8 +315,8 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 export type CancelRunOptions = {
-    /** Return null if a parked retry was promoted or settled before this cancellation. */
-    expectedStatus?: "scheduled_retry";
+    /** Cancel only the run in the state the caller authorized. */
+    expectedStatus?: "scheduled_retry" | "running";
     budgetEnforcement?: BudgetEnforcementScope;
     /** Optional board request identity, atomically reserved for native Stop. */
     cancellationRequestId?: string;
@@ -760,7 +760,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       inArray(agentWakeupRequests.requestedByActorType, ["user", "system"]),
       requestId ? eq(agentWakeupRequests.id, requestId) : undefined,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-    )).orderBy(asc(agentWakeupRequests.requestedAt)).limit(50);
+    )).orderBy(...wakeDispatchOrder).limit(50);
     if (interruptedPreparation) {
       if (pending.length || requestId) await recordInterruptedPreparationContinuation(db, run, "delegated");
       else {
@@ -1968,6 +1968,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     agentId: string,
     reason = "Cancelled due to agent pause",
     errorCode = "cancelled",
+    stop: StopInvocationOptions = {},
   ) {
     const runs = await db
       .select({ id: heartbeatRuns.id })
@@ -1981,7 +1982,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       );
 
     for (const run of runs) {
-      if (await deferManualPauseForAcceptedResult(db, run.id, reason)) continue;
+      if (await deferManualPauseForAcceptedResult(db, run.id, reason) || await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
       await cancelRunInternal(run.id, reason, { errorCode });
     }
 
@@ -1999,6 +2000,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (uniqueAgentIds.length === 0) return 0;
 
     return db.transaction(async tx => {
+      if (options.preservePauseDeferred) await saveCompanyPauseMessages(tx as unknown as Db, uniqueAgentIds);
       const wakeups = await tx
         .select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
         .from(agentWakeupRequests)
@@ -2010,6 +2012,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           // lift (work-intent outbox), so the pause's own stop keeps it.
           options.preservePauseDeferred ? sql`not (${agentWakeupRequests.status} = 'deferred_issue_execution'
             and coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') = 'pause_lifted')` : undefined,
+          options.preservePauseDeferred ? notKeptByCompanyPauseSql : undefined,
         ));
       if (!wakeups.length) return 0;
       for (const companyId of new Set(wakeups.map(row => row.companyId))) {
@@ -2037,7 +2040,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     );
     let runsCancelled = 0;
     for (const agentId of uniqueAgentIds) {
-      runsCancelled += await cancelActiveForAgentInternal(agentId, reason);
+      runsCancelled += await cancelActiveForAgentInternal(agentId, reason, undefined, options);
     }
     const wakeupsCancelled = await cancelPendingWakeupsForAgentsInternal(
       uniqueAgentIds,

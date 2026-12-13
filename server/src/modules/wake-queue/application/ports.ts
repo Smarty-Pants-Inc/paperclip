@@ -168,7 +168,8 @@ export interface WakeQueueTransaction {
     reason: string | null;
     releasePolicy: unknown;
   }>;
-  hasConsumedInteractionResponse(input: { companyId: string; issueId: string; runId: string; agentId: string; payload: Record<string, unknown> }): Promise<boolean>;
+  hasConsumedInteractionResponse(input: { companyId: string; issueId: string; runId: string; agentId: string; payload: Record<string, unknown>;
+    parkedSource?: { wakeId: string; commentId: string } }): Promise<boolean>;
   /** Apply the resolved-answer checkout status without creating another run or clearing execution policy state. */
   resumeConsumedInteractionIssue(input: { companyId: string; issueId: string; agentId: string }): Promise<IssueSnapshot | null>;
   /**

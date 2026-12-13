@@ -67,6 +67,12 @@ export interface GitHubReviewEventContext {
   body: string;
   baseSha: string;
   headSha: string;
+  /**
+   * Lowercased full name of the repository that holds the head branch, or null
+   * when GitHub reports none (a deleted fork). Absent only on contexts saved
+   * before this field existed. A head outside `repository` is never admitted.
+   */
+  headRepository?: string | null;
   baseBranch: string;
   author: { id: string; login: string; isBot: boolean };
   sender: { id: string; login: string };
@@ -121,6 +127,29 @@ export interface GitHubReviewAssessment {
 export type GitHubReviewConclusion =
   "success" | "failure" | "neutral" | "action_required";
 
+/**
+ * The model and reasoning level behind one review, read from the run whose
+ * session submitted it. `requested` is the run's frozen dispatch input, not the
+ * agent's current configuration. No provider-measured value reaches a review,
+ * so `served` stays unknown rather than repeating the requested values.
+ */
+export interface GitHubReviewModelEvidence {
+  status:
+    | "requested_only"
+    | "not_submitted"
+    | "caller_mismatch"
+    | "run_unavailable"
+    | "no_dispatch_input";
+  caller: { agentId: string; runId: string } | null;
+  requested: {
+    provider: string;
+    model: string | null;
+    level: string | null;
+    levelField: string | null;
+  } | null;
+  served: { status: "unknown"; model: null; level: null };
+}
+
 /** Stored evidence attached to a task/run. Never independently scheduled. */
 export interface GitHubTaskReview {
   id: string;
@@ -146,6 +175,8 @@ export interface GitHubTaskReview {
   conclusion: GitHubReviewConclusion | null;
   checkUrl: string | null;
   summaryUrl: string | null;
+  /** Present on single-review reads. */
+  modelEvidence?: GitHubReviewModelEvidence;
   createdAt: string;
   updatedAt: string;
 }

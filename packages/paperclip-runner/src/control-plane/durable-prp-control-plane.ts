@@ -2730,12 +2730,29 @@ export class DurablePrpControlPlane {
         if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
         if (!outcome || this.#getCommand(commandId)) continue;
         const { input, ...metadata } = call;
-        this.queueCommand("semantic_tool.result", { ...metadata, inputDigest: canonicalDigest(input),
-          result: outcome.result, isError: outcome.isError === true }, commandId, true);
+        this.#queueSemanticToolResult({ ...metadata, inputDigest: canonicalDigest(input) },
+          outcome.result, outcome.isError === true, commandId);
         await this.flushCheckpoint();
       } finally {
         this.#pendingSemanticCalls.delete(commandId);
       }
+    }
+  }
+
+  /** A result too large for one PRP command still settles its call, as a
+   * bounded error, so the provider's waiter is answered now instead of by its
+   * own transport timer (#24335). The full result is never sent or retried. */
+  #queueSemanticToolResult(metadata: Record<string, unknown>, result: unknown, isError: boolean, commandId: string): void {
+    try {
+      this.queueCommand("semantic_tool.result", { ...metadata, result, isError }, commandId, true);
+    } catch (error) {
+      if (!(error instanceof CommandJournalLimitError) || error.code !== "command_payload_too_large") throw error;
+      this.queueCommand("semantic_tool.result", { ...metadata, isError: true, result: { error: {
+        code: "semantic_tool_result_too_large",
+        retryable: false,
+        message: `${String(metadata.operationId)} completed, but its result is larger than one tool result can carry `
+          + `(${maxCommandBytes} bytes with its envelope). Do not repeat it; ask for less, such as a filter or a smaller limit.`,
+      } } }, commandId, true);
     }
   }
 
@@ -5083,12 +5100,7 @@ export class DurablePrpControlPlane {
             // large write into its result command can exceed the wire bound
             // after the write has already committed. Bind it by exact digest.
             const { input, ...metadata } = call;
-            this.queueCommand(
-              "semantic_tool.result",
-              { ...metadata, inputDigest: canonicalDigest(input), result, isError },
-              commandId,
-              true,
-            );
+            this.#queueSemanticToolResult({ ...metadata, inputDigest: canonicalDigest(input) }, result, isError, commandId);
             // Its journaled result settles it; recovery never asks again.
             this.#liveDispatchedSemanticCalls.delete(commandId);
           } catch (error) {

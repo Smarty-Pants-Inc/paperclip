@@ -8,6 +8,7 @@ export const DELIVERY_QUEUES = {
   nativeRuntimeResponses: "native-runtime-responses",
   nativeCancellation: "native-cancellation",
   nativeSteering: "native-steering",
+  nativeAutomaticSteering: "native-automatic-steering",
   deploymentNotifications: "deployment-notifications",
   liveInvalidations: "live-invalidations",
   liveEventPublication: "live-event-publication",

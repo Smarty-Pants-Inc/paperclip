@@ -29,11 +29,13 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issueComments,
+  issueThreadInteractions,
   issueTreeHolds,
   issues,
   nativeRunFinalizations,
   projects,
 } from "@paperclipai/db";
+import { pendingCardAddressedTo } from "../../../services/addressed-interaction-card.js";
 import { ISSUE_DISPOSITION_REPAIR_RETRY_REASON, isUuidLike } from "@paperclipai/shared";
 import { withOperationAccountingTransaction } from "../../../services/accounting-transaction.js";
 import { lockBudgetAdmissionControls } from "../../../services/budget-admission-controls.js";
@@ -79,6 +81,7 @@ import type {
 } from "../domain/policy.js";
 import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
+  PENDING_INTERACTION_WAKE_REASON,
   WORKSPACE_BUSY_RETRY_REASON,
   allowsIssueInteractionWake,
   deriveCommentId,
@@ -717,6 +720,16 @@ export function createPostgresRunDispatchAdapter(
         : false;
 
     const retryReasonKind = classifyRetryReasonKind(retryReason);
+    // A card wake for an agent that is not the assignee: name the card when it
+    // is still pending and addressed to this agent, so the gate can say why.
+    // Read in the caller's transaction, under the issue lock when it holds one.
+    const cardId = readNonEmptyString(context.interactionId);
+    const pendingAddressedCardId = issue && issue.assigneeAgentId !== input.agentId &&
+      wakeReason === PENDING_INTERACTION_WAKE_REASON && cardId && isUuidLike(cardId) &&
+      await dbOrTx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+        .where(pendingCardAddressedTo({ companyId: input.companyId, issueId, interactionId: cardId, agentId: input.agentId }))
+        .limit(1).then((rows) => rows.length > 0)
+      ? cardId : null;
     // Dependency edges can change after scheduled promotion without changing
     // the displayed status. Read them again under the queued/final issue lock.
     const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
@@ -763,6 +776,7 @@ export function createPostgresRunDispatchAdapter(
       isInteractionWake,
       isAuthorizedSourceScopedRecovery,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
+      pendingAddressedCardId,
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
       isCompletedOnboardingHandoffWake: await isCompletedOnboardingHandoffWake(dbOrTx, {
@@ -1298,7 +1312,7 @@ export function createPostgresRunDispatchAdapter(
             eq(issues.executionRunId, row.id),
           ),
         );
-      if (decision.errorCode === "issue_assignee_changed") {
+      if (decision.errorCode === "issue_assignee_changed" || decision.errorCode === "interaction_addressee_cannot_run") {
         await notifyDeferredWakesForIssue(tx, { companyId: row.companyId, issueId });
       }
 

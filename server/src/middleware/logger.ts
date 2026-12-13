@@ -2,7 +2,7 @@ import pino from "pino";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
-import { HTTP_LOG_REDACT_PATHS } from "./http-log-redaction.js";
+import { HTTP_LOG_REDACT_PATHS, redactCredentialHeaders } from "./http-log-redaction.js";
 import {
   isPrivateWebhookHttpRequest,
   isSecretSensitiveHttpRequest,
@@ -159,7 +159,7 @@ export function createHttpLogger(baseLogger: Logger) {
         return {
           ...req,
           ...(headers ? { headers: {
-            ...headers,
+            ...redactCredentialHeaders(headers),
             ...Object.fromEntries(["referer", "referrer"].filter(key => typeof headers[key] === "string")
               .map(key => [key, stripSecretBearingUrlParts(headers[key] as string)])),
           } } : {}),
@@ -184,13 +184,17 @@ export function createHttpLogger(baseLogger: Logger) {
         // same content-free contract on both sides of a webhook request.
         return res.raw?.req && (isPrivateWebhook(res.raw.req) || isPrivateMuseHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(res.raw.req)))
           ? { statusCode: res.statusCode }
-          : res;
+          : res.headers && typeof res.headers === "object"
+            ? { ...res, headers: redactCredentialHeaders(res.headers as Record<string, unknown>) }
+            : res;
       },
     },
     customLogLevel(_req, res, err) {
       if (err || (res as ServerResponse & { err?: unknown }).err || res.statusCode >= 500) return "error";
       if (_req.readableAborted || !res.writableFinished) return "warn";
-      if (shouldSilenceHttpSuccessLog(_req.method, _req.url, res.statusCode)) {
+      // Match on the full request path: inside a mounted router req.url is
+      // router-relative when the response finishes (/api/x is seen as /x).
+      if (shouldSilenceHttpSuccessLog(_req.method, requestClassificationUrl(_req), res.statusCode)) {
         return "silent";
       }
       if (res.statusCode >= 400) return "warn";

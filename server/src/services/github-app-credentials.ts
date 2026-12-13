@@ -113,7 +113,12 @@ export async function gitHubAppBotIdentity(connectionId: string, appSlug: string
 }
 
 /** Callers select/authorize the grant; stock vault ownership checks also run on cache hits. */
-export async function resolveGitHubAppCredential(db: Db, connection: Connection, grant: Grant, options: { forceRefresh?: boolean; allowDraft?: boolean } = {}) {
+export async function resolveGitHubAppCredential(
+  db: Db,
+  connection: Connection,
+  grant: Grant,
+  options: { forceRefresh?: boolean; allowDraft?: boolean; issueReadRepository?: string } = {},
+) {
   const config = connection.config.methodConfig as Record<string, unknown> | undefined;
   // The connect-time health check runs on the still-draft connection (seam 0169 follow-up).
   if ((options.allowDraft ? connection.status !== "draft" : (!connection.enabled || connection.status !== "active")) || grant.status !== "active" || !config
@@ -131,10 +136,26 @@ export async function resolveGitHubAppCredential(db: Db, connection: Connection,
     if (!permissions || Array.isArray(permissions) || typeof permissions !== "object" || !Object.keys(permissions).length
       || Object.entries(permissions).some(([key, level]) => !/^[a-z][a-z0-9_]*$/.test(key) || !["read", "write", "admin"].includes(level))) throw new Error();
   } catch { throw unprocessable("The GitHub App permissions are invalid"); }
+  let tokenRepositories = repositories;
+  let issueReadRepository: string | undefined;
+  if (options.issueReadRepository !== undefined) {
+    if (typeof options.issueReadRepository !== "string")
+      throw unprocessable("The GitHub App issue-read repository is invalid");
+    issueReadRepository = options.issueReadRepository.trim().toLowerCase();
+    // The saved selection is the cap even when the installation covers all repositories.
+    if (!repositories.includes(issueReadRepository))
+      throw unprocessable("The requested repository is not in the GitHub App repository selection");
+    if (!Object.hasOwn(permissions, "issues") || (permissions.issues !== "read" && permissions.issues !== "write"))
+      throw unprocessable("The GitHub App connection does not allow issue reads");
+    tokenRepositories = [issueReadRepository];
+    permissions = { issues: "read" };
+  }
   const ref = grant.credentialSecretRefs.find(ref => ref.configPath === "credentials.privateKey");
   if (!ref) throw unprocessable("The GitHub App private key is unavailable");
   const secret = await resolveConnectionGrantSecret(db, connection, grant, ref, { actorType: "system", consumerType: "tool_connection", consumerId: connection.id });
-  const key = createHash("sha256").update(JSON.stringify([connection.companyId, connection.id, grant, config, ref, secret.latestVersion, secret.value])).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify([
+    connection.companyId, connection.id, grant, config, ref, secret.latestVersion, secret.value, issueReadRepository,
+  ])).digest("hex");
   const cached = cache.get(key);
   if (!options.forceRefresh && cached && cached.expiresAt > Date.now() + margin) return cached;
   cache.delete(key);
@@ -144,15 +165,27 @@ export async function resolveGitHubAppCredential(db: Db, connection: Connection,
   const installation = await resolveGitHubAppInstallation(db, connection, grant, jwt);
   if (repositories.some(repo => repo.split("/")[0] !== installation.account!.login!.toLowerCase()))
     throw unprocessable("The GitHub App installation does not match the selected repositories");
-  const minted = await githubBotRequest<{ token?: string; expires_at?: string }>(fetch, jwt, `/app/installations/${config.installationId}/access_tokens`, {
-    method: "POST", body: { repositories: repositories.map(repo => repo.split("/")[1]), permissions },
+  const minted = await githubBotRequest<{
+    token?: string;
+    expires_at?: string;
+    permissions?: Record<string, string>;
+    repositories?: { full_name?: string }[];
+  }>(fetch, jwt, `/app/installations/${config.installationId}/access_tokens`, {
+    method: "POST", body: { repositories: tokenRepositories.map(repo => repo.split("/")[1]), permissions },
   });
+  if (issueReadRepository !== undefined && (minted.permissions?.issues !== "read"
+    || Object.entries(minted.permissions).some(([name, level]) => !["issues", "metadata"].includes(name) || level !== "read")
+    || !Array.isArray(minted.repositories) || minted.repositories.length !== 1
+    || minted.repositories[0]?.full_name?.toLowerCase() !== issueReadRepository)) {
+    throw unprocessable("GitHub did not confirm a token scoped to this repository and issue reads");
+  }
   const credential = { token: minted.token ?? "", expiresAt: Date.parse(minted.expires_at ?? ""), appSlug: installation.app_slug };
   if (!credential.token.trim() || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= Date.now() + margin)
     throw unprocessable("GitHub returned an invalid installation access token");
   for (const [entry, value] of cache) if (value.expiresAt <= Date.now() + margin) cache.delete(entry);
   if (cache.size >= 128) cache.delete(cache.keys().next().value!);
   cache.set(key, credential);
-  void gitHubAppBotIdentity(connection.id, credential.appSlug, credential.token); // warm-up, not awaited
+  if (issueReadRepository === undefined)
+    void gitHubAppBotIdentity(connection.id, credential.appSlug, credential.token); // warm-up, not awaited
   return credential;
 }

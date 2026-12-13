@@ -2,6 +2,7 @@ import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agents, decisionRetention, decisions, heartbeatRuns,
   issueApprovals, issueRecoveryActions, issueThreadInteractions, issues, approvals, type Db } from "@paperclipai/db";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
+import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { HUMAN_RECOVERY_OWNER_TYPES, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, listFailedRunsWithNewerRun, loadNewestSettledConfirmationAt, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { decisionRetentionService, DEFAULT_DECISION_ARCHIVE_DAYS } from "./decision-retention.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -162,13 +163,16 @@ export function attentionRetentionService(db: Db) {
       const visibleIds = new Set(visible.map(row => row.id));
       const roster = await database.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
         reportsTo: agents.reportsTo, status: agents.status }).from(agents).where(eq(agents.companyId, companyId));
-      const boardAddressed = (row: typeof issueThreadInteractions.$inferSelect) => !row.addresseeAgentId
-        || !evaluateAgentInvokability(roster.find(agent => agent.id === row.addresseeAgentId), roster).invokable;
       const confirmationIssueIds = rows.filter(row => row.kind === "request_confirmation").map(row => row.issueId);
       const siblings = confirmationIssueIds.length ? await database.select().from(issueThreadInteractions).where(and(
         eq(issueThreadInteractions.companyId, companyId), inArray(issueThreadInteractions.issueId, confirmationIssueIds),
         eq(issueThreadInteractions.status, "pending"), eq(issueThreadInteractions.kind, "request_confirmation"),
         isNull(issueThreadInteractions.addresseeUserId))) : [];
+      // A card whose addressee the dispatch gate refused reaches a person, as a stuck agent's card does.
+      const refused = await addresseeRefusedCardIds(database, companyId, [...rows, ...siblings]);
+      const boardAddressed = (row: typeof issueThreadInteractions.$inferSelect) => !row.addresseeAgentId
+        || !evaluateAgentInvokability(roster.find(agent => agent.id === row.addresseeAgentId), roster).invokable
+        || refused.has(row.id);
       const newest = new Set(collapsePendingConfirmationsToNewest(siblings.filter(boardAddressed),
         await loadNewestSettledConfirmationAt(database, companyId, confirmationIssueIds)).map(row => row.id));
       for (const row of rows) result.set(row.id, visibleIds.has(row.issueId) && boardAddressed(row)

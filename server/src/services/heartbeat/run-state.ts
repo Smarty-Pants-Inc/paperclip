@@ -1,6 +1,6 @@
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { preservedAccountRuntimeState } from "../agent-provider-rate-limits.js";
-import { runModelColumn } from "./run-model.js";
+import { runModelColumn, runReasoningEffortColumn } from "./run-model.js";
 import { readRuntimeAccountingTotals } from "../runtime-accounting-totals.js";
 import { conversationEventCondition, conversationEventColumns, reasoningEventView } from "./conversation-events.js";
 import { deriveTaskKey } from "./run-preparation.js";
@@ -408,6 +408,7 @@ const heartbeatRunIssueSummaryColumns = {
   id: heartbeatRuns.id,
   runtimeMode: heartbeatRuns.runtimeMode,
   runModel: runModelColumn,
+  runReasoningEffort: runReasoningEffortColumn,
   wakeupRequestId: heartbeatRuns.wakeupRequestId,
   queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`.as("queuedCommentSourceWakeIds"),
   status: heartbeatRuns.status,

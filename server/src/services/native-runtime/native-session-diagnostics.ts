@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { isNativeSandboxDiskFullReport } from "./native-sandbox-disk-full.js";
 
 export interface NativeDiagnosticOwner {
@@ -13,6 +14,39 @@ export interface NativeDiagnosticLease {
 
 export type NativeIdleDiagnosticKind = "transport_close_requested" | "session_diagnostic";
 
+export type WarmNativeCloseOrigin = "failed_turn" | "turn_release" | "plugin_finish_release"
+  | "idle_timer" | "warm_expiry" | "warm_sweep" | "predecessor_retirement" | "instruction_preparation";
+
+type TransportCloseDiagnostic = {
+  closeOrigin: WarmNativeCloseOrigin | "runner_execution_cleanup" | "runner_recovery" | "runner_reuse" | "unclassified";
+  closeReason: string;
+  closeRetry?: number;
+};
+
+const closePrefix = "[paperclip-runner] runnerd diagnostic: runner transport close requested:";
+const closeContext = new AsyncLocalStorage<{ channel: NativeSessionDiagnostics; origin: WarmNativeCloseOrigin; reason: string }>();
+
+// Never copy arbitrary transport text to a server log, even if it looks like a close request.
+const runnerCloseOrigins = new Map<string, TransportCloseDiagnostic["closeOrigin"]>([
+  ["native session execution complete", "runner_execution_cleanup"],
+  ["native session quarantined cleanup recovery", "runner_recovery"],
+  ["native session scheduled quarantined cleanup recovery", "runner_recovery"],
+  ["recovered warm session requires current process configuration", "runner_recovery"],
+  ["retained Runner was unavailable for reuse", "runner_reuse"],
+]);
+const warmCloseReasons = new Set([
+  "warm native session idle timeout", "warm native session failed", "warm native session cancelled", "warm native session final cleanup failed",
+  "warm window ended", "controller restart", "tenant idle sleep", "environment deleted", "reusable_lease_destroyed",
+  "sandbox stopped and kept after its run", "terminal heartbeat run destroyed its environment lease",
+  "warm Runner release reconciliation expired", "released Runner source could not be verified", "released Runner local detach is unconfirmed",
+  "warm Runner held the sandbox Runner port for another session", "warm native session identity changed",
+  "warm native ingress requires another session", "warm native session configuration changed",
+  "warm instruction materialization cannot be handed off", "warm instruction materialization changed before preparation",
+  "warm instruction preparation abandoned", "warm instruction preparation failed", "warm instruction copy changed during preparation",
+  "managed agent files changed or environment replaced", "managed warm turn preparation ended without attachment",
+  "registered instruction edits require stopped-provider collection",
+]);
+
 type Sink = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 type Epoch = { owner: NativeDiagnosticOwner; sink?: Sink; sandboxDiskFull?: boolean };
 const sessions = new WeakMap<object, NativeSessionDiagnostics>();
@@ -24,7 +58,7 @@ export class NativeSessionDiagnostics {
   constructor(
     private readonly scope: Pick<NativeDiagnosticOwner, "companyId" | "sessionScope">,
     initialOwner: NativeDiagnosticOwner,
-    private readonly idle: (owner: NativeDiagnosticOwner, kind: NativeIdleDiagnosticKind) => void,
+    private readonly reportDiagnostic: (owner: NativeDiagnosticOwner, kind: NativeIdleDiagnosticKind, close?: TransportCloseDiagnostic) => void,
     private readonly failed: (owner: NativeDiagnosticOwner) => void,
   ) {
     if (!initialOwner.runId || initialOwner.companyId !== scope.companyId || initialOwner.sessionScope !== scope.sessionScope)
@@ -52,6 +86,21 @@ export class NativeSessionDiagnostics {
     sessions.set(session, this);
   }
 
+  observeClose<T>(origin: WarmNativeCloseOrigin, reason: string, close: () => T): T {
+    return closeContext.run({ channel: this, origin, reason }, close);
+  }
+
+  private transportClose(reason: string): TransportCloseDiagnostic {
+    const context = closeContext.getStore();
+    const closeOrigin = context?.channel === this && context.reason === reason ? context.origin : runnerCloseOrigins.get(reason);
+    const retry = /^native session cleanup recovery after close failure \(([1-3])\)$/.exec(reason);
+    if (retry) return { closeOrigin: "runner_recovery", closeReason: "native session cleanup recovery after close failure", closeRetry: Number(retry[1]) };
+    return {
+      closeOrigin: closeOrigin ?? "unclassified",
+      closeReason: warmCloseReasons.has(reason) || runnerCloseOrigins.has(reason) ? reason : "unclassified",
+    };
+  }
+
   private report(operation: () => void): void {
     try { operation(); }
     catch { process.emitWarning("Native session diagnostic reporting failed"); }
@@ -60,12 +109,14 @@ export class NativeSessionDiagnostics {
   record(chunk: string): void {
     const epoch = this.active;
     if (epoch && isNativeSandboxDiskFullReport(chunk)) epoch.sandboxDiskFull = true;
-    if (!epoch?.sink) {
-      const kind = chunk.startsWith("[paperclip-runner] runnerd diagnostic: runner transport close requested:")
-        ? "transport_close_requested" : "session_diagnostic";
-      this.report(() => this.idle(epoch?.owner ?? this.lastOwner, kind));
-      return;
+    const owner = epoch?.owner ?? this.lastOwner;
+    if (chunk.startsWith(closePrefix)) {
+      // Log the bounded close attribution even if the triggering run still has a recorder.
+      this.report(() => this.reportDiagnostic(owner, "transport_close_requested", this.transportClose(chunk.slice(closePrefix.length).trim())));
+    } else if (!epoch?.sink) {
+      this.report(() => this.reportDiagnostic(owner, "session_diagnostic"));
     }
+    if (!epoch?.sink) return;
     try {
       void epoch.sink("stderr", chunk).catch(() => this.report(() => this.failed(epoch.owner)));
     } catch {

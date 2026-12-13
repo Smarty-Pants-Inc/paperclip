@@ -18,6 +18,10 @@ export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDi
     scope && unlimited ? JSON.stringify({ companyId: scope.companyId }) : "*");
 }
 
+export async function notifyQueuedRunCommitted(transaction: object, scope: { companyId: string; agentId: string }) {
+  if (crossProcessWorkEnabled() && serverRunLimit() === null) await notifyQueuedRunDispatch(transaction, scope);
+}
+
 export async function notifyRunDispatch(transaction: object, scope?: RunDispatchScope) {
   if (scope?.issueId || scope?.runId) await notifyIssueGraphRecovery(transaction, scope);
   else await notifyIssueRecovery(transaction, scope ? { companyId: scope.companyId, everyTask: scope.everyTask } : undefined);

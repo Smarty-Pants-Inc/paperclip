@@ -23,6 +23,7 @@ const staleDispatchReconciliationExemptions = {
   issue_terminal_status: true,
   issue_review_participant_changed: true,
   issue_in_backlog: true,
+  interaction_addressee_cannot_run: true,
   // This code requires its own executionWait receipt in pre-dispatch-execution-wait.ts.
   execution_reconciliation_required: false,
 } satisfies Record<QueuedRunStalenessErrorCode, boolean>;

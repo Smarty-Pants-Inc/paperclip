@@ -55,6 +55,7 @@ import {
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
 import { toolConnections } from "@paperclipai/db";
+import { withCompanyInstructionsPrefix } from "../services/company-instructions-prefix.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
@@ -139,7 +140,7 @@ import { inheritNativeRunnerAdapterConfig, nativeRunnerHireProvider } from "../s
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
-import { instructionPath } from "../services/agent-instruction-files.js";
+import { instructionBytes, instructionPath } from "../services/agent-instruction-files.js";
 import { agentInstructionsBundleMode, deriveBundleState } from "../services/agent-instructions.js";
 import {
   agentService,
@@ -2722,6 +2723,34 @@ export function agentRoutes(
     return path.resolve(cwd, trimmed);
   }
 
+  function hasExplicitInstructionsBundle(adapterConfig: Record<string, unknown>): boolean {
+    return Boolean(asNonEmptyString(adapterConfig.instructionsBundleMode))
+      || Boolean(asNonEmptyString(adapterConfig.instructionsRootPath))
+      || Boolean(asNonEmptyString(adapterConfig.instructionsEntryFile))
+      || Boolean(asNonEmptyString(adapterConfig.instructionsFilePath))
+      || Boolean(asNonEmptyString(adapterConfig.agentsMdPath));
+  }
+
+  // The bundle a new agent's managed instructions are written from, with the company instructions prefix (Board-owned;
+  // empty = off) first in its entry file, for supplied and default text alike. Composed once, before the agent row is
+  // created, and checked against the instructions size limit there, so an over-limit result creates nothing; the
+  // same bundle is then written by materializeDefaultInstructionsBundleForNewAgent. Without a prefix, or where the
+  // bundle is not written (adapters without bundles, explicit instruction paths), the input is returned as it was.
+  async function composeNewAgentInstructionsBundle(
+    company: { instructionsPrefix?: string | null },
+    agent: { role: string; adapterType: string; adapterConfig?: unknown },
+    input?: { files: Record<string, string>; entryFile?: string },
+  ): Promise<{ files: Record<string, string>; entryFile?: string } | undefined> {
+    if (!company.instructionsPrefix?.trim() || !adapterSupportsInstructionsBundle(agent.adapterType)) return input;
+    if (hasExplicitInstructionsBundle(asRecord(agent.adapterConfig) ?? {})) return input;
+    const entryFile = input?.entryFile ?? "AGENTS.md";
+    const files = input?.files
+      ?? await loadDefaultAgentInstructionsBundle(resolveDefaultAgentInstructionsBundleRole(agent.role));
+    const entry = withCompanyInstructionsPrefix(files[entryFile] ?? "", company.instructionsPrefix);
+    instructionBytes(entry);
+    return { files: { ...files, [entryFile]: entry }, entryFile };
+  }
+
   async function materializeDefaultInstructionsBundleForNewAgent<T extends {
     id: string;
     companyId: string;
@@ -2738,13 +2767,7 @@ export function agentRoutes(
     }
 
     const adapterConfig = asRecord(agent.adapterConfig) ?? {};
-    const hasExplicitInstructionsBundle =
-      Boolean(asNonEmptyString(adapterConfig.instructionsBundleMode))
-      || Boolean(asNonEmptyString(adapterConfig.instructionsRootPath))
-      || Boolean(asNonEmptyString(adapterConfig.instructionsEntryFile))
-      || Boolean(asNonEmptyString(adapterConfig.instructionsFilePath))
-      || Boolean(asNonEmptyString(adapterConfig.agentsMdPath));
-    if (hasExplicitInstructionsBundle) {
+    if (hasExplicitInstructionsBundle(adapterConfig)) {
       const nextAdapterConfig = { ...adapterConfig };
       const hadLegacyPrompt =
         Object.prototype.hasOwnProperty.call(nextAdapterConfig, "promptTemplate")
@@ -5060,6 +5083,15 @@ export function agentRoutes(
           return agent;
         }
         : svcLifecycle.requestHire;
+      // The instructions this hire is written with, composed (and size-checked) before its row exists.
+      const newAgentBundle = await composeNewAgentInstructionsBundle(company, { role: normalizedHireInput.role ?? "general",
+        adapterType: normalizedHireInput.adapterType ?? "process", adapterConfig: normalizedHireInput.adapterConfig },
+        await resolveOnboardingFirstAgentBundle({
+          onboardingFirstAgent: hireOnboardingFirstAgent,
+          actorType: req.actor.type,
+          agentName: normalizedHireInput.name,
+          organizationName: company.name ?? null,
+        }) ?? instructionsBundle);
       const createdAgent = await requestHire(
         companyId,
         {
@@ -5097,16 +5129,7 @@ export function agentRoutes(
           },
         },
       );
-      const onboardingFirstAgentBundle = await resolveOnboardingFirstAgentBundle({
-        onboardingFirstAgent: hireOnboardingFirstAgent,
-        actorType: req.actor.type,
-        agentName: createdAgent.name,
-        organizationName: company.name ?? null,
-      });
-      const agent = await materializeDefaultInstructionsBundleForNewAgent(
-        createdAgent,
-        onboardingFirstAgentBundle ?? instructionsBundle,
-      );
+      const agent = await materializeDefaultInstructionsBundleForNewAgent(createdAgent, newAgentBundle);
 
       let approval: Awaited<ReturnType<typeof approvalsSvc.getById>> | null = null;
       const actor = getActorInfo(req);
@@ -5372,6 +5395,16 @@ export function agentRoutes(
 
     const managedBinding = normalizedRuntimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedRuntimeConfig.aiConnection) : undefined;
     const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true) : undefined;
+    // The instructions this agent is written with, composed (and size-checked) before its row exists. A setup-only
+    // create writes no instructions.
+    const newAgentBundle = setupId ? undefined : await composeNewAgentInstructionsBundle(company, {
+      role: createInput.role ?? "general", adapterType: createInput.adapterType ?? "process", adapterConfig: normalizedAdapterConfig },
+      await resolveOnboardingFirstAgentBundle({
+        onboardingFirstAgent: createOnboardingFirstAgent,
+        actorType: req.actor.type,
+        agentName: createInput.name,
+        organizationName: company.name ?? null,
+      }) ?? instructionsBundle);
     const createdAgent = await svcLifecycle.requestHire(
       companyId,
       {
@@ -5411,16 +5444,7 @@ export function agentRoutes(
       res.status(201).json({ ...redactAgentRowForResponse(createdAgent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
       return;
     }
-    const onboardingFirstAgentBundle = await resolveOnboardingFirstAgentBundle({
-      onboardingFirstAgent: createOnboardingFirstAgent,
-      actorType: req.actor.type,
-      agentName: createdAgent.name,
-      organizationName: company.name ?? null,
-    });
-    const agent = await materializeDefaultInstructionsBundleForNewAgent(
-      createdAgent,
-      onboardingFirstAgentBundle ?? instructionsBundle,
-    );
+    const agent = await materializeDefaultInstructionsBundleForNewAgent(createdAgent, newAgentBundle);
 
     const actor = getActorInfo(req);
     await logActivity(db, {

@@ -303,6 +303,8 @@ import {
   createAutomaticGoalCommentSteering,
   createQueuedCommentQueue,
   requireQueuedCommentMutationTarget,
+  wakeDispatchesBefore,
+  wakeDispatchOrder,
   QueuedCommentMutationError,
   QueuedCommentMutationForbiddenError,
   type QueuedCommentIssueContext,
@@ -524,6 +526,7 @@ const queuedCommentMutationTargetSchema = z.object({
 const queuedCommentSteeringTargetSchema =
   queuedCommentMutationTargetSchema.extend({
     targetRunId: z.string().min(1),
+    automatic: z.boolean().optional(),
   });
 const queuedCommentInterruptTargetSchema = queuedCommentMutationTargetSchema.extend({
   target: z.object({
@@ -2316,6 +2319,7 @@ function isClosedIssueStatus(
 
 function shouldImplicitlyMoveCommentedIssueToTodo(input: {
   issueStatus: string | null | undefined;
+  conversation: boolean;
   assigneeAgentId: string | null | undefined;
   actorType: "agent" | "user";
   actorId: string;
@@ -2344,14 +2348,11 @@ function shouldImplicitlyMoveCommentedIssueToTodo(input: {
   ) {
     return false;
   }
-  // Only human comments should implicitly reopen finished work.
-  // Agent-authored comments remain communicative unless reopen was explicit.
+  // A comment on a cancelled task is a note unless the caller asks to reopen.
+  // Preserve conversation delivery and the existing Done and Blocked paths.
   if (input.actorType !== "user") return false;
-  if (
-    !isClosedIssueStatus(input.issueStatus) &&
-    input.issueStatus !== "blocked"
-  )
-    return false;
+  if (input.issueStatus === "cancelled" && !input.conversation) return false;
+  if (!isClosedIssueStatus(input.issueStatus) && input.issueStatus !== "blocked") return false;
   if (
     typeof input.assigneeAgentId !== "string" ||
     input.assigneeAgentId.length === 0
@@ -16127,6 +16128,7 @@ export function issueRoutes(
           (!!commentBody &&
             shouldImplicitlyMoveCommentedIssueToTodo({
               issueStatus: existing.status,
+              conversation: isConversation(existing),
               assigneeAgentId: requestedAssigneeAgentId,
               actorType: actor.actorType,
               actorId: actor.actorId,
@@ -17002,7 +17004,10 @@ export function issueRoutes(
       // issue stays terminal and the reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate)) {
+      const cancelledNote = !!commentBody && existing.status === "cancelled" &&
+        !isConversation(existing) && !effectiveMoveToTodoRequested &&
+        (typeof updateFields.status !== "string" || isClosedIssueStatus(updateFields.status));
+      if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate) && !cancelledNote) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,
@@ -18898,7 +18903,7 @@ export function issueRoutes(
           eq(agentWakeupRequests.requestedByActorType, "user"),
           sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issue.id}`,
           sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' @> ${JSON.stringify([input.target.commentId])}::jsonb`,
-        )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(1);
+        )).orderBy(...wakeDispatchOrder).limit(1);
         if (!wake) return { submissionIntent: await markSavedInterruptHandled() };
         queueId = wake.id;
       } else {
@@ -18909,6 +18914,7 @@ export function issueRoutes(
         locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue: input.issue, actor: input.actor, queueId,
           targetRunId: input.target.targetRunId ?? undefined, allowStoppedTarget: true,
+          ...(!input.fromSavedIntent ? { revision: input.queueRevision, commentId: input.target.commentId } : {}),
         });
       } catch (error) {
         if (!isChatCommentPostCommitRefusal(error)) throw error;
@@ -18962,9 +18968,9 @@ export function issueRoutes(
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issue.id}`,
-        lt(agentWakeupRequests.requestedAt, locked.wake.requestedAt),
+        wakeDispatchesBefore(locked.wake.id, input.issue.companyId),
         sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-      )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)) : [];
+      )).orderBy(...wakeDispatchOrder) : [];
       const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx as unknown as Db, input.issue.companyId,
         input.issue.id, locked.wake.agentId, older.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
       const firstOlder = older.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
@@ -19165,7 +19171,7 @@ export function issueRoutes(
       const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{ firstTurnRunId: string } | { runToInterrupt: string | null }> => {
         const locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
-          allowStoppedTarget: true,
+          revision: req.body.revision, allowStoppedTarget: true,
         });
         requireQueuedCommentMutationTarget(locked.queue, req.body.queueId, req.body.revision);
         if (locked.state !== "deferred" || !locked.queue.entries.length ||
@@ -19252,10 +19258,11 @@ export function issueRoutes(
       }
       const actor = getActorInfo(req);
       const crossProcess = crossProcessWorkEnabled();
-      const { queue, turnId, duplicate } = await runQueuedCommentMutation(() =>
+      const { queue, turnId, duplicate, pending } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({
           issue, actor, commentId, queueId: req.body.queueId, revision: req.body.revision, targetRunId: req.body.targetRunId,
-        }, crossProcess ? { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId } : undefined),
+          ...(!crossProcess && req.body.automatic === true ? { automatic: true as const } : {}),
+        }, { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId }),
       );
       if (!crossProcess) await logActivity(db, {
         companyId: issue.companyId,
@@ -19264,7 +19271,7 @@ export function issueRoutes(
         agentId: actor.agentId,
         runId: actor.runId,
         agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.queued_comment_steered",
+        action: pending ? "issue.queued_comment_steer_requested" : "issue.queued_comment_steered",
         entityType: "issue",
         entityId: issue.id,
         details: {
@@ -19274,9 +19281,9 @@ export function issueRoutes(
           duplicate,
         },
       });
-      res.json(
-        await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
-      );
+      res.status(pending ? 202 : 200).json(await runRedactions.redactForIssue(issue.companyId, issue.id,
+        pending ? { ...queue, steerPendingCommentId: commentId } : queue,
+      ));
     },
   );
 
@@ -21277,6 +21284,7 @@ export function issueRoutes(
         (explicitMoveToTodoRequested ||
           shouldImplicitlyMoveCommentedIssueToTodo({
             issueStatus: issue.status,
+            conversation: isConversation(issue),
             assigneeAgentId: issue.assigneeAgentId,
             actorType: actor.actorType,
             actorId: actor.actorId,
@@ -21321,7 +21329,8 @@ export function issueRoutes(
       // reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace) {
+      const cancelledNote = issue.status === "cancelled" && !isConversation(issue) && !effectiveMoveToTodoRequested;
+      if (closedExecutionWorkspace && !cancelledNote) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,

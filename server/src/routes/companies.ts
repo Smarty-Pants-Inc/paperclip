@@ -34,7 +34,7 @@ import {
   type CompanyImportTransferPartUploadResult,
   type CompanyImportTransferStatus,
 } from "@paperclipai/shared/company-import-transfer";
-import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
 import { PORTABLE_ZIP_UPLOAD_LIMIT_BYTES } from "../http/body-limits.js";
 import { logger } from "../middleware/logger.js";
@@ -1342,7 +1342,12 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       transitionsArchivedToActive ||
       transitionsPausedToActiveWithArchivePausedAgents;
 
-    const company = await svc.update(companyId, body, actor);
+    let company: Awaited<ReturnType<typeof svc.update>>;
+    try {
+      company = await svc.update(companyId, body, actor);
+    } catch (error) {
+      throw companyUpdateDatabaseFailure(error) ?? error;
+    }
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;
@@ -1358,7 +1363,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         action: "company.updated",
         entityType: "company",
         entityId: companyId,
-        details: body,
+        details: companyUpdateActivityDetails(body, existingCompany.instructionsPrefix),
       });
     }
     res.json(company);
@@ -1666,4 +1671,48 @@ function cleanupTerminalImportJobs(importJobs: Map<string, ImportJobRecord>, ter
 
 function errorMessage(error: unknown) {
   return error instanceof Error && error.message.trim() ? error.message : String(error);
+}
+
+/** The company.updated activity details: the request as sent, except the instructions prefix. Its text is never
+ * recorded, only whether it was set, changed, cleared or left as it was, with its byte length and a short sha256. */
+function companyUpdateActivityDetails(body: Record<string, unknown>, previousPrefix: string | null | undefined): Record<string, unknown> {
+  if (!Object.prototype.hasOwnProperty.call(body, "instructionsPrefix")) return body;
+  const { instructionsPrefix, ...rest } = body;
+  const next = typeof instructionsPrefix === "string" && instructionsPrefix.trim() ? instructionsPrefix : null;
+  const before = previousPrefix?.trim() ? previousPrefix : null;
+  const change = next === null ? (before === null ? "unchanged" : "cleared") : before === null ? "set" : before === next ? "unchanged" : "changed";
+  return {
+    ...rest,
+    instructionsPrefix: change,
+    ...(next === null ? {} : {
+      instructionsPrefixBytes: Buffer.byteLength(next, "utf8"),
+      instructionsPrefixSha256: createHash("sha256").update(next, "utf8").digest("hex").slice(0, 12),
+    }),
+  };
+}
+
+/** A database rejection of a company settings update, with a fixed shape: the SQLSTATE and constraint name only.
+ * The raw error's message and query parameters can carry the submitted settings (an instructions prefix draft),
+ * and the error handler forwards the error it gets to the failure log and the crash reporter. */
+class CompanyUpdateDatabaseError extends Error {
+  constructor(readonly sqlState: string | null, readonly constraint: string | null) {
+    super(`The company update was rejected by the database${sqlState ? ` (SQLSTATE ${sqlState}${constraint ? `, constraint ${constraint}` : ""})` : ""}`);
+    this.name = "CompanyUpdateDatabaseError";
+  }
+}
+
+/** The fixed-shape error for a database error on the error or its causes (depth 4), or null for any other error. */
+function companyUpdateDatabaseFailure(error: unknown): CompanyUpdateDatabaseError | null {
+  if (error instanceof HttpError) return null;  // the service's own answers (404, 409, 422, ...) pass unchanged
+  for (let cause: unknown = error, depth = 0; cause && typeof cause === "object" && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
+    const record = cause as { name?: unknown; code?: unknown; constraint_name?: unknown; constraint?: unknown };
+    const sqlState = typeof record.code === "string" && /^[0-9A-Z]{5}$/.test(record.code) ? record.code : null;
+    if (sqlState || record.name === "DrizzleQueryError" || record.name === "PostgresError") {
+      if (!sqlState && record.name === "DrizzleQueryError") continue;  // read its cause for the SQLSTATE
+      const constraint = typeof record.constraint_name === "string" ? record.constraint_name
+        : typeof record.constraint === "string" ? record.constraint : null;
+      return new CompanyUpdateDatabaseError(sqlState, constraint && /^[\w.$-]{1,128}$/.test(constraint) ? constraint : null);
+    }
+  }
+  return (error as { name?: unknown } | null)?.name === "DrizzleQueryError" ? new CompanyUpdateDatabaseError(null, null) : null;
 }

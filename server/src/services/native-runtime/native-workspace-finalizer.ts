@@ -226,10 +226,11 @@ export async function attemptNativeWorkspaceFinalization(input: {
       const remoteAuthority = readRemoteWorkspaceAuthority(workspace?.metadata);
       if (remoteAuthority && workspace) {
         // A controller can stop after its final save committed and before this receipt, and cleanup
-        // can then destroy the sandbox. That committed save needs no live allocation.
+        // can then destroy the sandbox. That committed save needs no live allocation, with one
+        // process or several: the next owner took this receipt by the same stop proof either way.
         const unrecoverable = async () => {
-          const saved = crossProcessWorkEnabled() ? await committedRemoteWorkspaceFinalSave(input.db,
-            { companyId: bound.companyId, workspaceId: workspace.id, runId: input.runId }) : null;
+          const saved = await committedRemoteWorkspaceFinalSave(input.db,
+            { companyId: bound.companyId, workspaceId: workspace.id, runId: input.runId });
           if (saved) await ownership.assertHeld();
           return saved ? { status: "succeeded" as const, exitCode: 0,
             system: "Native workspace files were already saved to durable storage.\n", metadata: { remoteWorkspace: saved } }

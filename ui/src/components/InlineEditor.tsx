@@ -409,6 +409,8 @@ function OwnedInlineEditor({
         if (document.activeElement instanceof HTMLElement) {
           document.activeElement.blur();
         }
+        // The blur above can queue a save with the draft from before Escape.
+        cancelPendingBlurCommit();
       } else {
         setEditing(false);
       }

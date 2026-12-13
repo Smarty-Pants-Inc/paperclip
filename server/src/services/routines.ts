@@ -542,6 +542,16 @@ function createRoutineEnvFingerprint(env: unknown) {
   return crypto.createHash("sha256").update(canonical).digest("hex");
 }
 
+// A webhook key returns only its own caller's receipt. A delivery from another
+// agent run, or from no run, must not get it: that event would be joined to
+// another run's task and would wake nobody.
+function assertSameWebhookCaller(source: string, existing: { createdByRunId: string | null },
+  createdByRunId: string | null | undefined) {
+  if (source === "webhook" && existing.createdByRunId !== (createdByRunId ?? null)) {
+    throw conflict("Idempotency key was already used by a different caller run");
+  }
+}
+
 // UUIDv5 gives routine-wide receipts a stable primary key without scanning run
 // history or depending on a trigger that can be deleted. This is an identity,
 // never a secret or an authentication proof (RFC 9562, section 5.5).
@@ -689,6 +699,13 @@ function isRoutineUuidInput(id: string): boolean {
   if (/\s/.test(id)) return false;
   const value = id.startsWith("{") && id.endsWith("}") ? id.slice(1, -1) : id;
   return /^(?:[0-9a-f]{4}-?){7}[0-9a-f]{4}$/i.test(value);
+}
+
+// A paused assignee only delays the work: the wake layer saved the refused
+// wake as a wait on the task, and resuming the agent starts the task.
+function isPausedAssigneeRefusal(error: unknown) {
+  return error instanceof HttpError && error.status === 409
+    && (error.details as { reason?: unknown } | null | undefined)?.reason === "paused";
 }
 
 export function routineService(
@@ -1534,6 +1551,7 @@ export function routineService(
           if (input.rejectIdempotencyReplay) {
             throw conflict("Webhook replay detected");
           }
+          assertSameWebhookCaller(input.source, existing, input.createdByRunId);
           return existing;
         }
       }
@@ -1665,6 +1683,38 @@ export function routineService(
       .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
       .limit(1)
       .then((rows) => rows[0]?.issues ?? null);
+  }
+
+  // A task kept for a paused assignee has no live run yet, so the live lookup
+  // above cannot see it. Count it as active so an identical trigger does not
+  // add another task while the assignee stays paused.
+  async function findKeptExecutionIssueForPausedAssignee(
+    routine: typeof routines.$inferSelect,
+    executor: Db,
+    dispatchFingerprint: string,
+    assigneeAgentId: string | null,
+    origin: { kind: string; id: string | null },
+  ) {
+    if (!assigneeAgentId) return null;
+    return executor
+      .select({ issue: issues })
+      .from(issues)
+      .innerJoin(agents, and(eq(agents.id, issues.assigneeAgentId), eq(agents.status, "paused")))
+      .where(
+        and(
+          eq(issues.companyId, routine.companyId),
+          eq(issues.originKind, origin.kind),
+          eq(issues.originId, origin.id ?? routine.id),
+          eq(issues.originFingerprint, dispatchFingerprint),
+          eq(issues.assigneeAgentId, assigneeAgentId),
+          eq(issues.status, "todo"),
+          isNull(issues.executionRunId),
+          visibleIssueCondition(),
+        ),
+      )
+      .orderBy(asc(issues.createdAt))
+      .limit(1)
+      .then((rows) => rows[0]?.issue ?? null);
   }
 
   async function finalizeRun(runId: string, patch: Partial<typeof routineRuns.$inferInsert>, executor: Db = db) {
@@ -1914,6 +1964,7 @@ export function routineService(
           if (input.rejectIdempotencyReplay) {
             throw conflict("Webhook replay detected");
           }
+          assertSameWebhookCaller(input.source, existing, input.createdByRunId);
           reusedExistingRun = true;
           return existing;
         }
@@ -1973,12 +2024,16 @@ export function routineService(
 
       let createdIssue: Awaited<ReturnType<typeof issueSvc.create>> | null = null;
       try {
-        const activeIssue = await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
-          kind: issueOriginKind,
-          id: issueOriginId,
-          allowLegacyDefault: !creationRunFingerprint,
-        });
-        if (activeIssue && input.routine.concurrencyPolicy !== "always_enqueue") {
+        const activeIssue = input.routine.concurrencyPolicy === "always_enqueue" ? null
+          : await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
+            kind: issueOriginKind,
+            id: issueOriginId,
+            allowLegacyDefault: !creationRunFingerprint,
+          }) ?? await findKeptExecutionIssueForPausedAssignee(input.routine, txDb, dispatchFingerprint, assigneeAgentId, {
+            kind: issueOriginKind,
+            id: issueOriginId,
+          });
+        if (activeIssue) {
           // Coalescing has no cross-connection create or wakeup await.
           await checkInteraction(tx, true);
           const status = input.routine.concurrencyPolicy === "skip_if_active" ? "skipped" : "coalesced";
@@ -2068,18 +2123,23 @@ export function routineService(
         }
 
         // Keep the dispatch lock until the issue is linked to a queued heartbeat run.
-        await queueIssueAssignmentWakeup({
-          heartbeat,
-          issue: createdIssue,
-          reason: "issue_assigned",
-          mutation: "create",
-          contextSource: "routine.dispatch",
-          responsibleUserId,
-          requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
-          requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
-          requestedByActorCompanyId: interactionActorCompanyId,
-          rethrowOnError: true,
-        });
+        try {
+          await queueIssueAssignmentWakeup({
+            heartbeat,
+            issue: createdIssue,
+            reason: "issue_assigned",
+            mutation: "create",
+            contextSource: "routine.dispatch",
+            responsibleUserId,
+            requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
+            requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
+            requestedByActorCompanyId: interactionActorCompanyId,
+            rethrowOnError: true,
+          });
+        } catch (error) {
+          // Keep the task for a paused assignee; any other refusal removes it below.
+          if (!isPausedAssigneeRefusal(error)) throw error;
+        }
         const updated = await finalizeRun(createdRun.id, {
           status: "issue_created",
           linkedIssueId: createdIssue.id,

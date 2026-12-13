@@ -29,3 +29,11 @@ export function hasLocalCommentSend(
       && comment?.id === commentId && comment?.clientRequestId === requestId;
   });
 }
+
+const autoSteerChoices = new WeakMap<QueryClient, { cancelled: Set<string>; attempted: Set<string> }>();
+
+export function localAutoSteerChoices(queryClient: QueryClient): { cancelled: Set<string>; attempted: Set<string> } {
+  let choices = autoSteerChoices.get(queryClient);
+  if (!choices) autoSteerChoices.set(queryClient, choices = { cancelled: new Set(), attempted: new Set() });
+  return choices;
+}

@@ -18,6 +18,7 @@ import type {
 } from "@paperclipai/shared";
 import { agentHarnessType, agentRunner, isUuidLike } from "@paperclipai/shared";
 import { conflict, forbidden, notFound } from "../errors.js";
+import { hasHireModelChoice } from "../adapters/adapter-hire-model-selection.js";
 import { agentService } from "./agents.js";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { approvalService } from "./approvals.js";
@@ -491,6 +492,7 @@ export function pluginManagedAgentService(
 
     const requiresApproval = company.requireBoardApprovalForNewAgents;
     const adapterType = await resolveManagedAdapterType(companyId, declaration);
+    const systemModelDefaults = !hasHireModelChoice(declaration.adapterConfig);
     const initialStatus = requiresApproval ? "pending_approval" : declaration.status ?? "idle";
     let created = await agentSvcLifecycle.requestHire(companyId, {
       ...declarationPatch(declaration, { adapterType }),
@@ -500,7 +502,7 @@ export function pluginManagedAgentService(
       metadata: managedMetadata(options.pluginId, options.pluginKey, declaration),
       spentMonthlyCents: 0,
       lastHeartbeatAt: null,
-    }) as Agent;
+    }, { systemModelDefaults }) as Agent;
     created = await materializeDeclaredInstructions(companyId, created, declaration, { replaceExisting: false });
 
     let approvalId: string | null = null;
@@ -526,6 +528,7 @@ export function pluginManagedAgentService(
           sourcePluginId: options.pluginId,
           sourcePluginKey: options.pluginKey,
           managedResourceKey: declaration.agentKey,
+          ...(systemModelDefaults ? { systemModelDefaults } : {}),
         },
         decisionNote: null,
         decidedByUserId: null,

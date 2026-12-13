@@ -10,6 +10,7 @@ import { withDirectoryMergeLock, directorySnapshotSha256, parseDirectorySnapshot
 import { AGENT_FILES_CONTRACT, AgentFileLimitError, agentFileStore, agentStorageWarning, inspectAgentDirectory } from "./agent-file-store.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import { excludeRuntimeFromRemoteGit } from "./agent-instruction-files.js";
+import { installPreparedAgentDirectory } from "./prepared-agent-directory.js";
 import { resolveInstructionActor } from "./agent-instruction-authorization.js";
 import { HttpError, conflict, notFound } from "../errors.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -87,7 +88,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     return store.locked(companyId, agentId, actor(row), false, async (_tx, _agent, root) =>
       directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash);
   }
-  async function transport(row: Copy, target: AdapterExecutionTarget, recovering: boolean) {
+  async function transport(row: Copy, target: AdapterExecutionTarget, recovering: boolean, tryPreparedBase = false) {
     if (target.kind !== "remote" || row.location !== `remote:${target.environmentId ?? ""}`) throw new Error("Agent directory environment changed");
     if (target.transport === "ssh") {
       // Reuse SSH's plain directory transfer without its task-workspace suffix
@@ -98,14 +99,20 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         restoreWorkspace: () => restoreWorkspaceFromSshExecution({ spec: target.spec, localDir: row.localRoot,
           remoteDir: row.executionRoot, baselineSnapshot: { ...baseline(row), exclude: [".paperclip-runtime"] }, restoreGitHistory: false }) };
     }
+    const snapshot = baseline(row);
+    const installed = !recovering && tryPreparedBase && await installPreparedAgentDirectory({
+      target, agentId: row.agentId, runId: row.runId, root: row.executionRoot, entryFile: row.entryFile, baseline: snapshot,
+    });
+    if (installed) logger.info({ runId: row.runId }, "Agent files staged from the prepared onboarding base");
     return prepareAdapterExecutionTargetRuntime({ target, runId: row.runId, adapterKey: "agent-files",
       workspaceLocalDir: row.localRoot, workspaceRemoteDir: row.executionRoot,
       // Agent files are an independently observed native directory. Transfer
       // scratch belongs to the host runtime, including the fallback selected
       // while plugin capability discovery is cold after controller restart.
       runtimeRootDir: sandboxTransferRoot(row, target.remoteCwd),
-      syncWorkspace: true, workspaceInboundMode: recovering ? "adopt_remote" : undefined,
-      workspaceBaseline: baseline(row), workspaceGitSnapshot: null, workspaceRepositories: [], workspaceFileMode: "all",
+      // A verified install needs the same collector and baseline, not another inbound copy.
+      syncWorkspace: true, workspaceInboundMode: recovering || installed ? "adopt_remote" : undefined,
+      workspaceBaseline: snapshot, workspaceGitSnapshot: null, workspaceRepositories: [], workspaceFileMode: "all",
       workspaceExclude: [".paperclip-runtime", ".paperclip-runtime/**"] });
   }
   async function observe(row: Copy, target?: AdapterExecutionTarget | null) {
@@ -265,7 +272,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     try {
       if (input.target?.kind === "remote") {
         await excludeRuntimeFromRemoteGit(input.runId, input.target, "Could not exclude agent files from task Git staging");
-        const runtime = await transport(row, input.target, false);
+        const runtime = await transport(row, input.target, false, freshCopy && agent.adapterType === "paperclip_runner" &&
+          (agent.adapterConfig as { provider?: unknown } | null)?.provider === "pi_rpc");
         transports.set(key(row), runtime);
         if (input.target.transport === "sandbox") {
           if (runtime.runtimeRootDir !== sandboxTransferRoot(row, input.target.remoteCwd)) throw new Error("Agent directory transfer scratch path changed");
