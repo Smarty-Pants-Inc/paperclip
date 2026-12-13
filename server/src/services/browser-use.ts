@@ -48,6 +48,7 @@ import { createCostEventInTransaction } from "./costs.js";
 import { createFinanceEventInTransaction } from "./finance.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { publishLiveEvent } from "./live-events.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { browserUseViewports } from "./browser-use-viewport.js";
 import { withBudgetSpan } from "./budget-tracing.js";
@@ -320,6 +321,34 @@ export function browserUseService(
       browsers: ownedBrowsers,
       error: s.error,
     };
+  }
+  // An open task page reads its browser list on `browser.task.updated` while its
+  // socket is healthy. The reconciler writes run progress, status and cost
+  // without task activity, so after each reconcile compare the fields `list`
+  // shows with the last announced ones, and announce a change once.
+  const announcedLists = new Map<string, string>();
+  async function announceListChange(s: Session) {
+    try {
+      const [row] = await db.select().from(sessions).where(eq(sessions.id, s.id));
+      if (!row) {
+        announcedLists.delete(s.id);
+        return;
+      }
+      const run = await latest(row);
+      const owned = await db
+        .select({ id: browsers.id, status: browsers.status, expiresAt: browsers.expiresAt })
+        .from(browsers)
+        .where(and(eq(browsers.companyId, row.companyId), eq(browsers.sessionId, row.id)))
+        .orderBy(browsers.id);
+      const key = JSON.stringify([row.status, row.error, row.idleDeadline, run?.status ?? null,
+        run?.progress ?? null, run?.accountedCents ?? 0, owned]);
+      if (announcedLists.get(row.id) === key) return;
+      if (liveSessions.includes(row.status)) announcedLists.set(row.id, key);
+      else announcedLists.delete(row.id);
+      publishLiveEvent({ companyId: row.companyId, type: "browser.task.updated", payload: { issueId: row.issueId } });
+    } catch {
+      // Display only: the next reconcile, socket reconnect or activity refreshes the list.
+    }
   }
   async function signal(
     s: Session,
@@ -1530,6 +1559,7 @@ export function browserUseService(
         } else {
           await release(db);
         }
+        await announceListChange(s);
       }
     }
   }

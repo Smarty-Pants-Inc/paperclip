@@ -2610,6 +2610,13 @@ function handleLiveEvent(
     return;
   }
 
+  if (event.type === "browser.task.updated") {
+    // A change to the browser list the reconciler made without task activity (`useTaskBrowsers`).
+    const issueId = readString(payload.issueId);
+    if (issueId) refreshTaskBrowsers(queryClient, issueId);
+    return;
+  }
+
   if (event.type === "cloud_trial.status.updated") {
     queryClient.invalidateQueries({
       queryKey: queryKeys.cloudInference.status(expectedCompanyId),
