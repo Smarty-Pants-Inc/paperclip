@@ -15,6 +15,21 @@ export interface RunModel {
   source: "launch" | "provider";
 }
 
+/**
+ * A run's reasoning effort, kept apart by origin. `applied` is the level in the
+ * run's saved launch input, after task overrides: launch intent, not evidence.
+ * `served` is the provider's own measurement: an effort label, or a positive
+ * thinking-token budget kept as a number. With no measurement `served` is null
+ * and `source` is "unknown"; it is never filled from `applied`. `configured` is
+ * the provider's configured level, reported only when it differs from `served`.
+ */
+export interface RunReasoningEffort {
+  applied: string | null;
+  served: string | number | null;
+  configured: string | null;
+  source: "provider" | "unknown";
+}
+
 export interface ProviderTraceDebugRequest {
   providerTrace: "raw";
 }
