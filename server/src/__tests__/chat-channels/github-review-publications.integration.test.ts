@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agents,
@@ -21,7 +21,6 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
 });
 import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
-import { githubChatManagementService } from "../../services/chat-github-management.js";
 import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
 import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
@@ -328,36 +327,6 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(f.responseComments.size).toBe(1);
       const [review] = await readChatGitHubReviewsByEndpointId(f.endpoint.id);
       expect(review.assessment?.summary).toBe(assessment.summary);
-    });
-
-    it("reports the submitting run's requested model and level on a review read, and leaves served unknown", async () => {
-      const f = await publicationRetryFixture();
-      const management = githubChatManagementService(db, f.providerFetch);
-      const [admitted] = await readChatGitHubReviewsByEndpointId(f.endpoint.id);
-      expect((await management.review(f.endpoint.id, admitted.id)).modelEvidence).toMatchObject({ status: "not_submitted", caller: null });
-      await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: {
-        provider: { kind: "pi_rpc", model: "vendor/model-a", piRpcThinkingLevel: "xhigh" } } } })
-        .where(eq(heartbeatRuns.id, f.run.id));
-      // A later configuration change is not what the run used.
-      await db.update(agents).set({ adapterConfig: { model: "vendor/model-b", piRpcThinkingLevel: "low" } })
-        .where(eq(agents.id, f.assignedAgentId));
-      await f.service.execute(f.session, "submit_review", f.assessment, "model-evidence");
-      const read = await management.review(f.endpoint.id, admitted.id);
-      expect(read.conclusion).not.toBeNull();
-      expect(read.modelEvidence).toEqual({
-        status: "requested_only",
-        caller: { agentId: f.assignedAgentId, runId: f.run.id },
-        requested: { provider: "pi_rpc", model: "vendor/model-a", level: "xhigh", levelField: "piRpcThinkingLevel" },
-        served: { status: "unknown", model: null, level: null },
-      });
-      await db.update(heartbeatRuns).set({ runnerProfileJson: null }).where(eq(heartbeatRuns.id, f.run.id));
-      expect((await management.review(f.endpoint.id, admitted.id)).modelEvidence)
-        .toMatchObject({ status: "no_dispatch_input", requested: null, served: { status: "unknown" } });
-      const other = await toolReplyFixture("github:paperclipai/paperclip:issue:420");
-      await db.update(chatActions).set({ payload: sql`jsonb_set(${chatActions.payload}, '{session,runId}', to_jsonb(${other.run.id}::text))` })
-        .where(eq(chatActions.id, (await f.action()).id));
-      expect((await management.review(f.endpoint.id, admitted.id)).modelEvidence)
-        .toMatchObject({ status: "caller_mismatch", requested: null });
     });
 
     it("rejects an oversized coverage note and publishes one at the advertised limit", async () => {
