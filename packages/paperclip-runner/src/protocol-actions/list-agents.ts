@@ -31,7 +31,7 @@ export const listAgentsAction = {
   },
   "documentation": {
     "title": "List company agents",
-    "description": "List redacted actor profiles.",
+    "description": "List redacted actor profiles, one page at a time.",
     "note": null
   },
   "examples": {
