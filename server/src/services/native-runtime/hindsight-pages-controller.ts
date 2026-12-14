@@ -485,7 +485,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   for (const page of listed) {
     const body = await call(page.toolSet.page, { page_id: page.id });
     const text = typeof body === "string" ? body : (body as { markdown?: unknown; content?: unknown })?.markdown ?? (body as { content?: unknown })?.content;
-    if (typeof text !== "string") throw new Error("page_unreadable");
+    if (typeof text !== "string" || !text.trim()) throw new Error("page_unreadable"); // an empty page is never offered
     pages[page.path] = text;
   }
   const again = await listPages();
