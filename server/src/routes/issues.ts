@@ -21247,15 +21247,19 @@ export function issueRoutes(
           "Chat comment was saved, but post-commit work was refused");
         };
         let intent = comment.chatDeliveryIntent;
-        let deliveredAtMs: number | null = null;
+        // When the outbox drain returned and how. "delivered" means the drain finished, not that
+        // this message woke a run (a resend finds it empty); the wake is keyed by commentId.
+        let deliveryFinishedAtMs: number | null = null;
+        let delivery: string = sendHold ? "paused" : "skipped";
         // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
         if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
           try {
             await issueReferencesSvc.syncComment(comment.id);
-            await deliverConversationComments(db, issue, heartbeat.wakeup);
-            deliveredAtMs = Date.now();
+            delivery = await deliverConversationComments(db, issue, heartbeat.wakeup) ?? "none";
+            deliveryFinishedAtMs = Date.now();
           } catch (error) {
+            delivery = "refused";
             reportRefusal(error, "delivery");
             deliveryRefused = true;
           }
@@ -21279,7 +21283,7 @@ export function issueRoutes(
         logger.info({ chatIngress: { schema: "paperclip.chat-ingress-timing.v1", companyId: issue.companyId, issueId: issue.id,
           commentId: comment.id, clientRequestId: req.body.clientRequestId, resend,
           receivedAtMs: typeof receivedAtMs === "number" ? receivedAtMs : null, routeEnteredAtMs, checksDoneAtMs,
-          insertedAtMs: new Date(comment.createdAt).getTime(), committedAtMs, deliveredAtMs, respondedAtMs } },
+          insertedAtMs: new Date(comment.createdAt).getTime(), committedAtMs, delivery, deliveryFinishedAtMs, respondedAtMs } },
         "chat comment ingress timing");
         return;
       }
