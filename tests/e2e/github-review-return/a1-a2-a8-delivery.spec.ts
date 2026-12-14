@@ -230,6 +230,29 @@ for (const status of ["in_progress", "in_review"] as const) {
     const [accepted] = await stack.db`select created_at from heartbeat_run_events where run_id=${runs[0].id}
       and event_type in ('turn.accepted','turn.started') order by created_at limit 1`;
     expect(new Date(accepted.created_at).getTime()).toBeGreaterThanOrEqual(new Date(receipt.sealedAt).getTime() - 1000);
+    // The model answered: the return run's turn completed (not failed) and the provider reported output tokens.
+    // A turn.started alone is not model output; a provider error after it would otherwise pass.
+    const completed = await until("return turn completed", async () => {
+      const [event] = await stack.db`select payload from heartbeat_run_events where run_id=${runs[0].id}
+        and event_type in ('turn.completed','turn.failed') order by created_at limit 1`;
+      return event ?? null;
+    }, 600_000, 2_000);
+    expect(completed.payload?.status ?? "completed").toBe("completed");
+    const [failedTurn] = await stack.db`select id from heartbeat_run_events where run_id=${runs[0].id} and event_type = 'turn.failed' limit 1`;
+    expect(failedTurn).toBeUndefined();
+    const outputTokens = await until("model output tokens", async () => {
+      const [usage] = await stack.db`select coalesce((usage_json->'usage'->>'outputTokens')::numeric, (usage_json->>'outputTokens')::numeric, 0) as tokens
+        from heartbeat_runs where id=${runs[0].id}`;
+      return Number(usage?.tokens) > 0 ? Number(usage.tokens) : null;
+    }, 300_000, 2_000);
+    expect(outputTokens).toBeGreaterThan(0);
+    // Rev 4's A1 bar: the writer acknowledges the return. Its accepted result cites review-return:<id> in its
+    // evidence, which the ledger records as acknowledged once the run ends (never inferred).
+    const followed = await until("acknowledgment recorded", async () => {
+      const r = (await returnRows(stack, c.reviewId))[0];
+      return r?.result?.followUp === "done" ? r : null;
+    }, 600_000, 2_000);
+    expect(followed.result.acknowledged).toBe("yes");
     expect(JSON.stringify(row)).not.toContain("GRR-FINDING-");
     expect(JSON.stringify(runs[0].context_snapshot)).not.toContain("GRR-FINDING-");
   });
