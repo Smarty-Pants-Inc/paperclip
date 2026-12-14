@@ -22,6 +22,7 @@ import { isInterruptedNativePreparationCandidate } from "./cancelled-native-star
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueService } from "./issues.js";
+import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
@@ -118,7 +119,7 @@ export type FreshContinuationIsolation = "remote_epoch" | "writer_ended" | "fres
 export type FreshContinuationTrigger = "recovery_refused" | "held_recovery" | "continuation_wake" | "assigned_work";
 
 export type FreshContinuationResult =
-  | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input"; isolation: FreshContinuationIsolation }
+  | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation }
   | { kind: "already_continued"; recoveryActionId: string }
   | { kind: "successor_exists" }
   | { kind: "dependency_wait" }
@@ -313,6 +314,9 @@ export function freshContinuationNote(input: { runId: string; unverified: string
 }
 
 const USER_TEXT = "The previous run was cut off. Paperclip continues the task in a fresh run from its last saved work.";
+/** R53: what a Retry did after a save the workspace's Git state refused again. */
+export const GIT_STATE_RESTORED_TEXT = "Retry restored the last saved files. The files that run did not save are kept aside for recovery, "
+  + "not applied, and the agent will not repeat its completed actions. Send a message to continue.";
 
 /** Abandons the source run's remote workspace epoch when it still owns it. */
 async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
@@ -692,13 +696,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   for (const wake of savedWakes) {
     const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
     if (refused && !commentIds.length && object(wake.payload).taskRetry) continue;
+    // A Git-state Retry restores the last saved files and starts no turn by itself:
+    // only a person's undelivered message is input for a new turn (R53).
+    if (gitStateRetry && !commentIds.length) continue;
     if (!commentIds.length || (await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds)).length) {
       savedInput = wake;
       break;
     }
   }
-  let delivery: "recorded" | "caller_owns" | "saved_input" = input.delivery === "caller_owns" ? "caller_owns"
-    : savedInput ? "saved_input" : "recorded";
+  let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
+    : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
@@ -755,7 +762,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     reason: "exact_resumption_unavailable", isolation, unverifiedActions: unverified, recordedAt: now.toISOString(),
     ...(owned.some(isRestoreHold) ? { heldFiles: "kept_not_applied" } : {}),
     ...(refused ? { refusedAtDispatchRunId: refused.id, requestedBy: personAsked ? "person_retry" : "system" } : {}) };
-  if (refused && delivery === "recorded") {
+  if ((refused && delivery === "recorded") || delivery === "restore_only") {
     await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: now, updatedAt: now,
       payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ coalescedIntoFreshContinuationOf: run.id })}::jsonb` })
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -784,7 +791,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
       await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: hold.resolvedAt ?? now,
         updatedAt: now, ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
-        returnOwnerAgentId: primary ? run.agentId : hold.returnOwnerAgentId, nextAction: USER_TEXT,
+        returnOwnerAgentId: primary ? run.agentId : hold.returnOwnerAgentId,
+        nextAction: delivery === "restore_only" ? GIT_STATE_RESTORED_TEXT : USER_TEXT,
         resolutionNote: "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
@@ -820,7 +828,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     await tx.update(issues).set({ executionWorkspaceId: null, workspaceBindingRevision: sql`${issues.workspaceBindingRevision} + 1`,
       updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
   }
-  if (issue.status === "blocked") {
+  if (delivery === "restore_only") {
+    // The task waits for the person's next message in the restored workspace; it stays
+    // Blocked so no sweep starts a turn that would repeat the refused run's actions.
+    await issueService(tx).addComment(issue.id, GIT_STATE_RESTORED_TEXT, {}, { authorType: "system",
+      presentation: systemNoticePresentation({ tone: "info", title: "Last saved files restored" }) });
+  } else if (issue.status === "blocked") {
     await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",

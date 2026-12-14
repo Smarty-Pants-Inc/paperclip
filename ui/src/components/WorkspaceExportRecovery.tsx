@@ -129,7 +129,8 @@ function isRetainedExport(action: IssueRecoveryAction, issueId: string, companyI
 
 /** What Retry or a new message does after a save the workspace's Git state refuses (the server's wait text says the same). */
 const CONTINUE_FROM_SAVED_STATE = "You can use Retry to save them once more, or send a message; if that save is refused again, "
-  + "the task continues from its last saved files. The files that run did not save are kept aside for recovery, not applied.";
+  + "the last saved files are restored and a message continues the task there. The files that run did not save are kept aside "
+  + "for recovery, not applied.";
 
 /** Saved-work recovery ended on a deterministic workspace state requiring user action before Retry. */
 function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "unsupported_git_setting" | null {

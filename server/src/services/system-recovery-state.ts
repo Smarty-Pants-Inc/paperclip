@@ -276,8 +276,9 @@ export function gitStateSaveRestCauseText(state: SystemRecoveryState) {
 }
 
 export const CONTINUE_FROM_SAVED_STATE_TEXT = "Automatic recovery does not repeat a save that fails the same way. "
-  + "Retry, or your next message, tries the save once more; if it is refused again, the task continues from its last saved files. "
-  + "The files that run did not save are kept aside for recovery, not applied, and the agent will not repeat its completed actions.";
+  + "Retry, or your next message, tries the save once more. If it is refused again, the last saved files are restored "
+  + "and a message continues the task there; the files that run did not save are kept aside for recovery, not applied, "
+  + "and the agent will not repeat its completed actions.";
 
 export function isDeterministicRecoveryRefusal(state: Pick<SystemRecoveryState, "state" | "failure"> | null | undefined) {
   return state?.state === "exhausted" && state.failure?.retryClass === "service_required";
