@@ -4562,7 +4562,7 @@ describe("native harness persistence profiles", () => {
     const [runner] = resolveNativeHarnessPersistenceProfile(execution).directories;
     const home = `pi-sessions/${createHash("sha256").update("session").digest("hex")}/pi-home`;
     expect(runner).toEqual({ name: "runner", location: "runner", excludeEntries: [
-      `${home}/data/pnpm`, `${home}/.rustup`, `${home}/.cargo`, `${home}/cache`, `${home}/node-compile-cache`, `${home}/.npm/_cacache`] });
+      `${home}/data/pnpm`, `${home}/.rustup`, `${home}/.cargo`, `${home}/cache`, `${home}/node-compile-cache`, `${home}/.npm/_cacache`, `${home}/hindsight-pages`] });
     for (const kept of [`${home}/agent/sessions/2026-11-27.jsonl`, `${home}/agent/models.json`, "pi-sessions/x/session.jsonl", `${home}/data/pi`, `${home}/.npm/_logs/2026-11-27-debug-0.log`])
       expect(runner!.excludeEntries.some(excluded => kept === excluded || kept.startsWith(`${excluded}/`))).toBe(false);
   });
@@ -5843,6 +5843,38 @@ describe("remote provider checkpoint snapshots", () => {
         excludeEntries: ["../outside"],
       }),
     ).rejects.toThrow("runner_remote_checkpoint_exclusion_invalid");
+  });
+
+  it("saves a Pi session whose HOME links the box's Hindsight Pages, without the link or a page (smarty-dev#25570)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-pi-pages-"));
+    try {
+      const execution = { provider: { kind: "pi_rpc" }, session: {
+        driverKind: "pi_rpc", normalizedSessionId: "session", protocolVersion: 1,
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 28_800_000 },
+      } } as unknown as NativeExecutionInputV1;
+      const [runnerDirectory] = resolveNativeHarnessPersistenceProfile(execution).directories;
+      const live = join(root, "live", "runner"), boxPages = join(root, "home-user", "hindsight-pages");
+      const home = join(live, "pi-sessions", createHash("sha256").update("session").digest("hex"), "pi-home");
+      await mkdir(join(home, "agent", "sessions"), { recursive: true });
+      await writeFile(join(home, "agent", "sessions", "chat.jsonl"), "conversation");
+      await mkdir(boxPages, { recursive: true });
+      await writeFile(join(boxPages, "decisions.md"), "page");
+      // What paperclip-pi-driver makes at launch: one absolute link to the box folder.
+      await symlink(boxPages, join(home, "hindsight-pages"));
+      // The fallback path runs the real guest tar and the server's archive check.
+      const execute = vi.fn(async ({ args }: { args: string[] }) => {
+        const out = execFileSync("sh", ["-c", args[1]!], { maxBuffer: 64 * 1024 * 1024 });
+        return { exitCode: 0, timedOut: false, stdout: out.toString("utf8"), stderr: "" };
+      });
+      const targetPath = join(root, "backup", "runner");
+      await syncRemoteRunnerDirectoryOut({ runner: { execute } as never, sourcePath: live, targetPath,
+        mode: 0o700, excludeEntries: runnerDirectory!.excludeEntries });
+      const savedHome = join(targetPath, relative(live, home));
+      await expect(readFile(join(savedHome, "agent", "sessions", "chat.jsonl"), "utf8")).resolves.toBe("conversation");
+      await expect(lstat(join(savedHome, "hindsight-pages"))).rejects.toMatchObject({ code: "ENOENT" });
+      // The live link and the box's page are untouched.
+      await expect(readFile(join(home, "hindsight-pages", "decisions.md"), "utf8")).resolves.toBe("page");
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it("rejects unsafe fallback archives without replacing durable state", async () => {
