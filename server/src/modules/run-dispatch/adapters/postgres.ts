@@ -544,6 +544,12 @@ export function createPostgresRunDispatchAdapter(
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && preparationWait && typeof preparationWait === "object" && !Array.isArray(preparationWait)
       && typeof (preparationWait as Record<string, unknown>).kind === "string");
+    // A person's comment that admission let through the dependency gate keeps that right on its
+    // workspace-busy retry, which keeps the comment's wake reason (heartbeat/retries.ts), as the
+    // claim-time gate does (heartbeat/queue.ts, allowsDependencyBlockedWake).
+    const commentWakeAdmitted = Boolean(readiness && !readiness.isDependencyReady
+      && input.contextSnapshot.dependencyBlockedInteraction === true
+      && allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
     const monitorAdmitted = readiness && !readiness.isDependencyReady
       ? await verifyIssueMonitorWake(dbOrTx, {
           companyId: input.companyId,
@@ -555,7 +561,7 @@ export function createPostgresRunDispatchAdapter(
       : false;
     facts.dependenciesBlocked =
       readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
-        && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
+        && !commentWakeAdmitted && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,
