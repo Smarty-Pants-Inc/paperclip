@@ -12,6 +12,9 @@ import {
 // "Open" is read from the ledger (`received`, `parked`, `admitted`, `sealed`).
 // The writer is kept mid-run so the return cannot be admitted at once; the
 // change lands, the writer is released, and the row must already be final.
+// Every case that needs an open row uses a native writer without a model: the
+// ledger ends a return for a writer that is not native at once
+// (`runtime_unsupported`), so such a writer never shows an open row.
 const TERMINAL = ["disabled", "connection_changed"];
 
 test.describe("A9: opt-in and authority changes end open returns", () => {
@@ -61,7 +64,7 @@ test.describe("A9: opt-in and authority changes end open returns", () => {
   for (const change of changes) {
     test(`while parked: ${change.name}`, async () => {
       await restore(stack);
-      const c = await reviewCase(stack, { label: `a9 ${change.name}`, busyWriter: true, assess: (h) => assessment(h, { score: 2, findings: [finding("a9")] }) });
+      const c = await reviewCase(stack, { label: `a9 ${change.name}`, busyWriter: true, nativeWriter: true, assess: (h) => assessment(h, { score: 2, findings: [finding("a9")] }) });
       const open = await until("the return row is open", async () => {
         const rows = await returnRows(stack, c.reviewId);
         return rows.length === 1 && OPEN_STATES.includes(rows[0].result?.state) ? rows[0] : null;
@@ -88,7 +91,7 @@ test.describe("A9: opt-in and authority changes end open returns", () => {
     await restore(stack);
     // Hold the read-only pull read. It is the return's own request: the publication's reads use the write token.
     const hold = await holdReadOnlyReads();
-    const submitted = reviewCase(stack, { label: "a9 between reads", settle: false, assess: (h) => assessment(h, { score: 2, findings: [finding("g1")] }) });
+    const submitted = reviewCase(stack, { label: "a9 between reads", settle: false, nativeWriter: true, assess: (h) => assessment(h, { score: 2, findings: [finding("g1")] }) });
     await until("the read-only read is held", async () => (await heldReads(hold)) > 0, 180_000, 300);
     const c = await submitted;
     const mark = await githubLogMark();

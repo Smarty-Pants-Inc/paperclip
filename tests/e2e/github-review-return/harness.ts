@@ -177,6 +177,11 @@ export async function reviewCase(stack: Stack, o: {
   busyWriter?: boolean;
   /** Make the writer a native agent with a real model (needs HARNESS_GATEWAY_*). */
   runnerWriter?: boolean;
+  /**
+   * Make the writer a native agent without a model. The ledger ends a return for a writer that is not native
+   * (`runtime_unsupported`) at once, so every case that must see an open row and end it before any turn uses this.
+   */
+  nativeWriter?: boolean;
 }) {
   const { db, companyId } = stack;
   const pr = nextPr++;
@@ -189,8 +194,13 @@ export async function reviewCase(stack: Stack, o: {
     const w = await lib!.seedWriterTask(stack.shared, { companyId, writer: stack.writer, pr, identifier: `GRR-${pr}` });
     tw = w.tw;
     // The shared seed registers the PR through the real create route as the writer's own signed run.
+    // A native writer is set only after that run has settled, as the delivery spec does, so no recovery of the
+    // seeded run starts on a host without a working Runner.
+    if (o.nativeWriter) await until("registration settled", async () => (await db`select id from heartbeat_runs
+      where company_id=${companyId} and status in ('queued','running')`).filter((r) => !stack.heldRuns.has(r.id)).length === 0);
     if (o.busyWriter) { busy = await lib!.holdWriterRun(stack.shared, { companyId, writer: stack.writer, tw }); stack.heldRuns.add(busy.runId); }
   }
+  if (o.nativeWriter) await nativeWriterWithoutModel(stack);
   if (o.runnerWriter) await useRunnerWriter(stack);
   const baseline = new Date();
   const requestMark = await githubLogMark();
@@ -286,6 +296,15 @@ export async function idleReport(): Promise<{ chatActions: string | undefined; b
   const report = await api("/instance/task-drain?idleSleepSafety=1&idleSleepDiagnostics=1");
   const checks: { reason: string; state: string }[] = report.idleSleepSafety?.diagnostics?.checks ?? [];
   return { chatActions: checks.find((x) => x.reason === "chat_actions")?.state, backgroundWork: report.idleSleepSafety?.backgroundWork, checks };
+}
+
+// ---------------------------------------------------------------- a native writer without a model
+/** A native writer without a model: enough for every case that must end before any turn. */
+export async function nativeWriterWithoutModel(stack: Pick<Stack, "db" | "writer">) {
+  await stack.db`update agents set adapter_type='paperclip_runner',
+    adapter_config=${stack.db.json({ provider: "pi_rpc", model: "openai/none" })},
+    runtime_config=${stack.db.json({ heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } })}
+    where id=${stack.writer}`;
 }
 
 // ---------------------------------------------------------------- a native writer with a real model

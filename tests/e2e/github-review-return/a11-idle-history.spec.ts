@@ -30,7 +30,8 @@ test.describe("A11: idle-history proof", () => {
   });
 
   test("blocks while a row is parked behind a busy writer, then passes once it ends", async () => {
-    const c = await reviewCase(stack, { label: "a11 parked", busyWriter: true, assess: (h) => assessment(h, { score: 2, findings: [finding("parked")] }) });
+    // A native writer: a writer that is not native ends the return at once (`runtime_unsupported`) and never parks.
+    const c = await reviewCase(stack, { label: "a11 parked", busyWriter: true, nativeWriter: true, assess: (h) => assessment(h, { score: 2, findings: [finding("parked")] }) });
     const open = await until("the return row is open", async () => {
       const rows = await returnRows(stack, c.reviewId);
       return rows.length === 1 && OPEN_STATES.includes(rows[0].result?.state) ? rows[0] : null;
