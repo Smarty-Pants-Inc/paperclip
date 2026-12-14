@@ -5,6 +5,7 @@ import {
 } from "@paperclipai/db";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
+import { nativeRunFailureCheck } from "./native-runtime/native-run-trace.js";
 import { findClaimedReplacement, lockReplacementLease, writeOperatorReplacement } from "./operator-replacement.js";
 import { preparingReplacementOwner } from "./operator-replacement-claim.js";
 import {
@@ -14,6 +15,14 @@ import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidenc
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 
 type Run = { companyId: string; runId: string };
+
+/** The refused check for the receipt: the error's own failureCheck, else its
+ * code before ": ", else "unclassified". Free text may carry identities, so it
+ * is never recorded or logged. */
+export function replacementFailedCheck(error: unknown) {
+  const code = (error instanceof Error ? error.message : String(error)).split(": ", 1)[0]!;
+  return nativeRunFailureCheck(error) ?? (/^[a-z][a-z0-9_]{2,95}$/.test(code) ? code : "unclassified");
+}
 
 /** The live caller may reserve again only after the same preparing owner won
  * this transaction. Recovery never grants permission to dispatch or retry. */
