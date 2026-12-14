@@ -1657,7 +1657,10 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
             | "pretokens"
             | "posttokens"
     ) {
-        return !value.is_number();
+        // A null counter (the provider did not report it; contextCompacted's postTokens is
+        // [integer, null]) holds no secret. Redacting it to a string broke the event's own
+        // schema and made runnerd exit on every replay (tracker #25682).
+        return !value.is_number() && !value.is_null();
     }
     let credential_name = [
         "value",
