@@ -54,6 +54,7 @@ const sessions = new WeakMap<object, NativeSessionDiagnostics>();
 export class NativeSessionDiagnostics {
   private active: Epoch | undefined;
   private lastOwner: NativeDiagnosticOwner;
+  private selfClosed = false;
 
   constructor(
     private readonly scope: Pick<NativeDiagnosticOwner, "companyId" | "sessionScope">,
@@ -90,6 +91,11 @@ export class NativeSessionDiagnostics {
     return closeContext.run({ channel: this, origin, reason }, close);
   }
 
+  /** The transport closed for a reason no owner gave (it lost its Runner), so its session is no longer live. */
+  transportClosedItself(): boolean {
+    return this.selfClosed;
+  }
+
   private transportClose(reason: string): TransportCloseDiagnostic {
     const context = closeContext.getStore();
     const closeOrigin = context?.channel === this && context.reason === reason ? context.origin : runnerCloseOrigins.get(reason);
@@ -111,8 +117,10 @@ export class NativeSessionDiagnostics {
     if (epoch && isNativeSandboxDiskFullReport(chunk)) epoch.sandboxDiskFull = true;
     const owner = epoch?.owner ?? this.lastOwner;
     if (chunk.startsWith(closePrefix)) {
+      const close = this.transportClose(chunk.slice(closePrefix.length).trim());
+      if (close.closeOrigin === "unclassified") this.selfClosed = true;
       // Log the bounded close attribution even if the triggering run still has a recorder.
-      this.report(() => this.reportDiagnostic(owner, "transport_close_requested", this.transportClose(chunk.slice(closePrefix.length).trim())));
+      this.report(() => this.reportDiagnostic(owner, "transport_close_requested", close));
     } else if (!epoch?.sink) {
       this.report(() => this.reportDiagnostic(owner, "session_diagnostic"));
     }

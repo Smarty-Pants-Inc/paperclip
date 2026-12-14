@@ -146,6 +146,18 @@ export function recordedUserStop(run: Pick<Run, "status" | "resultJson">) {
     ["operator", "queued_message"].includes(cancellation.source) ? cancellation : null;
 }
 
+/** A person's Stop on a run no executor ever claimed. Nothing ran, so the
+ * Stop is confirmed with the same proof as a settled preparation; any other
+ * cancellation keeps its recorded receipt. */
+export function confirmNeverStartedUserStop(result: Record<string, unknown>, at: Date): Record<string, unknown> {
+  const cancellation = readRunCancellation(result);
+  const receipt = result.executionCancellation as Record<string, unknown> | undefined;
+  if (cancellation?.source !== "operator" || cancellation.initiator.type !== "user" || !cancellation.expected
+      || receipt?.state !== "requested") return result;
+  return { ...result, executionCancellation: { ...receipt, state: "acknowledged", proof: "preparation_settled",
+    acknowledgedAt: at.toISOString() } };
+}
+
 /** Presentation of a settled operator Stop; this does not grant replay authority. */
 export function isAcknowledgedLegacyUserStop(run: Pick<Run, "status" | "resultJson"> & Partial<Pick<Run, "runtimeMode" | "finishedAt">>): boolean {
   const cancellation = recordedUserStop(run);

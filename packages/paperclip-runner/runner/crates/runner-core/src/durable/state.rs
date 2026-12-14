@@ -19,7 +19,9 @@ use sha2::{Digest, Sha256};
 use crate::attachment_download::{DOWNLOAD_COMMAND, DOWNLOAD_RESULT_EVENT};
 use crate::provider_bridge::{semantic_value_digest, MAX_COMPLETION_SUMMARY_CHARS};
 
-use super::{DurableRunnerConfig, DurableRunnerError, PROTOCOL, PROTOCOL_VERSION};
+use super::{
+    DurableRunnerConfig, DurableRunnerError, DISPLAY_ACTIVITY_REFUSED, PROTOCOL, PROTOCOL_VERSION,
+};
 
 const STATE_SCHEMA: &str = "paperclip.runner.durable.state.v1";
 pub(crate) const TRANSITION_STATE_SCHEMA: &str =
@@ -625,20 +627,39 @@ impl DurableState {
         };
 
         let is_assignment = is_external_assignment(&event_type, &payload);
-        let sanitized_payload = preserve_bounded_display_content(
+        let (event_type, payload, sanitized_payload) = match preserve_bounded_display_content(
             event_type.as_str(),
             &payload,
             sanitize_event_payload(&payload, is_assignment),
-        )?;
-        // Restore authoritative tool arguments before checking protocol identities.
-        // Their contents are execution data, not a redacted diagnostic preview.
-        let sanitized_payload =
-            finalize_semantic_tool_input_payload(event_type.as_str(), &payload, sanitized_payload)?;
-        if durable_semantics_changed_by_sanitization(&payload, &sanitized_payload) {
-            return Err(DurableRunnerError::invalid(
-                "durable identity or validation semantics contain credential-shaped material",
-            ));
-        }
+        ) {
+            Ok(sanitized_payload) => {
+                // Restore authoritative tool arguments before checking protocol identities.
+                // Their contents are execution data, not a redacted diagnostic preview.
+                let sanitized_payload = finalize_semantic_tool_input_payload(
+                    event_type.as_str(),
+                    &payload,
+                    sanitized_payload,
+                )?;
+                if durable_semantics_changed_by_sanitization(&payload, &sanitized_payload) {
+                    return Err(DurableRunnerError::invalid(
+                        "durable identity or validation semantics contain credential-shaped material",
+                    ));
+                }
+                (event_type, payload, sanitized_payload)
+            }
+            Err(error) if error.classification() == Some(DISPLAY_ACTIVITY_REFUSED) => {
+                self.record_diagnostic(format!(
+                    "{DISPLAY_ACTIVITY_REFUSED}: {event_type} was replaced by harness.diagnostic: {error}"
+                ));
+                let placeholder = refused_display_activity_placeholder(&event_type, &error);
+                (
+                    "harness.diagnostic".to_owned(),
+                    placeholder.clone(),
+                    placeholder,
+                )
+            }
+            Err(error) => return Err(error),
+        };
 
         // Overflow is an explicit failure transformation (including final ->
         // detail), not credential redaction of an authoritative channel. Check
@@ -1657,7 +1678,10 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
             | "pretokens"
             | "posttokens"
     ) {
-        return !value.is_number();
+        // A null counter (the provider did not report it; contextCompacted's postTokens is
+        // [integer, null]) holds no secret. Redacting it to a string broke the event's own
+        // schema and made runnerd exit on every replay (tracker #25682).
+        return !value.is_number() && !value.is_null();
     }
     let credential_name = [
         "value",
@@ -2033,6 +2057,14 @@ fn sanitize_bounded_display_value(value: &Value) -> Value {
     }
 }
 
+fn refused_display_activity_placeholder(event_type: &str, error: &DurableRunnerError) -> Value {
+    sanitize_value(&json!({
+        "code": DISPLAY_ACTIVITY_REFUSED,
+        "message": error.to_string(),
+        "refusedEventType": event_type,
+    }))
+}
+
 fn preserve_bounded_display_content(
     event_type: &str,
     original: &Value,
@@ -2050,9 +2082,19 @@ fn preserve_bounded_display_content(
         let mut preserved = sanitize_bounded_display_value(original);
         fit_redacted_display_to_length_bounds(event_type, &mut preserved);
         if !has_bounded_rich_display_shape(event_type, &preserved) {
-            return Err(DurableRunnerError::invalid(
-                "redacted display activity exceeds its schema bounds",
+            let error = DurableRunnerError::invalid(format!(
+                "redacted display activity exceeds its schema bounds: {}",
+                crate::acpx_event_payload::describe_bounded_display_failure(
+                    event_type, original, &preserved,
+                )
             ));
+            return Err(
+                if crate::acpx_event_payload::is_rich_display_activity(event_type) {
+                    error.with_classification(DISPLAY_ACTIVITY_REFUSED)
+                } else {
+                    error
+                },
+            );
         }
         return Ok(preserved);
     }

@@ -111,6 +111,7 @@ import type { createHeartbeatRunState, getAdapterSessionCodec } from "./run-stat
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import type { Db, agents } from "@paperclipai/db";
 import { setupCommandFailureResultJson } from "../workspace-setup-command-failure.js";
+import { confirmKeptSkillVersions as confirmKeptSkillVersionsFor } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -536,6 +537,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
   // that, so it needs the durable, matching native start before keeping a receipt.
   async function sessionConfigReceipt(run: Run, metadata: Record<string, unknown> | undefined, completed: boolean) {
     if (!metadata) return {};
+    await confirmKeptSkillVersions(run, metadata);
     if (!completed) {
       const [started] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
@@ -549,6 +551,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     return { configFreshness: metadata };
   }
 
+  /**
+   * smarty-dev#25608: record a kept session across a skill edit only when the run ended
+   * on the saved provider session. A replacement after a failed exact resume, a refused
+   * warm attach or an unproven outcome records nothing (fails closed).
+   */
+  async function confirmKeptSkillVersions(run: Run, metadata: Record<string, unknown>) {
+    const [saved] = await db.select({
+      providerSessionId: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,providerSessionId}'`,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+    confirmKeptSkillVersionsFor(metadata, saved?.providerSessionId ?? null);
+  }
+
   async function completeRun(input: CompleteHeartbeatRunInput) {
     const { run, agent, issueId, issueRef, signal, output, session, readFailureReportSecrets, adapterResult, sessionCodec, taskSessionForRun, sessionCompaction,
       configFreshnessResultMetadata, runLedgerScope, currentUserRedactionOptions,
@@ -556,6 +570,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata } = session;
     const { handle, outputProgressState, flushOutputProgress } = output;
     const configFreshnessReceipt = await sessionConfigReceipt(run, configFreshnessResultMetadata, true);
+    const keptSkillVersions = parseObject(configFreshnessResultMetadata?.session).skillVersionsUpdated;
+    if (Array.isArray(keptSkillVersions) && keptSkillVersions.length > 0) {
+      await onLog("stdout", `[paperclip] Kept the saved session; updated skills loaded their new files: ${keptSkillVersions
+        .map(change => String(parseObject(change).key)).join(", ")}.\n`);
+    }
     const processCancellation =
       processRunCancellationSettlements.get(run.id) ??
       failedProcessRunCancellations.get(run.id);

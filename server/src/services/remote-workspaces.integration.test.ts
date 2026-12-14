@@ -2495,4 +2495,161 @@ require('node:module').syncBuiltinESMExports();`);
       epoch: 2, dirty: false, writerRunId: null, snapshotId: saved1.snapshotId,
     });
   }, 60_000);
+
+  /** The warm follow-up's own controller journal: the completed run.attach that handed the live Runner over from
+   * the inherited run, with a receipt the decoder accepts, then the given commands of its own. */
+  async function insertWarmHandoverJournal(input: { runId: string; inheritedRunId: string; commands: readonly string[] }) {
+    const canonical = (value: unknown): string => value === null || typeof value !== "object" ? JSON.stringify(value)
+      : Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
+      : `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
+    const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
+    const shared = { runnerInstanceId: "runner-1", environmentLeaseId: "environment-lease-1", normalizedSessionId: "session-1" };
+    const identity = (runId: string) => ({ ...shared, runId, turnId: `turn-${runId}`, itemId: `item-${runId}` });
+    const runnerVersion = "0.1.0", runnerDigest = `sha256:${"a".repeat(64)}`, connection = { mode: "fixture" };
+    const attach = { schema: "paperclip.prp.command.v1", commandId: "command_attach_1", controllerSeq: 9, type: "run.attach",
+      issuedAt: new Date().toISOString(), payload: { paperclipNextAuthority: { identity: identity(input.runId), connection } } };
+    const result = { status: "completed", commandId: attach.commandId, commandType: "run.attach", controllerSeq: attach.controllerSeq };
+    const body = { schema: "paperclip.runner.warm-transition.v1", oldIdentity: identity(input.inheritedRunId),
+      newIdentity: identity(input.runId), commandId: attach.commandId, controllerSeq: attach.controllerSeq,
+      commandFingerprint: digest({ ...attach, deadlineAt: null, precondition: null }), resultDigest: digest(result),
+      oldAckedSourceSeq: 12, connection, runnerVersion, runnerDigest, leaseId: "credential-lease-1",
+      leaseExpiresAtUnixMs: Date.now() + 60_000, leaseRevocationEpoch: 0 };
+    const commands = input.commands.map((type, index) => ({ schema: "paperclip.prp.command.v1", commandId: `command_own_${index + 1}`,
+      controllerSeq: index + 1, type, issuedAt: new Date().toISOString(), payload: {}, status: "completed", result: null }));
+    const state = { schema: "paperclip.runner.durable.control-plane-state.v2", identity: identity(input.runId),
+      completedWarmTransition: { receipt: { ...body, transitionId: digest(body) }, command: { ...attach, status: "completed", result } },
+      tickets: {}, leases: {}, connectionCount: 1, commandDeliveryCounts: {}, duplicateCommandResults: 0, freshBootstraps: 0,
+      malformedFrames: 0, lastLeaseId: null, lastLeaseExpiresAt: null, checkpointEventPolicy: "control-v1" };
+    const records = new Map<string, string>([
+      ["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", runnerVersion, runnerDigest, state })],
+      ["cursor", JSON.stringify({ ackedSourceSeq: 0, replayDeliveries: 0, commandCount: commands.length, eventCount: 0 })],
+      ...commands.map(command => [`command:${command.controllerSeq}`, JSON.stringify(command)] as [string, string]),
+    ]);
+    const { decodeDurablePrpCheckpoint } = await import("../vendor/paperclip-runner/index.js");
+    const { insertMigratedNativeRunnerCheckpoint } = await import("./native-runtime/native-runner-checkpoint.js");
+    const checkpoint = decodeDurablePrpCheckpoint(records);
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId: ids.company, issueId: ids.issue, runId: input.runId }, checkpoint));
+  }
+
+  // A warm follow-up re-attached the live Runner on the same sandbox, then the
+  // controller refused its turn command as too large to journal, so the provider never saw it. Its files were
+  // still the saved version it started from.
+  async function warmFollowUpWhoseTurnWasRefused(options: { commands?: readonly string[]; journal?: boolean; event?: string; inherited?: boolean;
+    error?: string; setupRecord?: boolean; sessionIdAfter?: string } = {}) {
+    const reserved = await reserve({ kind: "empty" }), box = await target("payload-warm-box");
+    const first = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: box });
+    await fs.writeFile(path.join(first.remoteRoot, "notes.txt"), "step 1\n");
+    const saved = await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run,
+      lease: await lease(), target: box, assertOwned: async () => undefined });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), sessionIdAfter: "pi-session-1" })
+      .where(eq(heartbeatRuns.id, ids.run));
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.id, ids.lease));
+    const runId = randomUUID(), leaseId = randomUUID(), sessionId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+      nativeIssueId: ids.issue, nativeSessionId: sessionId, status: "running", runtimeMode: "native",
+      contextSnapshot: { issueId: ids.issue } });
+    // The same sandbox under the follow-up's own lease: preparation reuses the files in place.
+    const [followUpLease] = await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company,
+      environmentId: ids.environment, heartbeatRunId: runId, issueId: ids.issue, provider: "daytona",
+      providerLeaseId: `allocation-${ids.lease}`, leasePolicy: "reuse_by_environment", status: "active" }).returning();
+    const claimed = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId,
+      agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } });
+    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: claimed, runId,
+      lease: followUpLease as EnvironmentLease, target: { ...box, leaseId } });
+    expect(prepared.remoteRoot).toBe(first.remoteRoot);
+    expect((await workspace(reserved.id)).metadata?.remoteWorkspaceUnchangedBaseline)
+      .toMatchObject({ runId, snapshotId: saved.snapshotId });
+    if (options.journal !== false) await insertWarmHandoverJournal({ runId, inheritedRunId: ids.run, commands: options.commands ?? [] });
+    const [running] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(),
+      errorCode: options.setupRecord ? "native_failed_before_provider_turn" : "native_run_payload_too_large",
+      error: options.error ?? "Durable PRP command journal bound exceeded: command_payload_too_large.",
+      nativePhase: "terminal_failure", sessionIdAfter: options.sessionIdAfter ?? "pi-session-1",
+      runnerProfileJson: { ...running!.runnerProfileJson, ...(options.inherited === false ? {} : { inheritedProcessIdentityRunId: ids.run }),
+        // A failed setup records the same proof, and its technical cause can carry the same name.
+        ...(options.setupRecord ? { failedBeforeProviderTurn: { schema: "paperclip.failed-before-provider-turn.v1",
+          cause: "native_failed_before_provider_turn", technicalCause: "command_payload_too_large",
+          proof: { source: "runner_ledger", noProviderTurn: true, provenAt: new Date().toISOString() } } } : {}),
+        sessionCheckpoint: { identity: { runId, companyId: ids.company, issueId: ids.issue, agentId: ids.agent, sessionId },
+          providerSessionId: "pi-session-1", activeTurnId: null, pendingRuntimeRequests: [], terminalTurns: [], terminal: null,
+          semanticResult: null } },
+    }).where(eq(heartbeatRuns.id, runId)).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId, issueId: ids.issue, phase: "terminal_failure",
+      recoveryState: "blocked", failureCode: options.setupRecord ? "native_failed_before_provider_turn" : "native_run_payload_too_large" });
+    if (options.event) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId, agentId: ids.agent, eventType: options.event, stream: "system" });
+    return { runId, run: failed!, workspaceId: reserved.id, saved, remoteRoot: prepared.remoteRoot };
+  }
+
+  it.each([
+    ["its journal holds a turn command", { commands: ["turn.start"] }],
+    ["it has no controller journal", { journal: false }],
+    ["a provider turn event was recorded", { event: "turn.started" }],
+    ["it did not inherit the Runner", { inherited: false }],
+    ["another payload bound refused it", { error: "durable_prp_canonical_json_too_large" }],
+    ["a setup failure's record names the same cause for a session of its own",
+      { inherited: false, setupRecord: true, sessionIdAfter: "pi-session-own" }],
+  ] as const)("keeps a warm follow-up's full save when %s", async (_label, options) => {
+    const { preserveNativeFailedWorkspace } = await import("./native-runtime/native-failed-workspace-recovery.js");
+    const f = await warmFollowUpWhoseTurnWasRefused(options);
+    expect(await preserveNativeFailedWorkspace(db, f.run)).toBeTruthy();
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(after!.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
+    expect(await getExecutionBlocker(db, ids.company, ids.issue)).not.toBeNull();
+    expect(readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata)).toMatchObject({ dirty: true, writerRunId: f.runId });
+    // No refused-turn proof is recorded for a run the evidence does not clear.
+    if (!("setupRecord" in options)) expect(after!.runnerProfileJson).not.toHaveProperty("failedBeforeProviderTurn");
+  }, 60_000);
+
+  // The first run of a new remote workspace (epoch 1): its own preparation commits the initial save, then the provider
+  // refuses to open its session. Its fresh Runner journaled run.prepare and that session.open, and, unless
+  // providerTurn, nothing else.
+  async function firstRunRefusedAtSessionOpen(options: { providerTurn?: boolean } = {}) {
+    const reserved = await reserve({ kind: "empty" }), box = await target("first-run-refused-box");
+    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: box });
+    const authority = readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)!;
+    expect(authority).toMatchObject({ epoch: 1, dirty: true, writerRunId: ids.run });
+    expect(authority.snapshotId).toBeTruthy();
+    const identity = { runId: ids.run, runnerInstanceId: "runner-1", environmentLeaseId: "environment-lease-1",
+      normalizedSessionId: "session-1", turnId: `turn-${ids.run}`, itemId: `item-${ids.run}` };
+    const commands = [["run.prepare", "completed"], ["session.open", options.providerTurn ? "completed" : "failed"],
+      ...(options.providerTurn ? [["turn.start", "completed"]] : []), ["runner.drain", "failed"], ["runner.suspend", "failed"]]
+      .map(([type, status], index) => ({ schema: "paperclip.prp.command.v1", commandId: `command_prp_${index + 1}`,
+        controllerSeq: index + 1, type, issuedAt: new Date().toISOString(), payload: {}, status, result: null }));
+    const state = { schema: "paperclip.runner.durable.control-plane-state.v2", identity, tickets: {}, leases: {},
+      connectionCount: 1, commandDeliveryCounts: {}, duplicateCommandResults: 0, freshBootstraps: 0, malformedFrames: 0,
+      lastLeaseId: null, lastLeaseExpiresAt: null, checkpointEventPolicy: "control-v1" };
+    const records = new Map<string, string>([
+      ["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", runnerVersion: "0.1.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`, state })],
+      ["cursor", JSON.stringify({ ackedSourceSeq: 0, replayDeliveries: 0, commandCount: commands.length, eventCount: 0 })],
+      ...commands.map(command => [`command:${command.controllerSeq}`, JSON.stringify(command)] as [string, string]),
+    ]);
+    const { decodeDurablePrpCheckpoint } = await import("../vendor/paperclip-runner/index.js");
+    const { insertMigratedNativeRunnerCheckpoint } = await import("./native-runtime/native-runner-checkpoint.js");
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId: ids.company, issueId: ids.issue, runId: ids.run },
+      decodeDurablePrpCheckpoint(records)));
+    if (options.providerTurn) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId: ids.run, agentId: ids.agent,
+      eventType: "turn.started", stream: "system" });
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), processPid: 4242,
+      errorCode: "native_provider_model_rejected", nativePhase: "terminal_failure",
+      resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "startup",
+        category: "model_unavailable", retryability: "requires_action", message: "model not in catalog" } },
+    }).where(eq(heartbeatRuns.id, ids.run)).returning();
+    expect(failed!.runnerProfileJson?.remoteWorkspace).toMatchObject({ state: "prepared", epoch: 1, snapshotId: authority.snapshotId });
+    await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId: ids.run, issueId: ids.issue, phase: "terminal_failure",
+      recoveryState: "blocked", failureCode: "native_provider_model_rejected" });
+    return { run: failed!, workspaceId: reserved.id, snapshotId: authority.snapshotId!, remoteRoot: prepared.remoteRoot };
+  }
+
+  it("keeps the first run's full save when the refused run had opened its session and run a turn", async () => {
+    const { preserveNativeFailedWorkspace } = await import("./native-runtime/native-failed-workspace-recovery.js");
+    const f = await firstRunRefusedAtSessionOpen({ providerTurn: true });
+    expect(await preserveNativeFailedWorkspace(db, f.run)).toBeTruthy();
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ids.run));
+    expect(after!.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
+    expect(after!.runnerProfileJson).not.toHaveProperty("failedBeforeProviderTurn");
+    expect(readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata)).toMatchObject({ dirty: true, writerRunId: ids.run });
+    expect(await getExecutionBlocker(db, ids.company, ids.issue)).not.toBeNull();
+  }, 60_000);
 });

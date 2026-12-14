@@ -3444,7 +3444,11 @@ function renderPaperclipWakePromptBody(
       const message = continuationMessages.find(
         (candidate) => candidate.id === comment.id && !candidate.deleted,
       );
-      return !message || message.body.trim() !== comment.body.trim();
+      if (!message) return true;
+      // The continuation already holds this comment: show it again only if it was edited since. A wake copy cut
+      // to its inline limit is the start of the same body, not an edit (tracker #25803).
+      if (message.body.trim() === comment.body.trim()) return false;
+      return !(comment.bodyTruncated && comment.body.length > 0 && message.body.startsWith(comment.body));
     })
     .map((comment, index) => ({
     index,

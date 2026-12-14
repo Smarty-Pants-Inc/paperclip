@@ -33,6 +33,7 @@ import { withStagedPrivateWrite } from "./staged-private-write.js";
 import { verifyPrivateRegularFile } from "./private-state-file.js";
 
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { safeProcessGroupTarget } from "../process-group-signal.js";
 import {
   canonicalNativeRuntimeContextDigest,
   parseNativeRuntimeContext,
@@ -5575,8 +5576,8 @@ export async function waitForProcess(
         timer = setTimeout(() => {
           if (
             process.platform !== "win32" &&
-            handle.processGroupId &&
-            handle.processGroupId > 0
+            handle.processGroupId != null &&
+            safeProcessGroupTarget(handle.processGroupId, "durable-prp-control-plane:waitForProcess")
           ) {
             try {
               process.kill(-handle.processGroupId, "SIGKILL");

@@ -3622,6 +3622,48 @@ export const usageSchema = {
       ],
       "maxLength": 240
     },
+    "reasoningEffort": {
+      "description": "Effort observed on this request after provider mapping. A number is a thinking budget in tokens. Configured is present only when different. Absence means unknown, not off.",
+      "type": "object",
+      "required": [
+        "served"
+      ],
+      "properties": {
+        "served": {
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "off",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ]
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          ]
+        },
+        "configured": {
+          "enum": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "providerSessionId": {
       "type": [
         "string",

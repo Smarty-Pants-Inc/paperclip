@@ -42,6 +42,18 @@ async function workspaceIssueWithinLowTrustBoundary(input: {
   return issueIdIsDescendantOf(input.db, input.issue.id, input.boundary.rootIssueId, input.boundary.companyId);
 }
 
+/** The run-start boundary test above, without human direction, for a task an agent is about to create or assign:
+ * the task itself, or its parent chain up to the boundary's root issue. */
+export async function isTaskWithinLowTrustBoundary(
+  db: Db,
+  boundary: Extract<TrustPresetResolution, { kind: "low_trust_review" }>["boundary"],
+  task: { companyId: string; id?: string | null; projectId?: string | null; parentId?: string | null },
+) {
+  if (isIssueWithinLowTrustBoundary(boundary, task)) return true;
+  if (!boundary.rootIssueId || !task.parentId || task.companyId !== boundary.companyId) return false;
+  return issueIdIsDescendantOf(db, task.parentId, boundary.rootIssueId, boundary.companyId);
+}
+
 export function isLowTrustIsolatedEnvironmentDriver(
   driver: string | null | undefined,
   adapterType?: string | null,

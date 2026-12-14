@@ -35,24 +35,13 @@ export function statusSentenceKey(text: string) {
 /** Only source copy is compared. This never decides capabilities or state. */
 export function unshownStatusText(source: string, shown: string) {
   if (!shown.trim()) return source;
-  const owners = statusSentences(shown).map(statusSentenceKey).filter(Boolean);
-  const result = statusSentences(source).map(sentence => {
-    let remaining = sentence;
-    for (const owner of owners) {
-      const key = statusSentenceKey(remaining);
-      if (owner.includes(key)) return "";
-      // Some server messages join a saved-input sentence without punctuation.
-      // Retain their unshared words rather than dropping the longer message.
-      const start = key.indexOf(owner);
-      if (start >= 0 && (!start || /\s/.test(key[start - 1])) &&
-        (start + owner.length === key.length || /[\s.!?…]/u.test(key[start + owner.length]))) {
-        remaining = (remaining.slice(0, start) + remaining.slice(start + owner.length).replace(/^[.!?…]+/u, ""))
-          .replace(/\s+/g, " ").trim();
-      }
-    }
-    return remaining;
-  }).filter(Boolean).join(" ");
-  return result === statusSentences(source).join(" ") ? source : result;
+  // A server hold can append the saved-message receipt without punctuation.
+  // Compare whole facts, never a phrase inside a longer explanation.
+  const facts = (text: string) => statusSentences(text).flatMap(sentence => sentence.split(/\s+(?=Your message is saved\.$)/u));
+  const owners = new Set(facts(shown).map(statusSentenceKey).filter(Boolean));
+  const sentences = facts(source);
+  const remaining = sentences.filter(sentence => !owners.has(statusSentenceKey(sentence)));
+  return remaining.length === sentences.length ? source : remaining.join(" ");
 }
 
 type Place = "top" | "footer";

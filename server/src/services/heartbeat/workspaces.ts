@@ -2871,6 +2871,8 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   legacyComposition?: boolean;
   retainPiModel?: boolean;
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
+  /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
+  previousSkillVersions?: Readonly<Record<string, string>>;
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -2892,6 +2894,15 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   }
   // A selected immutable skill version is its identity; source is merely its
   // disposable projection. Unversioned/local skills retain their path boundary.
+  // A candidate replays the saved session's versions of the same selected skills.
+  // Only the version is replayed: key, name and every other input must still match.
+  const previousSkillVersions = input.previousSkillVersions;
+  const replaySkillVersions = (value: unknown) => previousSkillVersions && Array.isArray(value) ? value.map(entry => {
+    const skill = parseObject(entry);
+    const key = readNonEmptyString(skill.key);
+    const previous = key && Object.prototype.hasOwnProperty.call(previousSkillVersions, key) ? previousSkillVersions[key] : null;
+    return previous && readNonEmptyString(skill.versionId) ? { ...skill, versionId: previous } : entry;
+  }) : value;
   const versionedSkills = (value: unknown) => Array.isArray(value) ? value.map(entry => {
     const skill = parseObject(entry);
     return readNonEmptyString(skill.versionId)
@@ -2899,7 +2910,11 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
       : entry;
   }) : value;
   if (effectiveAdapterConfig.paperclipRuntimeSkills !== undefined) {
-    effectiveAdapterConfig.paperclipRuntimeSkills = versionedSkills(effectiveAdapterConfig.paperclipRuntimeSkills);
+    effectiveAdapterConfig.paperclipRuntimeSkills = versionedSkills(replaySkillVersions(effectiveAdapterConfig.paperclipRuntimeSkills));
+  }
+  if (previousSkillVersions && Array.isArray(parseObject(effectiveAdapterConfig.paperclipSkillSync).desiredSkills)) {
+    const sync = parseObject(effectiveAdapterConfig.paperclipSkillSync);
+    effectiveAdapterConfig.paperclipSkillSync = { ...sync, desiredSkills: replaySkillVersions(sync.desiredSkills) };
   }
   const previousPi = input.adapterType === "paperclip_runner" && effectiveAdapterConfig.provider === "pi_rpc" && !input.legacyComposition
     ? input.previousPiFingerprint : undefined;
@@ -2915,7 +2930,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     projectEnv: input.projectEnv,
     routineEnv: input.routineEnv,
     secretManifest,
-    runtimeSkills: versionedSkills(input.runtimeSkills),
+    runtimeSkills: versionedSkills(replaySkillVersions(input.runtimeSkills)),
     agentConfigRevision: input.agentConfigRevision ?? null,
     agentIdentityKeyId: input.agentIdentityKeyId,
     legacyComposition: input.legacyComposition,

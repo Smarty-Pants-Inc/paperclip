@@ -2422,6 +2422,20 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   flex: 1;
   min-width: 0;
 }
+/* Mid-reply the row also holds a second Stop and the delivery menu: give the
+   text its own full-width line above the controls. */
+[data-composer-layout="phone-row"] .task-chat-composer-row[data-input-line="own"] {
+  flex-wrap: wrap;
+}
+[data-composer-layout="phone-row"] [data-input-line="own"] > [data-testid="task-chat-composer-input"] {
+  order: -1;
+  flex-basis: 100%;
+  /* Text starts in line with the add icon below it. */
+  padding-inline: calc(var(--spacing) * 3.5);
+}
+[data-composer-layout="phone-row"] [data-input-line="own"] > .task-chat-phone-controls {
+  margin-left: auto;
+}
 [data-composer-layout="phone-row"] .task-chat-phone-controls {
   display: flex;
   align-items: flex-end;
