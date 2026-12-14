@@ -1,6 +1,6 @@
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
-import { protocolEnumValues } from "../vendor/paperclip-runner/index.js";
+import { protocolEnumValuesByProperty } from "../vendor/paperclip-runner/index.js";
 
 export const MIN_SECRET_OUTPUT_VALUE_LENGTH = 8;
 const MIN_RESUMED_SUFFIX_LENGTH = 4;
@@ -73,14 +73,15 @@ function isDiscriminator(input: string, key: string | undefined, parentKey: stri
 
 /**
  * Protected text is masked as whole values only: prose is never split into lines, so ordinary
- * lines are not masks. A form that is protocol vocabulary (a schema enum or const) is never a mask.
+ * lines are not masks. A protocol word is a mask like any other text; it keeps its value only at a
+ * typed field whose schema declares it (see redactProtectedValues).
  */
 export function protectedOutputForms(texts: readonly string[]): string[] {
   const forms = new Set<string>();
   for (const text of texts) {
     for (const form of [text, text.trim()]) {
       const trimmed = form.trim();
-      if (trimmed.length < MIN_SECRET_OUTPUT_VALUE_LENGTH || protocolEnumValues.has(trimmed)) continue;
+      if (trimmed.length < MIN_SECRET_OUTPUT_VALUE_LENGTH) continue;
       forms.add(form);
       forms.add(JSON.stringify(form).slice(1, -1));
     }
@@ -89,14 +90,15 @@ export function protectedOutputForms(texts: readonly string[]): string[] {
 }
 
 /**
- * Free text and content references only. Typed protocol fields keep their values, and so does any
- * string that is exactly protocol vocabulary (a schema enum or const, such as a blocker scope) or a
- * single identifier token at one of the discriminator paths above.
+ * Free text and content references only. Typed protocol fields keep their values: a field named by
+ * PROTOCOL_KEY, a field whose value is one its schema's enum or const declares for that property
+ * (such as a blocker `scope`), and a value at one of the discriminator paths above.
  */
 function redactProtectedValues<T>(input: T, values: readonly string[], key?: string, parentKey?: string, grandparentKey?: string): T {
   if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key) && !CONTENT_REF_KEY.test(key))) return input;
   if (typeof input === "string") {
-    const discriminator = protocolEnumValues.has(input) || isDiscriminator(input, key, parentKey, grandparentKey);
+    const discriminator = (key !== undefined && protocolEnumValuesByProperty.get(key)?.has(input) === true)
+      || isDiscriminator(input, key, parentKey, grandparentKey);
     return (discriminator ? input : replaceValues(input, values)) as T;
   }
   // Array entries keep the array's own key and ancestors, so `details[].name` sees parent `details`.
