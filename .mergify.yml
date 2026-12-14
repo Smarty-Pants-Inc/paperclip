@@ -5,7 +5,7 @@
 # case (size, boat-image, boat-real-run on its head). The review and the full run happen after, on the
 # merged line, with a revert on a red. A listed path or the full-check label requires a passing review.
 # The ordinary rule excludes that same group; a pending review is allowed, a failed one is not.
-# A PR labelled native-review is read from the Paperclip Review check instead of `review`, and every rule,
+# A PR labelled v2-review is read from the Paperclip Review check instead of `review`, and every rule,
 # the ordinary one too, requires that check to pass on the PR's head before it lands.
 queue_rules:
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
@@ -42,13 +42,13 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # A PR labelled native-review is decided by the Paperclip Review check instead of `review`.
+      # A PR labelled v2-review is decided by the Paperclip Review check instead of `review`.
       - or:
           - and:
-              - -label = native-review
+              - -label = v2-review
               - check-success = review
           - and:
-              - label = native-review
+              - label = v2-review
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
   - name: fix-line-full
@@ -71,13 +71,13 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # A PR labelled native-review is decided by the Paperclip Review check instead of `review`.
+      # A PR labelled v2-review is decided by the Paperclip Review check instead of `review`.
       - or:
           - and:
-              - -label = native-review
+              - -label = v2-review
               - check-success = review
           - and:
-              - label = native-review
+              - label = v2-review
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
     # build it again; the after-landing line-check covers the merged line.
@@ -98,15 +98,15 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # Without native-review: as before, a pending review is allowed, a failed one is not.
-      # With native-review: the Paperclip Review check must pass on the PR's head, so the review comes
+      # Without v2-review: as before, a pending review is allowed, a failed one is not.
+      # With v2-review: the Paperclip Review check must pass on the PR's head, so the review comes
       # before the change lands, not after.
       - or:
           - and:
-              - -label = native-review
+              - -label = v2-review
               - -check-failure = review
           - and:
-              - label = native-review
+              - label = v2-review
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
 priority_rules:
