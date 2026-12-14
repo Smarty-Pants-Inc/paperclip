@@ -18,9 +18,20 @@ const MAINTENANCE_COMMANDS = new Set(["turn.stop", "runner.drain", "runner.suspe
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-/** The run's own complete controller journal: a fresh Runner of this run that prepared the run, then had its
- * session.open refused, and journaled no other work command. The controller journals every command before it
- * sends it, so no session of this run opened and no turn of it reached the provider. Anything else proves nothing. */
+/** A run.attach the Runner definitely refused while it reopened the saved provider session under this run's own
+ * authority. The Runner opens the provider session inside that command (provider_backend.rs run.attach), so a
+ * failed command with the provider's typed startup refusal opened none. A hand-over to a next run's authority
+ * (paperclipNextAuthority) or an unknown outcome is not this. */
+function refusedOwnRunAttach(command: Record<string, unknown>): boolean {
+  const outcome = object(object(command.result).result);
+  return command.type === "run.attach" && command.status === "failed" && object(command.payload).paperclipNextAuthority === undefined
+    && outcome.code === "command_execution_failed" && readProviderFailure(outcome.providerFailure)?.phase === "startup";
+}
+
+/** The run's own complete controller journal: a Runner of this run whose every attempt to open a provider session
+ * was refused (a session.open, or the run.attach that restores a saved session), after at most a completed
+ * run.prepare, and which journaled no other work command. The controller journals every command before it sends
+ * it, so no session of this run opened and no turn of it reached the provider. Anything else proves nothing. */
 async function journalShowsRefusedSessionOpen(db: Pick<Db, "select">, run: Run): Promise<boolean> {
   const journal = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId: run.nativeIssueId!, runId: run.id })
     .catch(() => null);
@@ -29,7 +40,7 @@ async function journalShowsRefusedSessionOpen(db: Pick<Db, "select">, run: Run):
   try { state = object(object(JSON.parse(journal.records.get("header") ?? "null")).state); } catch { return false; }
   // A compacted journal may have dropped a command it once held.
   if (object(state.identity).runId !== run.id || state.compactedThroughControllerSeq != null
-    || state.completedWarmTransition != null) return false;
+    || state.completedWarmTransition != null || state.warmTransition != null || state.stagedRunAttachment != null) return false;
   const work: Record<string, unknown>[] = [];
   for (const [part, value] of journal.records) {
     if (!part.startsWith("command:")) continue;
@@ -37,9 +48,17 @@ async function journalShowsRefusedSessionOpen(db: Pick<Db, "select">, run: Run):
     try { command = object(JSON.parse(value)); } catch { return false; }
     if (!MAINTENANCE_COMMANDS.has(String(command.type))) work.push(command);
   }
-  const opens = work.filter(command => command.type === "session.open");
-  return opens.length > 0 && opens.every(command => command.status === "failed")
-    && work.every(command => command.type === "session.open" || (command.type === "run.prepare" && command.status === "completed"));
+  // A restored session is this run's own session, and its journal also holds the Runner's own events; none of
+  // them may be provider work.
+  if (work.some(command => command.type === "run.attach") && object(state.identity).normalizedSessionId !== run.nativeSessionId) return false;
+  if (work.some(command => command.type === "run.attach")) for (const [part, value] of journal.records) {
+    if (!part.startsWith("event:")) continue;
+    try { if ((PROVIDER_WORK_EVENT_TYPES as readonly string[]).includes(String(object(JSON.parse(value)).eventType))) return false; }
+    catch { return false; }
+  }
+  return work.some(command => command.type === "session.open" || command.type === "run.attach")
+    && work.every(command => (command.type === "session.open" && command.status === "failed") || refusedOwnRunAttach(command)
+      || (command.type === "run.prepare" && command.status === "completed"));
 }
 
 /** The terminal attempt's typed refusal. The coordinator keeps the terminal attempt's providerFailure, or, for a
