@@ -265,8 +265,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       // Pause's input waits as the receipt of a message the paused agent
       // refused: the Resume sends it once (resumeDeferredExecutionReceipts).
       payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
+        // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's reason.
         ...(pauseStopped ? { executionWait: deferredWorkIntentWait("agent.not_invokable",
-          "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused" }) }
+          "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) }
           : { preDispatchInputOnly: true }),
         preDispatchSourceRunId: scope.id }, ids),
       requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
