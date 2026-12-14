@@ -1743,8 +1743,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // write above misses and this returns before release; a failure that
     // reached here first (e.g. after the result was accepted) must do the
     // same, or the release treats the run as terminal while its retry is
-    // pending (#25238).
-    if (failedRun?.runtimeMode === "native" && nativeCoordinator?.phase === "retryable_failure") {
+    // pending (#25238). The pending retries are a result-less resume and the
+    // re-run of workspace finalization for a saved result. A Stop still
+    // settles and releases below. Skipped here and done by the retry: the
+    // resume's completeRun settles session and skill test; a finalization
+    // retry's status commit completes the skill test on done or cancelled.
+    if (!stoppedDuringFailure && failedRun?.runtimeMode === "native" && nativeCoordinator?.phase === "retryable_failure"
+      && (nativeCoordinator.resultId === null || nativeCoordinator.failureCode === "workspace_finalization_failed")) {
       logger.info({ runId: run.id }, "native run keeps its task for its pending same-run retry");
       return;
     }
