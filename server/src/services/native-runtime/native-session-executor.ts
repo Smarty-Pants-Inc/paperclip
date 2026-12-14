@@ -12273,8 +12273,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      // Hindsight Pages start now, beside the bootstrap, and are never awaited: the first input carries them only if
-      // they are ready when it is sealed; a later offer goes to the next turn (no line at all in this one).
+      // Hindsight Pages start beside the bootstrap, never awaited: in the first input only if ready at its seal, else next turn.
       const pagesStart = Promise.resolve().then(() => prepareHindsightPagesTurnInput({
         db: input.db, gateway: () => { const gateway = getAssignedMcpGateway(input.db); return { executeTool: input => gateway.executeTool(input), listToolsForNamedGateway: binding => listAssignedGatewayTools(gateway, binding) }; }, providerKind: input.execution.provider.kind,
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,

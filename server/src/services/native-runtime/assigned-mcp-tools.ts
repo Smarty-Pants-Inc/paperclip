@@ -435,17 +435,14 @@ async function resolveAssignedCatalog(companyId: string | undefined, listing: re
 }
 
 /** Server-owned MCP bindings projected into the runner's existing tool channel. */
-// One tools/list per run token (the token is minted per run): the run's assigned tools and the Hindsight Pages
-// controller share it. Discovery is not a grant; every call is reauthorized by the gateway.
+// One tools/list per run token (minted per run), shared by the assigned tools and Hindsight Pages; calls are reauthorized.
 const assignedListings = new Map<string, { at: number; tools: Promise<ToolGatewayDescriptor[]> }>();
 export function listAssignedGatewayTools(gateway: ToolGatewayService, binding: { gatewayPublicId: string; bearerToken: string }) {
   const key = sha256(`${binding.gatewayPublicId}\n${binding.bearerToken}`), now = Date.now(), hit = assignedListings.get(key);
   if (hit && now - hit.at < 60_000) return hit.tools;
   for (const [old, entry] of assignedListings) if (now - entry.at >= 60_000 || assignedListings.size > 256) assignedListings.delete(old);
-  const tools = gateway.listToolsForNamedGateway(binding);
-  assignedListings.set(key, { at: now, tools });
-  tools.catch(() => assignedListings.delete(key));
-  return tools;
+  const tools = gateway.listToolsForNamedGateway(binding); assignedListings.set(key, { at: now, tools });
+  tools.catch(() => assignedListings.delete(key)); return tools;
 }
 
 export async function createAssignedMcpTools(input: {
