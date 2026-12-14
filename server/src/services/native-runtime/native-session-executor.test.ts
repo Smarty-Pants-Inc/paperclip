@@ -23515,7 +23515,7 @@ describe("runnerd provider runtime wiring", () => {
     await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify(runnerState));
     await writeFile(join(remoteSession, "runner/codex-provider-state.json"), JSON.stringify({
       schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "prepared", threadId: "retained-provider-thread",
-      providerSessionId: null, activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server" }, ...(readFailure ? { padding: "x".repeat(40_000) } : {}), // over 32 KiB: a failure reaches the sync-out
+      providerSessionId: null, activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server" }, ...(readFailure ? { padding: "x".repeat(600_000) } : {}), // over 512 KiB: a failure reaches the sync-out
     }));
     // A retained failover backup makes a missing live state a hard failure.
     const backupRoot = join(options.stateDirectory!, "failover-backups/current");

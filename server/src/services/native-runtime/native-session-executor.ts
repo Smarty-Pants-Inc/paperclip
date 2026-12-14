@@ -20508,9 +20508,9 @@ async function createRunnerdBackendWithinSessionClaim(
       command: "sh",
       args: [
         "-c",
-        // One exec reads both files; a suspended read takes the provider state inline only up to 32 KiB (else the fenced sync-out).
+        // One exec reads both files; a suspended read takes the provider state inline only up to 512 KiB (else the fenced sync-out).
         `${requirements.join(" && ")} && test -f '${escapedProviderState}' && (base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; `
-          + `${accept === "idle_ready" ? "" : `[ "$(wc -c < '${escapedProviderState}')" -le 32768 ] && `}base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`,
+          + `${accept === "idle_ready" ? "" : `[ "$(wc -c < '${escapedProviderState}')" -le 524288 ] && `}base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`,
       ],
       bypassSession: true,
       timeoutMs: 10_000,
