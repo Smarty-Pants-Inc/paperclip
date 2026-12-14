@@ -296,8 +296,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           }
           let outbound: ReturnType<typeof connectRunnerPrpIngress> | null =
             null;
-          let activation: Promise<void> | null = null;
-          let released = false;
+          let activation: Promise<void> | null = null, released = false;
           return {
             connection: {
               mode: "listen" as const,
@@ -311,10 +310,8 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                 async () => {
                   await timing.measure(
                     "runner.ingress.wait_for_process",
-                    () => input.processStarted!,
+                    () => input.processStarted!.then(() => { if (released) throw new Error("runner_ingress_unavailable"); }),
                   );
-                  // A release while this waited (e.g. a recovery deadline) must not dial afterwards.
-                  if (released) throw new Error("runner_ingress_unavailable");
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: transport.ingress,
@@ -359,8 +356,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             startupFailureCode: "runner_ingress_unavailable" as const,
             checkpoint: input.checkpoint,
             quiesce: () => { outbound?.quiesce(); },
-            release: async () => {
-              released = true;
+            release: async () => { released = true;
               if (outbound) await outbound.close();
               else await transport.ingress.close();
             },
