@@ -12063,6 +12063,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   bindAttachmentSession?: (session: NativeSession | null) => void;
   prepareAttachmentPrompt?: () => Promise<string>;
+  /** Called once the first turn's dispatch admission has committed (or failed); Pages reports after it. */
+  afterFirstTurnAdmitted?: () => void;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
@@ -12282,17 +12284,19 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      // Hindsight Pages start beside the bootstrap, never awaited: in the first input only if ready at its seal, else next turn.
-      const pagesStart = Promise.resolve().then(() => prepareHindsightPagesTurnInput({
+      // Hindsight Pages start beside the bootstrap, on a fresh run start only (a reattach adopts its turn and publishes nothing).
+      // The first input waits only for the owner guard (a wipe when the box held another entitlement); publication runs in the
+      // background, and its receipt goes out after the first turn's dispatch admission has committed.
+      let firstTurnAdmitted!: () => void;
+      const afterFirstInput = new Promise<void>(resolve => { firstTurnAdmitted = resolve; });
+      const pagesLine = input.restartRecovery ? Promise.resolve(null) : Promise.resolve().then(() => prepareHindsightPagesTurnInput({
         db: input.db, gateway: () => { const gateway = getAssignedMcpGateway(input.db); return { executeTool: input => gateway.executeTool(input), listToolsForNamedGateway: binding => listAssignedGatewayTools(gateway, binding) }; }, providerKind: input.execution.provider.kind,
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
+        afterFirstInput,
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
-      let pagesReady: Awaited<typeof pagesStart> | undefined, pagesSealed = false, pagesText: string | null = null;
-      void pagesStart.then(ready => { pagesReady = ready; if (pagesSealed) ready?.finish(false); });
-      const sealPages = () => { if (!pagesSealed) { pagesSealed = true; pagesText = pagesReady?.finish(true) ?? null; } return pagesText; };
-      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), sealPages()].filter(Boolean).join("\n\n");
+      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
@@ -12313,7 +12317,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       };
       cleanupStagedAttachments = async () => {
         closed = true;
-        if (!pagesSealed) { pagesSealed = true; pagesReady?.finish(false); } // a run that never sealed its first input
+        firstTurnAdmitted(); // a run that never admitted a first turn still reports its publication
         const cleanupResults = await Promise.allSettled([
           chatAttachmentReadScope.close(),
           ...wakeStages.map(wake => wake.then(stage => stage.cleanup(), () => undefined)),
@@ -12323,7 +12327,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
           throw new Error("paperclip_runner_attachment_staging_cleanup_failed");
         }
       };
-      preparedInput = { ...input, chatAttachmentReadScope };
+      preparedInput = { ...input, chatAttachmentReadScope, afterFirstTurnAdmitted: firstTurnAdmitted };
       if (downloadRemoteAttachment) {
         return {
           ...preparedInput,
@@ -14704,7 +14708,7 @@ async function executePaperclipNativeSessionAttempt(
                     and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
                 )).returning({ id: heartbeatRuns.id });
                 return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
-              });
+              }).finally(() => input.afterFirstTurnAdmitted?.()); // outside the run-row lock: Pages may report now
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {

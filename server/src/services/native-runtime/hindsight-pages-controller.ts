@@ -6,10 +6,9 @@ import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
 import { hindsightPagesPublisherInvocation, loadHindsightPagesProgram, type HindsightPagesMode, type HindsightPagesProgram } from "./hindsight-pages-publisher-program.js";
 
-/** The exact first-turn line for a run without Pages. */
-export const HINDSIGHT_PAGES_UNAVAILABLE_LINE = "Pages unavailable this run; use live tools";
+/** The one first-input line of every run with Pages: constant (cache-friendly), no digests, no claim of success. */
+export const HINDSIGHT_PAGES_LINE = "Read-only Hindsight Pages: ~/hindsight-pages (also /opt/hindsight-pages/current); they may still be publishing early in a run.";
 export const HINDSIGHT_PAGES_BASE = "/opt/hindsight-pages";
-export const HINDSIGHT_PAGES_FIRST_RUN_WAIT_MS = 10_000;
 export const HINDSIGHT_PAGES_VALIDITY_MS = 6 * 3600_000; // valid_until = derived_at + 6 h
 export const HINDSIGHT_PAGES_MAX_PAGES = 12; // the 12-fetch limit; the rest stay on the live tools
 const COMMAND_TIMEOUT_MS = 60_000;
@@ -36,7 +35,7 @@ export type PagesBoxRecord = {
   owner: { agentId: string; leaseId: string; scope: string }; lease8: string; rev: number;
   accepted: Generation | null; previous: string | null; pending: Generation | null;
   nextN: number; isolated: string | null; unconfirmedRuns: string[];
-  /** An accepted generation that failed a run-start check: reported once, then replaced, never offered again. */
+  /** An accepted generation that failed a run-start check: reported once, then replaced, never selected again. */
   distrusted?: string | null;
 };
 
@@ -50,17 +49,17 @@ export type PagesBoxStore = {
 
 export type PagesReceipt = {
   start_wait_ms: number; publish_ms: number | null; readback_ms: number | null; accept_ms: number;
-  offered: string | null; unavailable: string | null; counts_as_7b_success: boolean;
+  published: string | null; unavailable: string | null; counts_as_7b_success: boolean;
   generation_id: string | null; generation_digest: string | null;
-  refresh_stamps?: Record<string, string>; epoch?: number; box?: string; cleanup?: string; submit_wait_ms?: number; ready_in_time?: boolean;
+  refresh_stamps?: Record<string, string>; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
 };
 
-export type PagesRunStart = { turnInput: string; receipt: PagesReceipt; background: Promise<unknown> };
+export type PagesRunStart = { receipt: PagesReceipt; background: Promise<unknown> };
 
 const emptyReceipt = (box: string, unavailable: string | null = null): PagesReceipt => ({ start_wait_ms: 0, publish_ms: null,
-  readback_ms: null, accept_ms: 0, offered: null, unavailable, counts_as_7b_success: false, generation_id: null, generation_digest: null, box });
+  readback_ms: null, accept_ms: 0, published: null, unavailable, counts_as_7b_success: false, generation_id: null, generation_digest: null, box });
 const unavailableStart = (box: string, why: string): PagesRunStart =>
-  ({ turnInput: HINDSIGHT_PAGES_UNAVAILABLE_LINE, receipt: emptyReceipt(box, why), background: Promise.resolve() });
+  ({ receipt: emptyReceipt(box, why), background: Promise.resolve() });
 
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
@@ -126,28 +125,18 @@ function treeMismatch(rb: Readback | null, record: PagesBoxRecord, gen: Generati
   return seen === want.size ? null : "missing_page";
 }
 
-function offerText(gen: Generation): string {
-  const stamps = [...new Set(Object.values(gen.stamps))].sort().join(", ");
-  return [`Hindsight Pages (read-only): ${HINDSIGHT_PAGES_BASE}/${gen.gen}/pages, also at ~/hindsight-pages/pages.`
-      + ` Generation ${gen.n}; refreshed ${stamps || "unknown"}; mental models ${gen.mentalModelIds.join(", ") || "none"}.`,
-    "Before you use a page, check it with sha256sum against its line below (sha256sum -c format, relative to that"
-      + " pages folder). On a mismatch, a missing file or a missing line, use your live tools for that page.",
-    ...Object.keys(gen.digests).sort().map(path => `${gen.digests[path]}  ${path}`)].join("\n");
-}
-
 export type PagesRunStartInput = {
   runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
   /** Derive the entitled source through the agent's assigned gateway. Throws a short reason on failure. */
   deriveSource: () => Promise<PagesSource>;
-  box: string; leaseId: string; agentId: string; scope: string; runId: string; now?: () => number; firstRunWaitMs?: number;
+  box: string; leaseId: string; agentId: string; scope: string; runId: string; now?: () => number;
 };
 
-/** Run start: first-turn text and receipt. An existing generation never waits on the source; a box without one waits at
- * most `firstRunWaitMs`. Unavailable never counts as success; the source-only rebuild in `background` goes out next run. */
+/** Publication at run start, in the background of the turn, and its receipt. An existing generation never waits on the source; a box without one waits at
+ * most a source fetch. Unavailable never counts as success; the source-only rebuild in `background` goes out next run. */
 export async function startHindsightPagesRun(input: PagesRunStartInput): Promise<PagesRunStart> {
   const now = input.now ?? Date.now;
   const t0 = Date.now();
-  const budgetMs = input.firstRunWaitMs ?? HINDSIGHT_PAGES_FIRST_RUN_WAIT_MS;
   const guest = new Guest(input.runner, input.program);
   const receipt = emptyReceipt(input.box);
   let background: Promise<unknown> = Promise.resolve();
@@ -155,12 +144,12 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     receipt.start_wait_ms = Date.now() - t0;
     if (record) receipt.epoch = record.epoch;
     if (gen && !why) {
-      Object.assign(receipt, { offered: gen.gen, unavailable: null, counts_as_7b_success: true,
+      Object.assign(receipt, { published: gen.gen, unavailable: null, counts_as_7b_success: true,
         generation_id: gen.gen, generation_digest: gen.genDigest, refresh_stamps: gen.stamps });
-      return { turnInput: offerText(gen), receipt, background };
+      return { receipt, background };
     }
-    Object.assign(receipt, { offered: null, unavailable: why ?? "unknown", counts_as_7b_success: false });
-    return { turnInput: HINDSIGHT_PAGES_UNAVAILABLE_LINE, receipt, background };
+    Object.assign(receipt, { published: null, unavailable: why ?? "unknown", counts_as_7b_success: false });
+    return { receipt, background };
   };
 
   const loaded = await input.store.load().catch(() => null);
@@ -174,28 +163,9 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   if (currentLease8.length !== 8) return finish(null, "lease_id_unusable", record ?? undefined);
 
   const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await input.store.save(rec).catch(() => undefined); };
+  const boundary = (previousEpoch: number) => retireBox(guest, input.store, record, Math.max(loaded.maxEpoch, previousEpoch), owner, input.box, currentLease8);
 
-  // A boundary (no record, another agent or entitlement) takes a new per-box epoch by CAS in the box: kill, wipe, then new.
-  const boundary = async (previousEpoch: number): Promise<PagesBoxRecord | string> => {
-    if (record && record.unconfirmedRuns.length > 0) {
-      await isolate(record, "records_unconfirmed");
-      return "box_isolated:records_unconfirmed";
-    }
-    const epoch = Math.max(loaded.maxEpoch, record?.epoch ?? 0) + 1;
-    const retired = await guest.call("retire", [previousEpoch, epoch]);
-    const fresh: PagesBoxRecord = { schema: 1, box: input.box, epoch, owner, lease8: currentLease8, rev: record?.rev ?? 0,
-      accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [] };
-    if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
-    if (!retired.ok) {
-      // The old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages.
-      await isolate({ ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0) }, `retire:${retired.error ?? "unverified"}`);
-      return `retire_unverified:${retired.error ?? "unverified"}`;
-    }
-    await input.store.save(fresh);
-    return fresh;
-  };
-
-  if (!sameOwner) {
+  if (!sameOwner) { // the guard normally did this before the first input
     const next = await boundary(record?.epoch ?? 0);
     if (typeof next === "string") return finish(null, next, record ?? undefined);
     record = next;
@@ -311,38 +281,62 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
       background = rebuildLater(true);
       return finish(null, why, rec);
     }
-    // Only a tree mismatch distrusts a generation, and a distrusted one is never offered again.
+    // Only a tree mismatch distrusts a generation, and a distrusted one is never accepted again.
     const why = rec.distrusted === rec.accepted!.gen ? `distrusted:${rec.accepted!.gen}` : await accept(rec.accepted!, recovered.readback, "selected");
     await distrust(why && treeMismatch(recovered.readback, rec, rec.accepted!, "selected"));
     background = rebuildLater(Boolean(why));
     return finish(why ? null : rec.accepted, why, rec);
   }
 
-  const token = first.readback?.selector_token ?? "-"; // First run on this box for this owner: wait at most the budget, then start unavailable.
+  const token = first.readback?.selector_token ?? "-"; // First run on this box for this owner.
   if (first.readback?.base) {
     const cleared = await guest.call("recover", [E, token, "-"]);
     if (!cleared.ok) return finish(null, `recover:${cleared.error}`, rec);
   }
-  const built = derive();
-  const firstRun = (async () => {
-    let fresh: Generation & { pages: Record<string, string> };
-    try { fresh = await built; } catch (error) { return `source:${reason(error)}`; }
-    const staged = await stage(fresh);
-    if (typeof staged === "string") return staged;
-    return { staged };
-  })();
-  let timer: NodeJS.Timeout | undefined;
-  const timedOut = new Promise<"budget">(resolve => { timer = setTimeout(() => resolve("budget"), Math.max(0, budgetMs - (Date.now() - t0))); });
-  const outcome = await Promise.race([firstRun, timedOut]);
-  clearTimeout(timer);
-  if (outcome === "budget") {
-    background = firstRun; // The build goes on and is staged as pending; the next run's acceptance point offers it.
-    return finish(null, "first_run_budget", rec);
-  }
-  if (typeof outcome === "string") return finish(null, outcome, rec);
-  const why = await publishPending(outcome.staged);
-  if (!why && Date.now() - t0 > budgetMs) return finish(null, "first_run_budget", rec); // offered next run
+  let fresh: Generation & { pages: Record<string, string> };
+  try { fresh = await derive(); } catch (error) { return finish(null, `source:${reason(error)}`, rec); }
+  const staged = await stage(fresh);
+  if (typeof staged === "string") return finish(null, staged, rec);
+  const why = await publishPending(staged);
   return finish(why ? null : rec.accepted, why, rec);
+}
+
+/** A boundary (no record, another agent or entitlement) takes a new per-box epoch by CAS in the box: kill, wipe, verify. */
+async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRecord | null, maxEpoch: number,
+  owner: PagesBoxRecord["owner"], box: string, lease8: string): Promise<PagesBoxRecord | string> {
+  const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await store.save(rec).catch(() => undefined); };
+  if (record && record.unconfirmedRuns.length > 0) { await isolate(record, "records_unconfirmed"); return "box_isolated:records_unconfirmed"; }
+  let previous = record?.epoch ?? 0, epoch = Math.max(maxEpoch, previous) + 1;
+  let retired = await guest.call("retire", [previous, epoch]);
+  if (retired.error === "epoch_cas" && typeof retired.obj.epoch === "number" && retired.obj.epoch > previous) {
+    // The box holds an epoch no record here knows (a lost record): retire from it; the epoch still only rises.
+    previous = retired.obj.epoch; epoch = Math.max(epoch, previous + 1);
+    retired = await guest.call("retire", [previous, epoch]);
+  }
+  const fresh: PagesBoxRecord = { schema: 1, box, epoch, owner, lease8, rev: record?.rev ?? 0,
+    accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [] };
+  if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
+  if (!retired.ok) { // the old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages
+    await isolate({ ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0) }, `retire:${retired.error ?? "unverified"}`);
+    return `retire_unverified:${retired.error ?? "unverified"}`;
+  }
+  await store.save(fresh);
+  return fresh;
+}
+
+/** Before a run's first input: a box that held another agent's or entitlement's pages is retired (wiped) first, so no turn
+ * can read another scope's pages. Null when the box is this owner's (or now wiped for it); otherwise why not. */
+export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
+  box: string; leaseId: string; agentId: string; scope: string }): Promise<string | null> {
+  const loaded = await input.store.load().catch(() => null);
+  if (!loaded) return "record_unreadable";
+  const record = loaded.record, lease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
+  if (record?.isolated) return `box_isolated:${record.isolated}`;
+  if (record && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") return null;
+  if (lease8.length !== 8) return "lease_id_unusable";
+  const retired = await retireBox(new Guest(input.runner, input.program), input.store, record, loaded.maxEpoch,
+    { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope }, input.box, lease8);
+  return typeof retired === "string" ? retired : null;
 }
 
 const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 120);
@@ -465,7 +459,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   for (const page of listed) {
     const body = await call(page.toolSet.page, { page_id: page.id });
     const text = typeof body === "string" ? body : (body as { markdown?: unknown; content?: unknown })?.markdown ?? (body as { content?: unknown })?.content;
-    if (typeof text !== "string" || !text.trim()) throw new Error("page_unreadable"); // an empty page is never offered
+    if (typeof text !== "string" || !text.trim()) throw new Error("page_unreadable"); // an empty page is never published
     pages[page.path] = text;
   }
   const again = await listPages();
@@ -475,11 +469,12 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
     mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now() };
 }
 
-const pagesStartsByBox = new Map<string, Promise<void>>();
+const pagesStartsByBox = new Map<string, Promise<void>>(), pagesGuardsByBox = new Map<string, Promise<unknown>>();
 
-/** Native executor entry, started at run start and never awaited. Null when Pages do not apply. Else finish(inTime) is called
- * once at the first-input seal: the text goes in only if ready by then (else the next turn offers it); the receipt (a log
- * line and a run event, no page bytes) goes out then. */
+/** Native executor entry, started at run start. Resolves, before the first input, to HINDSIGHT_PAGES_LINE (or null when Pages do
+ * not apply): only after the guard has wiped a box that held another owner's or entitlement's pages. Publication then runs in
+ * the background, one per box (until its staging settles); its receipt (a log line and a run event, no page bytes) goes out
+ * once `afterFirstInput` settles, so it is never written while the first input is being admitted. */
 export async function prepareHindsightPagesTurnInput(input: {
   db: Db; gateway: () => GatewayLike; providerKind: string;
   target: { kind: string; transport?: string; providerKey?: string | null; environmentId?: string | null; leaseId?: string | null;
@@ -490,7 +485,8 @@ export async function prepareHindsightPagesTurnInput(input: {
   log: { info(obj: object, msg: string): void; warn(obj: object, msg: string): void };
   providers?: Set<string>;
   loadProgram?: () => HindsightPagesProgram | string;
-}): Promise<{ finish(inTime: boolean): string | null } | null> {
+  afterFirstInput?: Promise<unknown>;
+}): Promise<string | null> {
   const skip = (skipped: string, detail: Record<string, unknown> = {}) => // Every return without Pages says why, in one controller line (no token, no page data).
     (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
   const target = input.target;
@@ -505,27 +501,32 @@ export async function prepareHindsightPagesTurnInput(input: {
   if (!box || !leaseId || !environmentId || !gatewayPublicId || !input.assignedMcp.token) return skip("binding", { box: Boolean(box),
     leaseId: Boolean(leaseId), environmentId: Boolean(environmentId), gateway: Boolean(gatewayPublicId), token: Boolean(input.assignedMcp.token) });
   const binding = { gatewayPublicId, bearerToken: input.assignedMcp.token };
-  const gateway = input.gateway();
+  const gateway = input.gateway(), runner = target.runner, agentId = input.binding.agentId;
   const tools = await hindsightPagesTools(gateway, binding).catch(() => null);
   if (tools && tools.toolSets.length === 0) return skip("no_page_tool_pair", { pageTools: tools.pageLike });
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
-  // One start per box at a time: a late start this run no longer waits for must finish before the next run's begins.
-  const boxKey = `${environmentId}:${box}`, previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve(), runner = target.runner;
-  const started = previous.then(() => !tools || typeof program === "string" ? unavailableStart(box, typeof program === "string" ? program : "gateway_unavailable")
-    : startHindsightPagesRun({ runner, program, store, box, leaseId, agentId: input.binding.agentId,
-      scope: tools.scope, runId: input.binding.runId, deriveSource: () => deriveHindsightPagesSource(gateway, binding, tools.toolSets),
-    })).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
-  const settled = started.then(() => undefined);
+  // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped first.
+  const boxKey = `${environmentId}:${box}`, guardStarted = Date.now();
+  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(() => !tools ? "gateway_unavailable" : typeof program === "string" ? program
+    : guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope: tools.scope })).catch(error => `guard:${reason(error)}`);
+  pagesGuardsByBox.set(boxKey, guarded);
+  void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
+  const refused = await guarded, guardMs = Date.now() - guardStarted;
+  // Publication: one per box at a time, held until its staging settles, so a recover never prunes a stage in flight.
+  const previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve();
+  const published = previous.then(() => refused || !tools || typeof program === "string" ? unavailableStart(box, refused ?? "unavailable")
+    : startHindsightPagesRun({ runner, program, store, box, leaseId, agentId, scope: tools.scope, runId: input.binding.runId,
+      deriveSource: () => deriveHindsightPagesSource(gateway, binding, tools.toolSets) })).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
+  const settled = published.then(start => start.background).then(() => undefined, () => undefined);
   pagesStartsByBox.set(boxKey, settled);
   void settled.then(() => { if (pagesStartsByBox.get(boxKey) === settled) pagesStartsByBox.delete(boxKey); });
-  const start = await started;
   const report = async (receipt: PagesReceipt) => {
-    const fields = { runId: input.binding.runId, agentId: input.binding.agentId, leaseId, ...receipt };
+    const fields = { runId: input.binding.runId, agentId, leaseId, ...receipt };
     input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
-    const recorded = await (input.onEvent?.({ eventType: "hindsight_pages.receipt", level: receipt.offered ? "info" : "warn",
-      message: receipt.offered ? `Hindsight Pages offered: ${receipt.offered}` : `${HINDSIGHT_PAGES_UNAVAILABLE_LINE} (${receipt.unavailable})`,
-      payload: fields }) ?? Promise.resolve()).then(() => true, () => false);
+    const recorded = await Promise.resolve().then(() => input.onEvent?.({ eventType: "hindsight_pages.receipt", level: receipt.published ? "info" : "warn",
+      message: receipt.published ? `Hindsight Pages published: ${receipt.published}` : `Hindsight Pages not published (${receipt.unavailable})`,
+      payload: fields })).then(() => true, () => false);
     if (recorded || !receipt.generation_id) return;
     // A generation an agent may have read is disposable only once its id and digest are in its run's record.
     for (let attempt = 0; attempt < 3; attempt += 1) { // a background save in between makes this one retry
@@ -534,13 +535,11 @@ export async function prepareHindsightPagesTurnInput(input: {
         input.binding.runId].slice(-20) }).then(() => true, () => false)) break;
     }
   };
-  void start.background.then(result => input.log.info({ hindsightPages: { runId: input.binding.runId, box, background: result } }, "hindsight_pages.background"),
-    error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.background_failed"));
-  let decided: string | null | undefined;
-  return { finish(inTime) { // start_wait_ms is the controller's own time; the turn never waits for it (submit_wait_ms 0)
-    if (decided !== undefined) return decided;
-    void report({ ...start.receipt, submit_wait_ms: 0, ready_in_time: inTime,
-      ...(inTime ? {} : { offered: null, counts_as_7b_success: false, unavailable: start.receipt.unavailable ?? "first_turn_went_without" }) });
-    return decided = inTime ? start.turnInput : null;
-  } };
+  void published.then(async start => {
+    void start.background.then(result => input.log.info({ hindsightPages: { runId: input.binding.runId, box, background: result } }, "hindsight_pages.background"),
+      error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.background_failed"));
+    await (input.afterFirstInput ?? Promise.resolve()).catch(() => undefined);
+    await report({ ...start.receipt, guard_ms: guardMs });
+  }).catch(error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.report_failed"));
+  return refused ? (input.log.warn({ hindsightPages: { runId: input.binding.runId, box, refused } }, "hindsight_pages.guard_refused"), null) : HINDSIGHT_PAGES_LINE;
 }
