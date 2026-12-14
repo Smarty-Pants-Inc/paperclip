@@ -47,28 +47,50 @@ const CONTENT_REF_KEY = /^(?:ref|refs)$|(?:Ref|Refs)$/;
 /** A single identifier token, the shape of a discriminator value. */
 const IDENTIFIER_TOKEN = /^[A-Za-z][A-Za-z0-9_]*$/;
 /**
- * The exact paths where the native port, result normalization and blocker routing read a value
- * that no schema declares, as `field → [parent, grandparent]`. A value at one of these paths keeps
- * it: a single identifier token, or any value where `anyShape` is set. The same field name elsewhere
- * (a tool execution's `name`, an owner outside a blocker) is free text and is masked.
- * - `payload.category`: a provider notice category (paperclip-control-plane-port, provider.notice.recorded).
- * - `details[].name`: that notice's detail names (paperclip-control-plane-port, returnedCommentIds).
- * - `attentionRequests[].requestedCapability`: a legacy attention-request kind (result normalization).
- * - `blocker.owner.name`, any shape: the blocker owner that finalization resolves to a member for
- *   routing (native blocker owner resolution). Masking any part of it would misroute the blocker.
+ * A trusted position where a value keeps its value. The caller passes these only for values whose
+ * shape it knows (a structured result, a checkpoint, a typed event), as full paths from the
+ * redacted value's root; `[]` stands for any array element. `anyShape` keeps any string;
+ * otherwise only a single identifier token is kept.
  */
-type DiscriminatorPath = { parent: string; grandparent?: string; anyShape?: boolean };
-const DISCRIMINATOR_PATHS: ReadonlyMap<string, readonly DiscriminatorPath[]> = new Map([
-  ["category", [{ parent: "payload" }]],
-  ["name", [{ parent: "details" }, { parent: "owner", grandparent: "blocker", anyShape: true }]],
-  ["requestedCapability", [{ parent: "attentionRequests" }]],
-]);
+export type ProtectedExemption = { readonly path: readonly string[]; readonly anyShape?: boolean };
 
-function isDiscriminator(input: string, key: string | undefined, parentKey: string | undefined, grandparentKey: string | undefined) {
-  if (key === undefined || parentKey === undefined) return false;
-  return (DISCRIMINATOR_PATHS.get(key) ?? []).some((path) => path.parent === parentKey
-    && (path.grandparent === undefined || path.grandparent === grandparentKey)
-    && (path.anyShape === true || IDENTIFIER_TOKEN.test(input)));
+/**
+ * Positions in a structured run result that routing reads:
+ * - `blocker.owner.name`, any shape: the blocker owner that finalization resolves to a member;
+ * - `attentionRequests[].requestedCapability`: a legacy attention-request kind (result normalization).
+ */
+export function protectedResultExemptions(root: readonly string[]): ProtectedExemption[] {
+  return [
+    { path: [...root, "blocker", "owner", "name"], anyShape: true },
+    { path: [...root, "attentionRequests", "[]", "requestedCapability"] },
+  ];
+}
+
+/**
+ * Positions in a typed event's payload:
+ * - `run.result.proposed`: the payload is a structured result;
+ * - `provider.notice.recorded`: the notice `category` and its `details[].name`, which the native port compares.
+ */
+export function protectedEventExemptions(eventType: unknown, payloadRoot: readonly string[]): ProtectedExemption[] {
+  if (eventType === "run.result.proposed") return protectedResultExemptions(payloadRoot);
+  if (eventType === "provider.notice.recorded") {
+    return [{ path: [...payloadRoot, "category"] }, { path: [...payloadRoot, "details", "[]", "name"] }];
+  }
+  return [];
+}
+
+/** Positions in a native session checkpoint: its semantic result, and a governed wait's result and source event. */
+export function protectedCheckpointExemptions(snapshot: unknown): ProtectedExemption[] {
+  const sourceEvent = (snapshot as { governedWait?: { sourceEvent?: { eventType?: unknown } } } | null)?.governedWait?.sourceEvent;
+  return [
+    ...protectedResultExemptions(["semanticResult"]),
+    ...protectedResultExemptions(["governedWait", "result"]),
+    ...protectedEventExemptions(sourceEvent?.eventType, ["governedWait", "sourceEvent", "payload"]),
+  ];
+}
+
+function samePath(left: readonly string[], right: readonly string[]) {
+  return left.length === right.length && left.every((part, index) => part === right[index]);
 }
 
 /**
@@ -91,19 +113,21 @@ export function protectedOutputForms(texts: readonly string[]): string[] {
 /**
  * Free text and content references only. Typed protocol fields keep their values, and so does any
  * string that is exactly protocol vocabulary (a schema enum or const, such as a blocker scope) or a
- * single identifier token at one of the discriminator paths above.
+ * value at a trusted position the caller passed (see ProtectedExemption).
  */
-function redactProtectedValues<T>(input: T, values: readonly string[], key?: string, parentKey?: string, grandparentKey?: string): T {
+function redactProtectedValues<T>(input: T, values: readonly string[], key: string | undefined,
+  path: readonly string[], exemptions: readonly ProtectedExemption[]): T {
   if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key) && !CONTENT_REF_KEY.test(key))) return input;
   if (typeof input === "string") {
-    const discriminator = protocolEnumValues.has(input) || isDiscriminator(input, key, parentKey, grandparentKey);
-    return (discriminator ? input : replaceValues(input, values)) as T;
+    const kept = protocolEnumValues.has(input) || exemptions.some((exemption) => samePath(exemption.path, path)
+      && (exemption.anyShape === true || IDENTIFIER_TOKEN.test(input)));
+    return (kept ? input : replaceValues(input, values)) as T;
   }
-  // Array entries keep the array's own key and ancestors, so `details[].name` sees parent `details`.
-  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key, parentKey, grandparentKey)) as T;
+  // An array element keeps its array's key and adds `[]` to the path.
+  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key, [...path, "[]"], exemptions)) as T;
   if (!input || typeof input !== "object" || input instanceof Date) return input;
   return Object.fromEntries(Object.entries(input).map(([entryKey, entry]) =>
-    [entryKey, redactProtectedValues(entry, values, entryKey, key, parentKey)])) as T;
+    [entryKey, redactProtectedValues(entry, values, entryKey, [...path, entryKey], exemptions)])) as T;
 }
 
 function redactOutputSecretValues<T>(input: T, values: readonly string[], key?: string): T {
@@ -153,9 +177,10 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       protectedValues.push(...added);
       protectedValues.sort((a, b) => b.length - a.length);
     },
-    redact<T>(value: T, key?: string): T {
+    /** `exemptions`: trusted positions in `value` (see ProtectedExemption); none unless the caller knows its shape. */
+    redact<T>(value: T, key?: string, exemptions: readonly ProtectedExemption[] = []): T {
       return redactProtectedValues(
-        redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key), protectedValues, key);
+        redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key), protectedValues, key, [], exemptions);
     },
     // Hold only a suffix that could begin a secret. Separate buffers prevent
     // interleaved stdout/stderr from defeating matching across output chunks.
