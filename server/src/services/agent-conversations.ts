@@ -12,13 +12,14 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import type { NativeStatusDecision } from "./native-runtime/status-arbiter.js";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
   heartbeatRuns,
   issueComments,
+  issueRecoveryActions,
   issueTreeHolds,
   issueThreadInteractions,
   issues,
@@ -704,9 +705,20 @@ export async function heldConversationComments(
   // When both hold the message, the person is told both conditions.
   const chain = await conversationChainHold(db, agent);
   const limit = await conversationDeliveryHold(db, agent);
-  const hold = chain && limit ? { reason: chain.reason, message: `${chain.cause} ${limit.cause} Your message is saved and sends`
+  let hold = chain && limit ? { reason: chain.reason, message: `${chain.cause} ${limit.cause} Your message is saved and sends`
     + ` automatically once ${agent.name} reports through active managers again and the limit resets at 00:00 UTC.` } : chain ?? limit;
   if (!hold) return null;
+  // A cut turn's recovery step is a person's to take: never promise an
+  // automatic send while it is pending.
+  const [recovery] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+    inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);
+  if (recovery) {
+    const conditions = [...(chain ? [`${agent.name} reports through active managers again`] : []),
+      ...(limit ? ["the limit resets at 00:00 UTC"] : []), "the stopped turn's recovery above is resolved"];
+    hold = { reason: hold.reason, message: `${[chain?.cause, limit?.cause].filter(Boolean).join(" ")} Your message is saved.`
+      + ` It sends once ${conditions.join(" and ")}.` };
+  }
   const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
   return comments.length ? { hold, comments } : null;
 }

@@ -7,7 +7,10 @@ test.setTimeout(240_000);
 // A person's follow-up (BALSAM) waits behind a running turn. The turn is cut:
 // by a Pause, or by terminating a manager above the agent. Once the agent can
 // run again, BALSAM must still be answered, exactly once.
-const HOLD_REASON = /Alpha reports through Gamma, which is terminated\. Your message is saved and sends automatically/;
+const CHAIN_CAUSE = "Alpha reports through Gamma, which is terminated.";
+// The cut turn's recovery step is the person's to take, so no automatic send is promised.
+const HOLD_WITH_RECOVERY = "Alpha reports through Gamma, which is terminated. Your message is saved. It sends once Alpha"
+  + " reports through active managers again and the stopped turn's recovery above is resolved.";
 
 async function queueBehindRunningTurn(page: Page, request: APIRequestContext, chatPath: string, route: string) {
   await page.goto(route);
@@ -77,8 +80,9 @@ test("a follow-up waiting behind a turn that a broken reporting chain cuts says 
     const { chat, cutTurnId } = await queueBehindRunningTurn(page, request, f.chatPath, f.route);
     await json(await request.post(`/api/agents/${director.id}/terminate`, { data: {} }));
     await waitForCut(request, chat.id);
-    // BALSAM is still owed, and the chat says why it waits.
-    await expect(page.getByText(HOLD_REASON).first()).toBeVisible({ timeout: 20_000 });
+    // BALSAM is still owed, and the chat says why it waits and what it waits for.
+    await expect(page.getByText(HOLD_WITH_RECOVERY, { exact: true }).first()).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText(CHAIN_CAUSE).filter({ hasText: "sends automatically" })).toHaveCount(0);
     await patchAgent(manager.id, { reportsTo: null });
     await recordCutTurnOutcome(request, chat.id, cutTurnId);
     await expectBalsamAnsweredOnce(page, request, chat.id, agent.id);
