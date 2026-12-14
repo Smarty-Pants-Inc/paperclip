@@ -359,7 +359,7 @@ import {
   remoteRecoveryProbeReason, runnerStateRequestsFreshBootstrap,
 } from "./remote-runner-recovery-diagnostics.js";
 import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
-import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
+import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, withoutOwedRunnerClose, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
 import { emitStartupReuse, environmentStartupReuse } from "@paperclipai/adapter-utils/startup-reuse";
@@ -6601,6 +6601,18 @@ function moveNativeContinuityState(root: string, archiveRoot: string, extraEntri
  * (suspend, drain, shutdown) are claims of that one process. The caller must
  * separately prove that process stopped before it relies on this projection.
  */
+/** True when this root's controller journal belongs to `runId` and ends in a close no Runner answered. */
+function runnerdJournalOwesRunnerClose(root: string, runId: string): boolean {
+  try {
+    if (!isSafeNativeStateDirectory(root)) return false;
+    const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+      NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
+    return record(control.identity).runId === runId && withoutOwedRunnerClose(control) !== control;
+  } catch {
+    return false;
+  }
+}
+
 type SettledRunnerdProjection = { bytes: string; refused?: never } | { bytes?: never; refused: string };
 
 const LOCAL_RUNNER_LIFECYCLE_COMMANDS = new Set(["runner.suspend", "runner.drain", "runner.shutdown"]);
@@ -12549,6 +12561,28 @@ async function executePaperclipNativeSessionAttempt(
     await closingWarmNativeSessions.get(restartedOwnerScope);
     try { await detachReleasedWarmNativeSession(restartedOwner); }
     finally { forgetWarmNativeSession(restartedOwnerScope, restartedOwner); }
+  }
+  // A sandbox stopped outside this server keeps its allocation and its processes, but the idle
+  // owner's close reached a Runner that could not answer: the durable journal still owes that close.
+  // The cached session no longer speaks for the Runner. Detach it locally, as a restart would, so the
+  // warm recovery below proves the Runner (alive and adopted, or gone) and completes the owed close
+  // before the conversation resumes. Never suspend from here.
+  const owingOwner = warmNativeSessions.get(restartedOwnerScope);
+  if (canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
+    && input.execution.session.lifecyclePolicy.mode === "warm"
+    && owingOwner && !owingOwner.released && !owingOwner.busy && !owingOwner.preparingRunId
+    && !owingOwner.instructionPreparationRunId && !owingOwner.closeOnReleaseReason
+    && owingOwner.runId !== input.execution.binding.runId
+    && owingOwner.companyId === input.execution.binding.companyId
+    && owingOwner.environmentId === restartedTarget.environmentId
+    && owingOwner.providerLeaseId === restartedTarget.sandboxLeaseAcquisition?.providerLeaseId
+    && runnerdJournalOwesRunnerClose(scopedRunnerdStateRoot(input.execution), owingOwner.runId)) {
+    if (owingOwner.idleTimer !== null) clearTimeout(owingOwner.idleTimer);
+    await closingWarmNativeSessions.get(restartedOwnerScope);
+    await input.onLog?.("stdout", "[paperclip-runner] This conversation's sandbox stopped while its warm Runner was idle, "
+      + "before the Runner received its close. Verifying that Runner before the conversation resumes.\n");
+    try { await detachReleasedWarmNativeSession(owingOwner); }
+    finally { forgetWarmNativeSession(restartedOwnerScope, owingOwner); }
   }
   let otherSandboxPredecessorEnded = false;
   if (canRecoverWarmOwner && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote"
