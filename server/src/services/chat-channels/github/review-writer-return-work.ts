@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatActions, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { logger } from "../../../middleware/logger.js";
 import { githubReviewReturnRead, type GitHubReviewReturnReadResult } from "../../chat-github-client.js";
@@ -10,7 +10,7 @@ import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "../../native-runtime/native-run-pa
 import { revalidateReturn } from "./review-writer-return-revalidate.js";
 import {
   REVIEW_RETURN_CONTEXT_KEY, REVIEW_RETURN_MAX_ATTEMPTS, REVIEW_RETURN_WAKE_REASON, REVIEW_WRITER_RETURN_KIND,
-  annotateReviewReturn, isReviewReturnOpen, readReviewReturnAdmissionError, reviewReturnWakeKey,
+  annotateReviewReturn, isReviewReturnDelivered, isReviewReturnOpen, readReviewReturnAdmissionError, reviewReturnWakeKey,
   settleReviewReturn, throwReviewReturnDecision,
   type ReviewReturnResult, type ReviewReturnRow, type ReviewReturnTerminalReason,
 } from "./review-writer-return.js";
@@ -61,7 +61,8 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
       if (accepted) {
         const state = result.noticeOnly === true || (result.included ?? 0) === 0 ? "notice_only"
           : (result.included ?? 0) < (result.total ?? 0) ? "delivered_partial" : "delivered_full";
-        await settleReviewReturn(db, row, { state, acceptedAt: new Date(accepted.createdAt).toISOString(), acknowledged: "unknown" });
+        await settleReviewReturn(db, row, { state, acceptedAt: new Date(accepted.createdAt).toISOString(),
+          acknowledged: "unknown", followUp: "pending", nextAttemptAt: later(POLL_ADMITTED_MS) });
         logger.info({ returnId: row.id, runId: run.id, state }, "review return delivered");
         return;
       }
@@ -75,6 +76,58 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
     if (run.errorCode === NATIVE_RUN_PAYLOAD_TOO_LARGE && !result.halfBudget)
       return readmit(row, "payload_too_large", { halfBudget: true }, false);
     return readmit(row, `run_${run.status}`);
+  }
+
+  /**
+   * After delivery: once the delivering run ends, record whether its accepted
+   * result cites `review-return:<id>` (acknowledged; otherwise unknown, never
+   * inferred). A run that ended after acceptance without success gets one
+   * continuation, unless the task already has a successor run; if that fails
+   * too the ledger stops and the task's own watchdog owns it.
+   */
+  async function followUp(row: ReviewReturnRow) {
+    const result = row.result!;
+    const runIds = [result.runId, result.continuationRunId].filter((id): id is string => typeof id === "string");
+    const runs = runIds.length ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, row.companyId), inArray(heartbeatRuns.id, runIds))) : [];
+    if (runs.some(run => !isHeartbeatRunTerminalStatus(run.status)))
+      return annotateReviewReturn(db, row, { nextAttemptAt: later(POLL_ADMITTED_MS) });
+    const [cited] = runIds.length ? await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, row.companyId), inArray(heartbeatRunEvents.runId, runIds),
+      eq(heartbeatRunEvents.eventType, "run.result.accepted"),
+      sql`(jsonb_path_exists(${heartbeatRunEvents.payload}, '$.prpEvent.payload.result.evidence[*].ref ? (@ starts with $ref)',
+            jsonb_build_object('ref', ${`review-return:${row.id}`}::text))
+        or jsonb_path_exists(${heartbeatRunEvents.payload}, '$.prpEvent.payload.result.completionClaim.criteria[*].evidenceRefs[*] ? (@ starts with $ref)',
+            jsonb_build_object('ref', ${`review-return:${row.id}`}::text)))`,
+    )).limit(1) : [];
+    const delivering = runs.find(run => run.id === result.runId);
+    const failed = delivering && delivering.status !== "succeeded";
+    if (cited || !failed || result.continuationRunId || !result.owner)
+      return annotateReviewReturn(db, row, { acknowledged: cited ? "yes" : "unknown", followUp: "done",
+        ...(failed && result.continuationRunId ? { continuation: "attempted" } : {}), nextAttemptAt: null });
+    // One continuation, unless the task already continues in a successor run.
+    const [successor] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, row.companyId),
+      sql`(${heartbeatRuns.nativeIssueId} = ${result.owner.issueId} or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${result.owner.issueId})`,
+      sql`${heartbeatRuns.createdAt} > ${delivering!.createdAt}`,
+    )).limit(1);
+    if (successor) return annotateReviewReturn(db, row, { acknowledged: "unknown", followUp: "done", continuation: "task_successor",
+      continuationRunId: successor.id, nextAttemptAt: null });
+    const readiness = await issueExecutionReadiness(db, { companyId: row.companyId, issueId: result.owner.issueId, agentId: result.owner.agentId });
+    if (!readiness.ready) return annotateReviewReturn(db, row, { nextAttemptAt: later(PARK_MS) });
+    const run = await options.heartbeat.wakeup(result.owner.agentId, {
+      source: "automation", triggerDetail: "system", reason: "github_review_return_continuation",
+      idempotencyKey: `github-review-return-continuation:${row.id}`,
+      requestedByActorType: "system", requestedByActorId: "github-review-return",
+      payload: { issueId: result.owner.issueId, returnId: row.id },
+      contextSnapshot: { issueId: result.owner.issueId, taskKey: result.owner.issueId, wakeReason: "github_review_return_continuation",
+        reviewReturnContinuation: { returnId: row.id, previousRunId: result.runId } },
+      issueStateGuard: { assigneeAgentId: result.owner.agentId, statuses: ["todo", "in_progress", "in_review"] },
+    }).catch((error: unknown) => { logger.warn({ err: error, returnId: row.id }, "review return continuation not admitted"); return null; });
+    const continuationRunId = (run as { id?: string } | null)?.id ?? null;
+    return annotateReviewReturn(db, row, continuationRunId
+      ? { continuationRunId, continuation: "admitted", nextAttemptAt: later(POLL_ADMITTED_MS) }
+      : { acknowledged: "unknown", followUp: "done", continuation: "not_admitted", nextAttemptAt: null });
   }
 
   async function readmit(row: ReviewReturnRow, reason: string, extra: Partial<ReviewReturnResult> = {}, counts = true) {
@@ -192,6 +245,7 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
 
   async function processOne(row: ReviewReturnRow) {
     const state = row.result?.state;
+    if (isReviewReturnDelivered(state) && row.result?.followUp === "pending") return followUp(row);
     if (!isReviewReturnOpen(state)) return;
     if (state === "admitted" || state === "sealed") return reconcileRun(row);
     if (Date.parse(row.payload.expiresAt) <= Date.now()) return end(row, "expired");
@@ -200,16 +254,18 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
 
   const openRows = and(
     eq(chatActions.kind, REVIEW_WRITER_RETURN_KIND),
-    eq(chatActions.status, "received"),
-    sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
+    or(
+      and(eq(chatActions.status, "received"), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`),
+      // Delivered rows follow their run to record acknowledgment and continuation.
+      and(eq(chatActions.status, "processed"), sql`${chatActions.result}->>'followUp' = 'pending'`),
+    ),
   );
 
   return {
     async sweepPending(signal?: AbortSignal) {
-      const now = new Date().toISOString();
       const candidates = await db.select({ id: chatActions.id }).from(chatActions).where(and(openRows,
-        sql`coalesce((${chatActions.result}->>'nextAttemptAt')::timestamptz, now()) <= ${now}::timestamptz`,
-        sql`coalesce((${chatActions.result}->>'leaseExpiresAt')::timestamptz, now() - interval '1 second') < ${now}::timestamptz`,
+        sql`coalesce((${chatActions.result}->>'nextAttemptAt')::timestamptz, now()) <= now()`,
+        sql`coalesce((${chatActions.result}->>'leaseExpiresAt')::timestamptz, now() - interval '1 second') < now()`,
       )).orderBy(asc(chatActions.createdAt)).limit(25);
       let examined = 0;
       for (const candidate of candidates) {
@@ -218,7 +274,7 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
         const [claimed] = await db.update(chatActions).set({
           result: sql`${chatActions.result} || ${JSON.stringify({ leaseExpiresAt: later(LEASE_MS) })}::jsonb`,
         }).where(and(eq(chatActions.id, candidate.id), openRows,
-          sql`coalesce((${chatActions.result}->>'leaseExpiresAt')::timestamptz, now() - interval '1 second') < ${now}::timestamptz`,
+          sql`coalesce((${chatActions.result}->>'leaseExpiresAt')::timestamptz, now() - interval '1 second') < now()`,
         )).returning();
         if (!claimed) continue;
         examined++;
