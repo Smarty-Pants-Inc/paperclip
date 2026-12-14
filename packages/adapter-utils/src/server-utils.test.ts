@@ -4408,17 +4408,24 @@ describe("wake continuation comment ownership", () => {
         { id: "comment-a", body: "Repeat body" },
         { id: "comment-b", body: "Repeat body" },
         { id: "comment-edited", body: "Edited current body" },
+        // tracker #25803: the wake's inline copy of a long comment is cut; the continuation holds it whole.
+        { id: "comment-long", body: "Long page start", bodyTruncated: true },
+        { id: "comment-long-edited", body: "Long page, edited start", bodyTruncated: true },
       ],
-      commentWindow: { requestedCount: 3, includedCount: 3, missingCount: 0 },
+      commentWindow: { requestedCount: 5, includedCount: 5, missingCount: 0 },
       fallbackFetchNeeded: false,
       executionContinuation: continuation([
         message("comment-a", "Repeat body"),
         message("comment-edited", "Original body"),
+        message("comment-long", "Long page start and the rest of the page"),
+        message("comment-long-edited", "Long page start and the rest of the page"),
       ]),
     });
     expect(prompt).toContain("comment-b");
     expect(prompt).toContain("comment-edited");
     expect(prompt).not.toContain("comment-a at");
+    expect(prompt).not.toContain("comment-long at");
+    expect(prompt).toContain("comment-long-edited at");
   });
 
   it("tells a fresh retry attempt where the retained prior workspace and its edits are", () => {
