@@ -182,8 +182,11 @@ async function runReleaseDrain(
     // A card read is not delivery proof for its person's source comment.
     const sourceCommentId = readNonEmptyString(candidate.payload.sourceCommentId);
     const interactionIds = candidate.payload.interactionIds;
+    // An answer steered into an earlier run is proven against that run, whatever this run's outcome.
+    const steeredTarget = parseObject(parseObject(candidate.payload.queuedSteeringReservations)[
+      String(candidate.payload.interactionId)]).targetRunId;
     if (
-      run.status === "succeeded" &&
+      (run.status === "succeeded" || (typeof steeredTarget === "string" && steeredTarget !== run.id)) &&
       run.agentId === issue.assigneeAgentId && candidate.agentId === run.agentId &&
       run.contextSnapshot.issueId === issue.id && !candidate.authorizedFailedChatRetry &&
       candidate.payload.mutation === "interaction" &&

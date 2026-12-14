@@ -148,7 +148,9 @@ async function hasSucceededQuestionSteer(db: Pick<Db, "select">, interaction: In
   if (!answer) return false;
   const payload = record(scope?.payload), context = record(payload._paperclipWakeContext), source = scope?.parkedSource;
   const supplied = record(record(payload.queuedSteeringReservations)[id]);
-  if (scope && (typeof supplied.queueId !== "string" || supplied.targetRunId !== scope.runId)) return false;
+  // A release proves the answer against the run it was steered into, which need not be the run releasing now: an
+  // earlier wake can be promoted between them. A parked chat source stays bound to the finishing run.
+  if (scope && (typeof supplied.queueId !== "string" || (source && supplied.targetRunId !== scope.runId))) return false;
   const only = (value: unknown, entry: string) => value == null || (Array.isArray(value) && value.every(item => item === entry));
   if (source && (interaction.sourceCommentId !== source.commentId || context.interactionId !== id || payload.queuedCommentInterrupt ||
     context.source !== "issue.interaction.respond" || context.wakeReason !== "issue_commented" || context.wakeReasons !== undefined ||
@@ -167,7 +169,7 @@ async function hasSucceededQuestionSteer(db: Pick<Db, "select">, interaction: In
     .innerJoin(issues, and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId)))
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "succeeded"),
-      sql`${heartbeatRuns.id}::text = (${reservation})->>'targetRunId'`, scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined))
+      sql`${heartbeatRuns.id}::text = (${reservation})->>'targetRunId'`, source && scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined))
     .innerJoin(heartbeatRunEvents, and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId),
       eq(heartbeatRunEvents.runId, heartbeatRuns.id), eq(heartbeatRunEvents.eventType, "item.started"),
       sql`${heartbeatRunEvents.sourceEventId} is not null and ${heartbeatRunEvents.sourceSeq} is not null
