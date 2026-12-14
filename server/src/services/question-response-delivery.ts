@@ -594,7 +594,7 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
     }
   }
   const dispatched = Boolean(run.resultJson?.firstTurnDispatchCommitted || receipt.runId === run.id);
-  const canInherit = run.status !== "cancelled" && !run.resultJson?.personStop && !dispatched;
+  const canInherit = (run.status !== "cancelled" || preProviderDeferral(run.resultJson)) && !run.resultJson?.personStop && !dispatched;
   const rows = await tx.update(delivery).set({ status: "held", attemptCount: nextGeneration, updatedAt: new Date(),
     authorizingReceiptId: canInherit ? sql`case when ${delivery.deliveryMode} <> 'steered' then ${delivery.authorizingReceiptId} end` : null,
     targetTurnId: null, heldAt: sql`case when ${dispatched} or ${delivery.deliveryMode} = 'steered'
@@ -647,12 +647,21 @@ async function reserve(tx: Store, target: Target, userId: string, receiptId: str
   return projectRun(tx, target, rows);
 }
 
+/** The system's expected wait for a resource (a busy workspace or directory, shared credentials, a provider
+ * limit) before any provider work: the run is cancelled only so its bounded retry can take its place. */
+function preProviderDeferral(result: Record<string, unknown> | null | undefined) {
+  const cancellation = record(record(result).cancellation);
+  return record(record(result).executionRecovery).providerWorkStarted === false && cancellation.expected === true &&
+    record(cancellation.initiator).type === "system";
+}
+
 async function inherit(tx: Store, target: Target, predecessorId: string) {
   const [prior] = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
     sealedRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}#>>'{firstTurnQueuedInput,runId}'` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, target.companyId),
       eq(heartbeatRuns.id, predecessorId), eq(heartbeatRuns.agentId, target.agentId))).for("update");
-  if (!prior || prior.status === "cancelled" || prior.resultJson?.personStop || prior.resultJson?.firstTurnDispatchCommitted ||
+  if (!prior || (prior.status === "cancelled" && !preProviderDeferral(prior.resultJson)) || prior.resultJson?.personStop ||
+      prior.resultJson?.firstTurnDispatchCommitted ||
       prior.sealedRunId === prior.id) return;
   const rows = await tx.update(delivery).set({ targetRunId: target.runId, status: "reserved", attemptCount: nextGeneration, updatedAt: new Date() })
     .where(and(scoped(target), owed, eq(delivery.targetRunId, predecessorId), eq(delivery.deliveryMode, "coalesced"),

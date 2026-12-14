@@ -124,6 +124,23 @@ describe("Stop-held question answers", () => {
     expect((await f.start(stop ? (await f.send()).id : scheduled.run.id))?.split(word)).toHaveLength(2);
   });
 
+  it("a pre-provider resource wait's retry takes the Send's held answer", async () => {
+    const f = await stopped("OSAGE");
+    const first = await f.send();
+    await db.update(issues).set({ executionRunId: first.id }).where(eq(issues.id, f.issueId));
+    // A busy shared workspace defers the run before any provider work, as the scheduler records it.
+    const now = new Date();
+    await db.update(runs).set({ status: "cancelled", errorCode: "workspace_busy", finishedAt: now, resultJson: {
+      executionRecovery: { kind: "workspace_wait", providerWorkStarted: false },
+      cancellation: { source: "control_plane", expected: true, initiator: { type: "system" },
+        reason: "Waiting for the shared project workspace", recordedAt: now.toISOString() } } }).where(eq(runs.id, first.id));
+    const scheduled = await heartbeatService(db).scheduleBoundedRetry(first.id, { now, retryReason: "workspace_busy",
+      wakeReason: "workspace_busy_retry", maxAttempts: 1, delayMs: 0 });
+    expect(scheduled.outcome).toBe("scheduled");
+    if (scheduled.outcome !== "scheduled" || !scheduled.run) throw new Error("missing retry");
+    expect((await f.start(scheduled.run.id))?.split("OSAGE")).toHaveLength(2);
+  });
+
   it.each([false, true])("5: capacity successor takes the undelivered reservation (Stop retry: %s)", async stop => {
     const f = await stopped(stop ? "SPARK" : "EMBER");
     const first = await f.send();
