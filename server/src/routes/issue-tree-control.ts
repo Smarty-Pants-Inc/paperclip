@@ -198,7 +198,7 @@ export function issueTreeControlRoutes(
             // A Pause of a live Pi turn ends only that turn, as Stop does, so
             // the run keeps its session; the hold stops further work.
             const turnStopped = result.hold.mode === "pause"
-              && await stopTaskPauseTurn(db, heartbeatRunId, req.actor.userId ?? null).catch(() => false);
+              && await stopTaskPauseTurn(db, heartbeatRunId, req.actor.userId ?? null, result.hold.id).catch(() => false);
             if (!turnStopped) await heartbeat.cancelRun(
               heartbeatRunId,
               `Cancelled by a user's subtree ${result.hold.mode}`,

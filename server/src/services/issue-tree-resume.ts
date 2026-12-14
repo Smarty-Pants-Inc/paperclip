@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, ne, sql } from "drizzle-orm";
+import { and, asc, eq, gt, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueTreeHolds, issues, type Db } from "@paperclipai/db";
 import { isUniqueViolation } from "../db-errors.js";
 import { logActivity } from "./activity-log.js";
@@ -48,6 +48,11 @@ function activity(db: Db, companyId: string, actor: ResumeActor, action: string,
   });
 }
 
+/** A run the pause cancelled, or one whose live turn the pause stopped (it ends through its result). */
+function resumableRunStatus() {
+  return or(eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.resultJson} ? 'treeHoldTurnStop'`);
+}
+
 /** Compare-and-set the run's resume record. Only the writer that wins dispatches. */
 async function setResumeState(db: Db, input: {
   companyId: string; runId: string; next: Record<string, unknown>; expectedClaimedAt?: string | null;
@@ -62,7 +67,7 @@ async function setResumeState(db: Db, input: {
     const [row] = await tx.update(heartbeatRuns).set({
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ treeHoldResume: input.next })}::jsonb`,
     }).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
-      eq(heartbeatRuns.status, "cancelled"), guard)).returning({ id: heartbeatRuns.id });
+      resumableRunStatus(), guard)).returning({ id: heartbeatRuns.id });
     return Boolean(row);
   });
 }
@@ -196,7 +201,7 @@ export async function resumeIfPauseAlreadyReleased(db: Db, input: {
 }
 
 function pendingResumePredicate(staleBefore: Date) {
-  return and(eq(heartbeatRuns.status, "cancelled"),
+  return and(resumableRunStatus(),
     sql`${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`,
     sql`(${heartbeatRuns.resultJson}->'treeHoldResume'->>'claimedAt')::timestamptz <= ${staleBefore.toISOString()}::timestamptz`);
 }
@@ -204,7 +209,7 @@ function pendingResumePredicate(staleBefore: Date) {
 /** True while a claimed resume has no durable receipt yet. */
 export async function hasPendingPauseResume(db: Db) {
   const [row] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .where(sql`${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`)
+    .where(and(resumableRunStatus(), sql`${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`))
     .limit(1);
   return Boolean(row);
 }

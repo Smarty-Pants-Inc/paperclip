@@ -1296,8 +1296,10 @@ export function issueTreeControlService(db: Db) {
       eq(heartbeatRuns.companyId, companyId),
       sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
     )).orderBy(sql`${heartbeatRuns.createdAt} desc`).limit(1);
-    if (!run || run.status !== "cancelled" || !run.finishedAt || run.agentId !== issue.assigneeAgentId
-      || run.resultJson?.treeHoldResume !== undefined) return null;
+    // A pause that stopped only the live turn leaves a run that ended through its result.
+    const turnStopHoldId = (run?.resultJson?.treeHoldTurnStop as { holdId?: unknown } | undefined)?.holdId;
+    if (!run || (run.status !== "cancelled" && typeof turnStopHoldId !== "string") || !run.finishedAt
+      || run.agentId !== issue.assigneeAgentId || run.resultJson?.treeHoldResume !== undefined) return null;
     // Only a cancellation recorded while a covering pause was active is owed.
     const activeAtCancellation = and(
       eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.mode, "pause"),
@@ -1321,9 +1323,10 @@ export function issueTreeControlService(db: Db) {
         ? await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(eq(issueTreeHolds.id, suppressedBy),
           eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.mode, "pause"))).limit(1)
         : await memberHold();
-    } else if (readRunCancellation(run.resultJson)?.source === "operator") {
-      // A Stop is owed only when the pause snapshot named the stopped run.
+    } else if (run.status !== "cancelled" || readRunCancellation(run.resultJson)?.source === "operator") {
+      // A Stop, or a pause's turn stop, is owed only when the pause snapshot named the stopped run.
       [hold] = await memberHold(run.id);
+      if (run.status !== "cancelled" && hold?.id !== turnStopHoldId) hold = undefined;
     }
     if (!hold) return null;
     if (await getActivePauseHoldGate(companyId, issueId)) return null;

@@ -43,9 +43,14 @@ function isLivePiRun(run: typeof heartbeatRuns.$inferSelect) {
  * controller takes the interrupt through the person-Stop delivery (and cancels the run itself if it
  * cannot confirm it). True means the turn stop was taken: the caller must not cancel the run.
  */
-export async function stopTaskPauseTurn(db: Db, runId: string, userId: string | null): Promise<boolean> {
+export async function stopTaskPauseTurn(db: Db, runId: string, userId: string | null, holdId: string): Promise<boolean> {
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   if (!run || !isLivePiRun(run) || !await readActiveNativeTurn(db, run.companyId, run.id)) return false;
+  // Resume restarts the work this pause interrupted (issue-tree-resume.ts). The run ends through its
+  // result, not cancelled, so it names the hold that stopped its turn. A cancelled run ignores the mark.
+  await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+    ${JSON.stringify({ treeHoldTurnStop: { holdId } })}::jsonb` })
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")));
   if (!crossProcessWorkEnabled()) return stopPauseTurn(db, run);
   const admitted = await admitPersonStop(db, run, { pressedAt: new Date().toISOString(), userId, requestId: null });
   if (admitted.kind !== "turn") return false;
