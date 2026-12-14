@@ -17,15 +17,15 @@ type Run = { companyId: string; runId: string };
 
 /** The live caller may reserve again only after the same preparing owner won
  * this transaction. Recovery never grants permission to dispatch or retry. */
-export function abortUnpublishedReplacement(db: Db, input: Run) {
-  return settleUnpublished(db, input, true);
+export function abortUnpublishedReplacement(db: Db, input: Run, failedCheck?: string) {
+  return settleUnpublished(db, input, true, failedCheck);
 }
 
 export function reconcileUnpublishedReplacement(db: Db, input: Run) {
   return settleUnpublished(db, input, false);
 }
 
-async function settleUnpublished(db: Db, { companyId, runId }: Run, live: boolean): Promise<boolean> {
+async function settleUnpublished(db: Db, { companyId, runId }: Run, live: boolean, failedCheck?: string): Promise<boolean> {
   const expected = await findClaimedReplacement(db, companyId, runId);
   if (!expected || expected.workspacePublished) return false;
   return db.transaction(async transaction => {
@@ -87,7 +87,8 @@ async function settleUnpublished(db: Db, { companyId, runId }: Run, live: boolea
     await tx.update(executionWorkspaces).set({
       metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,writerRunId}', 'null'::jsonb)`, updatedAt: now,
     }).where(eq(executionWorkspaces.id, workspace.id));
-    await writeOperatorReplacement(tx, current, { ...move, phase: "blocked", reason: "unpublished_replacement" }, live ? owner : undefined);
+    await writeOperatorReplacement(tx, current, { ...move, phase: "blocked", reason: "unpublished_replacement",
+      ...(failedCheck ? { failedCheck } : {}) }, live ? owner : undefined);
     await notifyEnvironmentCleanup(tx, { companyId, runId, leaseId: target?.id });
     return true;
   });

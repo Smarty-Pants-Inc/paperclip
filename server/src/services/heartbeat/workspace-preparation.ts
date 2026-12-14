@@ -226,8 +226,13 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
     await rejectPendingReplacement(db, input.replacement.move, "reservation_not_taken");
     return prepared;
   } catch (error) {
+    // Only a code-shaped message goes on the receipt; free text stays in the server log.
+    const message = error instanceof Error ? error.message : String(error);
+    const failedCheck = /^[a-z][a-z0-9_]{2,95}$/.test(message) ? message : "unclassified";
+    logger.warn({ runId: scope.runId, requestId: input.replacement.move.requestId, failedCheck, err: error },
+      "Operator replacement refused before publication");
     const { abortUnpublishedReplacement } = await import("../operator-replacement-abort.js");
-    if (!await abortUnpublishedReplacement(db, scope)) {
+    if (!await abortUnpublishedReplacement(db, scope, failedCheck)) {
       const { reconcileOperatorReplacement } = await import("../operator-replacement-recovery.js");
       await reconcileOperatorReplacement(db, scope);
       throw error;

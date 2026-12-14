@@ -64,6 +64,8 @@ export type OperatorReplacement = ReplacementBoots & {
   targetCheckpoint?: { runId: string; ack: number; identityDigest: string; driverSessionId: string; checkpointDigest: string };
   recoveryRunId?: string;
   reason?: string;
+  /** The check that refused an unpublished move: an error code, or "unclassified". */
+  failedCheck?: string;
   noTurn?: ReplacementNoTurn;
 };
 
@@ -87,8 +89,8 @@ export function readOperatorReplacement(value: unknown): OperatorReplacement | n
 }
 
 export function publicReplacementReceipt(move: OperatorReplacement) {
-  const { requestId, issueId, sourceLeaseId, phase, runId, targetLeaseId, reason } = move;
-  return { requestId, issueId, sourceLeaseId, phase, runId, targetLeaseId, reason,
+  const { requestId, issueId, sourceLeaseId, phase, runId, targetLeaseId, reason, failedCheck } = move;
+  return { requestId, issueId, sourceLeaseId, phase, runId, targetLeaseId, reason, ...(failedCheck ? { failedCheck } : {}),
     recoveryPending: Boolean(move.recoveryRunId), publicationPending: Boolean(move.publicationPending) };
 }
 
