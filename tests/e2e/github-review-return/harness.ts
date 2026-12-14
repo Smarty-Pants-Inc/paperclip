@@ -340,7 +340,11 @@ const gatewayProtocol = () => {
 };
 const gatewayProvider = () => (gatewayProtocol() === "messages" ? "anthropic" : "openai");
 const runnerReady = new Set<string>();
-/** The writer that registered the PR becomes a `paperclip_runner` agent afterwards. */
+/**
+ * The writer that registered the PR becomes a `paperclip_runner` agent afterwards, bound to the gateway connection.
+ * A run resolves its AI account from the agent's `runtimeConfig.aiConnection`. Without that binding the native
+ * provider gets no connection and Codex falls back to its own default endpoint with no key.
+ */
 export async function useRunnerWriter(stack: Stack) {
   const model = process.env.HARNESS_MODEL_ID!;
   if (!runnerReady.has(stack.companyId)) {
@@ -354,6 +358,11 @@ export async function useRunnerWriter(stack: Stack) {
   const config = process.env.HARNESS_WRITER_ADAPTER_CONFIG
     ? JSON.parse(process.env.HARNESS_WRITER_ADAPTER_CONFIG)
     : { provider: "pi_rpc", model: `${gatewayProvider()}/${model}`, piRpcThinkingLevel: process.env.HARNESS_THINKING ?? "high" };
+  const [grant] = await stack.db`select g.id as grant_id, c.id as connection_id from tool_connections c
+    join connection_grants g on g.connection_id = c.id and g.company_id = c.company_id
+    where c.company_id=${stack.companyId} and c.connection_purpose = 'ai' order by c.created_at desc, g.id limit 1`;
+  if (!grant) throw new Error("precondition failed: no AI connection grant for the writer");
+  const aiConnection = { provider: gatewayProvider(), method: "api_key", mode: "shared", connectionId: grant.connection_id, grantId: grant.grant_id };
   await stack.db`update agents set adapter_type='paperclip_runner', adapter_config=${stack.db.json(config)},
-    runtime_config=${stack.db.json({ heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } })} where id=${stack.writer}`;
+    runtime_config=${stack.db.json({ heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 }, aiConnection })} where id=${stack.writer}`;
 }
