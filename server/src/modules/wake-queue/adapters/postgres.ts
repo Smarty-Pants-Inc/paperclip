@@ -288,7 +288,22 @@ async function insertIssueRun(tx: Db, seed: typeof heartbeatRuns.$inferInsert, c
       !(await undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, [continuation.commentId], continuation.userId)).length) {
     continuation = undefined;
   }
-  const [run] = await tx.insert(heartbeatRuns).values(seed).returning();
+  // Stamp the current conversation generation under the caller's issue lock before inserting the run
+  // and reserving held answers, so post-/new sends from the conversation outbox match the new session.
+  let effectiveSeed = seed;
+  if (issueId && typeof contextSnapshot?.conversationSessionGeneration !== "number") {
+    const [chat] = await tx.select({
+      conversationAgentId: issues.conversationAgentId,
+      conversationSessionGeneration: issues.conversationSessionGeneration,
+    }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (chat?.conversationAgentId) {
+      effectiveSeed = {
+        ...seed,
+        contextSnapshot: { ...contextSnapshot, conversationSessionGeneration: chat.conversationSessionGeneration },
+      };
+    }
+  }
+  const [run] = await tx.insert(heartbeatRuns).values(effectiveSeed).returning();
   if (issueId && run.retryOfRunId && !continuation) {
     await answerCustody.inherit(tx, { companyId, issueId, agentId, runId: run.id }, run.retryOfRunId);
   }

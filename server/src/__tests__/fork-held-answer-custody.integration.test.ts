@@ -417,6 +417,73 @@ describe("Stop-held question answers", () => {
     expect((await f2.start(gen1Run2.id)) ?? "").not.toContain("SASSAFRAS");
   });
 
+  it("7c: an ordinary post-/new Chat Send through the real outbox stamps generation under the issue lock and delivers a new-session held answer", async () => {
+    const { deliverConversationComments, prepareConversationTurn } = await import("../services/agent-conversations.js");
+    const f = await stopped("BOXWOOD", { chat: true });
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.agentId));
+    // Advance conversation session to generation 1 via /new.
+    const [resetComment] = await db.insert(issueComments).values({
+      companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.userId, body: "/new",
+      createdAt: new Date(Date.now() - 10_000),
+    }).returning();
+    const [resetWake] = await db.insert(wakes).values({
+      companyId: f.companyId, agentId: f.agentId, source: "issue", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: f.userId, payload: { issueId: f.issueId, commentId: resetComment.id },
+    }).returning();
+    const [resetRun] = await db.insert(runs).values({
+      companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, wakeupRequestId: resetWake.id, status: "running",
+      responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId, wakeCommentId: resetComment.id, conversationSessionGeneration: 0 },
+    }).returning();
+    const prepared = await prepareConversationTurn(db, resetRun);
+    expect(prepared.reset).toBe(true);
+    await db.update(runs).set({ status: "succeeded", finishedAt: new Date(), contextSnapshot: prepared.context }).where(eq(runs.id, resetRun.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    // Ask and Stop-hold a brand new question in generation 1.
+    const [gen1Source] = await db.insert(runs).values({
+      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, status: "succeeded",
+      contextSnapshot: { issueId: f.issueId, conversationSessionGeneration: 1 },
+    }).returning();
+    const afterBoundary = new Date(resetComment.createdAt.getTime() + 1_000);
+    const [gen1Card] = await db.insert(issueThreadInteractions).values({
+      companyId: f.companyId, issueId: f.issueId, createdByAgentId: f.agentId, kind: "ask_user_questions", status: "answered",
+      sourceRunId: gen1Source.id, resolvedByUserId: f.userId, createdAt: afterBoundary, resolvedAt: afterBoundary,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Post-reset word?", selectionMode: "single", options: [] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: "LINDEN" }], summaryMarkdown: "Post-reset word? LINDEN" },
+    }).returning();
+    const [gen1StopRun] = await db.insert(runs).values({
+      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, runtimeMode: "native", nativeIssueId: f.issueId,
+      status: "cancelled", contextSnapshot: { issueId: f.issueId, conversationSessionGeneration: 1 },
+      resultJson: { personStop: { userId: f.userId, requestedAt: new Date(afterBoundary.getTime() + 1_000).toISOString() } },
+    }).returning();
+    await db.insert(deliveries).values({
+      ...questionResponseDeliveryValues(gen1Card as unknown as AskUserQuestionsInteraction),
+      status: "reserved", deliveryMode: "steered", targetRunId: gen1StopRun.id,
+    });
+    await settleProviderReturnedStopInput(db, gen1StopRun, [gen1Card.id]);
+    // Keep the agent's single concurrency slot busy on an unrelated task so the real outbox admits a queued run without spawning a process.
+    await db.insert(runs).values({
+      companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+      status: "running", startedAt: new Date(), contextSnapshot: { wakeReason: "test_busy_slot" },
+    });
+    // Ordinary Send in generation 1 delivered through the real conversation outbox (no hand-supplied conversationSessionGeneration).
+    const [sentComment] = await db.insert(issueComments).values({
+      companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.userId,
+      origin: "comment", clientRequestId: id(), body: "Carry on in the new session",
+    }).returning();
+    const [chatIssue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await deliverConversationComments(db, chatIssue, heartbeatService(db).wakeup)).toBe("delivered");
+    const [admittedWake] = await db.select().from(wakes).where(and(eq(wakes.companyId, f.companyId),
+      eq(wakes.idempotencyKey, `conversation-comment:${sentComment.id}`)));
+    expect(admittedWake?.runId).toBeTruthy();
+    const [admittedRun] = await db.select().from(runs).where(eq(runs.id, admittedWake!.runId!));
+    expect(admittedRun.contextSnapshot?.conversationSessionGeneration).toBe(1);
+    expect(admittedRun.contextSnapshot?.stopHeldAnswerIds).toEqual([gen1Card.id]);
+    const opening = await f.start(admittedRun.id);
+    expect(opening).toContain("Post-reset word?");
+    expect(opening?.match(/LINDEN/g)).toHaveLength(1);
+    expect(opening ?? "").not.toContain("BOXWOOD");
+  });
+
   it("10: an answer follows the task through a person to another agent", async () => {
     const f = await stopped("JUNIPER");
     const next = id();
