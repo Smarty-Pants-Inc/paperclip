@@ -4375,6 +4375,17 @@ impl CodexCommandExecutor {
     }
 
     fn start_turn(&mut self, payload: &Value) -> Result<CommandExecution, DurableRunnerError> {
+        // A turn.start that asks for phase timing reports where its Runner time went, in whole
+        // microseconds (an integer serializes identically on both sides).
+        let mut phases = (payload.get("phaseTiming").and_then(Value::as_bool) == Some(true))
+            .then(|| (std::time::Instant::now(), serde_json::Map::new()));
+        let mut lap = |name: &str| {
+            if let Some((at, timing)) = phases.as_mut() {
+                let elapsed = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                timing.insert(name.to_owned(), json!(elapsed));
+                *at = std::time::Instant::now();
+            }
+        };
         // Validate before recovery or marking dispatch ambiguous: malformed
         // selections must not launch a provider or poison a durable session.
         let skills: Vec<CodexSkillInput> =
@@ -4416,6 +4427,7 @@ impl CodexCommandExecutor {
             ));
         }
         self.restore_provider_if_needed()?;
+        lap("restoreUs");
         if reasoning_mode.is_some()
             && self
                 .state
@@ -4514,7 +4526,9 @@ impl CodexCommandExecutor {
                 .expect("Codex state remains available before turn/start dispatch");
             state.ambiguous_turn_start_pending = true;
         }
+        lap("prepareUs");
         self.save_state()?;
+        lap("saveUs");
         let run_id = self
             .event_identity
             .as_ref()
@@ -4547,6 +4561,7 @@ impl CodexCommandExecutor {
                 provider.take_rejected_accepted_turn(),
             )
         };
+        lap("providerUs");
         if let Err(error) = start_result {
             if let Some(rejected_accepted_turn) = rejected_accepted_turn {
                 // Codex accepted this work before disclosing a usable durable
@@ -4618,8 +4633,13 @@ impl CodexCommandExecutor {
         state.lifecycle = "turn_active".to_owned();
         let provider_label = state.config.provider.clone();
         self.save_state()?;
+        lap("commitUs");
+        let mut result = json!({"status": "accepted", "providerTurnId": provider_turn_id});
+        if let Some((_, timing)) = phases {
+            result["phaseTiming"] = Value::Object(timing);
+        }
         Ok(CommandExecution {
-            result: json!({"status": "accepted", "providerTurnId": provider_turn_id}),
+            result,
             events: vec![(
                 "turn.accepted".to_owned(),
                 EventPriority::P0,

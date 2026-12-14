@@ -197,21 +197,27 @@ export interface CommandRoundTripTiming {
 }
 
 /** Rows for a completed attachment's run.attach round trip, under runner.transport.attach. */
-export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number, runner?: Record<string, unknown>) {
+/** Where a timed command's rows go, and which Runner phases (whole microseconds in its result) it reports. */
+export const turnStartRoundTrip = { prefix: "runner.turn_start", parentName: "agent.turn",
+  phases: ["restore", "prepare", "save", "provider", "commit"] };
+const runAttachRoundTrip = { prefix: "runner.attach", parentName: "runner.transport.attach", phases: ["save", "ackSave", "restore", "attach", "open"] };
+
+export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number, runner?: Record<string, unknown>,
+  shape: typeof turnStartRoundTrip = runAttachRoundTrip) {
   const spans: Array<{ name: string; parentName: string; startedAtMs: number; endedAtMs: number }> = [];
   const add = (name: string, startedAtMs?: number, endedAtMs?: number) => {
     if (startedAtMs !== undefined && endedAtMs !== undefined && endedAtMs >= startedAtMs)
-      spans.push({ name: `runner.attach.${name}`, parentName: "runner.transport.attach", startedAtMs, endedAtMs });
+      spans.push({ name: `${shape.prefix}.${name}`, parentName: shape.parentName, startedAtMs, endedAtMs });
   };
   add("send", timing.queuedAt, timing.sentAt);
   add("runner_reply", timing.sentAt, timing.firstFrameAt);
   // The Runner's own phases (durations only), placed inside its reply with the network time split evenly.
-  const phases = ["save", "ackSave", "restore", "attach", "open"].map(key => [key, runner?.[`${key}Us`]] as const)
+  const phases = shape.phases.map(key => [key, runner?.[`${key}Us`]] as const)
     .filter((phase): phase is readonly [string, number] => Number.isSafeInteger(phase[1]) && (phase[1] as number) >= 0)
     .map(([key, us]) => [key, us / 1000] as const);
   if (phases.length && timing.sentAt !== undefined && timing.firstFrameAt !== undefined) {
     let at = timing.sentAt + Math.max(0, timing.firstFrameAt - timing.sentAt - phases.reduce((sum, [, ms]) => sum + ms, 0)) / 2;
-    for (const [key, ms] of phases) add(`runner_${key.replace("ackSave", "ack_save")}`, at, (at += ms));
+    for (const [key, ms] of phases) add(`runner_${key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)}`, at, (at += ms));
   }
   for (const flush of timing.flushes) add("checkpoint_flush", flush.startedAt, flush.endedAt);
   add("result", timing.firstFrameAt, timing.resultAt);
