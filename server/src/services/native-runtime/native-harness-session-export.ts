@@ -34,7 +34,7 @@ import type { GetObjectResult, StorageService } from "../../storage/types.js";
 import { HttpError } from "../../errors.js";
 import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, receiveObject, reference, unwrapNativeHarnessObjectKey,
   type NativeHarnessObjectKeyRecord, type NativeHarnessObjectReference } from "./native-harness-object.js";
-import { boundedNativeHarnessArchive, nativeHarnessArchiveGuard } from "./native-harness-backup-archive.js";
+import { nativeHarnessArchiveGuard } from "./native-harness-backup-archive.js";
 import { canonicalProviderPackJson } from "./provider-pack-compatibility.js";
 
 export const NATIVE_HARNESS_SESSION_EXPORT_SCHEMA = "paperclip.native-harness-session-export.v1";
