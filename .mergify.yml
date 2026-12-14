@@ -1,12 +1,9 @@
 # Merge queue for the fix-line branch only. Its checks are commit statuses posted for each PR head.
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 #
-# Land first, check after (Dec 9): an ordinary change lands as soon as it builds and passes its own
-# case (size, boat-image, boat-real-run on its head). The review and the full run happen after, on the
-# merged line, with a revert on a red. A listed path or the full-check label requires a passing review.
-# The ordinary rule excludes that same group; a pending review is allowed, a failed one is not.
-# A PR labelled v2-review is read from the Paperclip Review check instead of `review`, and every rule,
-# the ordinary one too, requires that check to pass on the PR's head before it lands.
+# Every rule, the revert one too, requires a passing review on the PR's head before it lands: `review`,
+# or the Paperclip Review check on a PR labelled v2-review. A pending or missing review holds the PR.
+# The full run still happens after, on the merged line, with a revert on a red.
 queue_rules:
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
   # lands on its own build and case, ahead of everything else.
@@ -24,8 +21,14 @@ queue_rules:
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
-      # A revert lands on the review gate's verdict too.
-      - check-success = review
+      # A revert lands on the review gate's verdict too (Paperclip Review's, when labelled v2-review).
+      - or:
+          - and:
+              - -label = v2-review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
   - name: fix-line-solo
     max_checks_retries: 1
