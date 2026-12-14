@@ -191,10 +191,10 @@ function partsQuery(scope: NativeConfigurationStampScope) {
       coalesce((select string_agg(t.id::text || ':' || t.adapter_type || ':' || coalesce(t.session_params_json->>'sessionId', ''),
           ',' order by t.id) from agent_task_sessions t
         where t.company_id = ${companyId} and t.agent_id = ${agentId} and t.task_key = ${issueId}), 'none') as "taskSession",
-      -- An externally managed secret value can change upstream with no write here.
       -- A new attachment must be staged into the workspace by the full path.
       (select count(*)::text || ':' || coalesce(max(a.created_at)::text, '') from issue_attachments a
         where a.company_id = ${companyId} and a.issue_id = ${issueId}) as "attachments",
+      -- An externally managed secret value can change upstream with no write here.
       exists(select 1 from company_secrets s where s.company_id = ${companyId} and s.deleted_at is null
         and s.managed_mode <> 'paperclip_managed') as "externalSecrets",
       -- Gates. The chat is still open with this agent (not closed or handed over).
