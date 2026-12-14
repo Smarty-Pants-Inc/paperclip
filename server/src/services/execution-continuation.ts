@@ -611,7 +611,7 @@ export async function buildExecutionContinuation(input: {
       : { kind: "title" as const, id: issue.id, revision: hashObjectiveSource(issue.title) };
   const priorRuns = await db
     .select({ id: heartbeatRuns.id, result: historyResult, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, runtimeMode: heartbeatRuns.runtimeMode, retryOfRunId: heartbeatRuns.retryOfRunId,
-      createdAt: heartbeatRuns.createdAt, startedAt: heartbeatRuns.startedAt })
+      createdAt: heartbeatRuns.createdAt, startedAt: heartbeatRuns.startedAt, agentId: heartbeatRuns.agentId })
     .from(heartbeatRuns)
     .where(
       and(
@@ -790,8 +790,11 @@ export async function buildExecutionContinuation(input: {
   const priorityRecoveryRunIds = new Set(
     [sourceRunId, interruptedRunId, explicitUserSource].filter((id): id is string => Boolean(id)),
   );
+  // A cut of this agent's own run, not a hand-off from another agent: the prompt tells it a stopped tool call never returned.
+  const interruptedRunSameAgent = !!interruptedRunId && priorRuns.some(run => run.id === interruptedRunId && run.agentId === input.agentId);
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
+    ...(interruptedRunSameAgent ? { interruptedRunSameAgent: true as const } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),
     recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds),
     version: 1,

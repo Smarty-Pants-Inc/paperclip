@@ -56,6 +56,8 @@ export interface ExecutionContinuationEnvelope {
   completedWork: string | null;
   /** Start a new turn from history; never replay prior tool calls automatically. */
   interruptedRunId?: string;
+  /** The interrupted run was this agent's own (a cut, not a hand-off from another agent). */
+  interruptedRunSameAgent?: true;
   /** Completed mutations are context, never instructions to replay them. */
   completedActions?: Array<{
     runId: string;
