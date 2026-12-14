@@ -2,9 +2,13 @@ name: PR
 run-name: >-
   ${{ contains(github.event.pull_request.labels.*.name, 'profile-ci') && github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'profile-ci') && format('CI profile · PR #{0}', github.event.pull_request.number) || '' }}
 
+# A draft pull request is code that has not been reviewed yet. CI runs only
+# after review passes on the exact head: the reviewer marks the PR ready for
+# review (ready_for_review), and any new push to a ready PR converts it back to
+# draft so the new head waits for its own review.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
 permissions:
   actions: read
@@ -13,11 +17,45 @@ permissions:
 
 jobs:
   ci:
+    # Never on a draft. Never on opened/synchronize/reopened: only a review
+    # pass (ready_for_review) or an explicit CI label starts CI.
     if: >-
-      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+      !github.event.pull_request.draft &&
+      ((github.event.action == 'ready_for_review') ||
        (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
-       github.event.label.name == 'upstream-merge') &&
+       ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'upstream-merge')) &&
       !startsWith(github.head_ref, 'mergify/merge-queue/')
     # Master requires CODEOWNERS review for .github/**, including this workflow.
     # The AWS runner group permits pr-trusted.yml@refs/heads/master.
     uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master
+
+  back-to-draft:
+    # A new head on a non-draft PR has not been reviewed: send the PR back to
+    # draft so it waits for its own review. Merge-queue heads are exempt.
+    if: >-
+      (github.event.action == 'synchronize' || github.event.action == 'opened' || github.event.action == 'reopened') &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !startsWith(github.head_ref, 'mergify/merge-queue/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Convert pull request to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+        run: |
+          set -euo pipefail
+          is_draft="$(gh api graphql \
+            -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { isDraft } } }' \
+            -f id="$PR_NODE_ID" --jq '.data.node.isDraft')"
+          if [ "$is_draft" = "true" ]; then
+            echo "Already a draft."
+            exit 0
+          fi
+          gh api graphql \
+            -f query='mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }' \
+            -f id="$PR_NODE_ID"
