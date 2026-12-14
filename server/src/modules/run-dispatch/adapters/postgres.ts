@@ -83,6 +83,7 @@ import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
   PENDING_INTERACTION_WAKE_REASON,
   WORKSPACE_BUSY_RETRY_REASON,
+  allowsDependencyBlockedCommentWake,
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
@@ -544,12 +545,10 @@ export function createPostgresRunDispatchAdapter(
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && preparationWait && typeof preparationWait === "object" && !Array.isArray(preparationWait)
       && typeof (preparationWait as Record<string, unknown>).kind === "string");
-    // A person's comment that admission let through the dependency gate keeps that right on its
-    // workspace-busy retry, which keeps the comment's wake reason (heartbeat/retries.ts), as the
-    // claim-time gate does (heartbeat/queue.ts, allowsDependencyBlockedWake).
+    // A person's comment keeps its right to run on a blocked task through its workspace-busy retry,
+    // which keeps the comment's wake reason (heartbeat/retries.ts). The claim-time gate uses the same test.
     const commentWakeAdmitted = Boolean(readiness && !readiness.isDependencyReady
-      && input.contextSnapshot.dependencyBlockedInteraction === true
-      && allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
+      && allowsDependencyBlockedCommentWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
     const monitorAdmitted = readiness && !readiness.isDependencyReady
       ? await verifyIssueMonitorWake(dbOrTx, {
           companyId: input.companyId,

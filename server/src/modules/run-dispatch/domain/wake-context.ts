@@ -187,6 +187,18 @@ export function allowsIssueInteractionWake(
 }
 
 /**
+ * A person's comment wake, which may run while its issue still has unresolved blockers. The one
+ * test both dependency gates use: the claim-time gate (through `allowsDependencyBlockedWake`) and
+ * the scheduled-retry gate that promotes a due retry (run-dispatch adapters `loadGateFacts`).
+ */
+export function allowsDependencyBlockedCommentWake(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+  interactionWakeReasons: ReadonlySet<string>,
+): boolean {
+  return allowsIssueInteractionWake(contextSnapshot, interactionWakeReasons);
+}
+
+/**
  * Whether a wake may run while its issue still has unresolved blockers: a
  * verified comment or human-response interaction, or a stalled child or blocker
  * (`issue_blocker_stalled`, once per stall), which the assignee must be able
@@ -203,7 +215,7 @@ export function allowsDependencyBlockedWake(
   verifiedIssueMonitor = false,
 ): boolean {
   return (
-    allowsIssueInteractionWake(contextSnapshot, interactionWakeReasons) ||
+    allowsDependencyBlockedCommentWake(contextSnapshot, interactionWakeReasons) ||
     verifiedBlockerStall ||
     verifiedInteractionResponse ||
     verifiedIssueMonitor
