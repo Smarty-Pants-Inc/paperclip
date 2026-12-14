@@ -233,16 +233,28 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
       event(9, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", category: "mcp_server_startup_failed",
         summary: "github MCP server failed to start: No such file or directory (os error 2)" }),
       event(10, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", category: "configWarning", summary: "diagnostic" }),
+      // The runner's final Codex turn error (provider_events.rs codex_error_notice), as Task Chat draws it.
+      event(11, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", category: "error", severity: "error",
+        scope: "turn", recoverable: false, userActionable: false,
+        summary: "Pi stopped this turn because an extension blocked its request. Request blocked: cannot replay compacted history." }),
+      // A retried error stays a transient status, and a recoverable or non-turn error is not a final stop.
+      event(12, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", category: "provider_retry", severity: "warning",
+        scope: "turn", recoverable: true, summary: "Reconnecting" }),
+      event(13, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", category: "error", severity: "error",
+        scope: "turn", recoverable: true, summary: "recoverable" }),
+      event(14, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", category: "error", severity: "error",
+        scope: "session", recoverable: false, summary: "session scope" }),
     ]);
     const service = createHeartbeatRunState(db);
     const first = await service.listEvents(runId, 0, 2, true);
     expect(first.map(e => e.seq)).toEqual([3, 4]);
     const rest = await service.listEvents(runId, 4, 1000, true);
-    // A settled run keeps the MCP startup failure that explains missing tools.
-    expect(rest.map(e => e.seq)).toEqual([5, 6, 7, 8, 9]);
+    // A settled run keeps the MCP startup failure that explains missing tools, and the final turn error
+    // that explains why it stopped.
+    expect(rest.map(e => e.seq)).toEqual([5, 6, 7, 8, 9, 11]);
     expect(JSON.stringify([...first, ...rest])).not.toContain("large tool arguments");
-    expect(await service.listEvents(runId)).toHaveLength(10);
-    expect(await service.listEvents(runId, 10, 1000, true)).toEqual([]);
+    expect(await service.listEvents(runId)).toHaveLength(14);
+    expect(await service.listEvents(runId, 14, 1000, true)).toEqual([]);
 
     const emptyRunId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: emptyRunId, companyId, agentId, runtimeMode: "native",
