@@ -1298,14 +1298,17 @@ export function issueTreeControlService(db: Db) {
     )).orderBy(sql`${heartbeatRuns.createdAt} desc`).limit(1);
     // A pause that stopped only the live turn leaves a run that ended through its result.
     const turnStopHoldId = (run?.resultJson?.treeHoldTurnStop as { holdId?: unknown } | undefined)?.holdId;
-    if (!run || (run.status !== "cancelled" && typeof turnStopHoldId !== "string") || !run.finishedAt
+    // Such a run may still be finishing when its pause is released: it is owed, and claimed now.
+    const turnStopped = run?.status !== "cancelled" && typeof turnStopHoldId === "string";
+    const endedAt = run?.finishedAt ?? (turnStopped ? new Date() : null);
+    if (!run || (run.status !== "cancelled" && !turnStopped) || !endedAt
       || run.agentId !== issue.assigneeAgentId || run.resultJson?.treeHoldResume !== undefined) return null;
     // Only a cancellation recorded while a covering pause was active is owed.
     const activeAtCancellation = and(
       eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.mode, "pause"),
-      sql`${issueTreeHolds.createdAt} <= ${run.finishedAt.toISOString()}::timestamptz`,
+      sql`${issueTreeHolds.createdAt} <= ${endedAt.toISOString()}::timestamptz`,
       or(isNull(issueTreeHolds.releasedAt),
-        sql`${issueTreeHolds.releasedAt} >= ${run.finishedAt.toISOString()}::timestamptz`),
+        sql`${issueTreeHolds.releasedAt} >= ${endedAt.toISOString()}::timestamptz`),
     );
     const memberHold = (snapshotRunId?: string) => db.select({ id: issueTreeHolds.id }).from(issueTreeHoldMembers)
       .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
@@ -1330,7 +1333,7 @@ export function issueTreeControlService(db: Db) {
     }
     if (!hold) return null;
     if (await getActivePauseHoldGate(companyId, issueId)) return null;
-    return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id };
+    return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt };
   }
 
   async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string) {

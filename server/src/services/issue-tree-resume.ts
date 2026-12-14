@@ -144,6 +144,13 @@ export async function resumePauseInterruptedWork(
     try {
       const target = await treeControl.findOwedPauseResume(input.companyId, issueId);
       if (!target) continue;
+      if (target.unfinished) {
+        // A turn-stopped run still finishing: claim it now. Its executor's end, or the
+        // sweep once the run is terminal, sends the one restart (resumeTurnStoppedRun).
+        await setResumeState(db, { companyId: input.companyId, runId: target.interruptedRunId,
+          next: { holdId: target.holdId, state: "pending", claimedAt: new Date().toISOString() } });
+        continue;
+      }
       const blocker = await getExecutionBlocker(db, input.companyId, issueId);
       if (blocker) {
         await activity(db, input.companyId, input.actor, "issue.tree_resume_wake_skipped", issueId, {
@@ -227,7 +234,7 @@ export async function deliverPendingPauseResumes(db: Db, wakeup: Wakeup, now = n
   let after: string | null = null;
   for (;;) {
     const rows: PendingResumeRow[] = await db.select({
-      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
       createdAt: heartbeatRuns.createdAt, resultJson: heartbeatRuns.resultJson,
       issueId: sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
     }).from(heartbeatRuns)
@@ -241,7 +248,7 @@ export async function deliverPendingPauseResumes(db: Db, wakeup: Wakeup, now = n
 }
 
 type PendingResumeRow = {
-  id: string; companyId: string; agentId: string; createdAt: Date;
+  id: string; companyId: string; agentId: string; status: string; createdAt: Date;
   resultJson: Record<string, unknown> | null; issueId: string | null;
 };
 
@@ -249,6 +256,8 @@ async function deliverPendingPage(db: Db, wakeup: Wakeup, now: Date, rows: Pendi
   for (const run of rows) {
     const claim = run.resultJson?.treeHoldResume as { holdId?: unknown; claimedAt?: unknown } | undefined;
     if (typeof claim?.claimedAt !== "string" || typeof claim.holdId !== "string" || !run.issueId) continue;
+    // A turn-stopped run is restarted only once it has finished through its result.
+    if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) continue;
     const finish = (state: "delivered" | "abandoned", reason?: string) => setResumeState(db, {
       companyId: run.companyId, runId: run.id, expectedClaimedAt: claim.claimedAt as string,
       next: { holdId: claim.holdId, state, claimedAt: claim.claimedAt, settledAt: now.toISOString(), ...(reason ? { reason } : {}) },
@@ -282,4 +291,27 @@ async function deliverPendingPage(db: Db, wakeup: Wakeup, now: Date, rows: Pendi
         { error: error instanceof Error ? error.message : String(error), interruptedRunId: run.id })).catch(() => null);
     }
   }
+}
+
+/**
+ * The executor's end of a run whose live turn a task Pause stopped. A Resume that came while the run
+ * was still finishing left a pending claim (or, before any Resume, nothing is owed yet). Send the one
+ * restart now. A release that woke its tasks explicitly ("Wake affected agents") already restarted it.
+ */
+export async function resumeTurnStoppedRun(db: Db, runId: string, wakeup: Wakeup) {
+  const [run] = await db.select({
+    id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+    createdAt: heartbeatRuns.createdAt, resultJson: heartbeatRuns.resultJson,
+    issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
+  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const holdId = (run?.resultJson?.treeHoldTurnStop as { holdId?: unknown } | undefined)?.holdId;
+  if (!run?.issueId || typeof holdId !== "string") return;
+  const [hold] = await db.select({ status: issueTreeHolds.status, releaseMetadata: issueTreeHolds.releaseMetadata })
+    .from(issueTreeHolds).where(and(eq(issueTreeHolds.companyId, run.companyId), eq(issueTreeHolds.id, holdId)));
+  if (hold?.status === "released" && (hold.releaseMetadata as { wakeAgents?: unknown } | null)?.wakeAgents === true) return;
+  if ((run.resultJson?.treeHoldResume as { state?: unknown } | undefined)?.state === "pending") {
+    await deliverPendingPage(db, wakeup, new Date(), [run]);
+    return;
+  }
+  await resumePauseInterruptedWork(db, { companyId: run.companyId, issueIds: [run.issueId], actor: SYSTEM_ACTOR, wakeup });
 }
