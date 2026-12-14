@@ -156,9 +156,8 @@ export async function saveConfiguration(stack: Pick<Stack, "endpointId">, o: { t
   }, "PUT");
 }
 
-/** Both switches: the instance switch, then the repository policy. */
+/** The one opt-in: the repository policy `returnFailuresToRegisteredTask` (absent means off). There is no instance switch. */
 export async function setReturn(stack: Pick<Stack, "endpointId">, on: boolean, extraPolicy: Record<string, unknown> = {}) {
-  await api("/instance/settings/experimental", { enableGitHubReviewReturn: on }, "PATCH");
   await saveConfiguration(stack, { policy: { returnFailuresToRegisteredTask: on, ...extraPolicy } });
 }
 

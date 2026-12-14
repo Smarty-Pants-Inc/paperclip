@@ -45,7 +45,7 @@ for a writer that is not native at once (`runtime_unsupported`).
 - `result.state`: open `received | parked | admitted | sealed`; end `recorded | delivered_full | delivered_partial | notice_only | superseded | stale_head | owner_missing | … | disabled | connection_changed | expired | delivery_failed`
 - `result.final = true` on an end state; an ended `deliver` row is `cancelled` or `failed` with `result.retryable = false` unless delivered
 - partial receipts: `result.included`, `result.total`, `result.omittedKeys` (ordinals only: never reviewer-authored keys)
-- instance switch `experimental.enableGitHubReviewReturn`; per-repository `returnFailuresToRegisteredTask`
+- one opt-in, the per-repository policy `returnFailuresToRegisteredTask` (absent means off); there is no instance switch
 - idle-history completeness (`chat-channels/github/idle-history-proof.ts`) uses exactly the states above
 
 ## Not covered here
