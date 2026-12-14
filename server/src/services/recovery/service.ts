@@ -214,7 +214,6 @@ import {
   REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
   sandboxProviderPluginRemedy,
   buildConfigurationIncompleteRecoveryNoticeSeed,
-  buildExecutionReviewParticipantBoundaryNoticeSeed,
   REVIEWER_NEEDS_BOUNDARY_NEXT_ACTION,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
@@ -5902,13 +5901,12 @@ export function recoveryService(
           continue;
         }
 
-        if (!agentInvokable || isMissingLowTrustBoundaryFailure(participantLatestRun)) {
+        if (!agentInvokable) {
           const updated = await escalateStrandedAssignedIssue({
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: agentInvokable ? buildExecutionReviewParticipantBoundaryNoticeSeed()
-              : buildExecutionReviewParticipantUnavailableNoticeSeed(),
+            notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {

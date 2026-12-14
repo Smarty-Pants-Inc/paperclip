@@ -466,7 +466,7 @@ export function buildExecutionReviewParticipantRecoveryNoticeSeed(): StrandedRec
 
 export const REVIEWER_NEEDS_BOUNDARY_NEXT_ACTION =
   "The reviewer for this task uses low-trust review without a project or root-task boundary, so it cannot review. " +
-  "Set a boundary in the reviewer's agent settings and press Retry, or choose a standard-trust reviewer.";
+  "Set a boundary in the reviewer's agent settings, then choose Send for review; or choose a standard-trust reviewer.";
 
 export function buildExecutionReviewParticipantBoundaryNoticeSeed(): StrandedRecoveryNoticeSeed {
   return {
