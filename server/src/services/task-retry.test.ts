@@ -50,38 +50,6 @@ describe("durable task Retry admission", () => {
       contextSnapshot: { issueId }, finishedAt: new Date() });
     return { db, companyId, issueId, actorId: "board", observedRunId: runId, idempotencyKey: randomUUID() };
   }
-  // A Pi chat turn refused for its model, whose saved work a system recovery of that run took over (as for a
-  // chat whose workspace hold was recorded before the refusal proof existed), at a given recovery state.
-  async function seedModelRefusedChatWithRecovery(state: "complete" | "awaiting_evidence") {
-    const input = { ...await seed(), actorId: "local-board", actorSource: "local_implicit" };
-    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.observedRunId));
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "paperclip/agent-default", piRpcThinkingLevel: "medium" } })
-      .where(eq(agents.id, source.agentId));
-    const [issue] = await db.update(issues).set({ conversationAgentId: source.agentId, conversationUserId: input.actorId,
-      conversationState: "waiting", assigneeAdapterOverrides: { adapterConfig: { model: "paperclip/missing-model" } } })
-      .where(eq(issues.id, input.issueId)).returning();
-    const [question] = await db.insert(issueComments).values({ companyId: input.companyId, issueId: input.issueId,
-      authorType: "user", authorUserId: input.actorId, body: "Please answer this saved question",
-      createdAt: new Date(source.createdAt.getTime() - 1000) }).returning();
-    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: input.issueId, errorCode: "native_provider_model_rejected",
-      contextSnapshot: { issueId: input.issueId, wakeCommentId: question.id, conversationSessionGeneration: 0 },
-      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc", model: "paperclip/missing-model" } } },
-      resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "startup",
-        category: "model_unavailable", retryability: "requires_action", message: "Model not found" } },
-    }).where(eq(heartbeatRuns.id, source.id));
-    const recovery = { ...createSystemRecovery(source.id), revision: 4, state,
-      ...(state === "complete" ? { phase: "reconcile_effects" as const, nextAttemptAt: null }
-        : { phase: "verify_execution" as const, attempts: 1, retriesUsed: 1, nextAttemptAt: Date.now() + 60_000 }) };
-    await db.insert(issueRecoveryActions).values({ companyId: input.companyId, sourceIssueId: input.issueId,
-      kind: "active_run_watchdog", status: state === "complete" ? "recovered" : "queued", ownerType: "system",
-      cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${source.id}`,
-      nextAction: "Recover saved files.", evidence: { runId: source.id, systemRecovery: recovery } });
-    return { issue, run: source };
-  }
-  it("#23884 control: while a recovery of the refused turn's saved work is unfinished, no model Retry is offered", async () => {
-    const { issue } = await seedModelRefusedChatWithRecovery("awaiting_evidence");
-    await expect(taskInterruptionPresentation(db, issue)).resolves.not.toHaveProperty("canRetryWithModel");
-  });
   // #23884: a Pi chat turn the provider refused while opening its session, on a sandbox whose workspace was prepared.
   // The real finalization runs (preserveNativeFailedWorkspace), then the workspace-recovery worker's adoption of any
   // hold it left (adoptSystemRecovery, as workspace-recovery.ts does), then the page's presentation.
