@@ -1,8 +1,9 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { withHumanDirectedWork } from "./human-directed-work.js";
 import { getNativeReviewAssignment } from "./native-runtime/native-review-participant.js";
+import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import {
   resolveCoreTrustPreset,
   type ResolveCoreTrustPresetInput,
@@ -12,6 +13,24 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+/** The run is the task's current agent participant of a pending policy review or approval stage, woken for that exact
+ * stage: the stage wake (status-decision-committer.ts and the issue route set this executionStage context) or the
+ * product's own reviewer retry (recovery's execution_review_participant_recovery, which names the stage it retries). */
+function isCurrentPolicyStageParticipant(issue: { status: string; executionState: unknown }, agentId: string,
+  contextSnapshot: unknown) {
+  const state = parseIssueExecutionState(issue.executionState);
+  if (issue.status !== "in_review" || state?.status !== "pending"
+    || (state.currentStageType !== "review" && state.currentStageType !== "approval")
+    || state.currentParticipant?.type !== "agent" || state.currentParticipant.agentId !== agentId
+    || typeof state.currentStageId !== "string") return false;
+  const context = asRecord(contextSnapshot);
+  const stage = asRecord(context.executionStage);
+  const stageWake = stage.stageId === state.currentStageId && asRecord(stage.currentParticipant).agentId === agentId;
+  const reviewerRetry = context.wakeReason === "execution_review_participant_recovery"
+    && context.currentStageId === state.currentStageId;
+  return stageWake || reviewerRetry;
 }
 
 /** Retain dispatch's effective boundary before exposing any execution capability. */
@@ -53,14 +72,21 @@ export async function resolveAndRetainRunTrustPreset(
       // but not committed is no longer waited for. The grant is only the narrow
       // review boundary, and later reviewer actions check the execution lock
       // again (the runner tool authority and the verdict path).
-      const [issue] = typeof issueId === "string" ? await tx.select({ id: issues.id }).from(issues).where(and(
+      const [issue] = typeof issueId === "string" ? await tx.select({ id: issues.id, status: issues.status,
+        executionState: issues.executionState, executionRunId: issues.executionRunId }).from(issues).where(and(
         eq(issues.id, issueId), eq(issues.companyId, input.companyId),
-        eq(issues.executionRunId, input.runId),
+        or(eq(issues.executionRunId, input.runId), isNull(issues.executionRunId)),
       )) : [];
-      if (issue && await getNativeReviewAssignment(tx as unknown as Db, {
+      // The task's own reviewer gets only this task's boundary: its native completion reviewer while it holds the
+      // task's execution lock, or the current agent participant of its pending policy review or approval stage whose
+      // own preset is low_trust_review, while no other run holds the task.
+      const nativeReviewer = issue?.executionRunId === input.runId && await getNativeReviewAssignment(tx as unknown as Db, {
         companyId: input.companyId, issueId: issue.id, agentId: input.agentId,
         contextSnapshot: run.contextSnapshot,
-      })) {
+      });
+      const policyReviewer = issue && trustPreset.sourcePresets.agent === "low_trust_review"
+        && isCurrentPolicyStageParticipant(issue, input.agentId, run.contextSnapshot);
+      if (issue && (nativeReviewer || policyReviewer)) {
         const policy = asRecord(existingPolicy);
         const authorizationPolicy = asRecord(policy.authorizationPolicy);
         trustPreset = resolveCoreTrustPreset({
