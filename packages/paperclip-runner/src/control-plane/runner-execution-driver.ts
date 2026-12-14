@@ -38,6 +38,8 @@ export interface RunnerExecutionDriver {
    * Adoption with this hook requires prepareLaunch and its retained configuration binding.
    */
   authorizeRunnerAdoption?: (configurationId: string, identity: DurableRecoveryIdentity) => Promise<void>;
+  /** A held Runner starts attaching this run; work for its registration may begin now. Must not throw. */
+  onRunAttachmentStart?: (runId: string) => void;
   /** Prepare resources and register or acquire the connection before launch. */
   controlPlaneRegistration?: (
     authority: DurablePrpControlPlane,
