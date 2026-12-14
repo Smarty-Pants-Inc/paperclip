@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { redactSensitiveText } from "../../redaction.js";
+import type { AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
 import { nativeRunFailureCheck, type NativeRunTrace } from "./native-run-trace.js";
 import { ANTIGRAVITY_DISTRIBUTION_PINS, COPILOT_CLOSURE_SHA256, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 
@@ -323,9 +324,11 @@ export async function useVerifiedPreinstalledRemoteProviderPack(input: {
 const ADMISSION_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
 const ADMISSION_REVISION_RE = /^[a-f0-9]{40}$/;
 const ADMISSION_EPOCH_RE = /^[a-f0-9-]{36}$/;
+export const PI_PACK_ADMISSION_SCHEMA = "paperclip.native-pi-provider-pack-admission.v1";
+export const STOCK_PACK_ADMISSION_SCHEMA = "paperclip.native-provider-pack-admission.v1";
 const ADMISSION_RECEIPT_KEYS = new Set([
   "schema", "stage", "authority", "companyId", "agentId", "runId", "sessionId", "runnerInstanceId",
-  "runnerEnvironmentLeaseId", "providerPackDigest", "opencodeProxySha256", "sourceRevision", "inheritedFromRunId",
+  "runnerEnvironmentLeaseId", "providerPackDigest", "sourceRevision", "inheritedFromRunId",
 ]);
 
 /**
@@ -342,7 +345,7 @@ export function verifiedProviderPackAdmissionReceipt(input: {
   sessionId: string;
   runnerInstanceId: string;
   environmentLeaseId: string;
-}): { providerPackDigest: string; opencodeProxySha256: string; sourceRevision: string } | null {
+}): AdmittedProviderPackReceipt | null {
   if (!input.state || typeof input.state !== "object" || Array.isArray(input.state)) return null;
   const state = input.state as Record<string, unknown>;
   if (Object.keys(state).sort().join(",") !== "admissionEpoch,schema,state"
@@ -353,8 +356,11 @@ export function verifiedProviderPackAdmissionReceipt(input: {
   }
   if (!input.receipt || typeof input.receipt !== "object" || Array.isArray(input.receipt)) return null;
   const receipt = input.receipt as Record<string, unknown>;
-  if (Object.keys(receipt).some(key => !ADMISSION_RECEIPT_KEYS.has(key))
-    || receipt.schema !== "paperclip.native-provider-pack-admission.v1"
+  const isPi = receipt.schema === PI_PACK_ADMISSION_SCHEMA;
+  const proxyKey = isPi ? "piProxySha256" : "opencodeProxySha256";
+  const proxy = receipt[proxyKey];
+  if (Object.keys(receipt).some(key => key !== proxyKey && !ADMISSION_RECEIPT_KEYS.has(key))
+    || (!isPi && receipt.schema !== STOCK_PACK_ADMISSION_SCHEMA)
     || receipt.stage !== "session_admitted"
     || receipt.authority !== "core_verified_selection"
     || receipt.companyId !== input.companyId
@@ -364,14 +370,14 @@ export function verifiedProviderPackAdmissionReceipt(input: {
     || receipt.runnerInstanceId !== input.runnerInstanceId
     || receipt.runnerEnvironmentLeaseId !== input.environmentLeaseId
     || typeof receipt.providerPackDigest !== "string" || !ADMISSION_DIGEST_RE.test(receipt.providerPackDigest)
-    || typeof receipt.opencodeProxySha256 !== "string" || !ADMISSION_DIGEST_RE.test(receipt.opencodeProxySha256)
+    || typeof proxy !== "string" || !ADMISSION_DIGEST_RE.test(proxy)
     || typeof receipt.sourceRevision !== "string" || !ADMISSION_REVISION_RE.test(receipt.sourceRevision)
     || (receipt.inheritedFromRunId !== undefined && (typeof receipt.inheritedFromRunId !== "string" || !receipt.inheritedFromRunId))) {
     return null;
   }
   return {
     providerPackDigest: receipt.providerPackDigest,
-    opencodeProxySha256: receipt.opencodeProxySha256,
+    ...(isPi ? { piProxySha256: proxy } : { opencodeProxySha256: proxy }),
     sourceRevision: receipt.sourceRevision,
   };
 }
