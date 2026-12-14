@@ -4875,6 +4875,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reviewReturnRequest.onPredecessorSettled?.();
               return { kind: "deferred" as const };
             }
+            // The previous attempt failed for a reason only a person can act on
+            // (a person-owned failure code, a person's Stop, a human gate): the
+            // return ends here and its hold stays with that person.
+            if (settled.kind === "person_owned")
+              reviewReturnAdmissionTerminal("delivery_failed",
+                `The previous return attempt needs a person: ${settled.reason}`);
             waitForLedgerAdmission(`predecessor_${settled.kind}`, "Waiting for the previous return attempt's recovery",
               executionBlocker.runId);
           }

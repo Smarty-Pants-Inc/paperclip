@@ -243,8 +243,16 @@ test("A14: a return whose attempts keep failing ends; the ledger releases no blo
     and w.idempotency_key like ${`github-review-return:${row.id}:%`} order by w.created_at`;
   expect(attempts.length).toBeGreaterThan(0);
   expect(attempts.length).toBeLessThanOrEqual(3);
-  // Let Paperclip's own recovery act on the task after the end (its sweep runs about once a minute).
-  await new Promise((settle) => setTimeout(settle, 75_000));
+  // Wait until Paperclip's own recovery has acted on the last attempt's hold after the end: it settled the
+  // hold, or recorded a check of its own after the return ended.
+  const endedAt = new Date(row.updated_at).getTime();
+  const lastAttemptId = attempts.at(-1).id;
+  await until("recovery acted after the end", async () => {
+    const lastHolds = await stack.db`select status, evidence->'freshContinuationCheck'->>'checkedAt' as checked_at
+      from issue_recovery_actions where company_id=${stack.companyId} and source_issue_id=${c.tw}
+      and evidence->>'runId' = ${lastAttemptId}`;
+    return lastHolds.length === 0 || lastHolds.some((hold: any) => hold.status !== "active" || Number(hold.checked_at) > endedAt) || null;
+  }, 240_000, 2_000);
   const ids = attempts.map((a: any) => a.id);
   const holds = await stack.db`select coalesce(evidence->>'runId', evidence->>'sourceRunId') as run_id, status,
       evidence->'nativeFailureBlock' as block, evidence->'freshContinuation'->>'delivery' as delivery,

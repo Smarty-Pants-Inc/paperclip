@@ -9,6 +9,7 @@ import {
 } from "../../chat-github-client.js";
 import { githubChatReviewService, readReturnOrder } from "../../chat-github-reviews.js";
 import { failureOwnsBlock } from "../../fresh-continuation-eligibility.js";
+import { personOwnedRunFailure } from "../../fresh-continuation-fallback.js";
 import { resolveRegisteredPullRequestWriter, type RegisteredWriter } from "./review-writer-owner.js";
 import {
   REVIEW_RETURN_MAX_ATTEMPTS, REVIEW_RETURN_TASK_STATUSES, isReviewReturnOpen, lockReviewReturn, reviewReturnWakeKey,
@@ -180,9 +181,14 @@ async function revalidateLocked(
   // the block, and admits the next attempt in a fresh session. Any other block waits.
   // Only while it may still re-admit (fewer than REVIEW_RETURN_MAX_ATTEMPTS failed runs); once it gives up, a
   // board-owned block stays for the board.
-  if (!REVIEW_RETURN_TASK_STATUSES.includes(task.status) && !(gate !== "claim" && gate !== "seal"
-      && task.status === "blocked" && Number(row.result?.failedRuns ?? 0) < REVIEW_RETURN_MAX_ATTEMPTS
-      && await ownAttemptOwnsBlock(tx, { companyId, returnId, issueId: owner.issueId })))
+  // A block from an attempt that failed for a reason only a person can act on
+  // ends the return: the block and its hold stay with that person.
+  const ownBlock = gate !== "claim" && gate !== "seal" && task.status === "blocked"
+    ? await ownAttemptOwnsBlock(tx, { companyId, returnId, issueId: owner.issueId }) : null;
+  if (ownBlock?.personFailure)
+    return { kind: "terminal", reason: "delivery_failed", detail: { why: "attempt_needs_person", failure: ownBlock.personFailure } };
+  if (!REVIEW_RETURN_TASK_STATUSES.includes(task.status)
+      && !(ownBlock && Number(row.result?.failedRuns ?? 0) < REVIEW_RETURN_MAX_ATTEMPTS))
     return { kind: "wait", reason: "task_status" };
   if (gate === "admission" && input.expectedIssueStatusVersion != null && task.statusVersion !== input.expectedIssueStatusVersion)
     return { kind: "wait", reason: "task_changed" };
@@ -203,7 +209,8 @@ async function revalidateLocked(
   return { kind: "ok", value: { row, review, owner, issueStatusVersion: task.statusVersion, issueStatus: task.status } };
 }
 
-/** Whether the writer task's Blocked status is owned by the failure of this return's latest attempt run. */
+/** When the writer task's Blocked status is owned by the failure of this return's latest attempt run: that
+ * failure's person-owned reason, if any. Null when the block is not that attempt's. */
 async function ownAttemptOwnsBlock(tx: Pick<Db, "select">, input: { companyId: string; returnId: string; issueId: string }) {
   const [attempt] = await tx.select({ run: heartbeatRuns }).from(agentWakeupRequests)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, agentWakeupRequests.runId), eq(heartbeatRuns.companyId, input.companyId)))
@@ -211,14 +218,15 @@ async function ownAttemptOwnsBlock(tx: Pick<Db, "select">, input: { companyId: s
       sql`${agentWakeupRequests.idempotencyKey} like ${`${reviewReturnWakeKey(input.returnId, 0).slice(0, -1)}%`}`))
     .orderBy(desc(agentWakeupRequests.createdAt)).limit(1);
   const run = attempt?.run;
-  if (!run?.finishedAt || !["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) return false;
+  if (!run?.finishedAt || !["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) return null;
   const [issue] = await tx.select({ id: issues.id, status: issues.status, statusVersion: issues.statusVersion,
     lastStatusDecisionId: issues.lastStatusDecisionId, blockedTransitionAt: issues.blockedTransitionAt })
     .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
-  if (issue?.status !== "blocked") return false;
+  if (issue?.status !== "blocked") return null;
   const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
     eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`));
-  return holds.length > 0 && failureOwnsBlock(holds, issue, run);
+  if (!holds.length || !failureOwnsBlock(holds, issue, run)) return null;
+  return { personFailure: personOwnedRunFailure(run) };
 }
 
 /** The seal's source check: the stored assessment still matches its bound digest. */
