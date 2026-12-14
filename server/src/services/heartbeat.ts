@@ -2225,6 +2225,9 @@ export function heartbeatService(
     let runScratch: HeartbeatRunScratch | null = null;
     let githubLauncherLocation:
       Parameters<typeof cleanupGitHubOperationLaunchers>[0] | null = null;
+    // A warm return's read-only launcher probe, run off the critical path. Dispatch settles it (and
+    // re-stages on a miss) before anything can run the launchers; every exit drains it before release.
+    let githubLaunchersPending: { probed: Promise<boolean>; restage: () => Promise<void> } | undefined;
     let nativeSessionResumeScheduled = false;
     let restartClaimLapsed = false;
     // Set when a failed re-attach preparation handed this same run back to
@@ -3560,7 +3563,15 @@ export function heartbeatService(
             responsibleUserId: responsibleUserId ?? "",
             scope: "github_credentials",
           })?.token ?? "",
+          // Native only: dispatch joins the verification before the provider session can run anything.
+          deferWarmVerification: agent.adapterType === "paperclip_runner",
         }));
+        if (githubLaunchers.deferred) {
+          // Timed through its own settlement; preparation continues meanwhile.
+          const probed = timePreparation("github_launchers", githubLaunchers.deferred.probe);
+          void probed.catch(() => undefined);
+          githubLaunchersPending = { probed, restage: githubLaunchers.deferred.restage };
+        }
         githubLauncherLocation = githubLaunchers.cleanupLocation;
         runtimeConfig = { ...runtimeConfig, env: githubLaunchers.env };
         secretKeys.add("PAPERCLIP_GITHUB_BROKER_TOKEN");
@@ -3968,6 +3979,13 @@ export function heartbeatService(
         if (!runtimeSelection.selected) return;
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
+        // The retained launchers' probe settles before dispatch, so nothing can run them unverified. A miss
+        // re-stages here, while this run still owns the box; a refusal fails the run as a launcher failure did.
+        if (githubLaunchersPending) {
+          const pending = githubLaunchersPending;
+          if (!(await pending.probed)) await timePreparation("github_launchers", pending.restage);
+          githubLaunchersPending = undefined;
+        }
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {
           run, agent, options,
           task: {
@@ -4500,6 +4518,8 @@ export function heartbeatService(
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
       let latestRun: Awaited<ReturnType<typeof getRun>> | null = null;
       try {
+        // An exit before dispatch (Stop, pause or an error) never releases the box under an unsettled probe.
+        if (githubLaunchersPending) await githubLaunchersPending.probed.catch(() => false);
         await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => {
           retirementCleanupFailed = true;
           logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed");
