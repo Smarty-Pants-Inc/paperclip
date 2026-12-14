@@ -31,11 +31,21 @@ export function providerPackIncompatible(check: string, detail: string): Error &
 
 export type ProviderPackInstallation = { root: string; manifest: unknown; immutable: boolean };
 export type PackProvider = { kind: "opencode" | "pi_rpc" } | { kind: "acpx"; agent: string };
-export type AdmittedProviderPackReceipt = {
+export type ProviderPackProxy = { opencodeProxySha256: string } | { piProxySha256: string };
+export type AdmittedProviderPackReceipt = ProviderPackProxy & {
   providerPackDigest: string;
-  opencodeProxySha256: string;
   sourceRevision: string;
 };
+
+/** A declared OpenCode artifact is never optional, even on a pack that also serves Pi. */
+export function providerPackProxy(payload: ProviderPackIdentity["payload"]): ProviderPackProxy | null {
+  const artifacts = payload.artifacts;
+  if (!artifacts) return null;
+  const piOnly = !Object.hasOwn(artifacts, "opencodeProxy") && payload.pi_rpc && piRpcOnlyPackPayload(payload);
+  const hash = (piOnly ? artifacts.piProxy : artifacts.opencodeProxy)?.sha256;
+  if (typeof hash !== "string" || !/^sha256:[a-f0-9]{64}$/.test(hash)) return null;
+  return piOnly ? { piProxySha256: hash } : { opencodeProxySha256: hash };
+}
 
 const KNOWN_NATIVE_ASSET_PROVIDERS = ["cursor", "copilot", "pi", "kimi", "antigravity"] as const;
 const BUILTIN_NON_ASSET_ACPX_PROVIDERS = ["claude", "codex", "grok"] as const;
@@ -125,9 +135,12 @@ export function compatibleProviderPackInstallation<T extends ProviderPackIdentit
   const payload = actual?.payload;
   const contract = expected.payload.compatibility?.[provider.kind];
   const pinnedReceipt = requireExactIdentity ? admittedReceipt : undefined;
-  const matchesPinnedReceipt = pinnedReceipt !== undefined
+  const proxy = pinnedReceipt && payload && providerPackProxy(payload);
+  const matchesPinnedReceipt = pinnedReceipt !== undefined && proxy
     && actual?.digest === pinnedReceipt.providerPackDigest
-    && payload?.artifacts?.opencodeProxy?.sha256 === pinnedReceipt.opencodeProxySha256
+    && ("piProxySha256" in proxy
+      ? provider.kind === "pi_rpc" && !("opencodeProxySha256" in pinnedReceipt) && proxy.piProxySha256 === pinnedReceipt.piProxySha256
+      : !("piProxySha256" in pinnedReceipt) && proxy.opencodeProxySha256 === pinnedReceipt.opencodeProxySha256)
     && payload?.runnerSourceRevision === pinnedReceipt.sourceRevision;
   const failed = !installation.immutable ? "installation_unprotected"
     : installation.root !== packRoot ? "installation_root"
