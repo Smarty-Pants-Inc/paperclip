@@ -6032,6 +6032,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       {!composerPause ? (
                         <TaskChatQueuedMessages
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
+                          joinsLiveReply={conversationMode && !queuedMessageAutoSteerDelayMs && liveRun?.status === "running" &&
+                            queuedMessageQueue?.targetRunId === liveRun.id}
                           stopPending={stopPending || stoppingReply}
                           conversationMode={conversationMode}
                           heldRequest={heldRequestVisible}
