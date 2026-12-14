@@ -1296,14 +1296,23 @@ export function issueTreeControlService(db: Db) {
       eq(heartbeatRuns.companyId, companyId),
       sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
     )).orderBy(sql`${heartbeatRuns.createdAt} desc`).limit(1);
-    if (!run || run.status !== "cancelled" || !run.finishedAt || run.agentId !== issue.assigneeAgentId
-      || run.resultJson?.treeHoldResume !== undefined) return null;
+    // A pause that stopped only the live turn leaves a run that ended through its result.
+    const turnStop = run?.resultJson?.treeHoldTurnStop as { holdId?: unknown; stoppedAt?: unknown } | undefined;
+    const turnStopHoldId = turnStop?.holdId;
+    // Such a run may still be finishing when its pause is released: it is owed, and claimed now.
+    // Its pause is judged at the moment the turn stop was taken, not when the run later ends.
+    const turnStopped = run?.status !== "cancelled" && typeof turnStopHoldId === "string";
+    const stoppedAt = turnStopped && typeof turnStop?.stoppedAt === "string" ? new Date(turnStop.stoppedAt) : null;
+    const endedAt = stoppedAt && !Number.isNaN(stoppedAt.getTime()) ? stoppedAt
+      : run?.finishedAt ?? (turnStopped ? new Date() : null);
+    if (!run || (run.status !== "cancelled" && !turnStopped) || !endedAt
+      || run.agentId !== issue.assigneeAgentId || run.resultJson?.treeHoldResume !== undefined) return null;
     // Only a cancellation recorded while a covering pause was active is owed.
     const activeAtCancellation = and(
       eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.mode, "pause"),
-      sql`${issueTreeHolds.createdAt} <= ${run.finishedAt.toISOString()}::timestamptz`,
+      sql`${issueTreeHolds.createdAt} <= ${endedAt.toISOString()}::timestamptz`,
       or(isNull(issueTreeHolds.releasedAt),
-        sql`${issueTreeHolds.releasedAt} >= ${run.finishedAt.toISOString()}::timestamptz`),
+        sql`${issueTreeHolds.releasedAt} >= ${endedAt.toISOString()}::timestamptz`),
     );
     const memberHold = (snapshotRunId?: string) => db.select({ id: issueTreeHolds.id }).from(issueTreeHoldMembers)
       .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
@@ -1321,13 +1330,14 @@ export function issueTreeControlService(db: Db) {
         ? await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(eq(issueTreeHolds.id, suppressedBy),
           eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.mode, "pause"))).limit(1)
         : await memberHold();
-    } else if (readRunCancellation(run.resultJson)?.source === "operator") {
-      // A Stop is owed only when the pause snapshot named the stopped run.
+    } else if (run.status !== "cancelled" || readRunCancellation(run.resultJson)?.source === "operator") {
+      // A Stop, or a pause's turn stop, is owed only when the pause snapshot named the stopped run.
       [hold] = await memberHold(run.id);
+      if (run.status !== "cancelled" && hold?.id !== turnStopHoldId) hold = undefined;
     }
     if (!hold) return null;
     if (await getActivePauseHoldGate(companyId, issueId)) return null;
-    return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id };
+    return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt };
   }
 
   async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string) {

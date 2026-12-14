@@ -6,6 +6,7 @@ import {
 } from "@paperclipai/db";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { stopTaskPauseTurn } from "../services/pause-turn-before-cancel.js";
 import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
 import { conflict } from "../errors.js";
@@ -194,7 +195,11 @@ export function issueTreeControlRoutes(
             // This board-only operation is an intentional interruption, just
             // like composer Stop. Preserve its actor so verified native stops
             // do not manufacture recovery incidents while the hold is active.
-            await heartbeat.cancelRun(
+            // A Pause of a live Pi turn ends only that turn, as Stop does, so
+            // the run keeps its session; the hold stops further work.
+            const turnStopped = result.hold.mode === "pause"
+              && await stopTaskPauseTurn(db, heartbeatRunId, req.actor.userId ?? null, result.hold.id).catch(() => false);
+            if (!turnStopped) await heartbeat.cancelRun(
               heartbeatRunId,
               `Cancelled by a user's subtree ${result.hold.mode}`,
               {
@@ -218,6 +223,7 @@ export function issueTreeControlRoutes(
                 holdId: result.hold.id,
                 rootIssueId: root.id,
                 reason: result.hold.mode === "pause" ? "active_subtree_pause_hold" : "subtree_cancel_operation",
+                ...(turnStopped ? { turnStopped: true } : {}),
               },
             });
           } catch (error) {
