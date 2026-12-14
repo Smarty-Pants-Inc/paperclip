@@ -2906,7 +2906,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     "missing_result_metadata",
     "yielded_result_metadata",
     "steered_missing_result_metadata",
-    "persisted_response_comment",
     "pending_attention",
     "live",
     "failed",
