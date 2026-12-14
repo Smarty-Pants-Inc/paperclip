@@ -713,63 +713,6 @@ fn pi_context_usage(params: &Value) -> Option<Value> {
     Some(json!({"usedTokens": used, "windowTokens": window}))
 }
 
-/// Codex sends a reasoning summary that streams while an answer is written
-/// under the answer's item id. A reasoning delta never belongs to an answer:
-/// with exactly one reasoning item open in the turn, it is that item's text.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct CodexReasoningOwners {
-    answers: std::collections::BTreeSet<String>,
-    open_reasoning: std::collections::BTreeSet<String>,
-}
-
-impl CodexReasoningOwners {
-    /// Records the item this notification announces; returns corrected
-    /// params only for a reasoning delta tagged with an answer's id.
-    fn observe(&mut self, method: &str, params: &Value) -> Option<Value> {
-        match method {
-            "turn/started" | "turn/completed" => {
-                self.answers.clear();
-                self.open_reasoning.clear();
-                None
-            }
-            "item/started" | "item/completed" => {
-                let item = params.get("item")?;
-                let id = item.get("id")?.as_str()?;
-                match item.get("type")?.as_str()? {
-                    "agentMessage" => {
-                        self.answers.insert(id.to_owned());
-                    }
-                    "reasoning" if method == "item/started" => {
-                        self.open_reasoning.insert(id.to_owned());
-                    }
-                    "reasoning" => {
-                        self.open_reasoning.remove(id);
-                    }
-                    _ => {}
-                }
-                None
-            }
-            "item/agentMessage/delta" => {
-                self.answers
-                    .insert(params.get("itemId")?.as_str()?.to_owned());
-                None
-            }
-            "item/reasoning/summaryTextDelta"
-            | "item/reasoning/summaryPartAdded"
-            | "item/reasoning/textDelta" => {
-                let id = params.get("itemId")?.as_str()?;
-                if !self.answers.contains(id) || self.open_reasoning.len() != 1 {
-                    return None;
-                }
-                let mut params = params.clone();
-                params["itemId"] = json!(self.open_reasoning.first()?);
-                Some(params)
-            }
-            _ => None,
-        }
-    }
-}
-
 fn normalize_provider_notification(
     state: &mut CodexProviderState,
     method: &str,
@@ -905,10 +848,6 @@ fn normalize_provider_notification(
         return Ok(events);
     }
     if method != "paperclip/runResult" {
-        let owned = (state.config.provider == "codex")
-            .then(|| state.reasoning_owners.observe(method, params))
-            .flatten();
-        let params = owned.as_ref().unwrap_or(params);
         let provider = state.config.provider.as_str();
         return Ok(
             normalize_codex_notification_in(method, params, Some(&state.config.cwd))
@@ -1452,9 +1391,6 @@ struct CodexProviderState {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     active_terminal_tool_rejection_retryable: bool,
     last_agent_message: Option<String>,
-    /// Turn-local and rebuilt from the stream, so it is never saved.
-    #[serde(skip)]
-    reasoning_owners: CodexReasoningOwners,
     #[serde(default)]
     goal_capability: Option<SessionGoalCapability>,
     #[serde(default)]
@@ -1548,7 +1484,6 @@ impl CodexProviderState {
             active_terminal_tool_rejected: false,
             active_terminal_tool_rejection_retryable: false,
             last_agent_message: None,
-            reasoning_owners: CodexReasoningOwners::default(),
             goal_capability: None,
             goal: None,
             goal_revision: default_goal_revision(),
@@ -2131,6 +2066,79 @@ struct NormalizationTrace {
     emitted_event_ids: Vec<String>,
 }
 
+/// Answer item ids kept per turn. Past this the turn's answers are not all
+/// known, so no delta is corrected until the next turn.
+const MAX_TRACKED_ANSWER_IDS: usize = 256;
+
+/// Codex sends a reasoning summary that streams while an answer is written
+/// under the answer's item id. A reasoning delta never belongs to an answer:
+/// with exactly one reasoning item open in the turn, it is that item's text.
+#[derive(Debug, Default)]
+struct CodexReasoningOwners {
+    answers: std::collections::BTreeSet<String>,
+    open_reasoning: std::collections::BTreeSet<String>,
+    overflowed: bool,
+}
+
+impl CodexReasoningOwners {
+    /// Records the item this notification announces; returns corrected
+    /// params only for a reasoning delta tagged with an answer's id.
+    fn observe(&mut self, method: &str, params: &Value) -> Option<Value> {
+        match method {
+            "turn/started" | "turn/completed" => {
+                self.answers.clear();
+                self.open_reasoning.clear();
+                self.overflowed = false;
+                None
+            }
+            "item/started" | "item/completed" => {
+                let item = params.get("item")?;
+                let id = item.get("id")?.as_str()?;
+                match item.get("type")?.as_str()? {
+                    "agentMessage" => self.record_answer(id),
+                    "reasoning" if method == "item/started" => {
+                        self.open_reasoning.insert(id.to_owned());
+                    }
+                    "reasoning" => {
+                        self.open_reasoning.remove(id);
+                    }
+                    _ => {}
+                }
+                None
+            }
+            "item/agentMessage/delta" => {
+                self.record_answer(params.get("itemId")?.as_str()?);
+                None
+            }
+            "item/reasoning/summaryTextDelta"
+            | "item/reasoning/summaryPartAdded"
+            | "item/reasoning/textDelta" => {
+                let id = params.get("itemId")?.as_str()?;
+                if self.overflowed || !self.answers.contains(id) || self.open_reasoning.len() != 1 {
+                    return None;
+                }
+                let mut params = params.clone();
+                params["itemId"] = json!(self.open_reasoning.first()?);
+                Some(params)
+            }
+            _ => None,
+        }
+    }
+
+    fn record_answer(&mut self, id: &str) {
+        if self.overflowed || self.answers.contains(id) {
+            return;
+        }
+        if self.answers.len() >= MAX_TRACKED_ANSWER_IDS {
+            self.overflowed = true;
+            self.answers.clear();
+            self.open_reasoning.clear();
+            return;
+        }
+        self.answers.insert(id.to_owned());
+    }
+}
+
 pub struct CodexCommandExecutor {
     state_dir: PathBuf,
     state: Option<CodexProviderState>,
@@ -2155,6 +2163,8 @@ pub struct CodexCommandExecutor {
     /// recognizes every event in it.
     unsaved_acknowledgement: std::cell::Cell<bool>,
     unsaved_trace_interpretations: Vec<NormalizationTrace>,
+    /// Turn-local and rebuilt from the stream, so it is never saved.
+    reasoning_owners: CodexReasoningOwners,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
 }
@@ -2179,6 +2189,7 @@ impl CodexCommandExecutor {
             unsaved_frame_state: std::cell::Cell::new(false),
             unsaved_acknowledgement: std::cell::Cell::new(false),
             unsaved_trace_interpretations: Vec::new(),
+            reasoning_owners: CodexReasoningOwners::default(),
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
         }
@@ -6013,6 +6024,10 @@ impl CodexCommandExecutor {
                             })?;
                         }
                     }
+                    let corrected = (state.config.provider == "codex")
+                        .then(|| self.reasoning_owners.observe(&method, &params))
+                        .flatten();
+                    let params = corrected.unwrap_or(params);
                     let normalized = normalize_provider_notification(state, &method, &params)?;
                     let normalized_event_count = normalized.len();
                     let mut terminal_goal_events = Vec::new();
@@ -9063,7 +9078,6 @@ done
             active_terminal_tool_rejected: false,
             active_terminal_tool_rejection_retryable: false,
             last_agent_message: None,
-            reasoning_owners: CodexReasoningOwners::default(),
             goal_capability: None,
             goal: None,
             goal_revision: default_goal_revision(),
