@@ -53,6 +53,12 @@ export type TrustPresetDenyReason = (typeof TRUST_PRESET_DENY_REASONS)[number];
 export const MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL =
   "Low-trust review requires a concrete project, root issue, or issue-id boundary.";
 
+/** A run its agent's low-trust preset refused because no boundary is set: retrying the same agent cannot help. */
+export function isMissingLowTrustBoundaryFailure(run: { errorCode: string | null; error?: string | null }) {
+  return run.errorCode === "missing_low_trust_boundary_scope" ||
+    (run.errorCode === "setup_failed" && run.error === MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL);
+}
+
 export type TrustPresetResolution =
   | {
     kind: "standard";

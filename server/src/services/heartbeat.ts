@@ -544,6 +544,7 @@ import {
 
 import {
   buildConfigurationIncompleteRecoveryNoticeSeed,
+  buildExecutionReviewParticipantBoundaryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildImmediateExecutionPathRecoveryNoticeSeed,
   buildWorkspaceValidationRecoveryNoticeSeed,
@@ -1290,9 +1291,10 @@ export function heartbeatService(
         recoveryCause: CONFIGURATION_INCOMPLETE_RECOVERY_CAUSE,
       };
     }
-    if (noticeKind === "execution_review_participant") {
+    if (noticeKind === "execution_review_participant" || noticeKind === "execution_review_participant_boundary") {
       return {
-        notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+        notice: noticeKind === "execution_review_participant_boundary"
+          ? buildExecutionReviewParticipantBoundaryNoticeSeed() : buildExecutionReviewParticipantRecoveryNoticeSeed(),
         recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
       };
     }

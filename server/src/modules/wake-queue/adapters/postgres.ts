@@ -29,6 +29,7 @@ import { nativeManualAdmissionHoldsExecution } from "../../../services/native-ru
 import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
+import { isMissingLowTrustBoundaryFailure } from "../../../services/trust-preset-resolver.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
@@ -145,6 +146,7 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
     contextSnapshot: parseObject(row.contextSnapshot),
     configurationIncompletePayload: Object.keys(configurationIncompletePayload).length > 0 ? configurationIncompletePayload : null,
     operatorStopped: isOperatorStoppedRunRow(row),
+    missingLowTrustBoundary: isMissingLowTrustBoundaryFailure(row),
     retryableBeforeProviderWork: isRetryableBeforeProviderWorkRunRow(row),
     executionRetryAccounting: carriedRetryAccounting(row),
   };

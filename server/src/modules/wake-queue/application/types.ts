@@ -30,6 +30,8 @@ export type RunSnapshot = {
    */
   operatorStopped?: boolean;
   configurationRestored?: boolean;
+  /** The agent's low-trust preset refused the run for want of a boundary. */
+  missingLowTrustBoundary?: boolean;
   retryableBeforeProviderWork?: boolean;
   executionRetryAccounting?: Record<string, unknown> | null;
 };

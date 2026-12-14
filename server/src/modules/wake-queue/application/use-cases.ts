@@ -729,6 +729,7 @@ async function runReleaseRecoveryTail(
       isExecutionReviewParticipantRecoveryRun:
         isExecutionReviewParticipantRecoveryRun(run),
       hasPendingWakeInteraction,
+      missingLowTrustBoundary: run.missingLowTrustBoundary === true,
     },
     immediate: {
       applies: immediateApplies,

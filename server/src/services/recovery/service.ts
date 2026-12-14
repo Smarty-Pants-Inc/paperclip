@@ -2,7 +2,7 @@ import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-s
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
-import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
+import { TRUST_PRESET_DENY_REASONS, isMissingLowTrustBoundaryFailure } from "../trust-preset-resolver.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
@@ -214,6 +214,8 @@ import {
   REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
   sandboxProviderPluginRemedy,
   buildConfigurationIncompleteRecoveryNoticeSeed,
+  buildExecutionReviewParticipantBoundaryNoticeSeed,
+  REVIEWER_NEEDS_BOUNDARY_NEXT_ACTION,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
@@ -2992,6 +2994,9 @@ export function recoveryService(
                           readConfigurationIncompletePayload(input.latestRun),
                         ).nextAction!
                       : "A secret this agent needs is not set. Add it in the agent's settings, then press Retry."
+                    : recoveryCause === "execution_review_participant_recovery" && input.latestRun
+                        && isMissingLowTrustBoundaryFailure(input.latestRun)
+                      ? REVIEWER_NEEDS_BOUNDARY_NEXT_ACTION
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
                       : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
@@ -5897,12 +5902,13 @@ export function recoveryService(
           continue;
         }
 
-        if (!agentInvokable) {
+        if (!agentInvokable || isMissingLowTrustBoundaryFailure(participantLatestRun)) {
           const updated = await escalateStrandedAssignedIssue({
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
+            notice: agentInvokable ? buildExecutionReviewParticipantBoundaryNoticeSeed()
+              : buildExecutionReviewParticipantUnavailableNoticeSeed(),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {

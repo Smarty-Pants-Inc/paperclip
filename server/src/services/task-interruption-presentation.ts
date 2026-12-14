@@ -22,7 +22,7 @@ import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
-import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
+import { isMissingLowTrustBoundaryFailure } from "./trust-preset-resolver.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
@@ -550,8 +550,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (
     run.status === "failed" &&
     run.agentId === issue.assigneeAgentId &&
-    (run.errorCode === "missing_low_trust_boundary_scope" ||
-      (run.errorCode === "setup_failed" && run.error === MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL))
+    isMissingLowTrustBoundaryFailure(run)
   ) {
     return {
       ...base,

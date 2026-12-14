@@ -239,6 +239,8 @@ export type ReleaseRecoveryReviewParticipantFacts = {
   isExecutionReviewParticipantRecoveryRun: boolean;
   /** A pending interaction on the issue will wake the assignee once answered, so the review is waiting rather than stalled. */
   hasPendingWakeInteraction?: boolean;
+  /** The reviewer's low-trust preset refused the run for want of a boundary; asking it again cannot help. */
+  missingLowTrustBoundary?: boolean;
 };
 
 export type ReleaseRecoveryImmediateFacts = {
@@ -268,6 +270,7 @@ export type ReleaseRecoveryBlockedNoticeKind =
   | "workspace_validation"
   | "configuration_incomplete"
   | "execution_review_participant"
+  | "execution_review_participant_boundary"
   | "immediate_execution_path";
 
 export type ReleaseRecoveryDecision =
@@ -418,6 +421,9 @@ export function decideReleaseRecovery(facts: ReleaseRecoveryFacts): ReleaseRecov
     }
     if (shared.isStrandedRecoveryOrigin) {
       return { kind: "blocked_recovery_in_place" };
+    }
+    if (reviewParticipant.missingLowTrustBoundary) {
+      return { kind: "blocked", notice: "execution_review_participant_boundary" };
     }
     const shouldBlock =
       !shared.recoveryAgentInvokable ||
