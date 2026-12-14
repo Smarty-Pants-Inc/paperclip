@@ -3,8 +3,8 @@
 #
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
 # labelled v2-review also needs the Paperclip Review check to pass. The one exception is the ordinary
-# fix-line rule below: there a labelled PR may land on the Paperclip Review check while `review` has not
-# failed. A pending or missing review otherwise holds the PR.
+# fix-line rule below: there a labelled PR that changes only allowlisted files may land on the Paperclip
+# Review check while `review` has not failed. A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 queue_rules:
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
@@ -64,7 +64,7 @@ queue_rules:
       - &review_first
         or:
           - label = full-check
-          - files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$|^ui/src/(components/(TaskChat[^/]*|IssueChat[^/]*|IssueThreadInteractionCard|ResumeReviewAction|ExecutionBlockerNotice|chat/[^/]*)|pages/IssueDetail[^/]*|lib/(wait-for-stopped-runs|issue-chat-history[^/]*|task-status-presentation|answer-clock)|context/LiveUpdatesProvider)\.tsx?$|^server/src/(services/(heartbeat(\.ts|/)|native-runtime/|environment-(runtime|run-orchestrator|task-runtime)\.ts|environments\.ts|remote-workspace[^/]*|case-handoffs\.ts|person-stop[^/]*|tool-access/|recovery/|budget-enforcement[^/]*|run-cost-accounting\.ts|issue-review-attention\.ts|hiring-manager\.ts)|routes/(agents|issues|activity)\.ts$|realtime/)|^packages/(paperclip-runner|adapter-utils|adapters)/|^packages/db/src/migrations/|^ui/src/components/(new-agent|transcript|task-chat)/|^server/src/services/(ai-auth-failure|connection-intents|task-interruption[^/]*|cross-process-work|fresh-workspace-continuation|activity)\.ts$|^server/src/routes/connection-intents\.ts$|^packages/db/src/work-signals\.ts$|^ui/src/(hooks|components|lib)/[^/]*[Rr]etry[^/]*\.tsx?$
+          - files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$|^ui/src/(components/(TaskChat[^/]*|IssueChat[^/]*|IssueThreadInteractionCard|ResumeReviewAction|ExecutionBlockerNotice|chat/[^/]*)|pages/IssueDetail[^/]*|lib/(wait-for-stopped-runs|issue-chat-history[^/]*|task-status-presentation|answer-clock)|context/LiveUpdatesProvider)\.tsx?$|^server/src/(services/(heartbeat(\.ts|/)|native-runtime/|environment-(runtime|run-orchestrator|task-runtime)\.ts|environments\.ts|remote-workspace[^/]*|case-handoffs\.ts|person-stop[^/]*|tool-access/|recovery/|budget-enforcement[^/]*|run-cost-accounting\.ts|issue-review-attention\.ts|hiring-manager\.ts)|routes/(agents|issues|activity)\.ts$|realtime/)|^packages/(paperclip-runner|adapter-utils|adapters)/|^packages/db/src/migrations/|^ui/src/components/(new-agent|transcript|task-chat)/|^server/src/services/(ai-auth-failure|connection-intents|task-interruption[^/]*|cross-process-work|fresh-workspace-continuation|activity)\.ts$|^server/src/routes/connection-intents\.ts$|^packages/db/src/work-signals\.ts$
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
@@ -96,19 +96,25 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # Every unlabelled landing needs the review gate's final verdict on its exact head, not just no
-      # failure: one PR merged 6 minutes before its verdict. A PR labelled v2-review may land on the
-      # Paperclip Review check alone, but a review gate failure posted before it lands still holds it.
-      # This rule excludes the review-first paths above (Retry initiators in the UI included). A labelled
-      # solo or revert PR never lands here early: those still need both.
+      # Every landing here needs the review gate's final verdict on its exact head, not just no failure
+      # (one PR merged 6 minutes before its verdict), plus the Paperclip Review check when labelled
+      # v2-review. The one exception: a labelled PR whose every file is in the allowlist below
+      # (documentation, Storybook stories, top-level Markdown) may land on the Paperclip Review check
+      # while `review` has not failed. Solo and revert PRs never take that path. The allowlist grows only
+      # by reviewed evidence; a list of sensitive paths would keep missing new ones.
       - or:
           - and:
               - -label = v2-review
               - check-success = review
           - and:
               - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+              - check-success = review
+          - and:
+              - label = v2-review
               - -label = solo
               - -label = revert
+              - '-files ~= ^(?!(docs?/|ui/storybook/|[^/]+\.md$))'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     merge_conditions: []
