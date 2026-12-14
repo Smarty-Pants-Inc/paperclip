@@ -168,6 +168,8 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   "getAgent" | "appendRunEvent" | "setRunStatusIfRunning" |
   "setWakeupStatus" | "releaseIssueExecutionAndPromote" | "finalizeAgentStatus"> {
   enterShutdown: () => void;
+  /** A run whose live turn a task Pause stopped, finalized here: send its owed restart. */
+  resumeTurnStoppedRun?: (runId: string) => Promise<void>;
   getRun: (runId: string, options?: Parameters<ReturnType<typeof createHeartbeatRunState>["getRun"]>[1]) => Promise<
     Awaited<ReturnType<ReturnType<typeof createHeartbeatRunState>["getRun"]>> | null
   >;
@@ -2318,6 +2320,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           : undefined,
       },
     ).catch(() => undefined);
+    // Its executor ended before this finalization, so it could not restart the stopped work.
+    if (settledRun?.resultJson?.treeHoldTurnStop) await dependencies.resumeTurnStoppedRun?.(input.runId).catch(() => undefined);
   }
 
   function cleanupRetainedNativeSession(input: { companyId: string; runId: string }) {

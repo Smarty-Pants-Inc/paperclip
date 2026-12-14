@@ -305,7 +305,8 @@ export async function resumeTurnStoppedRun(db: Db, runId: string, wakeup: Wakeup
     issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
   }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   const holdId = (run?.resultJson?.treeHoldTurnStop as { holdId?: unknown } | undefined)?.holdId;
-  if (!run?.issueId || typeof holdId !== "string") return;
+  if (!run?.issueId || typeof holdId !== "string"
+    || !["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return;
   const [hold] = await db.select({ status: issueTreeHolds.status, releaseMetadata: issueTreeHolds.releaseMetadata })
     .from(issueTreeHolds).where(and(eq(issueTreeHolds.companyId, run.companyId), eq(issueTreeHolds.id, holdId)));
   if (hold?.status === "released" && (hold.releaseMetadata as { wakeAgents?: unknown } | null)?.wakeAgents === true) return;

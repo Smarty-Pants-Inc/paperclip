@@ -1152,6 +1152,7 @@ export function heartbeatService(
     registerNativeEnvironmentSettlementWork,
   } = createHeartbeatRecovery(db, {
     pluginWorkerManager: options.pluginWorkerManager,
+    resumeTurnStoppedRun: (runId) => resumeTurnStoppedRun(db, runId, enqueueWakeup),
     enterShutdown: () => {
       shutdownInProgress = true;
       if (crossProcessWorkEnabled()) heartbeatQueue.stopPluginWorkerRedispatch();
