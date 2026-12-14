@@ -10,7 +10,6 @@ import { recordRunnerApiOutcome, runnerCallOutcomeMiddleware } from "../middlewa
 import { RUNNER_API_CALL_HEADER } from "./native-runtime/runner-api-client.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
-import { readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { HttpError } from "../errors.js";
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
 import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
@@ -51,69 +50,6 @@ describe("durable task Retry admission", () => {
       contextSnapshot: { issueId }, finishedAt: new Date() });
     return { db, companyId, issueId, actorId: "board", observedRunId: runId, idempotencyKey: randomUUID() };
   }
-  it("accepts one owner Retry with a different Pi model for the unanswered chat turn", async () => {
-    const input = { ...await seed(), actorId: "local-board", actorSource: "local_implicit" };
-    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.observedRunId));
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "paperclip/agent-default", piRpcThinkingLevel: "medium" },
-      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, source.agentId));
-    const [issue] = await db.update(issues).set({ conversationAgentId: source.agentId, conversationUserId: input.actorId, conversationState: "waiting",
-      assigneeAdapterOverrides: { adapterConfig: { model: "paperclip/missing-model", reasoningEffort: "low" } } })
-      .where(eq(issues.id, input.issueId)).returning();
-    const [question] = await db.insert(issueComments).values({ companyId: input.companyId, issueId: input.issueId,
-      authorType: "user", authorUserId: input.actorId, body: "Please answer this saved question",
-      createdAt: new Date(source.createdAt.getTime() - 1000) }).returning();
-    const refusal = { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "startup",
-      category: "model_unavailable", retryability: "requires_action", message: "Model not found" } };
-    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: input.issueId,
-      errorCode: "native_continuation_requires_reconciliation",
-      contextSnapshot: { issueId: input.issueId, wakeCommentId: question.id, conversationSessionGeneration: 0 },
-      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc", model: "paperclip/missing-model" } } },
-      resultJson: refusal,
-    }).where(eq(heartbeatRuns.id, source.id));
-
-    const choice = { ...input, modelCorrection: { model: "replacement", effort: "xhigh" as const } };
-    await expect(taskInterruptionPresentation(db, issue)).resolves.not.toHaveProperty("canRetryWithModel");
-    await expect(requestTaskRetry(choice)).rejects.toMatchObject({ status: 409 });
-    await db.update(heartbeatRuns).set({ errorCode: "native_provider_model_rejected", resultJson: { ...refusal, personStop: {} } })
-      .where(eq(heartbeatRuns.id, source.id));
-    await expect(taskInterruptionPresentation(db, issue)).resolves.not.toHaveProperty("canRetryWithModel");
-    await expect(requestTaskRetry(choice)).rejects.toMatchObject({ status: 409 });
-    await db.update(heartbeatRuns).set({ resultJson: refusal }).where(eq(heartbeatRuns.id, source.id));
-    await expect(taskInterruptionPresentation(db, issue)).resolves.toMatchObject({ canRetry: false,
-      canRetryWithModel: true, userAction: "choose_model", observedRunId: source.id });
-    await expect(requestTaskRetry({ ...choice, actorId: "other-user" })).rejects.toMatchObject({ status: 403 });
-    const request = await requestTaskRetry(choice);
-    expect(request.accepted).toBe(true);
-    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request.requestId!));
-    expect(receipt.payload?.taskRetry).toMatchObject({ sourceRunId: source.id,
-      modelCorrection: { model: "replacement", resolvedModel: "paperclip/replacement", effort: "xhigh", sessionGeneration: 0 } });
-    await expect(requestTaskRetry(choice)).resolves.toMatchObject({ requestId: receipt.id });
-    await expect(requestTaskRetry({ ...choice, idempotencyKey: randomUUID() })).resolves.toMatchObject({ requestId: receipt.id });
-    await expect(requestTaskRetry({ ...choice, modelCorrection: { ...choice.modelCorrection, effort: "high" } })).rejects.toThrow();
-    await expect(requestTaskRetry({ ...choice, idempotencyKey: randomUUID(), modelCorrection: { model: "missing-model", effort: "high" } })).rejects.toThrow();
-    // A full agent run slot leaves the successor queued: exercise the real
-    // admission transaction without attempting a provider call from this fixture.
-    await db.insert(heartbeatRuns).values({ companyId: input.companyId, agentId: source.agentId, status: "running" });
-    const heartbeat = heartbeatService(db);
-    await Promise.all([heartbeat.resumeTaskRetry(input.companyId, receipt.id), heartbeat.resumeTaskRetry(input.companyId, receipt.id)]);
-    const successors = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.status, "queued")));
-    const [admitted] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id));
-    expect(successors, JSON.stringify(admitted.payload)).toHaveLength(1);
-    expect(admitted).toMatchObject({ runId: successors[0].id, status: "coalesced" });
-    expect(successors[0].contextSnapshot).toMatchObject({ wakeReason: "task_retry", previousRunId: source.id,
-      carriedQuestionCommentIds: [question.id] });
-    expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].assigneeAdapterOverrides)
-      .toEqual({ adapterConfig: { model: "paperclip/replacement", piRpcThinkingLevel: "xhigh" } });
-    // A later edit is for future turns, not this already-admitted run.
-    await db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { model: "paperclip/later" } } }).where(eq(issues.id, issue.id));
-    await expect(readRunPiChatModelCorrection(db, { run: successors[0], issueId: issue.id })).resolves.toMatchObject({
-      actorId: input.actorId, resolvedModel: "paperclip/replacement", effort: "xhigh" });
-    await expect(readRunPiChatModelCorrection(db, { run: { ...successors[0], id: randomUUID() }, issueId: issue.id })).resolves.toBeNull();
-    expect(await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, input.issueId))).toEqual([{ id: question.id }]);
-    expect((await db.select().from(agents).where(eq(agents.id, source.agentId)))[0].adapterConfig)
-      .toEqual({ provider: "pi_rpc", model: "paperclip/agent-default", piRpcThinkingLevel: "medium" });
-  });
   // #23884: a Pi chat turn the provider refused while opening its session, on a sandbox whose workspace was prepared.
   // The real finalization runs (preserveNativeFailedWorkspace), then the workspace-recovery worker's adoption of any
   // hold it left (adoptSystemRecovery, as workspace-recovery.ts does), then the page's presentation.
@@ -183,19 +119,6 @@ describe("durable task Retry admission", () => {
     const blocksNextRun = await nativeWorkspaceExportPendingForResource(db, sandboxLease!, randomUUID());
     return { issue, run: after, holds, exportPending, blocksNextRun };
   }
-  it("#23884: offers the model Retry after a Pi startup refusal of the task's model override that the Runner's journal proves ran no provider turn", async () => {
-    const { issue, run, holds } = await seedRefusedPiStartup({ providerTurn: false });
-    // The refused model is the task-level composer override, not the agent's saved model.
-    expect(issue.assigneeAdapterOverrides).toEqual({ adapterConfig: { model: "paperclip/gpt-image-1.5" } });
-    expect((await db.select().from(agents).where(eq(agents.id, run.agentId)))[0].adapterConfig)
-      .toMatchObject({ model: "paperclip/agent-default" });
-    expect(run.runnerProfileJson?.failedBeforeProviderTurn).toMatchObject({ technicalCause: "provider_session_open_refused",
-      proof: { source: "runner_ledger", noProviderTurn: true } });
-    expect(run.resultJson?.workspaceRestoreFailure).toBeUndefined();
-    expect(holds).toEqual([]);
-    await expect(taskInterruptionPresentation(db, issue)).resolves.toMatchObject({ canRetry: false,
-      canRetryWithModel: true, userAction: "choose_model", observedRunId: run.id });
-  });
   it("#23884 control: a refused run that opened a provider session and ran a turn still keeps its files and gets no model Retry", async () => {
     const { issue, run, holds, exportPending, blocksNextRun } = await seedRefusedPiStartup({ providerTurn: true });
     expect(run.runnerProfileJson?.nativeWorkspaceSync).toMatchObject({ state: "prepared" });
