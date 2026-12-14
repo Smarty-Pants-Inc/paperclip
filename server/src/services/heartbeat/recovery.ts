@@ -247,6 +247,32 @@ const PENDING_CLEANUP_SWEEP_PAGE_SIZE = 20;
 // An environment delete tries each of that environment's cleanups once, from
 // one snapshot, so the request does not stop after a sweep page.
 const ENVIRONMENT_CLEANUP_RETRY_LIMIT = 1_000;
+// A provider stop takes seconds. Stop this many sandboxes at once, and drain up
+// to this many full pages in one pass, so a large backlog (a paused agent with
+// dozens of sandboxes) is not stopped one sandbox at a time.
+const PENDING_CLEANUP_SWEEP_CONCURRENCY = 8;
+const PENDING_CLEANUP_SWEEP_MAX_PAGES = 10;
+
+/** Run `work` for every row with bounded concurrency. Rows that name the same
+ * provider resource run in their listed order, never at the same time. Every
+ * row runs; the first failure is rethrown after all have settled. */
+async function forEachPendingCleanupResource<Row extends { id: string; provider: string | null; providerLeaseId: string | null }>(
+  rows: readonly Row[], work: (row: Row) => Promise<void>,
+) {
+  const groups = new Map<string, Row[]>();
+  for (const row of rows) {
+    const key = row.provider && row.providerLeaseId ? `${row.provider}\0${row.providerLeaseId}` : `lease\0${row.id}`;
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  const queue = [...groups.values()];
+  const failures: unknown[] = [];
+  await Promise.all(Array.from({ length: Math.min(PENDING_CLEANUP_SWEEP_CONCURRENCY, queue.length) }, async () => {
+    for (let group = queue.shift(); group; group = queue.shift()) {
+      for (const row of group) await work(row).catch(error => { failures.push(error); });
+    }
+  }));
+  if (failures.length) throw failures[0];
+}
 
 const pendingCleanupAttemptsInFlight = new Set<string>();
 
@@ -1963,7 +1989,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       logger.warn({ errorKind: "warm_sandbox_expiry_failed" }, "warm sandbox expiry failed; a later sweep retries");
     });
 
-    const rows = await db
+    const selectPage = () => db
       .select()
       .from(environmentLeases)
       .where(
@@ -1981,16 +2007,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
     let destroyed = 0;
     let capped = 0;
-    for (const row of rows) {
-      if (pendingCleanupAttemptsInFlight.has(row.id)) continue;
-      if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) continue;
+    let swept = 0;
+    let claimedAny = false;
+    const sweepRow = async (row: Awaited<ReturnType<typeof selectPage>>[number]) => {
+      if (pendingCleanupAttemptsInFlight.has(row.id)) return;
+      if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) return;
       if (!hasStopOnlyCleanup(row) && await nativeWorkspaceExportPendingForLease(db, row)) {
         await deferPendingCleanupLease(row.id);
-        continue;
+        return;
       }
       if (!(await allowLegacyShutdownWorkspaceCleanup(db, row))) {
         await deferPendingCleanupLease(row.id);
-        continue;
+        return;
       }
       const metadata = { ...(row.metadata ?? {}) } as Record<string, unknown>;
       const attempts = readPendingCleanupRetryAttempts(metadata);
@@ -1999,7 +2027,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         ? await environmentsSvc.getById(row.environmentId)
         : null;
       const lease = await environmentsSvc.getLeaseById(row.id);
-      if (!lease) continue;
+      if (!lease) return;
 
       // An orphan ephemeral lease keeps its provider, its provider lease id, and
       // its sandbox config in the lease row. A failed acquire records it, and its
@@ -2043,7 +2071,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         // newer lease that has a ready provider. The defer bumps `updatedAt`
         // only, so it consumes no finite retry attempt.
         await deferPendingCleanupLease(row.id);
-        continue;
+        return;
       }
 
       // Atomically claim the attempt before the retry. Only the winning sweep
@@ -2053,7 +2081,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // escalation threshold while attempt identities remain unique.
       const claimed = await claimPendingCleanupRetryAttempt(row.id, attempts,
         manualRetry ? { previousId: metadata.pendingCleanupManualAttemptId } : undefined);
-      if (!claimed) continue;
+      if (!claimed) return;
       pendingCleanupAttemptsInFlight.add(row.id);
       lease.metadata = { ...lease.metadata, pendingCleanupAttemptId: claimed };
       let activeRenewal: Promise<void> | null = null;
@@ -2191,10 +2219,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           if (run) await resumeRemoteStopComments(run);
         })().catch(() => logger.warn({ leaseId: lease.id }, "could not reconsider messages after cleanup retry"));
       }
+      claimedAny = true;
+    };
+
+    // Each lease is fenced by its own atomic claim, so independent sandboxes stop
+    // at the same time instead of one after another; leases on one provider
+    // resource still go in order. A full page drains the next one in this pass.
+    for (let page = 0; page < (manualRetry ? 1 : PENDING_CLEANUP_SWEEP_MAX_PAGES); page++) {
+      const rows = await selectPage();
+      swept += rows.length;
+      claimedAny = false;
+      await forEachPendingCleanupResource(rows, sweepRow);
+      if (rows.length < (opts?.environmentRetry ? ENVIRONMENT_CLEANUP_RETRY_LIMIT : PENDING_CLEANUP_SWEEP_PAGE_SIZE) || !claimedAny) break;
     }
 
     if (deferredFlushFailed) throw new Error("Deferred orphan cleanup flush failed");
-    return { swept: rows.length, destroyed, capped };
+    return { swept, destroyed, capped };
   }
 
   async function nativeProcessIsLocal(run: HeartbeatRun) {
