@@ -743,7 +743,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
-  if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
+  if (delivery === "saved_input") {
+    // The recovery hold these saved wakes waited on is settled here: clear that
+    // wait so the person's input resumes at once instead of after its spacing.
+    await tx.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} - 'executionWait'`, updatedAt: now })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+        sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`));
+    await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
+  }
 
   let primaryId: string;
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
@@ -902,18 +910,27 @@ export async function expediteFreshContinuationChecks(tx: Db, input: { companyId
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`));
 }
 
-/** A person's saved message or Retry is not paced by the hourly back-off: bring
- * the task's backed-off continuation check forward to now. */
-export async function expediteBackoffChecksForPersonInput(tx: Db, input: { companyId: string; issueId: string },
+/** A person's saved message is not paced by the hourly back-off. Bring the
+ * task's backed-off checks forward to now, and continue the held run in this
+ * transaction so the saved input starts without waiting for a worker pass.
+ * Call after the person's wake is saved as deferred. */
+export async function continueBackedOffTaskForPersonInput(tx: Db, input: { companyId: string; issueId: string },
   now = new Date()) {
   const expedited = await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
     '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
-    eq(issueRecoveryActions.status, "active"),
+    inArray(issueRecoveryActions.status, ["active", "escalated", "resolved"]),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'`,
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`))
-    .returning({ id: issueRecoveryActions.id });
-  if (expedited.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+    .returning({ status: issueRecoveryActions.status,
+      runId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` });
+  if (!expedited.length) return;
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+  for (const runId of new Set(expedited.filter(hold => hold.status !== "resolved" && hold.runId).map(hold => hold.runId!))) {
+    const result = await continueFreshInTransaction(tx, { companyId: input.companyId, runId, trigger: "continuation_wake",
+      delivery: "record", now });
+    if (result.kind === "continued" || result.kind === "already_continued") return;
+  }
 }
 
 /** Not yet checked, or due for another check. */

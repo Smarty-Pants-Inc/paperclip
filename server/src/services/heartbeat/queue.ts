@@ -16,7 +16,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { expediteBackoffChecksForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
+import { continueBackedOffTaskForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -4471,12 +4471,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) => {
             if (caseRequest) waitForCaseAdmission("execution_reconciliation_required", executionBlocker.nextAction);
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
-            // The hourly back-off paces only Paperclip's own attempts: a person's
-            // saved input is checked now and continues the task once nothing else blocks it.
-            if (opts.requestedByActorType === "user") {
-              await expediteBackoffChecksForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
-            }
-            return recovery.defer({
+            const deferred = await recovery.defer({
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
@@ -4491,6 +4486,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 idempotencyKey: opts.idempotencyKey ?? null,
               },
             });
+            // The hourly back-off paces only Paperclip's own attempts: once the
+            // person's message is saved, its backed-off task continues now.
+            if (opts.requestedByActorType === "user" && wakeCommentId) {
+              await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+            }
+            return deferred;
           };
           const explicitContinuationRunId = randomUUID();
           const recovery = await prepareRecovery({
