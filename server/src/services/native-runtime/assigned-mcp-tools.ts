@@ -435,6 +435,19 @@ async function resolveAssignedCatalog(companyId: string | undefined, listing: re
 }
 
 /** Server-owned MCP bindings projected into the runner's existing tool channel. */
+// One tools/list per run token (the token is minted per run): the run's assigned tools and the Hindsight Pages
+// controller share it. Discovery is not a grant; every call is reauthorized by the gateway.
+const assignedListings = new Map<string, { at: number; tools: Promise<ToolGatewayDescriptor[]> }>();
+export function listAssignedGatewayTools(gateway: ToolGatewayService, binding: { gatewayPublicId: string; bearerToken: string }) {
+  const key = sha256(`${binding.gatewayPublicId}\n${binding.bearerToken}`), now = Date.now(), hit = assignedListings.get(key);
+  if (hit && now - hit.at < 60_000) return hit.tools;
+  for (const [old, entry] of assignedListings) if (now - entry.at >= 60_000 || assignedListings.size > 256) assignedListings.delete(old);
+  const tools = gateway.listToolsForNamedGateway(binding);
+  assignedListings.set(key, { at: now, tools });
+  tools.catch(() => assignedListings.delete(key));
+  return tools;
+}
+
 export async function createAssignedMcpTools(input: {
   gateway: ToolGatewayService;
   gatewayPublicId: string;
@@ -444,10 +457,7 @@ export async function createAssignedMcpTools(input: {
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
 }) {
-  const listed = await input.gateway.listToolsForNamedGateway({
-    gatewayPublicId: input.gatewayPublicId,
-    bearerToken: input.bearerToken,
-  });
+  const listed = await listAssignedGatewayTools(input.gateway, { gatewayPublicId: input.gatewayPublicId, bearerToken: input.bearerToken });
   const listing: AssignedListingEntry[] = [];
   const listedNames = new Map<string, string>();
   for (const descriptor of deduplicateToolDescriptors(listed)) {
