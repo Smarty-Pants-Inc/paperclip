@@ -48,18 +48,28 @@ const CONTENT_REF_KEY = /^(?:ref|refs)$|(?:Ref|Refs)$/;
 const IDENTIFIER_TOKEN = /^[A-Za-z][A-Za-z0-9_]*$/;
 /**
  * The exact paths where the native port, result normalization and blocker routing read a value
- * that no schema declares, as `field → parent keys`. A single identifier token at one of these paths
- * keeps its value. The same field name elsewhere (a tool execution's `name`) is free text and is masked.
+ * that no schema declares, as `field → [parent, grandparent]`. A value at one of these paths keeps
+ * it: a single identifier token, or any value where `anyShape` is set. The same field name elsewhere
+ * (a tool execution's `name`, an owner outside a blocker) is free text and is masked.
  * - `payload.category`: a provider notice category (paperclip-control-plane-port, provider.notice.recorded).
  * - `details[].name`: that notice's detail names (paperclip-control-plane-port, returnedCommentIds).
  * - `attentionRequests[].requestedCapability`: a legacy attention-request kind (result normalization).
- * - `owner.name`: a blocker owner, resolved to a member for routing (native blocker owner resolution).
+ * - `blocker.owner.name`, any shape: the blocker owner that finalization resolves to a member for
+ *   routing (native blocker owner resolution). Masking any part of it would misroute the blocker.
  */
-const DISCRIMINATOR_PATHS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ["category", new Set(["payload"])],
-  ["name", new Set(["details", "owner"])],
-  ["requestedCapability", new Set(["attentionRequests"])],
+type DiscriminatorPath = { parent: string; grandparent?: string; anyShape?: boolean };
+const DISCRIMINATOR_PATHS: ReadonlyMap<string, readonly DiscriminatorPath[]> = new Map([
+  ["category", [{ parent: "payload" }]],
+  ["name", [{ parent: "details" }, { parent: "owner", grandparent: "blocker", anyShape: true }]],
+  ["requestedCapability", [{ parent: "attentionRequests" }]],
 ]);
+
+function isDiscriminator(input: string, key: string | undefined, parentKey: string | undefined, grandparentKey: string | undefined) {
+  if (key === undefined || parentKey === undefined) return false;
+  return (DISCRIMINATOR_PATHS.get(key) ?? []).some((path) => path.parent === parentKey
+    && (path.grandparent === undefined || path.grandparent === grandparentKey)
+    && (path.anyShape === true || IDENTIFIER_TOKEN.test(input)));
+}
 
 /**
  * Protected text is masked as whole values only: prose is never split into lines, so ordinary
@@ -83,18 +93,17 @@ export function protectedOutputForms(texts: readonly string[]): string[] {
  * string that is exactly protocol vocabulary (a schema enum or const, such as a blocker scope) or a
  * single identifier token at one of the discriminator paths above.
  */
-function redactProtectedValues<T>(input: T, values: readonly string[], key?: string, parentKey?: string): T {
+function redactProtectedValues<T>(input: T, values: readonly string[], key?: string, parentKey?: string, grandparentKey?: string): T {
   if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key) && !CONTENT_REF_KEY.test(key))) return input;
   if (typeof input === "string") {
-    const discriminator = protocolEnumValues.has(input)
-      || (key !== undefined && parentKey !== undefined && DISCRIMINATOR_PATHS.get(key)?.has(parentKey) === true && IDENTIFIER_TOKEN.test(input));
+    const discriminator = protocolEnumValues.has(input) || isDiscriminator(input, key, parentKey, grandparentKey);
     return (discriminator ? input : replaceValues(input, values)) as T;
   }
-  // Array entries keep the array's own key and parent, so `details[].name` sees parent `details`.
-  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key, parentKey)) as T;
+  // Array entries keep the array's own key and ancestors, so `details[].name` sees parent `details`.
+  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key, parentKey, grandparentKey)) as T;
   if (!input || typeof input !== "object" || input instanceof Date) return input;
   return Object.fromEntries(Object.entries(input).map(([entryKey, entry]) =>
-    [entryKey, redactProtectedValues(entry, values, entryKey, key)])) as T;
+    [entryKey, redactProtectedValues(entry, values, entryKey, key, parentKey)])) as T;
 }
 
 function redactOutputSecretValues<T>(input: T, values: readonly string[], key?: string): T {
