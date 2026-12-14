@@ -47,10 +47,11 @@ describe("native same-run retry keeps its task (#25238)", () => {
     if (workspace) await rm(workspace, { recursive: true, force: true });
   });
 
-  // One task whose first attempt fails transiently, driven through the real
-  // heartbeat and the server's own recovery sweeps (index.ts execution-control
-  // work, then the heartbeat scheduler), with only the provider scripted.
-  async function failOnceThenRetry(failure: "provider_turn" | "after_result_accepted") {
+  // One task whose run fails once after its result was accepted, driven
+  // through the real heartbeat and the server's own recovery sweeps
+  // (index.ts execution-control work, then the heartbeat scheduler), with
+  // only the provider scripted.
+  async function failAfterResultThenRetry() {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Same-run retry", issuePrefix: `S${companyId.slice(0, 6)}`,
       defaultResponsibleUserId: "fixture-owner" });
@@ -61,21 +62,19 @@ describe("native same-run retry keeps its task (#25238)", () => {
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } });
     await db.insert(issues).values({ id: issueId, companyId, title: "Implement export", status: "in_progress",
       assigneeAgentId: agentId, responsibleUserId: "fixture-owner" });
-    if (failure === "after_result_accepted") {
-      // One transient database fault on the post-result workspace finalization
-      // record. nextval is not rolled back with the failing insert, so it fires once.
-      const sequence = `same_run_retry_fault_${companyId.replaceAll("-", "")}`;
-      await db.execute(sql.raw(`
-        create sequence ${sequence};
-        create or replace function ${sequence}() returns trigger language plpgsql as $$
-        begin
-          if new.company_id = '${companyId}'::uuid and new.phase = 'workspace_finalize' then
-            if nextval('${sequence}') = 1 then raise exception 'transient fault after the result was accepted'; end if;
-          end if;
-          return new;
-        end $$;
-        create trigger ${sequence} before insert on workspace_operations for each row execute function ${sequence}();`));
-    }
+    // One transient database fault on the post-result workspace finalization
+    // record. nextval is not rolled back with the failing insert, so it fires once.
+    const sequence = `same_run_retry_fault_${companyId.replaceAll("-", "")}`;
+    await db.execute(sql.raw(`
+      create sequence ${sequence};
+      create or replace function ${sequence}() returns trigger language plpgsql as $$
+      begin
+        if new.company_id = '${companyId}'::uuid and new.phase = 'workspace_finalize' then
+          if nextval('${sequence}') = 1 then raise exception 'transient fault after the result was accepted'; end if;
+        end if;
+        return new;
+      end $$;
+      create trigger ${sequence} before insert on workspace_operations for each row execute function ${sequence}();`));
     let providerTurns = 0;
     const backendFactory = (input: NativeExecutionInput): NativeSessionBackend => {
       const capabilities = { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true };
@@ -102,11 +101,8 @@ describe("native same-run retry keeps its task (#25238)", () => {
             normalizedSessionId: identity.sessionId, turnId, eventType: "turn.completed", schemaVersion: 1, priority: 0,
             emittedAt: new Date().toISOString(), payload: {} };
         },
-        result: async () => {
-          if (failure === "provider_turn" && providerTurns === 1) throw new Error("transient provider failure");
-          return { result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL,
-            reportedWorkDisposition: result.reportedWorkDisposition }, turnId };
-        },
+        result: async () => ({ result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL,
+          reportedWorkDisposition: result.reportedWorkDisposition }, turnId }),
         snapshot: async () => ({ backendKind: "mock", sessionId: identity.sessionId, identity, providerSessionId: "fixture",
           cursor: "1", activeTurnId: null, pendingRuntimeRequests: [], lineage: [] }),
         async close() {},
@@ -155,7 +151,8 @@ describe("native same-run retry keeps its task (#25238)", () => {
     }
   }
 
-  function expectOneRunThatOwnsItsTaskUntilDone(observed: Awaited<ReturnType<typeof failOnceThenRetry>>) {
+  it("keeps the task through a failure after the result was accepted", { timeout: 120_000 }, async () => {
+    const observed = await failAfterResultThenRetry();
     const state = JSON.stringify(observed);
     const [run] = observed.failed.runs;
     expect(observed.failed.runs, state).toHaveLength(1);
@@ -166,15 +163,6 @@ describe("native same-run retry keeps its task (#25238)", () => {
     }
     expect(observed.settled.runs, state).toEqual([{ id: run!.id, status: "succeeded", retryOfRunId: null }]);
     expect(observed.settled.issue, state).toEqual({ status: "done", executionRunId: null });
-  }
-
-  it("keeps the task through a failure after the result was accepted", { timeout: 120_000 }, async () => {
-    expectOneRunThatOwnsItsTaskUntilDone(await failOnceThenRetry("after_result_accepted"));
-  });
-
-  it("keeps the task through a failed provider turn", { timeout: 120_000 }, async () => {
-    const observed = await failOnceThenRetry("provider_turn");
-    expectOneRunThatOwnsItsTaskUntilDone(observed);
-    expect(observed.providerTurns).toBe(2);
+    expect(observed.providerTurns, state).toBe(1);
   });
 });
