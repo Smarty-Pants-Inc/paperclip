@@ -38,7 +38,11 @@ type Generation = {
 /** The off-box record for one box (no page bytes). Retention: current (accepted) plus previous. */
 export type PagesBoxRecord = {
   schema: 1; box: string; epoch: number;
-  owner: { agentId: string; leaseId: string; scope: string };
+  /** The box's owner is the agent and its entitlement. A reused box gets a new lease row on every run, so the row
+   * that created this record (and named its generations) is kept for reference only, never compared. */
+  owner: { agentId: string; leaseId: string; scope: string }; lease8: string;
+  /** Rises on every save, across lease rows: the newest record for a box is the highest (epoch, rev). */
+  rev: number;
   accepted: Generation | null; previous: string | null; pending: Generation | null;
   nextN: number; isolated: string | null; unconfirmedRuns: string[];
 };
@@ -185,9 +189,11 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   if (!loaded) return finish(null, "record_unreadable");
   let record = loaded.record;
   const owner = { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope };
-  const sameOwner = record !== null && record.owner.agentId === owner.agentId && record.owner.leaseId === owner.leaseId
-    && record.owner.scope === owner.scope;
+  const sameOwner = record !== null && record.owner.agentId === owner.agentId && record.owner.scope === owner.scope
+    && typeof record.lease8 === "string";
   if (record?.isolated) return finish(null, `box_isolated:${record.isolated}`, record);
+  const currentLease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
+  if (currentLease8.length !== 8) return finish(null, "lease_id_unusable", record ?? undefined);
 
   const isolate = async (rec: PagesBoxRecord, why: string) => {
     rec.isolated = why;
@@ -203,8 +209,8 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     }
     const epoch = Math.max(loaded.maxEpoch, record?.epoch ?? 0) + 1;
     const retired = await guest.call("retire", [previousEpoch, epoch]);
-    const fresh: PagesBoxRecord = { schema: 1, box: input.box, epoch, owner, accepted: null, previous: null, pending: null,
-      nextN: 1, isolated: null, unconfirmedRuns: [] };
+    const fresh: PagesBoxRecord = { schema: 1, box: input.box, epoch, owner, lease8: currentLease8, rev: record?.rev ?? 0,
+      accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [] };
     if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
     if (!retired.ok) {
       // The old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages.
@@ -223,8 +229,6 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   }
   let rec = record!;
   const E = rec.epoch;
-  const lease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
-  if (lease8.length !== 8) return finish(null, "lease_id_unusable", rec);
 
   // The deciding readback: base present and on our epoch? A wiped tree or a fresh box takes the first-run path.
   const first = await guest.call("readback", [E]);
@@ -259,7 +263,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   const stage = async (built: Generation & { pages: Record<string, string> }): Promise<Generation | string> => {
     const n = rec.nextN;
     rec.nextN += 1;
-    const gen: Generation = { gen: `gen-${lease8}-${n}`, n, digests: built.digests, stamps: built.stamps,
+    const gen: Generation = { gen: `gen-${rec.lease8}-${n}`, n, digests: built.digests, stamps: built.stamps,
       mentalModelIds: built.mentalModelIds, genDigest: built.genDigest, derivedAt: built.derivedAt, validUntil: built.validUntil };
     if (!GEN.test(gen.gen)) return "bad_generation_name";
     await input.store.save(rec); // N only rises, even when the stage fails
@@ -308,7 +312,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     // A later run may have moved this box on while the source was read: never write over its record.
     const latest = (await input.store.load()).record;
     if (!latest || latest.epoch !== rec.epoch || latest.nextN !== rec.nextN || latest.accepted?.gen !== rec.accepted?.gen
-      || latest.pending?.gen !== rec.pending?.gen || latest.owner.leaseId !== rec.owner.leaseId) return { async: "superseded" };
+      || latest.pending?.gen !== rec.pending?.gen || latest.owner.agentId !== rec.owner.agentId) return { async: "superseded" };
     if (!force && rec.accepted && rec.accepted.genDigest === fresh.genDigest) {
       rec.accepted = { ...rec.accepted, stamps: fresh.stamps, derivedAt: fresh.derivedAt, validUntil: fresh.validUntil };
       await input.store.save(rec);
@@ -374,7 +378,8 @@ function reason(error: unknown): string {
 
 /**
  * The record kept in the controller DB, on the lease row (`metadata.hindsightPages`), never on the box. A box is
- * one provider lease id in one environment; its epoch is the highest any lease row on that box ever recorded.
+ * one provider lease id in one environment, and a reused box gets a new lease row on each run: the record is the
+ * newest (epoch, rev) on any row of that box, and each save goes to the run's own row.
  */
 export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; environmentId: string; leaseId: string; box: string }): PagesBoxStore {
   const rows = () => db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata })
@@ -384,13 +389,15 @@ export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; env
     const value = (metadata as Record<string, unknown> | null)?.hindsightPages as PagesBoxRecord | undefined;
     return value && value.schema === 1 && value.box === scope.box && Number.isSafeInteger(value.epoch) ? value : null;
   };
+  const newestFirst = (a: PagesBoxRecord, b: PagesBoxRecord) => b.epoch - a.epoch || (b.rev ?? 0) - (a.rev ?? 0);
   return {
     async load() {
       const records = (await rows()).map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null);
-      const newest = records.sort((a, b) => b.epoch - a.epoch)[0] ?? null;
+      const newest = records.sort(newestFirst)[0] ?? null;
       return { record: newest, maxEpoch: newest?.epoch ?? 0 };
     },
     async save(record) {
+      record.rev = (record.rev ?? 0) + 1;
       await db.update(environmentLeases).set({
         metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ hindsightPages: record })}::jsonb`,
       }).where(and(eq(environmentLeases.id, scope.leaseId), eq(environmentLeases.companyId, scope.companyId)));
@@ -399,9 +406,8 @@ export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; env
       const all = await rows();
       const mine = all.find(row => row.id === scope.leaseId);
       if (!mine || mine.status !== "active") return false;
-      const newest = all.map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null)
-        .sort((a, b) => b.epoch - a.epoch)[0];
-      return Boolean(newest && newest.epoch === record.epoch && newest.owner.leaseId === record.owner.leaseId
+      const newest = all.map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null).sort(newestFirst)[0];
+      return Boolean(newest && newest.epoch === record.epoch && newest.rev === record.rev
         && newest.owner.agentId === record.owner.agentId && newest.owner.scope === record.owner.scope && !newest.isolated);
     },
   };
