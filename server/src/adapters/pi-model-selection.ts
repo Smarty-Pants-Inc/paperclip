@@ -61,10 +61,10 @@ export function isNativePiAgent(agent: { adapterType: string; adapterConfig: unk
 }
 
 /** A new native Pi agent (hire, create, approval) against the deployment's model policy, when it sets one. */
-export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>, agentId?: string | null): void {
+export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>, agentId?: string | null, packageKey?: string): void {
   const policy = loadModelPolicy();
   if (!policy) return;
-  assertModelPolicy(policy, { point: "hire", role: typeof role === "string" ? role : null, agentId, model: config.model,
+  assertModelPolicy(policy, { point: "hire", role: typeof role === "string" ? role : null, agentId, packageKey, model: config.model,
     thinking: config.piRpcThinkingLevel });
 }
 

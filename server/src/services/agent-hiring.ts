@@ -63,7 +63,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     : {};
   const adapterConfig = normalizePaperclipRunnerAdapterConfig(adapterType, rawAdapterConfig);
   if (!options?.setupOnly && !options?.systemModelDefaults) {
-    assertAdapterHireModelPolicy(role, adapterType, adapterConfig, options?.setupAgentId);
+    assertAdapterHireModelPolicy(role, adapterType, adapterConfig, options?.setupAgentId, options?.importAgentKey);
   }
   const profile = { adapterType, adapterConfig };
   const providerApiDraft = options?.setupOnly === true && isProviderApiSetupDraft(profile);
