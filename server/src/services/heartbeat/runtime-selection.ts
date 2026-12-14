@@ -989,7 +989,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
-      const checkpointSelection = {
+      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         previousRun: previousNativeRun,
@@ -999,8 +999,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
         buildExecution,
-      };
-      let nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint(checkpointSelection);
+      });
+      let selectedNativeExecution = nativeExecutionWithCheckpoint;
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
       // Only a nomination: the saved session's own checkpoint was selected. Completion
@@ -1016,17 +1016,27 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: instructionsUpdateNotice };
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
-        nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint(checkpointSelection);
-        nativeExecution = nativeExecutionWithCheckpoint.execution;
-        nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
+        selectedNativeExecution = buildNativeExecutionWithCheckpoint({
+          allowPiSkillVersionChange,
+          allowPiInstructionChange,
+          previousRun: previousNativeRun,
+          normalizedSessionId: nativeSessionId,
+          executionTargetKind: executionTarget?.kind ?? "local",
+          assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
+          toolRefreshOnResume,
+          refreshTools: context.refreshTools === true,
+          buildExecution,
+        });
+        nativeExecution = selectedNativeExecution.execution;
+        nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
       }
       if (
         nativeSessionId !==
-        nativeExecutionWithCheckpoint.normalizedSessionId
+        selectedNativeExecution.normalizedSessionId
       ) {
         nativeRunnerInstanceId = randomUUID();
       }
-      nativeSessionId = nativeExecutionWithCheckpoint.normalizedSessionId;
+      nativeSessionId = selectedNativeExecution.normalizedSessionId;
     }
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
