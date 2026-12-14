@@ -1,4 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { parseMentionChipHref } from "./mention-chips";
 
 /**
  * The exporter (`mdast-util-to-markdown`) writes text the person typed or
@@ -19,6 +20,7 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 
 interface PositionedNode {
   type: string;
+  url?: string;
   position?: { start: { offset?: number }; end: { offset?: number } };
   children?: PositionedNode[];
 }
@@ -62,4 +64,76 @@ export function unescapeLiteralText(markdown: string): string {
     cursor = end;
   }
   return result + markdown.slice(cursor);
+}
+
+/** Source ranges of images (attachments) and of links whose target is a mention or reference chip. */
+function chipRanges(node: PositionedNode, ranges: Array<[number, number]>): Array<[number, number]> {
+  if (node.type === "image" || (node.type === "link" && node.url && parseMentionChipHref(node.url))) {
+    const start = node.position?.start.offset, end = node.position?.end.offset;
+    if (typeof start === "number" && typeof end === "number") ranges.push([start, end]);
+    return ranges;
+  }
+  for (const child of node.children ?? []) chipRanges(child, ranges);
+  return ranges;
+}
+
+const ALWAYS_ESCAPED = new Set(["\\", "`", "*", "[", "]", "<", ">", "~", "=", "|", "!"]);
+
+/** Markdown that the editor reads back as exactly these characters. */
+function escapeLiteral(text: string, lineStart: boolean): string {
+  let result = "";
+  let atLineStart = lineStart;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i]!;
+    if (char === "\n") {
+      result += char;
+      atLineStart = true;
+      continue;
+    }
+    if (atLineStart && (char === " " || char === "\t")) {
+      // Leading spaces would indent the line as code or be dropped.
+      result += char === " " ? "&#x20;" : "&#x9;";
+      atLineStart = false;
+      continue;
+    }
+    const prev = text[i - 1] ?? "", next = text[i + 1] ?? "";
+    if (ALWAYS_ESCAPED.has(char)) result += `\\${char}`;
+    else if (char === "_" && !(/[\p{L}\p{N}]/u.test(prev) && /[\p{L}\p{N}]/u.test(next))) result += "\\_";
+    else if (char === "&" && /^&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);/.test(text.slice(i))) result += "\\&";
+    else if (atLineStart && (char === "#" || char === "+" || char === "-")) result += `\\${char}`;
+    else if ((char === "." || char === ")") && /^\d+$/.test(lineDigitsBefore(text, i))) result += `\\${char}`;
+    else result += char;
+    atLineStart = false;
+  }
+  return result;
+}
+
+/** The digits between the line start and `index`, or "" if anything else is there. */
+function lineDigitsBefore(text: string, index: number): string {
+  let start = index;
+  while (start > 0 && /\d/.test(text[start - 1]!)) start -= 1;
+  return start === index || (start > 0 && text[start - 1] !== "\n") ? "" : text.slice(start, index);
+}
+
+/**
+ * Inverse of `unescapeLiteralText` for loading a saved message back into the
+ * editor (a queued message edit): the editor shows the saved characters, and
+ * sending it again gives back the same bytes. Mention and reference chips stay
+ * links and attachments stay images, so they load as they were.
+ */
+export function escapeLiteralTextForEditor(value: string): string {
+  let ranges: Array<[number, number]> = [];
+  try {
+    ranges = chipRanges(fromMarkdown(value) as PositionedNode, []);
+  } catch {
+    ranges = [];
+  }
+  let result = "";
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    if (start < cursor) continue;
+    result += escapeLiteral(value.slice(cursor, start), cursor === 0 || value[cursor - 1] === "\n") + value.slice(start, end);
+    cursor = end;
+  }
+  return result + escapeLiteral(value.slice(cursor), cursor === 0 || value[cursor - 1] === "\n");
 }

@@ -21,6 +21,7 @@ import {
 import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { cn } from "@/lib/utils";
+import { escapeLiteralTextForEditor, unescapeLiteralText } from "@/lib/literal-text-markdown";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
@@ -634,8 +635,11 @@ export function TaskChatComposer({
         clearTimeout(draftTimer.current);
         draftTimer.current = null;
       }
-      bodyRef.current = nextEdit.body;
-      setBody(nextEdit.body);
+      // The saved message holds the characters the person entered; load them as
+      // text, so saving it again gives back the same bytes.
+      const editable = creation ? nextEdit.body : escapeLiteralTextForEditor(nextEdit.body);
+      bodyRef.current = editable;
+      setBody(editable);
       setAttachments([]);
       requestAnimationFrame(() => editorRef.current?.focus());
     } else if (!nextId && previousId) {
@@ -1182,9 +1186,13 @@ export function TaskChatComposer({
       .join("\n");
     // A queued edit must preserve the complete Markdown source. Normal sends
     // keep the longstanding trimmed-body behavior.
-    const fullBody = queuedEdit
+    const editorBody = queuedEdit
       ? submittedBody
       : [trimmed, refLines].filter(Boolean).join("\n\n");
+    // The editor's text is Markdown that shows typed characters literally
+    // (`2\*\*8`). A message is the agent's prompt, so it is sent as the
+    // characters the person entered (`2**8`). The draft keeps the editor form.
+    const fullBody = creation ? editorBody : unescapeLiteralText(editorBody);
     const hasReassignment =
       showAssignee && assigneeValue !== currentAssigneeValue;
     const reassignment = hasReassignment
@@ -1534,9 +1542,9 @@ export function TaskChatComposer({
       <MarkdownEditor
         ref={editorRef}
         value={body}
-        // A message is the agent's prompt: a pasted command must arrive as pasted.
+        // A message is the agent's prompt: a pasted command keeps its newlines.
         // A new task's description keeps the description fields' stored form.
-        literalText={!creation}
+        plainTextPasteLineBreaks={!creation}
         onChange={(value) => {
           if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
             discardStoppedCommentDrafts(draftKey);

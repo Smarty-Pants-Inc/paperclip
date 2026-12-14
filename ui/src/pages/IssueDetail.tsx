@@ -5678,7 +5678,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const explicitDelivery = chatDelivery && chatDelivery.mode !== "steer"
         ? { mode: chatDelivery.mode, runId: chatDelivery.runId }
         : undefined;
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery);
+      // The composer sends the person's exact text; the server must not decode a
+      // literal `\n` in it (a single-line command or a Windows path).
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true);
     },
     onMutate: async ({ body, reopen, interrupt, clientRequestId, chatDelivery }) => {
       // Start cache cancellation immediately but do not put it in front of the
