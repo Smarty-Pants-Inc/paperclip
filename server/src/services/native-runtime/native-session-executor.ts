@@ -363,7 +363,7 @@ import {
   remoteRecoveryProbeReason, runnerStateRequestsFreshBootstrap,
 } from "./remote-runner-recovery-diagnostics.js";
 import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
-import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
+import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner, withoutOwedRunnerClose } from "./remote-warm-session-recovery.js";
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
 import { emitStartupReuse, environmentStartupReuse } from "@paperclipai/adapter-utils/startup-reuse";
@@ -3487,6 +3487,32 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
     input.identity,
   );
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
+}
+
+/** An idle warm capture is also published as the custody backup, marked `suspended` while the Runner on the box
+ * stays live and `ready` (stageWarmCustodyBackup). On a resumed sandbox that copy does not speak for the Runner when
+ * this root holds no Runner state of its own (warm restore read the box, and it was not suspended) and the journal
+ * still owes the Runner its close (withoutOwedRunnerClose). Warm recovery then decides by its proofs: adoption of the
+ * live Runner or the exited-idle relaunch, each completing the close before the saved conversation resumes.
+ * Only a command-reached sandbox Runner (runner, no plugin task) has a custody copy. Never throws: false keeps the gate. */
+async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableIdentity,
+  target: AdapterExecutionTarget, portableSourceTaskId: string | undefined,
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>): Promise<boolean> {
+  if (portableSourceTaskId || target.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.runnerTask
+    || target.sandboxLeaseAcquisition?.outcome !== "resumed" || runnerdAuthorityLifecycle(root, identity) !== "absent") return false;
+  try {
+    const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+      NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
+    // One parsed object: the helper returns that same object unless it stripped exactly the owed close.
+    if (withoutOwedRunnerClose(control) === control) return false;
+  } catch {
+    return false;
+  }
+  try {
+    await onLog?.("stdout", "[paperclip-runner] The saved copy of this conversation's idle turn reads as suspended, but its "
+      + "warm Runner never received its close. Verifying that Runner before the conversation resumes.\n");
+  } catch { /* The line is diagnostic; the gate's answer does not depend on it. */ }
+  return true;
 }
 
 type PriorRunnerdStateVerification =
@@ -12914,7 +12940,8 @@ async function executePaperclipNativeSessionAttempt(
       });
     if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId &&
         !resumedOtherSandbox &&
-        await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended") {
+        (await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended"
+          || await custodyCopyOverOwedClose(root, identity, taskTarget, portableSource?.taskId, input.onLog))) {
       remoteWarmRecovery = await inspectRemoteWarmSessionRecovery({
         db: input.db, execution: input.execution, target: input.runnerExecutionTarget, identity,
         portableSourceTaskId: portableSource?.taskId,
