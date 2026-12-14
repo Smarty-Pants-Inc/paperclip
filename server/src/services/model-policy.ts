@@ -179,7 +179,7 @@ export function assertModelPolicy(policy: ModelPolicy, request: {
     : undefined;
   // The row's picks this assignee's connection serves; listed are those meeting the floors in a form this request takes.
   const servable = (row?.allowed ?? []).filter(pick => !family || pick.provider_family === family);
-  const allowed = servable.filter(pick => aboveFloor(policy, pick.model, pick.thinking) && (request.adapterModelId || pick.model.includes("/")));
+  const allowed = servable.filter(pick => aboveFloor(policy, pick.model, pick.thinking) && (/^[^/\s]+\/\S+$/.test(pick.model) || (request.adapterModelId === true && /^[^/\s]+$/.test(pick.model))));
   const scope = `${agentRows.length ? `agent ${agentId}` : `role ${role}`} (row ${row?.class})${family ? ` on its ${family} connection` : ""}`;
   const listed = !row ? "" : ` ${allowed.length ? `Allowed for ${scope}: ${allowed.map(pick => `${pick.model} at ${pick.thinking}`).join(", ")}` : `No model is allowed for ${scope}`}.`;
   const refuse = (reason: string, fields: string[] = []) => unprocessable(
