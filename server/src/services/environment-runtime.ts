@@ -581,7 +581,18 @@ export type LiveRetainedLease = {
   executionWorkspaceId?: string | null;
   /** The run that registered the warm entry, when known: the row must still be that run's. */
   priorRunId?: string | null;
+  /**
+   * Re-checks, in memory, that the same warm entry is still idle on this box with its Runner transport open. Called
+   * immediately before each live provider call, retries included: admission's answer alone is not reused.
+   */
+  isLive: () => boolean;
 };
+
+/** The live warm entry still holds the box now; a throw counts as no. */
+function liveRetainedLeaseStillLive(live: LiveRetainedLease | undefined): boolean {
+  try { return live?.isLive() === true; }
+  catch { return false; }
+}
 
 /** Why the selected reusable lease is not the live entry's retained lease, or null when it is. */
 export function liveRetainedLeaseMiss(lease: EnvironmentLease, input: Pick<EnvironmentDriverAcquireInput,
@@ -2225,6 +2236,12 @@ function createSandboxEnvironmentDriver(
             const lastRun = await resumeLeaseLastRun(db, reusableLease);
             let resumed: PluginEnvironmentResumeLeaseResult;
             while (true) {
+              // Each attempt re-asks the live entry: one that went idle-closing or lost its transport is ordinary.
+              const liveNow = liveHandoff && liveRetainedLeaseStillLive(input.liveRetainedLease);
+              if (liveHandoff && !liveNow) {
+                logger.info({ runId: input.heartbeatRunId, leaseId: reusableLease.id, reason: "not_live" },
+                  "live retained lease not reused; ordinary resume");
+              }
               try {
                 resumed = await pluginWorkerManager.call(
                   pluginProvider.resolved.plugin.id,
@@ -2241,7 +2258,7 @@ function createSandboxEnvironmentDriver(
                     leaseStatus: reusableLease.status,
                     lastRun,
                     // A provider without live handoff, or one that declines it, performs this ordinary resume.
-                    ...(liveHandoff ? { liveHandoff: true } : {}),
+                    ...(liveNow ? { liveHandoff: true } : {}),
                   },
                   Math.min(
                     configuredResumeTimeoutMs,

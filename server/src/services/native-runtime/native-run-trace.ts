@@ -221,6 +221,8 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "eventKind",
   "harness",
   "identityPresent",
+  // environment.acquire on a live warm reply: "live" (provider handoff) or "ordinary" (resume).
+  "leaseHandoff",
   "lifecycleMode",
   "mode",
   "outcome",
