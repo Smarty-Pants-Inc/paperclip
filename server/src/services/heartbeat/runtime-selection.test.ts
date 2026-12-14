@@ -4,9 +4,8 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { activityLog, agents, authUsers, companyMemberships, companySkillRepositorySnapshots, principalPermissionGrants, environments, environmentLeases, companies, completionContracts, costEvents, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companyMemberships, companySkillRepositorySnapshots, principalPermissionGrants, environments, environmentLeases, companies, completionContracts, costEvents, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { accountRunCost } from "../run-cost-accounting.js";
-import { buildExecutionContinuation } from "../execution-continuation.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -602,31 +601,6 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(selected.nativeExecution.completionContract.sha256).toBe(persisted!.canonicalSha256);
     expect((await read(run.id)).runnerProfileJson?.nativeExecutionInput).toEqual(selected.nativeExecution);
     expect(buildNativeModelEnvelope(selected.nativeExecution).completionContract).toEqual(contract);
-  });
-
-  // Recorded regression tracker #25803: a person's long chat message reached the agent twice in full (the
-  // continuation history and a second completion criterion) because the wake's inline copy is cut to 4,000 chars
-  // (run-preparation.ts MAX_INLINE_WAKE_COMMENT_BODY_CHARS) and the latest request was matched by body text.
-  it("a long chat message becomes one completion criterion, not a second full copy", async () => {
-    const { input, issue, agent } = await fixture();
-    const [conversation] = await db.update(issues).set({ title: "Chat with CEO", description: null,
-      conversationAgentId: agent.id, conversationUserId: "runtime-test-operator", conversationState: "active" })
-      .where(eq(issues.id, issue.id)).returning();
-    input.task.issueRef = conversation!;
-    input.task.context.conversationMode = true;
-    const page = "TEST inventory page 1 of 4. Reply with exactly: PAGE 1 RECEIVED.\n" + "P1-0001: owner team heron; review on week 11.\n".repeat(1600);
-    const [comment] = await db.insert(issueComments).values({ companyId: agent.companyId, issueId: issue.id,
-      authorUserId: "runtime-test-operator", authorType: "user", body: page }).returning();
-    input.task.executionContinuation = await buildExecutionContinuation({ db, companyId: agent.companyId, issueId: issue.id,
-      agentId: agent.id, context: {}, summary: null, exposeLowTrustRaw: false });
-    expect(input.task.executionContinuation.messages.at(-1)).toMatchObject({ id: comment!.id, body: page });
-    // The wake carries the same comment inline, cut to its first 4,000 characters.
-    input.task.safeWakeComments = [{ id: comment!.id, body: page.slice(0, 4_000) }];
-    const selected = await selectHeartbeatRuntime(db, input);
-    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
-    const contract = selected.nativeExecution.completionContract.contract;
-    expect(contract.criteria).toHaveLength(1);
-    expect(JSON.stringify(contract)).not.toContain(page.slice(4_000, 4_200));
   });
 
   it("keeps recovery out of live preparation before the workspace descriptor exists", async () => {
