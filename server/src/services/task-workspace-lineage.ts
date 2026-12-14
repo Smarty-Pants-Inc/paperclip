@@ -113,6 +113,24 @@ export async function loadAncestorIssueIds(
 }
 
 /**
+ * True when `workspace` is the shared folder of the task's own project
+ * workspace and the task did not ask for files of its own. In a project
+ * configured for `shared_workspace`, every task, top-level or child, uses the
+ * project's one folder; a relative created or using it does not make it that
+ * relative's. Releasing such a binding gains nothing: the next run looks the
+ * shared folder up again and rebinds the task to it.
+ */
+export function isOwnProjectSharedWorkspace(
+  workspace: { mode: string; projectWorkspaceId: string | null },
+  task: { projectWorkspaceId: string | null; executionWorkspaceSettings: unknown },
+): boolean {
+  if (workspace.mode !== "shared_workspace" || !workspace.projectWorkspaceId) return false;
+  if (workspace.projectWorkspaceId !== task.projectWorkspaceId) return false;
+  const mode = parseIssueExecutionWorkspaceSettings(task.executionWorkspaceSettings)?.mode;
+  return mode !== "isolated_workspace" && mode !== "operator_branch" && mode !== "agent_default";
+}
+
+/**
  * True when `task` is bound to a workspace that a relative in its task tree
  * owns: an ancestor (or the requester it was placed beside) created it or is
  * bound to it, or a descendant created it. The task that created the
