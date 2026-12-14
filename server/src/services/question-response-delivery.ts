@@ -537,7 +537,8 @@ const notAcceptedBy = (target: Target) => sql`not exists (select 1 from ${heartb
 
 /** A late clear_queue may name a cancelled wake, or no wake (request.resolve).
  * A replay of that notice cannot revoke a newer authorization. */
-async function hold(tx: Store, target: Target, pressedAt: string, returned?: string[], options: { pause?: true } = {}) {
+async function hold(tx: Store, target: Target, pressedAt: string, returned?: string[],
+  options: { pause?: true; readmitted?: string[] } = {}) {
   const at = new Date(pressedAt);
   const [task] = await tx.select({ agentId: issues.assigneeAgentId }).from(issues)
     .where(and(eq(issues.companyId, target.companyId), eq(issues.id, target.issueId)));
@@ -545,8 +546,16 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
   if (options.pause && returned?.length) return pauseHandBack(tx, target, returned, task.agentId);
   // clear_queue names the carrier comment, not the answers appended to it.
   // The hand-back is explicit evidence the message went unread, even after the turn's end counted it read.
-  if (returned?.length) for (const row of await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
-    authorizingReceiptId: null, acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date(), heldAt: at })
+  // When the carrier itself is readmitted (e.g. another person's Stop), keep the original hold timestamp
+  // so that readmitted message still satisfies heldAt <= comment.createdAt on reservation.
+  const readmittedIds = options.readmitted?.length ? options.readmitted : null;
+  if (returned?.length) for (const row of await tx.update(delivery).set({
+    status: "held", targetRunId: null, targetTurnId: null,
+    authorizingReceiptId: null, acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date(),
+    heldAt: readmittedIds
+      ? sql`case when ${inArray(delivery.authorizingReceiptId, readmittedIds)} then ${delivery.heldAt} else ${at.toISOString()}::timestamptz end`
+      : at,
+  })
     .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered"]),
       eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)))
     .returning()) await project(tx, row, task.agentId);
@@ -731,9 +740,13 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
     && await pausedBeforeProviderStartup(tx, run.companyId, run);
   const canInherit = (run.status !== "cancelled" || preProviderDeferral(run.resultJson) || pausedBeforeDispatch)
     && !run.resultJson?.personStop && !dispatched;
+  const stopUserId = typeof record(run.resultJson?.personStop).userId === "string"
+    ? String(record(run.resultJson?.personStop).userId) : null;
   const rows = await tx.update(delivery).set({ status: "held", attemptCount: nextGeneration, updatedAt: new Date(),
     authorizingReceiptId: canInherit ? sql`case when ${delivery.deliveryMode} <> 'steered' then ${delivery.authorizingReceiptId} end` : null,
     targetTurnId: null, heldAt: sql`case when ${treePause} then coalesce(${delivery.heldAt}, now())
+      when ${stopUserId !== null} and ${delivery.deliveryMode} = 'steered' and ${delivery.heldAt} is not null
+        and ${delivery.answeringUserId} is distinct from ${stopUserId} then ${delivery.heldAt}
       when ${dispatched} or ${delivery.deliveryMode} = 'steered'
       then now() else coalesce(${delivery.heldAt}, now()) end` })
     .where(and(eq(delivery.companyId, run.companyId), eq(delivery.targetRunId, run.id), eq(delivery.status, "reserved"),

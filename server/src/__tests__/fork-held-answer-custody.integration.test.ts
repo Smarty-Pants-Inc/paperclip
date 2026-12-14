@@ -1158,6 +1158,88 @@ describe("Stop-held question answers", () => {
     expect(opening?.match(new RegExp(word, "g"))).toHaveLength(1);
   });
 
+  it.each([
+    { word: "WALNUT", completedFirst: false },
+    { word: "PEARWOOD", completedFirst: true },
+  ])("another authorized person's Stop readmits the author's carried message with its held answer intact (turn completed first: $completedFirst)", async ({ word, completedFirst }) => {
+    const f = await stopped(word);
+    const { companyId, issueId, agentId, userId: authorId } = f;
+    const stopperId = id();
+    await db.insert(authUsers).values({ id: stopperId, name: "Other Owner", email: `${stopperId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: stopperId, status: "active", membershipRole: "owner" });
+    const runId = id(), turnId = id(), sourceInstanceId = id();
+    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", responsibleUserId: authorId, contextSnapshot: { issueId } }).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    let seq = 0;
+    const append = (eventType: string, payload: Record<string, unknown>, itemId?: string) => {
+      const prpEvent = { turnId, itemId, payload };
+      return appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType, payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: ++seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    };
+    await append("turn.accepted", {});
+    await append("item.started", { kind: "userMessage" }, `${turnId}:input`);
+    // Author A sends a message at T1 >= T0 carrying A's held answer into the live turn.
+    const messageAt = new Date();
+    const [message] = await db.insert(issueComments).values({
+      companyId, issueId, authorType: "user", authorUserId: authorId, body: "Keep going with my answer",
+      createdAt: messageAt, updatedAt: messageAt,
+    }).returning();
+    const [wake] = await db.insert(wakes).values({
+      companyId, agentId, status: "deferred_issue_execution", source: "issue", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: authorId, payload: { issueId, commentId: message.id,
+        _paperclipWakeContext: { issueId, wakeCommentId: message.id, wakeCommentIds: [message.id] } },
+    }).returning();
+    const actor = { actorType: "user" as const, actorId: authorId, agentId: null, agentApiKeyId: null, runId: null };
+    const board = await readBoardQueuedComments({ executor: db, issue: task, activeRun: run, actor, queueState: { wake, state: "deferred", queueRun: null } });
+    const adapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+    const text = await adapter.withLockedTarget({ issue: task, actor, queueId: wake.id, revision: board.revision, targetRunId: runId, commentId: message.id },
+      async (locked, tx, current) => {
+        const queue = await locked.readPendingQueue();
+        const entry = queue.entries.find(item => item.comment.id === message.id);
+        if (!current || !entry) throw new Error("missing steering target");
+        await locked.assertDeliveryAllowed();
+        return answerCustody.steer(tx, { companyId, issueId, agentId, runId }, current, message.id, turnId, entry.comment.body);
+      });
+    expect(text.split(word)).toHaveLength(2);
+    await append("item.completed", { kind: "steering_acknowledgement" }, `${turnId}:steer:${message.id}`);
+    expect(await adapter.withLockedTarget({ issue: task, actor, queueId: wake.id, revision: board.revision, targetRunId: runId, commentId: message.id },
+      locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: [] }))).not.toBeNull();
+    // Another authorized person B presses Stop at T2 > T1 before Pi reads A's message.
+    const pressedAt = new Date(messageAt.getTime() + 1_000).toISOString();
+    const [stoppedByOther] = await db.update(runs).set({
+      resultJson: { ...(await db.select({ resultJson: runs.resultJson }).from(runs).where(eq(runs.id, runId)))[0].resultJson,
+        personStop: { userId: stopperId, requestedAt: pressedAt } },
+    }).where(eq(runs.id, runId)).returning();
+    if (completedFirst) await append("turn.completed", {});
+    await append("provider.notice.recorded", { category: "pi_stop_returned_input", details: [{ name: "returnedCommentIds", value: message.id }] });
+    await settleProviderReturnedStopInput(db, stoppedByOther, [message.id]);
+    if (!completedFirst) await append("turn.completed", {});
+    const [finished] = await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, runId)).returning();
+    await answerCustody.release(db, finished);
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    // The readmitted wake for A's message promotes and MUST carry A's held answer once.
+    const [readmittedWake] = await db.select().from(wakes).where(and(
+      eq(wakes.companyId, companyId),
+      eq(wakes.idempotencyKey, `person-stop-postpress:${runId}:${message.id}`),
+    ));
+    expect(readmittedWake).toMatchObject({ status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: authorId });
+    const admitted = await db.transaction(async tx => {
+      await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+      const store = createFreshIssueRunStore(tx, companyId);
+      const nextRun = await store.insertQueuedRun({
+        agentId, scopeKind: "issue", issueId, invocationSource: "issue", triggerDetail: "comment",
+        responsibleUserId: authorId, wakeupRequestId: readmittedWake!.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+        contextSnapshot: { issueId, wakeCommentId: message.id },
+      }, { userId: readmittedWake!.requestedByActorId!, commentId: message.id });
+      await store.bindReceipts({ wakeId: readmittedWake!.id, runId: nextRun.id });
+      return nextRun;
+    });
+    expect(admitted.contextSnapshot?.stopHeldAnswerIds).toEqual([f.interactionId]);
+    const opening = await f.start(admitted.id);
+    expect(opening?.match(new RegExp(word, "g"))).toHaveLength(1);
+  });
+
   it("an answer deferred behind an unrelated queued run is not delivered to it, and a Stop holds it", async () => {
     const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
     const companyId = id(), issueId = id(), agentId = id(), userId = id(), queuedRunId = id();
