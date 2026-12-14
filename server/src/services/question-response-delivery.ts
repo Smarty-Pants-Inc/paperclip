@@ -785,6 +785,13 @@ async function accept(tx: Store, event: Evidence) {
   const turnId = compactLine(prp.turnId) ?? compactLine(body.providerTurnId);
   if (!event.sourceEventId || !turnId) return;
   if (event.eventType === "turn.started" || event.eventType === "turn.accepted") {
+    // A run that an answer's own fallback wake started carries that answer: its accepted turn delivers it.
+    const now = new Date();
+    await tx.update(delivery).set({ status: "delivered", targetRunId: event.runId, targetTurnId: turnId, acknowledgedAt: now, updatedAt: now })
+      .where(and(eq(delivery.companyId, event.companyId), eq(delivery.status, "fallback_queued"), sql`exists (select 1
+        from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${event.companyId}
+        and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${delivery.interactionId}::text
+        and ${agentWakeupRequests.runId} = ${event.runId})`));
     const [run] = await tx.select({ input: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, event.companyId), eq(heartbeatRuns.id, event.runId)));
     const receipt = record(run?.input);

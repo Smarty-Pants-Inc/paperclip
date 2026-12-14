@@ -342,6 +342,8 @@ export async function withdrawScheduledRetry(db: Db, stopped: Pick<Run, "id" | "
 export async function returnWakeComments(target: Db, run: Run, { pressedAt, userId }: PersonStop, settleWakeInput = false, lockedWakeIds?: string[]) {
   if (!userId) return;
   const runId = run.id, context = asRecord(run.contextSnapshot), issueId = run.nativeIssueId ?? run.issueId ?? context?.issueId;
+  // A Stop before the provider took the turn holds the answers this run would have carried, as a live Stop does.
+  if (typeof issueId === "string") await answerCustody.hold(target, { companyId: run.companyId, agentId: run.agentId, issueId, runId }, pressedAt);
   const contextIds = (value: unknown) => { const object = asRecord(value);
     return [...new Set([...(Array.isArray(object?.wakeCommentIds) ? object.wakeCommentIds : []), object?.wakeCommentId, object?.commentId]
       .filter((id): id is string => typeof id === "string" && isUuidLike(id)))]; };

@@ -22,7 +22,7 @@ import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn
 import { materializeNativeProviderCapacityRetry } from "../services/native-runtime/native-provider-capacity-retry.js";
 import { invalidateNativeReplacementDiscovery, NATIVE_PRE_CLAIM_FAILURE_CODE, reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
-import { returnQueuedStopInput, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
+import { returnQueuedStopInput, returnWakeComments, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
 import { answerCustody, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
 import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
 
@@ -413,7 +413,52 @@ describe("Stop-held question answers", () => {
     await db.transaction(tx => returnQueuedStopInput(tx, { id: run.id, companyId, agentId, issueId },
       { userId, pressedAt: new Date().toISOString() }));
     const [delivery] = await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id));
-    expect(delivery.status).toBe(accepted ? "fallback_queued" : "held");
+    expect(delivery.status).toBe(accepted ? "delivered" : "held");
+  });
+
+  it("a Stop on the queued run an answer started holds that answer", async () => {
+    const companyId = id(), issueId = id(), agentId = id(), userId = id();
+    const earlier = new Date(Date.now() - 30_000);
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+    await db.insert(companies).values({ id: companyId, name: "Queued stop", issuePrefix: "QSTOP", defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+    const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier }).returning();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "answered", sourceRunId: asking.id, resolvedByUserId: userId, resolvedAt: earlier,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: "BALSA" }], summaryMarkdown: "Which word? BALSA" } }).returning();
+    await db.insert(deliveries).values({ ...questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction),
+      status: "fallback_queued", deliveryMode: "wake_fallback" });
+    // The answer's fallback wake queued this run; it has not started.
+    const runId = id();
+    const [wake] = await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: userId, requestedAt: earlier, idempotencyKey: `question-response:${card.id}`,
+      payload: { issueId, interactionId: card.id, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered" } }).returning();
+    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, status: "queued", wakeupRequestId: wake.id,
+      responsibleUserId: userId, contextSnapshot: { issueId, interactionId: card.id } }).returning();
+    await db.update(wakes).set({ runId }).where(eq(wakes.id, wake.id));
+    // The person's Stop on that queued run, in the route's order: hand back what woke it, then cancel it.
+    await returnWakeComments(db, run, { pressedAt: new Date().toISOString(), userId });
+    await heartbeatService(db).cancelRun(runId, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
+    const [delivery] = await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id));
+    expect(delivery.status).toBe("held");
+    // The person's next Send carries it once.
+    const next = await db.transaction(async tx => {
+      const [comment] = await tx.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Continue" }).returning();
+      const [sent] = await tx.insert(wakes).values({ companyId, agentId, source: "issue", reason: "issue_commented", status: "queued",
+        requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: comment.id } }).returning();
+      const store = createFreshIssueRunStore(tx, companyId);
+      const admitted = await store.insertQueuedRun({ agentId, scopeKind: "issue", issueId, invocationSource: "issue", triggerDetail: "comment",
+        responsibleUserId: userId, wakeupRequestId: sent.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+        contextSnapshot: { issueId, wakeCommentId: comment.id } }, { userId, commentId: comment.id });
+      await store.bindReceipts({ wakeId: sent.id, runId: admitted.id });
+      return admitted;
+    });
+    await db.update(issues).set({ executionRunId: next.id }).where(eq(issues.id, issueId));
+    await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId }).where(eq(runs.id, next.id));
+    expect((await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: next.id, agentId }))?.split("BALSA")).toHaveLength(2);
   });
 
   it("a held answer reaches the next run with the person's exact text", async () => {
