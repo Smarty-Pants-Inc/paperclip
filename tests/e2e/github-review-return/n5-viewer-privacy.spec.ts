@@ -2,7 +2,6 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
 import { ensureShared, expect, test, until } from "./harness";
 
 // Viewer privacy of a review return: the negative viewer case, run before any positive one.
@@ -166,7 +165,11 @@ async function crawlCase(mode: "sealed" | "sealed_short" | "wake_text") {
     });
     return { v, frames, stop: () => { try { ws.close(); } catch { /* closed */ } } };
   }));
-  await delay(500);
+  // Every open live stream is subscribed before the wake: each one has seen the creation of an
+  // unassigned probe task (which wakes no agent).
+  const probe = await s.api(`/companies/${companyId}/issues`, { title: "Viewer privacy probe" });
+  await until("live streams subscribed", async () =>
+    streams.every((stream) => stream.frames[0]?.status !== "open" || stream.frames.some((f) => f.text?.includes(probe.id))), 30_000, 100);
 
   const wake = await s.api(`/agents/${writer}/wakeup`, mode === "wake_text" ? {
     source: "on_demand", triggerDetail: "system",
@@ -196,7 +199,16 @@ async function crawlCase(mode: "sealed" | "sealed_short" | "wake_text") {
     const [r] = await sql`select status from heartbeat_runs where id=${runId}`;
     return ["succeeded", "failed", "cancelled", "timed_out"].includes(r?.status) ? r.status : null;
   }, 120_000, 250);
-  await delay(2000);
+  // Each open live stream has delivered the run's terminal status, so its frames for the run are in.
+  const terminalFrame = (frames: { text?: string }[]) => frames.some((f) => {
+    try {
+      const event = JSON.parse(f.text ?? "null");
+      return event?.type === "heartbeat.run.status" && event.payload?.runId === runId
+        && ["succeeded", "failed", "cancelled", "timed_out"].includes(event.payload?.status);
+    } catch { return false; }
+  });
+  await until("live streams delivered the run's terminal status", async () =>
+    streams.every((stream) => stream.frames[0]?.status !== "open" || terminalFrame(stream.frames)), 30_000, 100);
   for (const stream of streams) stream.stop();
 
   const t = tw.id;
