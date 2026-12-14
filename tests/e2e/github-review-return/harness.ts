@@ -275,6 +275,13 @@ export async function idleReport(): Promise<{ chatActions: string | undefined; b
 /** Needs a host where the native Runner already works, and an OpenAI-compatible gateway (the shared harness's runner env). */
 export const runnerWriterEnv = ["HARNESS_GATEWAY_BASE_URL", "HARNESS_GATEWAY_KEY_FILE", "HARNESS_MODEL_ID"] as const;
 export const runnerWriterConfigured = () => runnerWriterEnv.every((name) => Boolean(process.env[name]));
+// As the shared harness: protocol messages -> provider anthropic; responses | chat -> provider openai.
+const gatewayProtocol = () => {
+  const protocol = process.env.HARNESS_GATEWAY_PROTOCOL ?? "chat";
+  if (!["messages", "responses", "chat"].includes(protocol)) throw new Error("HARNESS_GATEWAY_PROTOCOL must be messages|responses|chat");
+  return protocol;
+};
+const gatewayProvider = () => (gatewayProtocol() === "messages" ? "anthropic" : "openai");
 const runnerReady = new Set<string>();
 /** The writer that registered the PR becomes a `paperclip_runner` agent afterwards. */
 export async function useRunnerWriter(stack: Stack) {
@@ -282,14 +289,14 @@ export async function useRunnerWriter(stack: Stack) {
   if (!runnerReady.has(stack.companyId)) {
     const apiKey = readFileSync(process.env.HARNESS_GATEWAY_KEY_FILE!, "utf8").trim();
     await api("/instance/settings/experimental", { enableNativeRunner: true }, "PATCH");
-    await api(`/companies/${stack.companyId}/ai-connections`, { provider: "openai", method: "api_key", name: "Existing gateway",
-      ownership: "shared", allAgents: true, apiKey, routing: { kind: "gateway", protocol: process.env.HARNESS_GATEWAY_PROTOCOL ?? "chat",
+    await api(`/companies/${stack.companyId}/ai-connections`, { provider: gatewayProvider(), method: "api_key", name: "Existing gateway",
+      ownership: "shared", allAgents: true, apiKey, routing: { kind: "gateway", protocol: gatewayProtocol(),
         baseUrl: process.env.HARNESS_GATEWAY_BASE_URL, auth: "bearer", models: [{ id: model }] } });
     runnerReady.add(stack.companyId);
   }
   const config = process.env.HARNESS_WRITER_ADAPTER_CONFIG
     ? JSON.parse(process.env.HARNESS_WRITER_ADAPTER_CONFIG)
-    : { provider: "pi_rpc", model: `openai/${model}`, piRpcThinkingLevel: process.env.HARNESS_THINKING ?? "high" };
+    : { provider: "pi_rpc", model: `${gatewayProvider()}/${model}`, piRpcThinkingLevel: process.env.HARNESS_THINKING ?? "high" };
   await stack.db`update agents set adapter_type='paperclip_runner', adapter_config=${stack.db.json(config)},
     runtime_config=${stack.db.json({ heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } })} where id=${stack.writer}`;
 }

@@ -15,7 +15,7 @@ workspace packages the server imports (plugin SDK, shared, runner types) when th
 ```sh
 npx playwright test --config tests/e2e/github-review-return/playwright.config.ts            # all specs
 npx playwright test --config tests/e2e/github-review-return/playwright.config.ts a11-idle-history.spec.ts
-# A10 also needs a native writer with a real model through an OpenAI-compatible gateway, on a host where the native Runner works:
+# A10 also needs a native writer with a real model through the existing gateway (HARNESS_GATEWAY_PROTOCOL chat, responses or messages), on a host where the native Runner works:
 HARNESS_GATEWAY_BASE_URL=... HARNESS_GATEWAY_KEY_FILE=<mode-600 file> HARNESS_MODEL_ID=... npx playwright test --config ... a10-delivery-forms.spec.ts
 ```
 
