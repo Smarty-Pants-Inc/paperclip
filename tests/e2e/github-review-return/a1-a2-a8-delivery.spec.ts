@@ -46,7 +46,8 @@ let nextNativePr = 500;
  * without a working Runner; the review is then submitted on the real tool gateway as in every case.
  */
 async function nativeCase(stack: Stack, o: { assess: (head: string) => ReturnType<typeof assessment>; busyWriter?: boolean; status?: string; writer?: "no_model" | "model" }) {
-  const lib = (await import("./fixtures/harness.mjs")) as unknown as SharedHarness;
+  // The shared harness is untyped ESM; import it by URL (the same module instance harness.ts loads).
+  const lib = (await import(new URL("./fixtures/harness.mjs", import.meta.url).href)) as SharedHarness;
   const pr = nextNativePr++;
   const head = createHash("sha1").update(`grr-native-head-${pr}`).digest("hex");
   lib.fx.setPull({ number: pr, headSha: head, state: "open", title: `Fixture change ${pr}` });
@@ -155,7 +156,7 @@ test("A13: a return run that fails after its seal, before turn.start, is re-admi
   expect(receipts).toHaveLength(2);
   // No generic retry of a return run: the ledger owns successor work.
   const retries = await stack.db`select id from heartbeat_runs where company_id=${stack.companyId}
-    and retry_of_run_id in ${stack.db(receipts.map((r: any) => r.run_id))}`;
+    and retry_of_run_id = any(${receipts.map((r: any) => r.run_id)}::uuid[])`;
   expect(retries).toHaveLength(0);
   // Only the delivering run's receipt counts; the failed attempt's turn never started.
   const [failed] = await stack.db`select id from heartbeat_run_events where run_id=${receipts[0].run_id}
