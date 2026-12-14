@@ -231,6 +231,27 @@ describeDatabase("warm conversation configuration stamp", () => {
       .toMatchObject({ stamp: null, failedGates: ["sessionOwned"] });
   });
 
+  it("STAMP-2: a stamp is kept only when the fence read agrees with what preparation resolved", async () => {
+    const pick = (row: typeof f.issue) => ({ assigneeAdapterOverrides: row.assigneeAdapterOverrides,
+      executionPolicy: row.executionPolicy, conversationSessionGeneration: row.conversationSessionGeneration,
+      projectId: row.projectId, conversationUserId: row.conversationUserId, workspaceSelection: row.workspaceSelection });
+    const setModel = (model: string) => db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { model } } })
+      .where(eq(issues.id, f.issue.id)).returning();
+    const [a] = await setModel("model-a");
+    const admission = await stamp();
+    // Preparation reads B, then the board sets A back before the fence.
+    const [b] = await setModel("model-b");
+    await setModel("model-a");
+    const fence = await readNativeConfigurationStampParts(db, { ...f.scope, preparedIssue: pick(b) });
+    expect(fence).toMatchObject({ stamp: null, failedGates: ["preparedIssue"] });
+    // Without the prepared values the two reads are equal, which is exactly the hole.
+    expect(await stamp()).toBe(admission);
+    // When preparation resolved what is saved, the fence keeps the stamp.
+    expect(await readNativeConfigurationStamp(db, { ...f.scope, preparedIssue: pick(a) })).toBe(admission);
+    expect(await readNativeConfigurationStamp(db, { ...f.scope, preparedIssue: { conversationSessionGeneration: 7 } })).toBeNull();
+    expect(await readNativeConfigurationStamp(db, { ...f.scope, preparedIssue: { executionWorkspaceId: randomUUID() } })).toBeNull();
+  });
+
   it("a company whose secret values live outside Paperclip never matches", async () => {
     await db.update(companySecrets).set({ managedMode: "external_reference" }).where(eq(companySecrets.id, f.secret.id));
     const first = await readNativeConfigurationStampParts(db, f.scope);

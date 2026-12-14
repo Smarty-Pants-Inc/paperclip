@@ -21,8 +21,9 @@ import { NATIVE_WORKSPACE_EXPORT_RESUME_KEY } from "./native-workspace-export-re
  * committed during preparation therefore sends the next message to the full
  * path, which re-checks everything and stamps again. Content parts can repeat an
  * earlier value (A, then B during preparation, then A again), so the caller keeps
- * a stamp on the entry only when a second read after preparation equals the
- * admission read; a change in between leaves the entry without a stamp, and the
+ * a stamp on the entry only when a read at the configuration fence (after
+ * preparation) equals the admission read AND agrees with the values preparation
+ * actually resolved (`preparedIssue`); otherwise the entry gets no stamp and the
  * next message takes the full path. The same read also applies
  * cheap gates (chat still open with this agent, agent invokable, the reused
  * lease still active): a failed gate makes the stamp null, which never matches.
@@ -41,7 +42,45 @@ export type NativeConfigurationStampScope = {
   leaseId?: string;
   /** The run that last used the warm entry; when given, the saved task session must name it as its last run. */
   priorRunId?: string;
+  /** At the configuration fence: the issue values preparation resolved (as read, camelCase). Each given
+   * key must still equal the saved column, so A, then B prepared, then A again cannot keep a stamp. */
+  preparedIssue?: Partial<Record<PreparedIssueKey, unknown>>;
 };
+
+// The issue columns the stamp covers, with their SQL type for an exact comparison.
+const PREPARED_ISSUE_COLUMNS = {
+  assigneeAdapterOverrides: ["assignee_adapter_overrides", "jsonb"],
+  executionWorkspaceSettings: ["execution_workspace_settings", "jsonb"],
+  executionPolicy: ["execution_policy", "jsonb"],
+  workspaceSelection: ["workspace_selection", "jsonb"],
+  executionWorkspacePreference: ["execution_workspace_preference", "text"],
+  executionWorkspaceId: ["execution_workspace_id", "text"],
+  projectId: ["project_id", "text"],
+  projectWorkspaceId: ["project_workspace_id", "text"],
+  assigneeAgentId: ["assignee_agent_id", "text"],
+  conversationAgentId: ["conversation_agent_id", "text"],
+  conversationUserId: ["conversation_user_id", "text"],
+  conversationSessionGeneration: ["conversation_session_generation", "integer"],
+  responsibleUserId: ["responsible_user_id", "text"],
+  workMode: ["work_mode", "text"],
+  originKind: ["origin_kind", "text"],
+  originId: ["origin_id", "text"],
+  originRunId: ["origin_run_id", "text"],
+} as const;
+export type PreparedIssueKey = keyof typeof PREPARED_ISSUE_COLUMNS;
+
+function preparedIssueMatches(prepared: NativeConfigurationStampScope["preparedIssue"]) {
+  const checks = Object.entries(prepared ?? {}).flatMap(([key, value]) => {
+    if (value === undefined || !Object.hasOwn(PREPARED_ISSUE_COLUMNS, key)) return [];
+    const [column, kind] = PREPARED_ISSUE_COLUMNS[key as PreparedIssueKey];
+    const saved = sql.raw(`i.${column}`);
+    if (value === null) return [sql`${saved} is null`];
+    if (kind === "jsonb") return [sql`${saved} = ${JSON.stringify(value)}::jsonb`];
+    if (kind === "integer") return [sql`${saved} = ${Number(value)}::integer`];
+    return [sql`${saved}::text = ${String(value)}`];
+  });
+  return checks.length ? sql`exists(select 1 from issue i where ${sql.join(checks, sql` and `)})` : sql`true`;
+}
 
 export const NATIVE_CONFIGURATION_STAMP_PARTS = [
   "agentRuntime", "issue", "project", "routine", "environments", "instanceSettings", "secrets",
@@ -50,7 +89,7 @@ export const NATIVE_CONFIGURATION_STAMP_PARTS = [
 export type NativeConfigurationStampPart = typeof NATIVE_CONFIGURATION_STAMP_PARTS[number];
 
 /** Gates that, when false, refuse a live reply outright (the stamp is null). */
-export const NATIVE_CONFIGURATION_STAMP_GATES = ["conversationOpen", "agentInvokable", "leaseLive", "sessionOwned"] as const;
+export const NATIVE_CONFIGURATION_STAMP_GATES = ["conversationOpen", "agentInvokable", "leaseLive", "sessionOwned", "preparedIssue"] as const;
 export type NativeConfigurationStampGate = typeof NATIVE_CONFIGURATION_STAMP_GATES[number];
 
 export type NativeConfigurationStamp = {
@@ -184,7 +223,8 @@ function partsQuery(scope: NativeConfigurationStampScope) {
       -- No other run has published this conversation's session since the warm entry's run.
       ${scope.priorRunId === undefined ? sql`true` : sql`exists(select 1 from agent_task_sessions t
         where t.company_id = ${companyId} and t.agent_id = ${agentId} and t.task_key = ${issueId}
-          and t.last_run_id = ${scope.priorRunId})`} as "sessionOwned"
+          and t.last_run_id = ${scope.priorRunId})`} as "sessionOwned",
+      ${preparedIssueMatches(scope.preparedIssue)} as "preparedIssue"
   `;
 }
 
