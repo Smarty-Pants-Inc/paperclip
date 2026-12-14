@@ -76,29 +76,78 @@ interface SerializedJson {
   mdastNode?: MdastJson;
 }
 interface MdastJson {
+  type?: string;
   value?: string;
   children?: MdastJson[];
 }
 
-/** Every text and code body of the source, to check that the result holds each unchanged. */
-function sourceTexts(nodes: SerializedJson[]): string[] {
-  const texts: string[] = [];
+interface SourceParts {
+  /** Text runs and code bodies outside tables. */
+  texts: string[];
+  /** Text runs inside table cells, where the export writes `|` as `\|`. */
+  cellTexts: string[];
+  /** For each table row, in order, its number of cells. */
+  rowCells: number[];
+  /** Line break nodes: all of them, and those ending the selection. */
+  breaks: number;
+  trailingBreaks: number;
+}
+
+/** The source's text runs, code bodies and table shape, to check the result against. */
+function sourceParts(nodes: SerializedJson[]): SourceParts {
+  const parts: SourceParts = { texts: [], cellTexts: [], rowCells: [], breaks: 0, trailingBreaks: 0 };
   const mdast = (node: MdastJson) => {
-    if (node.value) texts.push(node.value);
+    if (node.type === "tableRow") parts.rowCells.push(node.children?.length ?? 0);
+    if (node.value) parts.cellTexts.push(node.value);
     node.children?.forEach(mdast);
   };
   const walk = (node: SerializedJson) => {
-    if (node.text) texts.push(node.text);
-    if (node.code) texts.push(node.code);
+    if (node.type === "linebreak") parts.breaks += 1;
+    if (node.text) parts.texts.push(node.text);
+    if (node.code) parts.texts.push(node.code);
     if (node.mdastNode) mdast(node.mdastNode);
     node.children?.forEach(walk);
   };
   nodes.forEach(walk);
-  return texts;
+  // The selection's own last line breaks: at its end, or at the end of its last block.
+  const last = nodes.at(-1);
+  const tail = last?.type === "linebreak" ? nodes : last?.children ?? [];
+  for (let index = tail.length - 1; index >= 0 && tail[index]?.type === "linebreak"; index--) parts.trailingBreaks += 1;
+  return parts;
 }
 
-// A table cell's `|` is written as `\|`, which is the table's own syntax.
-const backslashes = (text: string) => text.replaceAll("\\|", "|").split("\\").length - 1;
+const count = (text: string, part: string) => text.split(part).length - 1;
+
+/** For each table row of `markdown` outside code blocks, its number of cells (GFM: unescaped pipes). */
+function writtenRowCells(markdown: string): number[] {
+  const rows: number[] = [];
+  let fence: string | null = null;
+  for (const line of markdown.split("\n")) {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence === null && marker) { fence = marker; continue; }
+    if (fence !== null) {
+      if (marker && marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+      continue;
+    }
+    if (!/^\s*\|/.test(line) || /^\s*\|(\s*:?-+:?\s*\|)+\s*$/.test(line)) continue;
+    rows.push(count(line.replace(/\\./g, ""), "|") - 1);
+  }
+  return rows;
+}
+
+/** The export holds every source text unchanged, no added escapes, and each table row's cells. */
+function faithful(markdown: string, parts: SourceParts): boolean {
+  if (parts.texts.some((text) => !markdown.includes(text))) return false;
+  // Only a table cell's `|` is written as `\|` (the table's own syntax).
+  const cells = markdown.replaceAll("\\|", "|");
+  if (parts.cellTexts.some((text) => !cells.includes(text))) return false;
+  const sourceBackslashes = [...parts.texts, ...parts.cellTexts].reduce((sum, text) => sum + count(text, "\\"), 0);
+  const cellPipes = parts.cellTexts.reduce((sum, text) => sum + count(text, "|"), 0);
+  if (count(markdown, "\\") > sourceBackslashes + cellPipes) return false;
+  if (count(markdown, "\n") < parts.breaks) return false;
+  const written = writtenRowCells(markdown);
+  return written.length === parts.rowCells.length && written.every((cells, index) => cells === parts.rowCells[index]);
+}
 
 export function richClipboardMarkdown(serialized: unknown[]): string | null {
   const { corePlugin, exportMarkdownFromLexical: exportMarkdown, toMarkdownExtensions$, toMarkdownOptions$ } = mdxeditor as unknown as UntypedExports;
@@ -140,18 +189,23 @@ export function richClipboardMarkdown(serialized: unknown[]): string | null {
         toMarkdownOptions: {
           ...realm.getValue<Record<string, unknown>>(toMarkdownOptions$),
           // Text as it is: no backslash escapes for Markdown characters.
-          handlers: { text: (node: { value: string }) => node.value },
+          // A `|` in a table cell keeps its escape, which is the table's syntax.
+          handlers: {
+            text: (node: { value: string }, _parent: unknown, state: { stack: string[] }) =>
+              state.stack.includes("tableCell") ? node.value.replaceAll("|", "\\|") : node.value,
+            // A line break the person made is a newline, as in the chat's own text.
+            break: () => "\n",
+          },
         },
         jsxComponentDescriptors: [],
         jsxIsAvailable: false,
       });
     }, { discrete: true });
-    markdown = markdown.replace(/\n+$/, "");
-    const texts = sourceTexts(serialized as SerializedJson[]);
-    // A table cell's `|` is written as `\\|`, which is the table's own syntax.
-    const written = markdown.replaceAll("\\|", "|");
-    if (texts.some((text) => !written.includes(text))) return null;
-    if (backslashes(markdown) > texts.reduce((sum, text) => sum + backslashes(text), 0)) return null;
+    // The exporter ends with its own newlines; the copied line breaks at the
+    // end of the selection are kept.
+    const parts = sourceParts(serialized as SerializedJson[]);
+    markdown = markdown.replace(/\n+$/, "") + "\n".repeat(parts.trailingBreaks);
+    if (!faithful(markdown, parts)) return null;
     return markdown;
   } catch {
     return null;

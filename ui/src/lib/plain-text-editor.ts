@@ -109,9 +109,61 @@ export function $loadPlainText(text: string) {
 
 /** Insert `text` at the selection as typed; internal mention syntax becomes a chip and image syntax an image. */
 function $insertPlainText(selection: RangeSelection, text: string) {
+  // Inside a code block or an inline code span of the text already there,
+  // everything pasted is text.
+  if ($isInsideCode(selection)) {
+    selection.insertRawText(text);
+    return;
+  }
   const nodes = $plainTextNodes(text);
   if (nodes.some((node) => $isLinkNode(node) || $isImageNode(node))) selection.insertNodes(nodes);
   else selection.insertRawText(text);
+}
+
+/** The editor's text before the start of `selection`. */
+function $textBeforeSelection(selection: RangeSelection): string {
+  const point = selection.isBackward() ? selection.focus : selection.anchor;
+  const target = point.getNode();
+  const lines: string[] = [];
+  for (const block of $getRoot().getChildren()) {
+    let text = "";
+    const children = $isElementNode(block) ? block.getChildren() : [block];
+    if (block.is(target)) {
+      lines.push(children.slice(0, point.offset).map(inlineText).join(""));
+      return lines.join("\n");
+    }
+    for (const child of children) {
+      if (child.is(target)) return [...lines, text + child.getTextContent().slice(0, point.offset)].join("\n");
+      if ($isElementNode(child) && target.getParents().some((parent) => parent.is(child))) {
+        // Inside a chip: everything before it counts, the chip does not.
+        return [...lines, text].join("\n");
+      }
+      text += inlineText(child);
+    }
+    lines.push(text);
+  }
+  return lines.join("\n");
+}
+
+/** Whether `selection` starts inside a fenced block or an open inline code span. */
+function $isInsideCode(selection: RangeSelection): boolean {
+  let fence: string | null = null;
+  const lines = $textBeforeSelection(selection).split("\n");
+  for (const line of lines.slice(0, -1)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence === null && marker) fence = marker;
+    else if (fence !== null && marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = null;
+  }
+  if (fence !== null) return true;
+  // On the current line: a backtick run with no matching run after it is open.
+  const current = lines.at(-1) ?? "";
+  const runs = [...current.matchAll(/`+/g)];
+  for (let i = 0; i < runs.length; i++) {
+    const close = runs.slice(i + 1).find((run) => run[0].length === runs[i]![0].length);
+    if (!close) return true;
+    i = runs.indexOf(close);
+  }
+  return false;
 }
 
 function inlineText(node: LexicalNode): string {
@@ -296,13 +348,18 @@ export const plainTextEditorPlugin = realmPlugin<PlainTextEditorParams>({
           editor.registerCommand(PASTE_COMMAND, (event) => {
             const data = event instanceof ClipboardEvent ? event.clipboardData : null;
             if (!data || Array.from(data.types).includes("Files")) return false;
+            // Validate first: a refused paste leaves the selection and content as they are.
+            const text = pastedText(data);
+            if (text === null) {
+              event.preventDefault();
+              params?.onPasteRefused?.();
+              return true;
+            }
             const current = $getSelection();
             const selection = $isNodeSelection(current) ? $selectionInPlaceOf(current) : $visibleSelection(editor);
             if (!selection) return false;
             event.preventDefault();
-            const text = pastedText(data);
-            if (text === null) params?.onPasteRefused?.();
-            else $insertPlainText(selection, text);
+            $insertPlainText(selection, text);
             return true;
           }, COMMAND_PRIORITY_CRITICAL),
           // Copy and cut carry the stored syntax of chips and images, so a moved one stays one.
