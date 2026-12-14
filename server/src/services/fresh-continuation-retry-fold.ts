@@ -30,10 +30,11 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     eq(issues.assigneeAgentId, input.agentId), eq(issues.conversationUserId, input.userId))).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
-    // A run the system cut (an agent termination, a lifecycle stop) owes the input it took like a failed run
-    // does; a person's Stop, Pause or cancel settles its own input.
-    input.unstopped ? sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false)
-      and (${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ? 'cancellation', false)
+    // A run the system cut (an agent termination or another lifecycle stop) owes the input it took like a
+    // failed run does; a person's Stop or cancel and a turn-only pause settle their own input. Every cancel
+    // records startupCancellation, so for a cancelled run only its own cancellation record decides.
+    input.unstopped ? sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false)
+      and (${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['cancellation', 'startupCancellation'], false)
         or ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
           and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system')` : undefined,
   )).limit(1);
