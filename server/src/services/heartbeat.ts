@@ -77,6 +77,7 @@ import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } fro
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
 import { handBackFailedReattachPreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS } from "./native-runtime/native-execution-lease.js";
+import { reattachProviderWaitUntil } from "./heartbeat/reattach-provider-wait.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
@@ -2274,6 +2275,56 @@ export function heartbeatService(
       }).catch(() => undefined);
       return true;
     };
+    // The event, release and count of a hand-back have committed together.
+    // Publish only then; a failed transaction must never announce a hand-back.
+    const publishHandBack = (event: Extract<Awaited<ReturnType<typeof handBackFailedReattachPreparation>>, { handedBack: true }>["event"],
+      issueId: string | null) => {
+      try {
+        publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.event",
+          payload: { runId: run.id, agentId: run.agentId, issueId,
+            seq: event.seq, eventType: event.eventType,
+            stream: event.stream, level: event.level, color: event.color,
+            message: event.message, payload: event.payload,
+            ...(event.payload?.prpEvent == null ? { transcriptBody: false } : {}),
+            currentToolName: null, lastAssistantSnippet: null, lastEventAt: event.createdAt.toISOString() } });
+      } catch { /* Notification remains best-effort; the run event is already durable. */ }
+    };
+    // Preparation under a live remote re-attach claim (for example the exact
+    // lease's resume, which runs inside workspace preparation) was refused by
+    // the sandbox provider until a time it named, before anything was
+    // dispatched. That refusal ends nothing: hand the same run back to restart
+    // recovery and re-attach the same lease at that time. The wait happens
+    // here, after preparation and every lock it held have ended. Bounded by
+    // count and horizon; otherwise the failure applies exactly as before.
+    const handBackReattachForProviderWait = async (error: unknown) => {
+      const claim = runOptions.nativeRestartRecovery;
+      if (claim?.kind !== "reattach_remote_runner" || legacyAdapterEntered || nativeDispatchStarted || dispatchGateEntered) return false;
+      const unavailableUntil = reattachProviderWaitUntil(error);
+      if (!unavailableUntil) return false;
+      const failure = describeReattachPreparationFailure(error,
+        failedPreparation && failedPreparation.error === error ? failedPreparation.step : undefined);
+      // Never before the named time (restart recovery claims the run from that
+      // time on); a little spread so runs refused together do not return together.
+      const nextAttemptAt = new Date(Math.max(Date.now(), Date.parse(unavailableUntil)) + 50 + Math.floor(Math.random() * 1_000));
+      const handBack = await handBackFailedReattachPreparation({ db, companyId: run.companyId, runId: run.id,
+        leaseOwner: claim.leaseOwner, controllerGeneration: claim.controllerGeneration,
+        providerAttempt: claim.providerAttempt, failure, nextAttemptAt, providerWait: { unavailableUntil } }).catch(handBackError => {
+        logger.warn({ runId: run.id, err: handBackError }, "a provider wait during re-attach preparation could not be handed back");
+        return null;
+      });
+      if (!handBack?.handedBack) {
+        logger.warn({ runId: run.id, unavailableUntil, handBackReason: handBack?.reason ?? "hand_back_failed",
+          ...(handBack ? { handBacks: handBack.count } : {}) },
+          "a provider wait during re-attach preparation was not handed back; the run fails as before");
+        return false;
+      }
+      reattachPreparationHandBackAt = nextAttemptAt;
+      nativeSessionResumeScheduled = true;
+      logger.info({ runId: run.id, handBack: handBack.count, unavailableUntil, nextAttemptAt: nextAttemptAt.toISOString(), ...failure },
+        "the sandbox provider refused the re-attach until a named time; the same run is handed back to restart recovery");
+      publishHandBack(handBack.event, readNonEmptyString(parseObject(run.contextSnapshot).issueId));
+      return true;
+    };
     let nativeWorkspaceFinalizeScheduled = false;
     let taskSessionPublication: NativeTaskSessionPublicationContext | undefined;
     let nativeWorkspaceSync: Awaited<
@@ -4301,6 +4352,8 @@ export function heartbeatService(
           return;
         }
         if (await leaveToNextController(err)) return;
+        // The sandbox provider named a time: wait for it, not the short retry below.
+        if (await handBackReattachForProviderWait(err)) return;
         // A preparation that failed under a live remote re-attach claim never
         // entered the executor, so nothing contacted or closed that run's
         // Runner. Failing the run here keeps its sandbox with that Runner alive
@@ -4327,17 +4380,7 @@ export function heartbeatService(
             logger.warn({ runId: run.id, handBack: handBack.count, maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure,
               nextAttemptAt: reattachPreparationHandBackAt.toISOString() },
               "preparation failed under a live remote re-attach claim; the same run is handed back to restart recovery");
-            // The event, release and count have committed together. Publish
-            // only now; a failed transaction must never announce a hand-back.
-            try {
-              publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.event",
-                payload: { runId: run.id, agentId: run.agentId, issueId: issueId ?? null,
-                  seq: handBack.event.seq, eventType: handBack.event.eventType,
-                  stream: handBack.event.stream, level: handBack.event.level, color: handBack.event.color,
-                  message: handBack.event.message, payload: handBack.event.payload,
-                  ...(handBack.event.payload?.prpEvent == null ? { transcriptBody: false } : {}),
-                  currentToolName: null, lastAssistantSnippet: null, lastEventAt: handBack.event.createdAt.toISOString() } });
-            } catch { /* Notification remains best-effort; the run event is already durable. */ }
+            publishHandBack(handBack.event, issueId ?? null);
             return;
           }
           // Keep the preparation cause distinct from why hand-back was refused.
@@ -4460,7 +4503,7 @@ export function heartbeatService(
             );
           },
         );
-      } else if (!(await leaveToNextController(outerErr))) {
+      } else if (!(await leaveToNextController(outerErr)) && !(await handBackReattachForProviderWait(outerErr))) {
         const cancelledBeforeDispatch =
           !legacyAdapterEntered &&
           !nativeDispatchStarted &&

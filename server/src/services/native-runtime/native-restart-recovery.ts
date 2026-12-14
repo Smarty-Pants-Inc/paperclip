@@ -81,6 +81,12 @@ export const NATIVE_RESTART_RECOVERY_FAILED = "restart_recovery_failed";
 
 export const NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT = 3;
 
+/**
+ * The run context key holding the earliest time restart recovery may claim a
+ * run handed back for a provider wait (an ISO time, written only by the hand-back).
+ */
+export const REATTACH_PROVIDER_WAIT_UNTIL_KEY = "reattachProviderWaitUntil";
+
 export type NativeRestartRecoveryClaim =
   | {
       kind: "reattach_existing_runner";
@@ -1236,6 +1242,13 @@ export async function claimNativeRestartRecoveries(input: {
           sql`${heartbeatRuns.resultJson}->'nativeCancellation'->>'dispatchState' = 'pending'`,
         )),
         isNull(nativeRunFinalizations.resultId),
+        // A running run handed back to wait for a time the sandbox provider
+        // named is claimed again only from that time; a Stop is never held.
+        or(ne(heartbeatRuns.status, "running"),
+          sql`(${heartbeatRuns.resultJson} -> 'cancellation') is not null`,
+          sql`(${heartbeatRuns.resultJson} -> 'startupCancellation') is not null`,
+          sql`(${heartbeatRuns.resultJson} -> 'nativeCancellation') is not null`,
+          sql`coalesce((${heartbeatRuns.contextSnapshot} ->> ${REATTACH_PROVIDER_WAIT_UNTIL_KEY})::timestamptz <= ${now.toISOString()}::timestamptz, true)`),
         // A pre-provider retained-owner wait belongs to normal same-run
         // resumption, including when its deadline elapsed while we were down.
         or(isNull(nativeRunFinalizations.failureCode), ne(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT)),
