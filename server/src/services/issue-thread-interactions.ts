@@ -34,7 +34,6 @@ import {
   asc,
   desc,
   eq,
-  getTableColumns,
   gte,
   inArray,
   isNotNull,
@@ -4907,8 +4906,7 @@ export function issueThreadInteractionService(
     ) => {
       const [rows, issue] = await Promise.all([
         db
-          .select({ ...getTableColumns(issueThreadInteractions),
-            withheld: options.withholdHeldAnswers ? heldAndNotSettled : sql<boolean>`false` })
+          .select()
           .from(issueThreadInteractions)
           .where(eq(issueThreadInteractions.issueId, issueId))
           .orderBy(
@@ -4926,9 +4924,10 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
-      const withheld = new Set(rows.filter(row => row.withheld).map(row => row.id));
+      const withheld = new Set(options.withholdHeldAnswers ? (await db.select({ id: issueThreadInteractions.id })
+        .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.issueId, issueId), heldAndNotSettled)))
+        .map(row => row.id) : []);
       const interactions = rows
-        .map(({ withheld: _withheld, ...row }) => row)
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
         .map((row) => hydrateInteractionForIssue(row, issue))
         .map((interaction) => withheld.has(interaction.id) ? { ...interaction, summary: HELD_ANSWER_PLACEHOLDER,
