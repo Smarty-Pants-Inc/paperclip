@@ -215,6 +215,7 @@ import {
 import { cp, lstat, readFile, readdir, readlink, stat, symlink } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
+import { gunzipSync } from "node:zlib";
 import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
@@ -20504,11 +20505,11 @@ async function createRunnerdBackendWithinSessionClaim(
     const escapedProviderState = posix
       .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
       .replaceAll("'", "'\\''");
-    // One exec reads both files: a suspended read takes the provider state inline only up to 512 KiB (Boat answers up to
-    // 8 MiB per stream, docs.boat.dev/limits), else, or after a cut answer, through the fenced sync-out.
+    // One exec reads both files: a suspended read takes the provider state inline, gzipped, only up to 512 KiB raw (Boat
+    // answers up to 8 MiB per stream, docs.boat.dev/limits), else, or after a cut answer, through the fenced sync-out.
     const inspect = (inlineMax = 524288) => remoteCommandRunner.execute({ command: "sh", args: ["-c",
         `${requirements.join(" && ")} && test -f '${escapedProviderState}' && (base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; `
-          + `${accept === "idle_ready" ? "" : `[ "$(wc -c < '${escapedProviderState}')" -le ${inlineMax} ] && `}base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`,
+          + (accept === "idle_ready" ? `base64 < '${escapedProviderState}'` : `[ "$(wc -c < '${escapedProviderState}')" -le ${inlineMax} ] && gzip -c < '${escapedProviderState}' | base64`) + ` | tr -d '\\n'; printf '\\n')`,
       ], bypassSession: true, timeoutMs: 10_000 });
     let inspected: Awaited<ReturnType<typeof inspect>>;
     try {
@@ -20588,7 +20589,8 @@ async function createRunnerdBackendWithinSessionClaim(
     }
     let providerState: Record<string, unknown>;
     let transientReadRefused = false;
-    const providerBytes = accept === "idle_ready" || warmBytes[1] ? Buffer.from(warmBytes[1] ?? "", "base64").toString("utf8") : undefined;
+    const inline = accept === "idle_ready" || warmBytes[1] ? Buffer.from(warmBytes[1] ?? "", "base64") : undefined; // suspended reads come gzipped
+    const providerBytes = inline && accept !== "idle_ready" ? (() => { try { return gunzipSync(inline, { maxOutputLength: REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES }).toString("utf8"); } catch { return undefined; } })() : inline?.toString("utf8");
     const readProviderState = async () => providerBytes !== undefined && (accept === "idle_ready" || (() => { try { return JSON.parse(providerBytes), true; } catch { return false; } })()) ? record(JSON.parse(providerBytes)) : readRemoteRunnerProviderState({
       runner: remoteCommandRunner,
       stateDirectory: remoteStateDirectory,
