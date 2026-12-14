@@ -38,6 +38,30 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
   return row?.owned === true;
 }
 
+/** Whether answer_run's own receipts name the comment `id` as input it received: its wake or carried messages, a
+ * first-turn claim, an acknowledged steer or input continued from its session. With null, whether they name any
+ * input. A reply answers a person's input only from a run that received it: an earlier turn still answering its own
+ * question does not answer a message queued behind it. A run that records no input keeps the reply's plain
+ * attribution. */
+function runReceived(id: ReturnType<typeof sql> | null) {
+  const names = (value: ReturnType<typeof sql>) => id
+    ? sql`(case when jsonb_typeof(${value}) = 'array' then ${value} ? ${id} else false end)`
+    : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
+  const context = sql`answer_run.context_snapshot`, result = sql`answer_run.result_json`;
+  const steered = id
+    ? sql`coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)`
+    : sql`coalesce(jsonb_typeof(${result}->'queuedSteeringAcknowledgements') = 'object'
+        and ${result}->'queuedSteeringAcknowledgements' <> '{}'::jsonb, false)`;
+  return sql`(${id ? sql`coalesce(${context}->>'wakeCommentId' = ${id}, false)` : sql`${context}->>'wakeCommentId' is not null`}
+    or ${names(sql`${context}->'wakeCommentIds'`)} or ${names(sql`${context}->'carriedQuestionCommentIds'`)}
+    or (coalesce(${context}#>>'{firstTurnQueuedInput,runId}' = answer_run.id::text, false)
+      and ${names(sql`${context}#>'{firstTurnQueuedInput,commentIds}'`)})
+    or ${steered}
+    or (coalesce(${result}#>>'{continuedSessionInput,runId}' = answer_run.id::text
+      and ${result}#>>'{continuedSessionInput,sessionId}' = answer_run.native_session_id::text, false)
+      and ${names(sql`${result}#>'{continuedSessionInput,commentIds}'`)}))`;
+}
+
 /** Read saved person input, not attempted delivery. New-session boundaries,
  * published answers and explicitly returned Stop inputs retire the obligation.
  * Ordinary person comments have a null generation; generated session context
@@ -76,8 +100,9 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                 and answer_run.result_json->'continuousReplies' <> '{}'::jsonb then
               exists (select 1 from jsonb_each(answer_run.result_json->'continuousReplies') receipt
                 where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
-              else (not coalesce(answer_run.result_json ? 'presentationDecision', false)
-                or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text) end)
+              else ((not coalesce(answer_run.result_json ? 'presentationDecision', false)
+                or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text)
+                and (answer_run.id is null or ${runReceived(sql`person.id::text`)} or not ${runReceived(null)})) end)
             ${only ? sql`and not coalesce(answer_run.status = 'failed'
               and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
               and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
