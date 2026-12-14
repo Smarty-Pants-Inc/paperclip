@@ -1,0 +1,150 @@
+// Never-OK guard: a person's answer is never acted on twice (handed to the live run's Pi session more than once,
+// or steered into it and then acted on again by its fallback run). Split deployment: PAPERCLIP_CROSS_PROCESS_WORK=true in BOTH processes. A child process is the API role
+// (saves the person's answer, owns no run); this process is the controller that executes and owns the live
+// run (its boot holds the run's coordinator row; its native steering workers listen on the database).
+// The only stand-in is the Pi session boundary: the attached session reports its open turn, and
+// steerNativeSession records the input it would hand to Pi.
+import { spawn, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { agentWakeupRequests, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { ANSWERS, LIVE_TURN_ID, seedLiveRunWithPendingQuestion } from "./helpers/live-run-answer-fixture.js";
+
+const piInput = vi.hoisted(() => [] as Array<{ runId: string; correlationId: string; message: string; expectedTurnId?: string }>);
+vi.mock("../services/native-runtime/native-session-executor.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/native-runtime/native-session-executor.js")>();
+  return { ...actual, getNativeSessionSteeringState: async () => ({ disposition: "available", activeTurnId: LIVE_TURN_ID }),
+    steerNativeSession: async (input: { runId: string; correlationId: string; message: string; expectedTurnId?: string }) => {
+      piInput.push({ runId: input.runId, correlationId: input.correlationId, message: input.message, expectedTurnId: input.expectedTurnId });
+      return { turnId: LIVE_TURN_ID };
+    } };
+});
+
+let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+let db: Db;
+let stopController: (() => Promise<void>) | undefined;
+const workerErrors: unknown[] = [];
+
+beforeAll(async () => {
+  vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+  vi.stubEnv("PAPERCLIP_SERVER_ROLE", "controller");
+  database = await startEmbeddedPostgresTestDatabase("answer-steering-split-");
+  db = createDb(database.connectionString);
+  const { registerNativeCommandTopics } = await import("../services/native-runtime/native-command-delivery.js");
+  const { startCrossProcessWork, crossProcessWorkEnabled } = await import("../services/cross-process-work.js");
+  const { createDeliveryWorkCoordinator } = await import("../services/delivery-work-coordinator.js");
+  const { registerBoardQueuedCommentSteering } = await import("../modules/wake-queue/index.js");
+  expect(crossProcessWorkEnabled()).toBe(true);
+  const unregister = registerNativeCommandTopics(db);
+  const stopWork = await startCrossProcessWork(db, database.connectionString, () => true);
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true,
+    onError: error => workerErrors.push(error) });
+  const steering = registerBoardQueuedCommentSteering(db, coordinator);
+  await steering.ready;
+  stopController = async () => {
+    await steering.stop();
+    await coordinator.stop();
+    await stopWork();
+    unregister();
+  };
+}, 90_000);
+
+afterAll(async () => {
+  await stopController?.();
+  await db?.$client.end({ timeout: 1 });
+  await database?.cleanup();
+  vi.unstubAllEnvs();
+});
+
+function startApiProcess() {
+  const child = spawn(process.execPath, ["--import", fileURLToPath(new URL("../../node_modules/tsx/dist/loader.mjs", import.meta.url)),
+    fileURLToPath(new URL("./helpers/answer-api-process.ts", import.meta.url))], {
+    cwd: fileURLToPath(new URL("../../../", import.meta.url)), stdio: ["ignore", "ignore", "pipe", "ipc"],
+    env: { ...process.env, PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: "api", HEARTBEAT_SCHEDULER_ENABLED: "false" },
+  });
+  let diagnostics = "";
+  child.stderr!.on("data", bytes => { diagnostics = (diagnostics + String(bytes)).slice(-16_000); });
+  const next = (kind: string) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`api process: no ${kind}: ${diagnostics}`)), 120_000);
+    const onMessage = (message: unknown) => {
+      const value = message as Record<string, unknown>;
+      if (value.kind === "failed") { clearTimeout(timer); reject(new Error(`api process failed: ${String(value.error)}\n${diagnostics}`)); }
+      if (value.kind !== kind) return;
+      clearTimeout(timer); child.off("message", onMessage); resolve(value);
+    };
+    child.on("message", onMessage);
+    child.once("exit", code => { clearTimeout(timer); reject(new Error(`api process exited ${code}: ${diagnostics}`)); });
+  });
+  return { child, next };
+}
+
+async function stopApiProcess(api: { child: ChildProcess; next: (kind: string) => Promise<Record<string, unknown>> }) {
+  const stopped = api.next("stopped").catch(() => undefined);
+  api.child.send({ kind: "stop" });
+  await stopped;
+}
+
+it.each([
+  // The card has no source comment, and the controller's outbox worker delivers the answer
+  // the API saved; the controller executes the live run, so its admission holds the answer wake behind it.
+  { label: "the controller delivers an answer to a card with no source comment", sourceComment: false, apiDelivers: false },
+  // The API process claims the delivery itself; the card's source comment holds the wake behind the live run.
+  { label: "the API process delivers an answer to a card with a source comment", sourceComment: true, apiDelivers: true },
+  // The API process claims the delivery of an answer to a card with no source comment: the live run executes in
+  // the controller, outside the API process's own liveness, and the wake must still be held behind it.
+  { label: "the API process delivers an answer to a card with no source comment", sourceComment: false, apiDelivers: true },
+])("never acts on a person's answer twice when another process owns the live run: $label", async ({ sourceComment, apiDelivers }) => {
+  const seeded = await seedLiveRunWithPendingQuestion(db, { sourceComment });
+  const { runningProcesses } = await import("../adapters/utils.js");
+  const { setNativeExecutionActive } = await import("../services/native-runtime/native-active-runs.js");
+  // This controller is executing the live run: its in-memory liveness (heartbeat liveRunExecutions and the
+  // native execution set its steering workers read) has it.
+  // An inert handle: nothing here may signal any process.
+  runningProcesses.set(seeded.liveRunId, { child: { pid: undefined, exitCode: null, signalCode: null, kill: () => false } as never,
+    graceSec: 0, processGroupId: null });
+  setNativeExecutionActive(seeded.liveRunId, true);
+  const api = startApiProcess();
+  try {
+    const ready = await api.next("ready");
+    expect(ready.pid).not.toBe(process.pid);
+    const answered = api.next("answered");
+    api.child.send({ kind: "answer", connectionString: database.connectionString, deliver: apiDelivers,
+      issue: { id: seeded.issueId, companyId: seeded.companyId, status: "in_progress" },
+      interactionId: seeded.interactionId, userId: seeded.userId, answers: ANSWERS });
+    await answered;
+    if (!apiDelivers) {
+      const { heartbeatService } = await import("../services/heartbeat.js");
+      const { deliverNativeQuestionResponse } = await import("../services/native-runtime/native-question-bridge.js");
+      const { questionResponseDeliveryService } = await import("../services/question-response-delivery.js");
+      await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db),
+        resolveNativeQuestion: interaction => deliverNativeQuestionResponse(db, interaction) }).deliver(seeded.interactionId);
+    }
+    const piInputs = () => piInput.filter(input => input.correlationId === seeded.interactionId);
+    const acknowledged = async () => {
+      const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.liveRunId));
+      return (run?.result?.queuedSteeringAcknowledgements as Record<string, { status?: string }> | undefined)
+        ?.[seeded.interactionId]?.status === "acknowledged";
+    };
+    // Let the owner act on the answer, if it will.
+    await vi.waitFor(async () => { if (!await acknowledged()) throw new Error("not steered yet"); },
+      { timeout: 20_000, interval: 100 }).catch(() => undefined);
+    // Another owner pass must not hand the same answer to Pi again.
+    const { reconsiderQueuedCommentSteering } = await import("../modules/wake-queue/index.js");
+    await reconsiderQueuedCommentSteering(db, { companyId: seeded.companyId, issueId: seeded.issueId, agentId: seeded.agentId });
+    expect(piInputs().length).toBeLessThanOrEqual(1);
+    if (await acknowledged()) {
+      // Steered: its fallback wake must not stay runnable, or the next run acts on the answer again.
+      const wakes = await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, seeded.companyId),
+        eq(agentWakeupRequests.idempotencyKey, `question-response:${seeded.interactionId}`)));
+      expect(wakes.filter(wake => ["deferred_issue_execution", "queued", "claimed", "running"].includes(wake.status))).toEqual([]);
+    }
+    expect(workerErrors).toEqual([]);
+  } finally {
+    runningProcesses.delete(seeded.liveRunId);
+    setNativeExecutionActive(seeded.liveRunId, false);
+    await stopApiProcess(api);
+  }
+}, 180_000);

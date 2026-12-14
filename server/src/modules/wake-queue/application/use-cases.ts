@@ -902,6 +902,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   reason?: string | null;
   /** Tracks which runs are still live in this process, for the zombie-run filter. */
   liveRunExecutions: { has(id: string): boolean };
+  /** True with cross-process work: a running run may execute in another process, outside liveRunExecutions. */
+  runsInOtherProcesses?: boolean;
   wakeCommentId: string | null;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
@@ -991,8 +993,10 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       isSameExecutionAgent,
       shouldDeferFollowupWake,
       shouldQueueFollowupForRunningWake,
-      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (shouldDeferFollowupWake &&
-        isSameExecutionAgent && input.activeExecutionRun.status === "running" && Boolean(input.wakeCommentId)),
+      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (isSameExecutionAgent &&
+        input.activeExecutionRun.status === "running" && ((shouldDeferFollowupWake && Boolean(input.wakeCommentId)) ||
+        // This process's liveness cannot see a run another process executes: hold an answer behind it like a comment.
+        (input.runsInOtherProcesses === true && interactionReceipt && shouldQueueFollowupForRunningWake))),
     });
 
     if (decision.kind === "proceed") return { kind: "proceed" };

@@ -23,7 +23,6 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
-import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -591,8 +590,9 @@ export function questionResponseDeliveryService(
     if (updated) {
       const { companyId, issueId, id: interactionId, createdByAgentId: agentId } = input.interaction;
       if (input.ordinaryFallback && updated.status === "fallback_queued" && updated.deliveryMode === "wake_fallback" &&
-          input.interaction.resolvedByUserId && !input.interaction.resolvedByAgentId && agentId && !crossProcessWorkEnabled()) {
-        // Either claimant can commit; the typed head is not eligible until then.
+          input.interaction.resolvedByUserId && !input.interaction.resolvedByAgentId && agentId) {
+        // Either claimant can commit; the typed head is not eligible until then. With cross-process work,
+        // a process that does not own the live run wakes the owner, which steers it.
         void import("../modules/wake-queue/index.js")
           .then(({ reconsiderQueuedCommentSteering }) => reconsiderQueuedCommentSteering(db, { companyId, issueId, agentId }))
           .catch(() => logger.warn({ issueId, interactionId }, "question response steering could not start; answer remains queued"));

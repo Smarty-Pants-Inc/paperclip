@@ -273,7 +273,7 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
   const context = parseObject(run.contextSnapshot);
   const wakeContext = parseObject(wake.payload?._paperclipWakeContext);
   const result = parseObject(run.resultJson);
-  if (crossProcessWorkEnabled() || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false" ||
+  if (process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false" ||
       run.runtimeMode !== "native" || !run.runnerInstanceId || !run.nativeSessionId || issue.executionRunId !== run.id ||
       issue.status === "done" || issue.status === "cancelled" || agentRunWritesRevoked(run) || result.personStop ||
       parseObject(parseObject(result.queuedSteeringAcknowledgements)[id]).status === "acknowledged" ||
@@ -342,7 +342,7 @@ export async function findAutomaticSteeringHead(
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
-  const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
+  const steerAnswers = includeAnswers;
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
     if (steerAnswers && isInteractionWake(wake)) {
@@ -850,7 +850,8 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
 
             const now = new Date();
             const wakeScope = and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, companyId));
-            const spentQuestionResponse = !crossProcessWorkEnabled() && remainingIds.length > 0 &&
+            // A steered answer's fallback wake is spent with it, so the next run never acts on it again.
+            const spentQuestionResponse = remainingIds.length > 0 &&
               await readStandaloneQuestionResponse(tx, issue, wake, commentId);
             let nextWake: IssueQueueWake | null = null;
             if (command && (wake.status !== "deferred_issue_execution" || acknowledgedRun.status !== "running")) {
@@ -913,14 +914,16 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
  * pending: it is never sent again, by either sender; the receiver's stored acknowledgement or the end of
  * the run settles it. This process is the only sender of such a record (the owner's steering worker reads
  * only the routed commands). */
-export function createAutomaticQueuedCommentSteering(db: Db) {
+export function createAutomaticQueuedCommentSteering(db: Db, options: { automaticAnswer?: true } = {}) {
   if (!crossProcessWorkEnabled()) return createSteerQueuedComment(createQueuedCommentSteeringAdapter(db, { requireQueueHead: true }));
+  const { automaticAnswer } = options;
   return async (input: SteerQueuedCommentInput): Promise<SteerQueuedCommentResult> => {
     const { companyId } = input.issue;
     const runScope = and(eq(heartbeatRuns.id, input.targetRunId), eq(heartbeatRuns.companyId, companyId));
     const owner = await readNativeSteeringOwner(db, input);
     if (!owner) throw new NativeSessionSteeringError("steering_temporarily_unavailable", "The active native session is not attached.");
-    const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: true, noSessionRead: true, owner });
+    // A saved answer rechecks, under the queue lock, that it is still the head and still the answering person's.
+    const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: true, noSessionRead: true, owner, automaticAnswer });
     const replay = async (locked: LockedSteeringTarget) => {
       const prior = locked.previousAcknowledgement;
       return prior.status === "acknowledged" && prior.queueId === input.queueId ? { queue: await locked.readReplayQueue(),
