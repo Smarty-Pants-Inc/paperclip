@@ -33,6 +33,9 @@ Heavy runs go to the proof host, not a lane.
 | `a10-delivery-forms` | unpublished finding, info-only, 300 × 12,000, one oversized, zero findings | `delivered_full` / `delivered_partial` (`included < total`, whole findings, later small ones kept) / `notice_only`; no finding text on the row; public bytes equal the control |
 | `a11-idle-history` | idle report | `chat_actions` check is `none` after a retire row and after an end state; `present` while a row is open |
 
+Public bytes are compared after `publicFingerprint` replaces only per-case values: the PR number, head, ids,
+id-keyed marker hashes (each marker keeps its kind) and the response-version timestamp. Everything else must match.
+
 ## Names these specs assume from the ledger design
 
 - ledger `chat_actions.kind = 'github_review_writer_return'`, `provider_action_id = 'github_review_writer_return:<assessmentActionId>'`

@@ -255,19 +255,27 @@ export async function publicBytes(c: { head: string; pr: number }) {
       .map(({ id, html_url, created_at, updated_at, issue_url, pull_request_url, node_id, ...rest }) => rest),
   };
 }
-/** Public bytes with this case's ids replaced, so two runs of one assessment compare equal. */
+/**
+ * Public bytes with this case's ids replaced, so two runs of one assessment on two pull requests compare equal.
+ * Only per-case values are replaced: the PR number, the head, ids, the id-keyed marker hashes (each marker keeps
+ * its kind) and the response-version timestamp. Everything else, text, conclusion, title, markers' kinds and
+ * order, must be byte-for-byte equal.
+ */
 export async function publicFingerprint(c: { head: string; pr: number; tr: string; tw: string | null; reviewId: string }) {
   const text = JSON.stringify(await publicBytes(c));
   return text
     .replaceAll(c.head, "<HEAD>")
+    // Before the generic SHA rule: a marker hash is longer than 40 hex digits and would be cut, not replaced.
+    .replace(/(<!-- paperclip-[a-z]+(?:-[a-z]+)*:)[0-9a-f]{16,}( -->)/g, "$1<HASH>$2")
+    .replace(/(<!-- paperclip-response-version:)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z( -->)/g, "$1<VERSION>$2")
+    .replace(/"pr":\d+/g, '"pr":"<N>"')
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<UUID>")
     .replace(/[0-9a-f]{40}/g, "<SHA>")
     .replace(/\b[A-Z][A-Z0-9]*-\d+\b/g, "<IDENT>")
     .replace(/pull\/\d+/g, "pull/<N>")
     .replace(/(issues|pulls)\/\d+/g, "$1/<N>")
     .replace(/(runs|issuecomment-|discussion_r)\d+/g, "$1<ID>")
-    .replace(/"(external_id|details_url)":"[^"]*"/g, '"$1":"<ID>"')
-    .replace(/<!-- paperclip-[a-z]+:[0-9a-f]+ -->/g, "<!-- marker -->");
+    .replace(/"(external_id|details_url)":"[^"]*"/g, '"$1":"<ID>"');
 }
 /**
  * The instance's own idle report, read through its route. `chatActions` is the state of the check that
