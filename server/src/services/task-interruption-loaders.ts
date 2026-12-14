@@ -21,6 +21,7 @@ import {
   savedResultRetryPendingJoinedSql,
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
+import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
@@ -197,6 +198,15 @@ export async function loadLatestInterruptionRuns(
         else false end`,
       rejectedModel: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
         then ${boundedJsonString(sql`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'provider'->'model'`, 200)} end`,
+      piChatModelRetrySource: sql<boolean>`coalesce(${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
+        and ${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}' = 'pi_rpc'
+        and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${reqIssue.conversationSessionGeneration}::text, false)`,
+      // The terminal attempt's own typed refusal (pi-chat-model-retry.ts); the run row keeps the first attempt's.
+      piChatTerminalAttempt: sql<PiChatTerminalAttempt | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
+        and ${nrf.runId} is not null then jsonb_build_object('phase', ${nrf.phase}, 'failureCode', ${nrf.failureCode},
+          'failureDetail', jsonb_strip_nulls(jsonb_build_object('providerFailure', ${nrf.failureDetail}->'providerFailure',
+            'recoveryProviderFailure', ${nrf.failureDetail}->'recoveryProviderFailure',
+            'providerEventsExist', ${nrf.failureDetail}->'providerEventsExist'))) end`,
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
