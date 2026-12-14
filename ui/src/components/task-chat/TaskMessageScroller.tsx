@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { readThreadScrollAnchor, threadScrollAnchorDelta, type ThreadScrollAnchor } from "./scroll-anchor";
+import { readThreadScrollAnchor, refreshThreadScrollAnchor, threadScrollAnchorDelta, type ThreadScrollAnchor } from "./scroll-anchor";
 import { cn } from "@/lib/utils";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
@@ -152,8 +152,10 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     clientHeightRef.current = nextClientHeight;
     clientWidthRef.current = el.clientWidth;
     if (previousClientWidth != null && previousClientWidth !== el.clientWidth && !pinnedRef.current) {
-      const delta = threadScrollAnchorDelta(el, anchorRef.current, el.getBoundingClientRect().top);
+      const top = el.getBoundingClientRect().top;
+      const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
       if (delta) el.scrollTop += delta;
+      refreshThreadScrollAnchor(el, anchorRef.current, top);
       return true;
     }
     if (
@@ -195,8 +197,10 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     }
     if (pinnedRef.current) scrollToBottom();
     else {
-      const delta = threadScrollAnchorDelta(el, anchorRef.current, el.getBoundingClientRect().top);
+      const top = el.getBoundingClientRect().top;
+      const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
       if (delta) el.scrollTop += delta;
+      refreshThreadScrollAnchor(el, anchorRef.current, top);
     }
     // Compensation preserves the existing reading anchor. Recapture only when
     // the reader scrolls or navigation selects a different position.
