@@ -41,21 +41,44 @@ function isLivePiRun(run: typeof heartbeatRuns.$inferSelect) {
  * through its result and keeps its session, and the pause hold stops more work. The board route calls
  * this once, and no worker revisits the run, so on a process that cannot own runs the owning
  * controller takes the interrupt through the person-Stop delivery (and cancels the run itself if it
- * cannot confirm it). True means the turn stop was taken: the caller must not cancel the run.
+ * cannot confirm it). Both paths write the personStop mark, so Pi's handed-back messages are settled as
+ * at a Stop. True means the turn stop was taken: the caller must not cancel the run.
  */
 export async function stopTaskPauseTurn(db: Db, runId: string, userId: string | null, holdId: string): Promise<boolean> {
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   if (!run || !isLivePiRun(run) || !await readActiveNativeTurn(db, run.companyId, run.id)) return false;
   // Resume restarts the work this pause interrupted (issue-tree-resume.ts). The run ends through its
   // result, not cancelled, so it names the hold that stopped its turn. A cancelled run ignores the mark.
+  // The first pause to stop the turn owns its resume; an overlapping one keeps that hold.
   await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
     ${JSON.stringify({ treeHoldTurnStop: { holdId } })}::jsonb` })
-    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")));
-  if (!crossProcessWorkEnabled()) return stopPauseTurn(db, run);
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running"),
+      sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'treeHoldTurnStop')`));
+  if (!crossProcessWorkEnabled()) return stopTurnAsPersonStop(db, run, userId);
   const admitted = await admitPersonStop(db, run, { pressedAt: new Date().toISOString(), userId, requestId: null });
   if (admitted.kind !== "turn") return false;
   const answer = await answerPersonStop(db, run.companyId, run.id, admitted);
   return answer === "pending" || (typeof answer === "object" && answer !== null);
+}
+
+/**
+ * One process: the person's Stop mark, then Stop's interrupt. Pi hands back the steered messages it had
+ * not used, and only a personStop mark settles that hand-back (person-stop-before-turn.ts), as it does
+ * for the routed Stop above. An interrupt that does not land removes the mark; the caller cancels the run.
+ */
+async function stopTurnAsPersonStop(db: Db, run: typeof heartbeatRuns.$inferSelect, userId: string | null): Promise<boolean> {
+  const scope = and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId));
+  const mark = JSON.stringify({ requestedAt: new Date().toISOString(), userId });
+  const [claimed] = await db.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop', ${mark}::jsonb)`,
+  }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson}->'personStop' is null`))
+    .returning({ id: heartbeatRuns.id });
+  if (!claimed) return false;
+  const outcome = await interruptNativeTurn({ runId: run.id, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
+  if (outcome && outcome !== "no_turn") return true;
+  await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'personStop'` })
+    .where(and(scope, sql`${heartbeatRuns.resultJson}->'personStop' = ${mark}::jsonb`));
+  return false;
 }
 
 async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
