@@ -5,7 +5,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
-import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND } from "@paperclipai/shared";
+import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND, type AgentOrgChainHealth } from "@paperclipai/shared";
 import {
   persistActivity,
   publishActivity,
@@ -669,7 +669,27 @@ export async function conversationDeliveryHold(
   };
 }
 
-/** Owed chat messages held by a daily limit, so the chat can show them as saved and waiting. */
+/**
+ * A broken reporting chain (a terminated, missing or looping manager above the
+ * agent) holds a chat message, as queue admission would. A Reports-to repair
+ * re-checks every task, which then sends the message.
+ */
+export async function conversationChainHold(
+  db: Db,
+  agent: typeof agents.$inferSelect,
+): Promise<{ reason: string; message: string } | null> {
+  const invokability = await evaluateAgentInvokabilityFromDb(db, isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
+  if (invokability.invokable || !invokability.invalidOrgChain) return null;
+  const ancestor = (invokability.details.orgChainHealth as AgentOrgChainHealth | undefined)?.firstInvalidAncestor;
+  const cause = ancestor?.status === "terminated" ? `${agent.name} reports through ${ancestor.name}, which is terminated.`
+    : ancestor?.status === "missing" ? `${agent.name}'s reporting chain names a manager that no longer exists.`
+    : ancestor?.status === "cycle" ? `${agent.name}'s reporting chain loops back at ${ancestor.name}.`
+    : `${agent.name}'s reporting chain is invalid.`;
+  return { reason: invokability.reason,
+    message: `${cause} Your message is saved and sends automatically once ${agent.name} reports through active managers again.` };
+}
+
+/** Owed chat messages held by a broken reporting chain or a daily limit, so the chat can show them as saved and waiting. */
 export async function heldConversationComments(
   db: Db,
   issue: { id: string; companyId: string; conversationAgentId?: string | null },
@@ -679,7 +699,8 @@ export async function heldConversationComments(
     eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
   ));
   if (!agent) return null;
-  const hold = await conversationDeliveryHold(db, agent);
+  // The chain first: a daily limit that resets still leaves it unable to run.
+  const hold = await conversationChainHold(db, agent) ?? await conversationDeliveryHold(db, agent);
   if (!hold) return null;
   const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
   return comments.length ? { hold, comments } : null;
