@@ -985,8 +985,14 @@ export function TaskChatComposer({
     const key = [row.clientWidth, ...controls.map(group => `${group.querySelectorAll("*").length}:${group.textContent}`)].join("|");
     if (!force && key === phoneRowFit.current) return;
     phoneRowFit.current = key;
+    // The one-line trial must not shorten the row even for this measure: a
+    // shorter composer moves the thread a reader is following.
+    const own = row.getAttribute("data-input-line") === "own";
+    const minHeight = row.style.minHeight;
+    if (own) row.style.minHeight = `${row.offsetHeight}px`;
     row.removeAttribute("data-input-line");
     if (row.scrollWidth > row.clientWidth) row.setAttribute("data-input-line", "own");
+    if (own) row.style.minHeight = minHeight;
   }, [phoneRowElement]);
   // A render can add or remove a control (Stop, delivery menu, mode chip).
   useLayoutEffect(() => fitPhoneRow());
