@@ -64,9 +64,7 @@ const emptyReceipt = (box: string, unavailable: string | null = null): PagesRece
 const unavailableStart = (box: string, why: string): PagesRunStart =>
   ({ turnInput: HINDSIGHT_PAGES_UNAVAILABLE_LINE, receipt: emptyReceipt(box, why), background: Promise.resolve() });
 
-function sha256(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
+const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 /** The generation digest kept in each run's record: sha256 over the sorted `path:sha256` lines of the inventory. */
 export function hindsightPagesGenerationDigest(digests: Record<string, string>): string {
@@ -95,9 +93,8 @@ class Guest {
       // A lost or unreadable reply is never assumed to be success; the next readback settles it.
       obj = { ok: false, error: `no_reply:${error instanceof Error ? error.message.slice(0, 80) : "unknown"}` };
     }
-    return { ok: obj.ok === true, obj, ms: Date.now() - started,
-      error: typeof obj.error === "string" ? obj.error : obj.ok === true ? null : "failed",
-      readback: (obj.readback ?? null) as Readback | null };
+    return { ok: obj.ok === true, obj, ms: Date.now() - started, readback: (obj.readback ?? null) as Readback | null,
+      error: typeof obj.error === "string" ? obj.error : obj.ok === true ? null : "failed" };
   }
 }
 
@@ -415,7 +412,8 @@ export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; env
 }
 
 type GatewayLike = {
-  listToolsForNamedGateway(input: { gatewayPublicId: string; bearerToken: string }): Promise<Array<{ name: string }>>;
+  listToolsForNamedGateway(input: { gatewayPublicId: string; bearerToken: string }):
+    Promise<Array<{ name: string; connectionId?: string | null; upstreamToolName?: string | null }>>;
   executeTool(input: { gatewayPublicId: string; sessionToken: string; tool: string; parameters: unknown }): Promise<{ status: string; result?: unknown }>;
 };
 
@@ -424,46 +422,41 @@ const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 
 /** The page tools this agent's assigned gateway offers; their names are the entitlement scope. */
 export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string }) {
-  const names = (await gateway.listToolsForNamedGateway(binding)).map(tool => tool.name);
-  const toolSets: Array<{ tree: string; page: string }> = [];
-  for (const name of names) {
-    const suffix = TREE_TOOLS.find(candidate => name.endsWith(candidate));
-    if (!suffix) continue;
-    const prefix = name.slice(0, name.length - suffix.length);
-    const page = PAGE_TOOLS.map(candidate => prefix + candidate).find(candidate => names.includes(candidate));
-    if (page) toolSets.push({ tree: name, page });
+  // Match by connection and upstream tool name. A gateway name is "<namespace>:<slug>": the slug turns "_" into "-"
+  // and can carry a suffix (duplicate or over-long names), so it never ends in the upstream name.
+  const byConnection = new Map<string, { tree?: string; page?: string }>(), pageLike: string[] = [];
+  for (const tool of await gateway.listToolsForNamedGateway(binding)) {
+    const upstream = (tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1)).replace(/-/g, "_");
+    if (/page/i.test(upstream)) pageLike.push(tool.name);
+    const kind = (TREE_TOOLS as readonly string[]).includes(upstream) ? "tree" : (PAGE_TOOLS as readonly string[]).includes(upstream) ? "page" : null;
+    const key = tool.connectionId ?? tool.name.slice(0, Math.max(0, tool.name.lastIndexOf(":")));
+    if (kind && !byConnection.get(key)?.[kind]) byConnection.set(key, { ...byConnection.get(key), [kind]: tool.name });
   }
-  toolSets.sort((a, b) => a.tree.localeCompare(b.tree));
-  return { toolSets, scope: sha256(JSON.stringify([binding.gatewayPublicId, toolSets])) };
+  const toolSets = [...byConnection.values()].flatMap(set => set.tree && set.page ? [{ tree: set.tree, page: set.page }] : [])
+    .sort((a, b) => a.tree.localeCompare(b.tree));
+  return { toolSets, pageLike, scope: sha256(JSON.stringify([binding.gatewayPublicId, toolSets])) };
 }
 
 function toolPayload(result: unknown): unknown {
   const value = result as { structuredContent?: unknown; content?: Array<{ type?: string; text?: string }> } | null;
   if (value?.structuredContent !== undefined) return value.structuredContent;
   const text = value?.content?.find(part => part.type === "text")?.text;
-  if (typeof text !== "string") return value;
-  try { return JSON.parse(text); } catch { return text; }
+  if (typeof text !== "string") return value; try { return JSON.parse(text); } catch { return text; }
 }
 
-function slug(name: unknown): string {
-  return String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "page";
-}
+const slug = (name: unknown): string => String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "page";
 
 type TreeNode = { id?: string; kind?: string; name?: string; mental_model_id?: string | null; timestamp?: string | null;
   is_stale?: boolean | null; last_refresh_failed_at?: string | null; children?: TreeNode[] };
 
-/**
- * Derive the entitled pages through the agent's own assigned gateway (which enforces its assignment and token on
- * every call): the page tree, then at most 12 pages. A stale or failed page fails the derivation, and the tree is
- * read again after the pages so a page refreshed mid-derivation cannot pass with an old stamp.
- */
+/** Derive the entitled pages through the agent's own assigned gateway (it enforces assignment and token on every call):
+ * the tree, at most 12 pages, then the tree again. A stale, failed or mid-derivation refreshed page fails it. */
 export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string },
   toolSets: Array<{ tree: string; page: string }>, now: () => number = Date.now): Promise<PagesSource> {
   const call = async (tool: string, parameters: Record<string, unknown>) => {
     const result = await gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken, tool, parameters });
     if (result.status !== "completed" && result.status !== "replayed") throw new Error(`tool_incomplete:${tool}`);
-    const payload = result.result as { isError?: boolean } | undefined;
-    if (payload?.isError) throw new Error(`tool_error:${tool}`);
+    if ((result.result as { isError?: boolean } | undefined)?.isError) throw new Error(`tool_error:${tool}`);
     return toolPayload(result.result);
   };
   if (toolSets.length === 0) throw new Error("no_knowledge_tools");
@@ -518,18 +511,24 @@ export async function prepareHindsightPagesTurnInput(input: {
   providers?: Set<string>;
   loadProgram?: () => HindsightPagesProgram | string;
 }): Promise<string | null> {
+  // Every return without Pages says why, in one controller line (no token, no page data).
+  const skip = (skipped: string, detail: Record<string, unknown> = {}) =>
+    (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
   const target = input.target;
-  if (input.providerKind !== "pi_rpc" || target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return null;
+  if (input.providerKind !== "pi_rpc") return skip("provider_kind", { providerKind: input.providerKind });
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner)
+    return skip("target", { kind: target?.kind ?? null, transport: target?.transport ?? null, runner: Boolean(target?.runner) });
   // Deployment switch (Core holds no provider policy): the sandbox provider keys whose boxes carry the add-on.
   const providers = input.providers ?? new Set((process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS ?? "").split(",").map(key => key.trim()));
-  if (!target.providerKey || !providers.has(target.providerKey)) return null;
+  if (!target.providerKey || !providers.has(target.providerKey)) return skip("provider_not_enabled", { providerKey: target.providerKey ?? null });
   const box = target.sandboxLeaseAcquisition?.providerLeaseId, leaseId = target.leaseId, environmentId = target.environmentId;
   const gatewayPublicId = input.assignedMcp.url ? new URL(input.assignedMcp.url).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1] : undefined;
-  if (!box || !leaseId || !environmentId || !gatewayPublicId || !input.assignedMcp.token) return null;
+  if (!box || !leaseId || !environmentId || !gatewayPublicId || !input.assignedMcp.token) return skip("binding", { box: Boolean(box),
+    leaseId: Boolean(leaseId), environmentId: Boolean(environmentId), gateway: Boolean(gatewayPublicId), token: Boolean(input.assignedMcp.token) });
   const binding = { gatewayPublicId, bearerToken: input.assignedMcp.token };
   const gateway = input.gateway();
   const tools = await hindsightPagesTools(gateway, binding).catch(() => null);
-  if (tools && tools.toolSets.length === 0) return null; // no Hindsight page tools are assigned to this agent
+  if (tools && tools.toolSets.length === 0) return skip("no_page_tool_pair", { pageTools: tools.pageLike });
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
   const start = !tools || typeof program === "string" ? unavailableStart(box, typeof program === "string" ? program : "gateway_unavailable")
