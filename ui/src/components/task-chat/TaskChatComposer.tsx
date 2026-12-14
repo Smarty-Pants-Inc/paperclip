@@ -1028,8 +1028,11 @@ export function TaskChatComposer({
     }
     if (stacked) row.style.minHeight = minHeight;
   }, [phoneRowElement]);
-  // The text's line cap follows the visible height left for the composer (one
-  // line at least, then it scrolls), so Stop and Send stay above the keyboard.
+  // The text's line cap follows the visible height left for the composer, so
+  // Stop and Send stay above the keyboard where there is room. It never goes
+  // below one full line of the text as drawn (its line height, padding and
+  // borders at the current text size), nor below the editor wrapper's own
+  // minimum, which a smaller cap could not free; beyond that the text scrolls.
   const fitPhoneHeight = useCallback(() => {
     const row = phoneRowElement;
     const surface = row?.closest<HTMLElement>('[data-composer-layout="phone-row"]');
@@ -1042,8 +1045,25 @@ export function TaskChatComposer({
     const thread = surface.closest('[data-testid="task-chat-thread"]')?.querySelector<HTMLElement>('[data-testid="task-chat-scroller"]');
     const threadHeight = thread ? thread.getBoundingClientRect().height : 0;
     const room = Math.floor(editor.getBoundingClientRect().height + threadHeight + visibleBottom - surface.getBoundingClientRect().bottom);
-    const value = `${room}px`;
-    if (surface.style.getPropertyValue("--tc-phone-row-editor-room") !== value) surface.style.setProperty("--tc-phone-row-editor-room", value);
+    const px = (value: string) => Number.parseFloat(value) || 0;
+    const style = getComputedStyle(editor);
+    const line = px(style.lineHeight) || px(style.fontSize) * 1.5;
+    const oneLine = line + px(style.paddingTop) + px(style.paddingBottom) + px(style.borderTopWidth) + px(style.borderBottomWidth);
+    const wrapper = editor.parentElement?.closest<HTMLElement>(".mdxeditor-root-contenteditable");
+    const floor = Math.ceil(Math.max(oneLine, wrapper ? px(getComputedStyle(wrapper).minHeight) : 0));
+    const value = `${Math.max(floor, room)}px`;
+    if (surface.style.getPropertyValue("--tc-phone-row-editor-room") === value) return;
+    surface.style.setProperty("--tc-phone-row-editor-room", value);
+    // A new cap does not scroll the text: keep the caret inside it.
+    const selection = window.getSelection();
+    if (!selection?.rangeCount || !editor.contains(selection.focusNode)) return;
+    const range = selection.getRangeAt(0);
+    const caret = Array.from(range.getClientRects()).at(-1) ?? range.getBoundingClientRect();
+    if (!caret.height) return;
+    const box = editor.getBoundingClientRect();
+    const top = box.top + px(style.borderTopWidth), bottom = box.bottom - px(style.borderBottomWidth);
+    if (caret.bottom > bottom) editor.scrollTop += caret.bottom - bottom;
+    else if (caret.top < top) editor.scrollTop -= top - caret.top;
   }, [phoneRowElement]);
   // A render can add or remove a control (Stop, delivery menu, mode chip).
   useLayoutEffect(() => { fitPhoneRow(); fitPhoneHeight(); });

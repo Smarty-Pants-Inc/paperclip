@@ -2500,8 +2500,9 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 [data-composer-layout="phone-row"] .task-chat-phone-editor {
   min-height: var(--sz-44px);
-  /* Five lines, or the visible room TaskChatComposer measures (one line at least). */
-  max-height: max(var(--sz-44px), min(var(--tc-composer-editor-max-height), var(--tc-phone-row-editor-room, var(--tc-composer-editor-max-height))));
+  /* Five lines, or the visible room TaskChatComposer measures (never below
+     one full drawn line). */
+  max-height: min(var(--tc-composer-editor-max-height), var(--tc-phone-row-editor-room, var(--tc-composer-editor-max-height)));
   overflow-y: auto;
   line-height: var(--tc-phone-row-line-height);
   /* Borders reserve the inset outside the scrollport; padding would let a
