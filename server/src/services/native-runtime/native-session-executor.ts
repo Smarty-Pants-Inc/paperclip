@@ -21060,7 +21060,9 @@ async function createRunnerdBackendWithinSessionClaim(
   };
   const persistRemoteRunnerCheckpoint = async (
     settlement: "settled" | "unsettled",
-    warm?: { runId: string; isIdle: () => boolean },
+    // custody: only the flag-gated warm release capture saves custody. The exited-predecessor proof never does:
+    // it runs before exitedIdlePredecessor is known, so its stamp would land on this run's lease.
+    warm?: { runId: string; isIdle: () => boolean; custody?: true },
   ): Promise<boolean> => {
     if (
       !remoteCommandRunner ||
@@ -21222,7 +21224,7 @@ async function createRunnerdBackendWithinSessionClaim(
 
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                 // #24941: the warm capture is also the custody save while the box stays warm.
-                if (warm) {
+                if (warm?.custody) {
                   custodyRoot = resolve(harnessBackupRoot(root), `.pending-custody-${randomUUID()}`);
                   custodyManifest = await stageWarmCustodyBackup({ captureRoot: pendingRoot, backupRoot: custodyRoot,
                     execution: input.execution, runnerInstanceId: input.runnerInstanceId, providerSessionIdentity,
@@ -22168,7 +22170,7 @@ async function createRunnerdBackendWithinSessionClaim(
     checkpointWarm: warmHarnessCheckpointEnabled(input.execution, input.runnerExecutionTarget)
       ? async (runId, isIdle) => replacementBackend?.checkpointWarm
         ? replacementBackend.checkpointWarm(runId, isIdle)
-        : persistRemoteRunnerCheckpoint("settled", { runId, isIdle })
+        : persistRemoteRunnerCheckpoint("settled", { runId, isIdle, custody: true })
       : undefined,
     sessionCheckpointPersisted: snapshot => {
       if (replacementBackend) return replacementBackend.sessionCheckpointPersisted?.(snapshot);
