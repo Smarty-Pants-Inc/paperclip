@@ -5577,7 +5577,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       const payload = {
         ...runAttachTemplate,
-        paperclipNextAuthority: { identity: desired, connection, ...(registration?.retainConnection ? { retainConnection: true } : {}),
+        // A staged attach reads the Runner's pending receipt before activation; an in-band activation would already have erased it.
+        paperclipNextAuthority: { identity: desired, connection,
+          ...(registration?.retainConnection && !(core.store.state.stagedRunAttachment && this.options.readRunnerState) ? { retainConnection: true } : {}),
           ...(this.options.acpxCandidateAdmission?.agent === "kimi"
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },
