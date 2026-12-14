@@ -12593,6 +12593,28 @@ async function executePaperclipNativeSessionAttempt(
     try { await detachReleasedWarmNativeSession(restartedOwner); }
     finally { forgetWarmNativeSession(restartedOwnerScope, restartedOwner); }
   }
+  // A sandbox stopped outside this server keeps its allocation (and, for a while, its processes), but
+  // the idle owner's transport lost its Runner and closed itself: the close it queued reached no
+  // Runner, and the durable journal still owes it. The cached session no longer speaks for the Runner.
+  // Detach it locally, as a restart would, so the warm recovery below proves the Runner (alive and
+  // adopted, or gone) and completes the owed close before the conversation resumes. Never suspend here.
+  const owingOwner = warmNativeSessions.get(restartedOwnerScope);
+  if (canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
+    && input.execution.session.lifecyclePolicy.mode === "warm"
+    && owingOwner && !owingOwner.released && !owingOwner.busy && !owingOwner.preparingRunId
+    && !owingOwner.instructionPreparationRunId && !owingOwner.closeOnReleaseReason
+    && owingOwner.runId !== input.execution.binding.runId
+    && owingOwner.companyId === input.execution.binding.companyId
+    && owingOwner.environmentId === restartedTarget.environmentId
+    && owingOwner.providerLeaseId === restartedTarget.sandboxLeaseAcquisition?.providerLeaseId
+    && nativeSessionDiagnostics(owingOwner.session)?.transportClosedItself() === true) {
+    if (owingOwner.idleTimer !== null) clearTimeout(owingOwner.idleTimer);
+    await closingWarmNativeSessions.get(restartedOwnerScope);
+    await input.onLog?.("stdout", "[paperclip-runner] This conversation's sandbox stopped while its warm Runner was idle, "
+      + "before the Runner received its close. Verifying that Runner before the conversation resumes.\n");
+    try { await detachReleasedWarmNativeSession(owingOwner); }
+    finally { forgetWarmNativeSession(restartedOwnerScope, owingOwner); }
+  }
   let otherSandboxPredecessorEnded = false;
   if (canRecoverWarmOwner && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote"
     && input.execution.session.lifecyclePolicy.mode === "warm") {
@@ -22053,6 +22075,8 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveExternalRunnerState,
             runnerProcessLauncher: remoteProcessLauncher,
             adoptExistingRunner: adoptedProcess,
+            // #24487 part (1): the gone predecessor is relaunched only to be suspended and saved.
+            withdrawOwedRunnerClose: exitedIdlePredecessor !== null,
           },
           target,
           controllerPersistence: input.controllerPersistence ? nativeRunnerCheckpointPersistence(
