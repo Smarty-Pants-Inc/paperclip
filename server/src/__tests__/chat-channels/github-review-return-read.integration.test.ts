@@ -41,7 +41,7 @@ describeEmbeddedPostgres("chat channels: github review-return read", () => {
    * answers the mint, the check run and the pull request. `respond` can replace
    * any answer; every request reaching these routes is recorded in order.
    */
-  async function readFixture(respond: (sent: Sent, index: number) => Response | Promise<Response> | undefined = () => undefined) {
+  async function readFixture(respond: (sent: Sent, index: number) => Response | Promise<Response | undefined> | undefined = () => undefined) {
     const f = await rev.reviewBotFixture();
     const [resource] = await f.service.listResources(f.endpoint.id);
     const [row] = await db.execute(sql`select metadata->>'providerRepositoryId' as repository_id
