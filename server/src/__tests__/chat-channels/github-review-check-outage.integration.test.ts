@@ -1,0 +1,193 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { and, eq, inArray } from "drizzle-orm";
+import { beforeAll, expect, it } from "vitest";
+import { chatActions, chatEndpointLeases, chatGitHubReviews, chatMessageLinks, heartbeatRuns } from "@paperclipai/db";
+import { githubReviewCheckService } from "../../services/chat-github-checks.js";
+import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
+import { createChatChannelHarness } from "./harness.js";
+import { createGitHubHarness } from "./github-harness.js";
+import { createGitHubReviewHarness } from "./github-review-harness.js";
+
+// An automatic review admitted just before GitHub refused the bot's App
+// credential, as during an App key rotation: the run's GitHub calls are
+// refused, so it never claims the review, and the review's check action is the
+// only writer left. Real admission, check worker and Postgres; GitHub at fetch.
+describeEmbeddedPostgres("chat channels: github review check through a GitHub outage", () => {
+  const h = createChatChannelHarness();
+  let db!: TestDb;
+  beforeAll(() => { db = h.db; });
+  const gh = createGitHubHarness(h);
+  const rev = createGitHubReviewHarness(h, gh);
+
+  async function admittedReview() {
+    const f = await rev.reviewBotFixture();
+    const pull = { number: 418, title: "Review", body: "", state: "open", merged: false, draft: false,
+      base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "b".repeat(40) },
+      user: { id: 42, login: "octocat", type: "User" }, labels: [] };
+    let outage: number | null = null;
+    const checks: Array<{ status: string; conclusion?: string; title: string }> = [];
+    const calls: string[] = [];
+    f.setSupplementalProviderFetch(async (input, init) => {
+      const url = String(input);
+      calls.push(url);
+      if (outage) return Response.json({ message: "injected GitHub refusal" }, { status: outage });
+      if (url.endsWith("/pulls/418")) return Response.json(pull);
+      if (url.includes("/check-runs?")) return Response.json({ check_runs: [] });
+      if (url.includes("/check-runs") && init?.method && init.method !== "GET") {
+        const body = JSON.parse(String(init.body));
+        checks.push({ status: body.status, conclusion: body.conclusion, title: body.output.title });
+        return Response.json({ id: 419, html_url: "https://github.com/checks/419" });
+      }
+      return undefined;
+    });
+    const delivery = randomUUID();
+    const admitted = await f.service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
+      event: "pull_request", delivery, webhookSecret: f.webhookSecret, payload: { action: "opened",
+        installation: { id: 2468 }, sender: { id: 42, login: "octocat" }, pull_request: pull,
+        repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } }));
+    expect(admitted.status).toBe(202);
+    const reviews = () => db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+    await expect.poll(async () => (await reviews()).length, { timeout: 10_000 }).toBe(1);
+    const [review] = await reviews();
+    expect(review).toMatchObject({ state: "queued", runId: null });
+    // The run is found through the delivery's wake comment, linked once admission finishes.
+    await expect.poll(async () => (await db.select({ commentId: chatMessageLinks.commentId }).from(chatMessageLinks)
+      .where(eq(chatMessageLinks.deliveryId, review.deliveryId))).some(link => link.commentId), { timeout: 10_000 }).toBe(true);
+    // Admission's own GitHub work (its acknowledgement) holds the endpoint's leases until it finishes.
+    await expect.poll(async () => (await db.select({ id: chatEndpointLeases.id }).from(chatEndpointLeases)
+      .where(eq(chatEndpointLeases.endpointId, f.endpoint.id))).length, { timeout: 10_000 }).toBe(0);
+    const worker = githubReviewCheckService(db, f.providerFetch);
+    const action = async () => (await db.select().from(chatActions).where(and(
+      eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"))))[0];
+    // Stands in for the wait until the action's saved retry time.
+    const due = async () => {
+      const current = await action();
+      await db.update(chatActions).set({ result: { ...current.result, retryAt: new Date(0).toISOString() } })
+        .where(eq(chatActions.id, current.id));
+    };
+    const pass = async () => { await due(); await worker.processPending(); };
+    // Before the run starts, the check says the review is waiting.
+    await pass();
+    expect(checks.at(-1)).toMatchObject({ status: "queued" });
+    const startRun = async (status: string) => (await db.insert(heartbeatRuns).values({ companyId: f.companyId,
+      agentId: f.assignedAgentId, status, runtimeMode: "native", contextSnapshot: await h.chatWakeContext({
+        endpointId: f.endpoint.id, issueId: review.issueId, provider: "github", providerMessageId: `pr-event:${delivery}` }) })
+      .returning())[0];
+    const read = async () => (await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.id, review.id)))[0];
+    return { ...f, pull, review, worker, action, due, pass, startRun, read, checks, calls,
+      setOutage: (status: number | null) => { outage = status; } };
+  }
+
+  it.each([401, 429])("settles a review whose run ended while every GitHub call got HTTP %s, once GitHub answers again", async status => {
+    const f = await admittedReview();
+    f.setOutage(status);
+    // The run's review tools are refused, so it ends without claiming the review.
+    await f.startRun("succeeded");
+    for (let attempt = 0; attempt < 8; attempt++) await f.pass();
+    const failedAt = Date.now();
+    const waiting = await f.action();
+    expect(waiting).toMatchObject({ status: "failed", result: { attempts: 8, retryable: true, code: "check_publication_failed" } });
+    expect(Date.parse(String(waiting.result?.retryAt)) - failedAt).toBeGreaterThan(3_500_000);
+    // Nothing reads it again before its retry time.
+    const calls = f.calls.length;
+    await f.worker.processPending();
+    expect(f.calls).toHaveLength(calls);
+    expect((await f.read()).state).toBe("queued");
+    f.setOutage(null);
+    await f.pass();
+    expect(await f.read()).toMatchObject({ state: "incomplete", assessment: null });
+    expect(f.checks.at(-1)).toMatchObject({ status: "completed", conclusion: "action_required",
+      title: "Agent finished without a complete assessment" });
+    expect(await f.action()).toMatchObject({ status: "processed" });
+  });
+
+  it("retires a review whose head moved during the outage through the stale-head path", async () => {
+    const f = await admittedReview();
+    f.setOutage(401);
+    await f.startRun("succeeded");
+    for (let attempt = 0; attempt < 8; attempt++) await f.pass();
+    f.pull.head = { sha: "c".repeat(40) };
+    f.setOutage(null);
+    await f.pass();
+    expect(await f.read()).toMatchObject({ state: "superseded", assessment: null });
+    expect(await f.action()).toMatchObject({ status: "cancelled", result: { code: "stale_head" } });
+  });
+
+  it("keeps a live review of the current head through the outage", async () => {
+    const f = await admittedReview();
+    f.setOutage(401);
+    const run = await f.startRun("running");
+    for (let attempt = 0; attempt < 8; attempt++) await f.pass();
+    expect((await f.read()).state).toBe("queued");
+    f.setOutage(null);
+    await f.pass();
+    expect(await f.read()).toMatchObject({ state: "running", runId: run.id, assessment: null });
+    expect(f.checks.at(-1)).toMatchObject({ status: "in_progress", title: "Agent is reviewing this commit" });
+    expect(await f.action()).toMatchObject({ status: "received" });
+  });
+
+  it.each([
+    ["a credential GitHub refuses for a day", 401, 8 + 24],
+    ["a permanent refusal", 422, 8],
+  ])("stops retrying %s and settles the review", async (_name, status, attempts) => {
+    const f = await admittedReview();
+    f.setOutage(status);
+    await f.startRun("succeeded");
+    for (let attempt = 0; attempt < attempts - 1; attempt++) await f.pass();
+    expect(await f.action()).toMatchObject({ status: "failed", result: { attempts: attempts - 1, retryable: true } });
+    expect((await f.read()).state).toBe("queued");
+    await f.pass();
+    expect(await f.action()).toMatchObject({ status: "failed",
+      result: { attempts, retryable: false, code: "check_publication_exhausted" } });
+    expect(await f.read()).toMatchObject({ state: "incomplete", conclusion: "action_required", assessment: null });
+    const calls = f.calls.length;
+    f.setOutage(null);
+    await f.pass();
+    expect(f.calls).toHaveLength(calls);
+  });
+  it.each([
+    ["was merged on the same head", { state: "closed", merged: true }, "incomplete", "processed"],
+    ["moved to another head", { head: { sha: "c".repeat(40) } }, "superseded", "cancelled"],
+  ] as const)("recovers a check that ran out of retries before the fix, once its pull request %s", async (_name, change, state, status) => {
+    const f = await admittedReview();
+    await f.startRun("succeeded");
+    // Before the fix, 8 refused attempts left the check failed for good and its review queued.
+    const exhausted = await f.action();
+    const gaveUp = { attempts: 8, retryable: false, retryAt: new Date().toISOString(), code: "check_publication_failed" };
+    await db.update(chatActions).set({ status: "failed", result: gaveUp }).where(eq(chatActions.id, exhausted.id));
+    // Rows the recovery must leave alone: another head whose review was settled, a head with
+    // no review, and another failure code.
+    const otherHead = "d".repeat(40);
+    await db.insert(chatGitHubReviews).values({ ...f.review, id: randomUUID(), headSha: otherHead,
+      deliveryId: randomUUID(), state: "incomplete", runId: null });
+    const untouched = await db.insert(chatActions).values([
+      { payload: { ...exhausted.payload, event: { ...(exhausted.payload.event as object), headSha: otherHead } }, result: gaveUp },
+      { payload: { ...exhausted.payload, event: { ...(exhausted.payload.event as object), headSha: "e".repeat(40) } }, result: gaveUp },
+      { payload: exhausted.payload, result: { ...gaveUp, code: "another_failure" } },
+    ].map(row => ({ ...row, companyId: exhausted.companyId, endpointId: exhausted.endpointId, kind: "github_review_check",
+      providerActionId: `untouched:${randomUUID()}`, status: "failed" as const }))).returning();
+    const calls = f.calls.length;
+    await f.worker.processPending();
+    expect(f.calls).toHaveLength(calls);
+    expect((await f.read()).state).toBe("queued");
+    const migration = await readFile(path.resolve(path.dirname(fileURLToPath(import.meta.url)),
+      "../../../../packages/db/src/migrations/0538_recover_exhausted_github_review_checks.sql"), "utf8");
+    await db.$client.unsafe(migration);
+    const byId = (rows: typeof untouched) => [...rows].sort((a, b) => a.id.localeCompare(b.id))
+      .map(row => [row.id, row.status, row.result]);
+    expect(byId(await db.select().from(chatActions).where(inArray(chatActions.id, untouched.map(row => row.id)))))
+      .toEqual(byId(untouched));
+    await db.delete(chatActions).where(inArray(chatActions.id, untouched.map(row => row.id)));
+    expect(await f.action()).toMatchObject({ status: "failed",
+      result: { attempts: 0, retryable: true, code: "recovered_after_exhausted_retries" } });
+    Object.assign(f.pull, change);
+    await f.worker.processPending();
+    expect(await f.read()).toMatchObject({ state, assessment: null });
+    expect((await f.action()).status).toBe(status);
+    if (status === "processed") expect(f.checks.at(-1)).toMatchObject({ status: "completed",
+      title: "Agent finished without a complete assessment" });
+  });
+});

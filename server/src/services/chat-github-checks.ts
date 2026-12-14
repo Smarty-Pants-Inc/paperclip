@@ -6,7 +6,7 @@ import {
   GitHubPublicationLeaseLost,
   withGitHubPublicationLease,
 } from "./chat-github-publication-lease.js";
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   chatActions,
   chatEndpoints,
@@ -16,6 +16,8 @@ import {
 } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
+import { HttpError } from "../errors.js";
+import { GITHUB_PUBLICATION_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import {
   githubBotRepositoryClient,
   githubBotRequest,
@@ -35,6 +37,8 @@ import {
 export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
 const UNCHANGED_HEAD_POLL_LIMIT = Math.ceil(Math.log2(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS / GITHUB_REVIEW_CHECK_HEAD_POLL_MS));
+/** Hourly attempts after the fast retries, for a failure that time or a new credential can fix. */
+export const GITHUB_REVIEW_CHECK_HOURLY_RETRIES = 24;
 
 /** Check status follows the ordinary chat delivery/task/run. This outbox never
  * schedules an agent. Assessments are published by the governed review tool. */
@@ -310,18 +314,52 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             return;
           }
           attempts++;
+          // A refused App credential (HTTP 401, as during a key rotation) or a
+          // temporary GitHub fault can outlast the fast retries. Those retry
+          // hourly for about a day; a permanent refusal stops after the fast
+          // retries.
+          const details = error instanceof HttpError && error.details && typeof error.details === "object"
+            ? error.details as { retryable?: unknown; providerStatus?: unknown }
+            : undefined;
+          const temporary = details?.providerStatus === 401 || details?.retryable !== false;
+          const retryable = attempts < GITHUB_PUBLICATION_MAX_ATTEMPTS ||
+            (temporary && attempts < GITHUB_PUBLICATION_MAX_ATTEMPTS + GITHUB_REVIEW_CHECK_HOURLY_RETRIES);
+          // This action is the review's last writer once its run has stopped
+          // using the review tools. When it stops retrying, it settles the
+          // unassessed review so the review does not stay queued or running.
+          const settled = retryable ? null : await githubReviewCheckState(db, fresh);
+          const review = settled?.disposition === "publish" ? settled.review : undefined;
           await lease.commit(async (tx) => {
+            if (settled?.disposition === "publish" && review) {
+              await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
+              await tx
+                .update(chatGitHubReviews)
+                .set({
+                  state: settled.terminal ? settled.state : "error",
+                  runId: settled.run?.id ?? review.runId,
+                  conclusion: review.policySnapshot.ratingThreshold === null ? "neutral" : "action_required",
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(chatGitHubReviews.id, review.id),
+                    isNull(chatGitHubReviews.assessment),
+                    inArray(chatGitHubReviews.state, ["queued", "running"]),
+                  ),
+                );
+            }
             await tx
               .update(chatActions)
               .set({
                 status: "failed",
                 result: {
                   attempts,
-                  retryable: attempts < 8,
+                  retryable,
                   retryAt: new Date(
-                    Date.now() + Math.min(300000, 1000 * 2 ** attempts),
+                    Date.now() + (attempts < GITHUB_PUBLICATION_MAX_ATTEMPTS
+                      ? Math.min(300000, 1000 * 2 ** attempts) : 3_600_000),
                   ).toISOString(),
-                  code: "check_publication_failed",
+                  code: retryable ? "check_publication_failed" : "check_publication_exhausted",
                 },
                 updatedAt: new Date(),
               })
