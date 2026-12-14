@@ -5464,6 +5464,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }, earlyClaim?: Promise<void>): Promise<void> {
     const { core, retainingSource } = this.#assertRunAttachmentAdmission();
+    try { this.options.onRunAttachmentStart?.(input.runId); } catch { /* An early request never changes attachment. */ }
     if (earlyClaim) {
       await earlyClaim;
       if (this.#releaseEpisode && Date.now() >= this.#releaseEpisode.deadline!) {
