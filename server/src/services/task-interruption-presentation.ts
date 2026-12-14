@@ -333,7 +333,7 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
   // A board hold refuses Retry by code (task-retry): never offer it, and say why in the 409's words.
-  const hold: TaskRetryHold | null = input.paused && input.treeHold ? input.treeHold : null;
+  const hold: TaskRetryHold | null = input.treeHold ?? null;
   if (hold && presentation && presentation.state !== "resolved")
     presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
   return presentation;
@@ -776,8 +776,7 @@ export async function taskInterruptionPresentations(
       .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
     projectIds.length ? db.select({ id: projects.id, pausedAt: projects.pausedAt, pauseReason: projects.pauseReason }).from(projects)
       .where(and(eq(projects.companyId, companyId), inArray(projects.id, projectIds))) : [],
-    db.select({ issueId: issueTreeHoldMembers.issueId, holdId: issueTreeHolds.id, rootIssueId: issueTreeHolds.rootIssueId,
-      reason: issueTreeHolds.reason }).from(issueTreeHoldMembers).innerJoin(issueTreeHolds, and(
+    db.select({ issueId: issueTreeHoldMembers.issueId }).from(issueTreeHoldMembers).innerJoin(issueTreeHolds, and(
       eq(issueTreeHolds.companyId, issueTreeHoldMembers.companyId), eq(issueTreeHolds.id, issueTreeHoldMembers.holdId)))
       .where(and(eq(issueTreeHoldMembers.companyId, companyId), inArray(issueTreeHoldMembers.issueId, ids),
         sql`${issueTreeHolds.status} = 'active'`, sql`${issueTreeHolds.mode} = 'pause'`)),
@@ -975,12 +974,16 @@ export async function taskInterruptionPresentations(
   const agentMap = new Map(agentRows.map(agent => [agent.id, agent]));
   const projectMap = new Map(projectRows.map(project => [project.id, project]));
   const pauses = new Set(pauseRows.map(row => row.issueId));
-  // The hold that refuses Retry on each paused task, named as the API's 409 names it.
-  const holdPlacers = await treeHoldPlacers(db, companyId, [...new Set(pauseRows.map(row => row.holdId))]);
-  const holdRootIds = [...new Set(pauseRows.map(row => row.rootIssueId))];
+  // The hold that refuses Retry on each task: the nearest pause hold on it or any ancestor, the same
+  // one the API's 409 names (a task created under a held parent is held too, though not a member).
+  const { issueTreeControlService } = await import("./issue-tree-control.js");
+  const holdGates = [...(await issueTreeControlService(db).listActivePauseHoldGates(companyId, ids)).entries()]
+    .map(([issueId, gate]) => ({ issueId, ...gate }));
+  const holdPlacers = await treeHoldPlacers(db, companyId, [...new Set(holdGates.map(row => row.holdId))]);
+  const holdRootIds = [...new Set(holdGates.map(row => row.rootIssueId))];
   const holdRoots = holdRootIds.length ? new Map((await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
     .where(and(eq(issues.companyId, companyId), inArray(issues.id, holdRootIds)))).map(row => [row.id, row.identifier])) : new Map();
-  const treeHoldByIssue = new Map(pauseRows.map(row => [row.issueId, { kind: "tree_hold" as const, holdId: row.holdId,
+  const treeHoldByIssue = new Map(holdGates.map(row => [row.issueId, { kind: "tree_hold" as const, holdId: row.holdId,
     rootIssueId: row.rootIssueId, rootIdentifier: holdRoots.get(row.rootIssueId) ?? null, ownTask: row.rootIssueId === row.issueId,
     reason: row.reason ?? null, placedBy: holdPlacers.get(row.holdId) ?? null }]));
   const admissionWaitMap = byIssue(admissionWaits);

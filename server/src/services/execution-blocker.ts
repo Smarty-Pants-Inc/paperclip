@@ -6,7 +6,7 @@ import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-
 import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
 import { z } from "zod";
-import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, issueTreeHoldMembers, issueTreeHolds, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
@@ -805,10 +805,9 @@ export async function listExecutionBlockersForIssues(
   }
 
   // A board hold (a paused subtree containing the task) refuses Retry by code (task-retry): never offer it here.
-  const heldIssueIds = new Set(actionIssueIds.length ? (await db.select({ issueId: issueTreeHoldMembers.issueId }).from(issueTreeHoldMembers)
-    .innerJoin(issueTreeHolds, and(eq(issueTreeHolds.companyId, issueTreeHoldMembers.companyId), eq(issueTreeHolds.id, issueTreeHoldMembers.holdId)))
-    .where(and(eq(issueTreeHoldMembers.companyId, companyId), inArray(issueTreeHoldMembers.issueId, actionIssueIds),
-      sql`${issueTreeHolds.status} = 'active'`, sql`${issueTreeHolds.mode} = 'pause'`))).map(row => row.issueId) : []);
+  // The hold may sit on any ancestor (a task created under a held parent is held too, though not a member).
+  const { issueTreeControlService } = await import("./issue-tree-control.js");
+  const heldIssueIds = await issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, actionIssueIds);
 
   const evaluated = issueContexts.map((ctx) => {
     const workspaceRepairRequired = Boolean(ctx.restoreHold && !ctx.withoutWorkspace && (!ctx.run || !verifiedRepairRunIds.has(ctx.run.id)));
