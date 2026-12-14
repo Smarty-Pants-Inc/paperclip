@@ -2434,7 +2434,9 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 /* Own line: the text takes a full-width line above the add group and the
    controls. If that control line is still short of room, the model chip
-   truncates rather than the controls wrapping to a third line. */
+   truncates first; only when the controls at their smallest still do not
+   fit beside the add group (a very narrow row or enlarged text) do they
+   take a third line, never overlapping. */
 [data-composer-layout="phone-row"] .task-chat-composer-row[data-input-line="own"] {
   flex-wrap: wrap;
 }
@@ -2449,6 +2451,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   /* A zero basis keeps the controls on the add group's line; they fill the
      rest of it from the end. */
   flex: 1 1 0;
+  min-width: min-content;
   justify-content: flex-end;
 }
 /* There the model chip keeps its usual 112px when the line has room and
@@ -2457,6 +2460,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 [data-composer-layout="phone-row"] [data-input-line="own"] [data-testid="task-chat-composer-selection"] {
   flex: 0 1 calc(var(--spacing) * 28);
   min-width: var(--sz-44px);
+  /* Its smallest size is the 44px target, not its label's longest word. */
+  contain: inline-size;
 }
 [data-composer-layout="phone-row"] [data-input-line="own"] .composer-run-settings-stacked-trigger {
   width: 100%;

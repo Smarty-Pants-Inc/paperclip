@@ -1029,7 +1029,11 @@ export function TaskChatComposer({
     const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => fitPhoneRow(entries.some(entry => entry.target !== row)));
     sizes?.observe(row);
     for (const group of controls) sizes?.observe(group);
-    return () => { mutations?.disconnect(); sizes?.disconnect(); };
+    // A web font that loads can narrow a label inside a fixed-size chip.
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    const refit = () => fitPhoneRow(true);
+    fonts?.addEventListener?.("loadingdone", refit);
+    return () => { mutations?.disconnect(); sizes?.disconnect(); fonts?.removeEventListener?.("loadingdone", refit); };
   }, [phoneRowElement, fitPhoneRow]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
   useEffect(() => {
