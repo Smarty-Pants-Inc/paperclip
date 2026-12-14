@@ -110,6 +110,8 @@
     "issueMutationStopId",
     "treeHoldSuppression",
     "treeHoldResume",
+    "treeHoldTurnStop",
+    "agentPauseResume",
     "heldNativeConfigurationEnd",
     "goalRolloverRequired",
     "conversationReset",

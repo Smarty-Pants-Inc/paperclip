@@ -49,7 +49,7 @@ import {
   nativeRetryCancellationCommitCondition,
   rethrowNativeCancellationLockConflict,
 } from "../native-runtime/native-cancellation-request.js";
-import { cancellationResultJson } from "../run-cancellation.js";
+import { cancellationResultJson, confirmNeverStartedUserStop } from "../run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
@@ -1226,11 +1226,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     ) {
       patch = {
         ...patch,
-        resultJson: {
+        // The same evidence confirms a person's Stop: no executor will ever acknowledge it.
+        resultJson: confirmNeverStartedUserStop({
           ...previousStatus.resultJson,
           ...patch?.resultJson,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-        },
+        }, new Date()),
       };
     }
     const updated = await writeRunStatus(status, previousStatus, writer =>
@@ -1345,11 +1346,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     ) {
       patch = {
         ...patch,
-        resultJson: {
+        // The same evidence confirms a person's Stop: no executor will ever acknowledge it.
+        resultJson: confirmNeverStartedUserStop({
           ...previousStatus.resultJson,
           ...patch?.resultJson,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-        },
+        }, new Date()),
       };
     }
     const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);

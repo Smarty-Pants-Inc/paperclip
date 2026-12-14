@@ -83,6 +83,8 @@ type FreshIssueRunInput = {
   contextSnapshot: Record<string, unknown>;
   resolveSessionIdBefore(): Promise<string | null>;
   continuationAttempt: number;
+  /** A model correction repeats the saved turn, not newly queued input. */
+  retryOnlySource?: boolean;
   explicitContinuationRunId: string | null;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
@@ -138,7 +140,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
     const requiredReceiptId = isPromotedDurableChat ? null : rawRequiredReceiptId;
     const exactWakeId = executionWaitRequestId ?? requiredReceiptId;
-    const commentScope = canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId)
+    // A model correction repeats the saved turn, so it reads no newly queued input.
+    const commentScope = !input.retryOnlySource && (canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId))
       ? { kind: "all" as const }
       : exactWakeId ? { kind: "exact" as const, wakeId: exactWakeId } : null;
     const readCandidates = () => store.readCommentCandidates({
@@ -168,7 +171,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
           wake.id === input.queuedCommentRequestId || wake.id === input.boardRetryReceiptId) return true;
       if (wake.requestedByActorId && awaitingAdoption.has(wake.requestedByActorId) &&
           (wake.requestedByActorId !== continuation?.userId || continuation.retryId)) return false;
-      return commentScope !== null && isOrdinaryBoardComment(wake);
+      return !input.retryOnlySource && commentScope !== null && isOrdinaryBoardComment(wake);
     });
     const adoptedWakeIds = adopted.map(wake => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;

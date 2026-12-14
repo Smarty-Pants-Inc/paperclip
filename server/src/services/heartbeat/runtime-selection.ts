@@ -128,7 +128,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
     configFreshness?: Record<string, unknown>;
-    /** Skill versions whose replay kept the saved session at the fingerprint (smarty-dev#25608). */
+    /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
@@ -440,8 +440,18 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             message.body.trim().length > 0,
         );
       const latestRequest = latestComment?.body;
+      // The same comment can arrive both ways: the wake's inline copy is cut to 4,000 characters
+      // (run-preparation.ts MAX_INLINE_WAKE_COMMENT_BODY_CHARS) while the continuation keeps the full body.
+      // Match by comment id as well as text, or a long message becomes a second criterion carrying its
+      // whole body (tracker #25803).
+      const wakeCommentIds = new Set(
+        (safeWakeComments.length > 0 ? safeWakeComments : safeWakeCommentContext ? [safeWakeCommentContext] : [])
+          .map((comment) => comment.id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      );
       if (
         latestRequest &&
+        !wakeCommentIds.has(latestComment!.id) &&
         !requests.some(
           (request) => request === latestRequest.trim(),
         )
@@ -1084,7 +1094,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         }));
       freshSelection.capture(lockedRun, previousNativeRun, nativeResumeCheckpoint, lockedProfile, persistedNativeExecutionInput, persistedNativeSessionId);
-      // TEST build only (smarty-dev#4605): display IDs never become resume inputs.
+      // TEST build only (tracker #4605): display IDs never become resume inputs.
       try {
         const priorNativeSessionId = requestedNativeSessionId ?? (isNativeSessionId(run.sessionIdBefore) ? run.sessionIdBefore : null);
         if (!nativeResumeCheckpoint && lockedProfile.sessionCheckpoint == null && priorNativeSessionId) {

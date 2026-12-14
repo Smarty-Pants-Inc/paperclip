@@ -130,6 +130,13 @@ export async function undeliveredLegacyUserCommentIds(
       and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
       and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)`,
     sql`not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)`,
+    // A run a manual Pause stopped before provider work sent no prompt: its input waits on the
+    // Pause's own handback receipt (native-predispatch-input.ts), which a Resume sends.
+    sql`not exists (select 1 from ${agentWakeupRequests} pause_handback
+      where pause_handback.company_id = heartbeat_runs.company_id
+        and pause_handback.idempotency_key = 'continuous-unanswered:' || heartbeat_runs.id::text
+        and pause_handback.status = 'deferred_issue_execution'
+        and pause_handback.payload->'executionWait'->>'reason' = 'agent.not_invokable')`,
     or(...commentIds.map(id => or(
       sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id}`,
       sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
