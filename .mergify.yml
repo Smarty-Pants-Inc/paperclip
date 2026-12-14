@@ -1,9 +1,10 @@
 # Merge queue for the fix-line branch only. Its checks are commit statuses posted for each PR head.
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 #
-# Nothing waits for a reviewer's read to queue or merge: reviewers read every head after, a finding goes
-# to the owner, and a broken line is repaired or reverted. The one exception: a change to message delivery,
-# Retry, traces, hiring, credentials or personal data needs a passing `review` before it lands.
+# Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
+# labelled v2-review also needs the Paperclip Review check to pass. The one exception, on the full and
+# ordinary fix-line rules: a labelled PR that touches no trace-handling path may land on the Paperclip
+# Review check while `review` has not failed. A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 queue_rules:
   # `size` is reported on each head but no longer required: fork-growth accounting does not hold a fix.
@@ -22,11 +23,11 @@ queue_rules:
       - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
       - check-success = boat-image
       - check-success = boat-real-run
-      # Nothing waits for a reviewer's read, except changes to message delivery, Retry, traces,
-      # hiring, credentials and personal data: those need `review`. Reviewers read every head after.
+      # A revert lands on the review gate's verdict too (and Paperclip Review's, when labelled v2-review).
+      - check-success = review
       - or:
-          - '-files ~= (?i)^(server|packages|ui)/(.*/)?[^/]*(deliver|retry|trace|custody|retention|purge|run-log|session-store|redaction|hire|hiring|credential|secret|oauth|personal)[^/]*$|^server/src/(secrets/|routes/secrets\.ts$)|^packages/paperclip-runner/src/protocol-actions/(hire-agent|read-secret-value)\.ts$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
-          - check-success = review
+          - -label = v2-review
+          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
   - name: fix-line-solo
     max_checks_retries: 1
@@ -44,11 +45,11 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # Nothing waits for a reviewer's read, except changes to message delivery, Retry, traces,
-      # hiring, credentials and personal data: those need `review`. Reviewers read every head after.
+      # A PR labelled v2-review also needs the Paperclip Review check, in addition to `review`.
+      - check-success = review
       - or:
-          - '-files ~= (?i)^(server|packages|ui)/(.*/)?[^/]*(deliver|retry|trace|custody|retention|purge|run-log|session-store|redaction|hire|hiring|credential|secret|oauth|personal)[^/]*$|^server/src/(secrets/|routes/secrets\.ts$)|^packages/paperclip-runner/src/protocol-actions/(hire-agent|read-secret-value)\.ts$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
-          - check-success = review
+          - -label = v2-review
+          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
   - name: fix-line-full
     max_checks_retries: 1
@@ -69,11 +70,24 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # Nothing waits for a reviewer's read, except changes to message delivery, Retry, traces,
-      # hiring, credentials and personal data: those need `review`. Reviewers read every head after.
+      # A labelled PR may land early on Paperclip Review as on the ordinary rule below, except trace-handling paths.
       - or:
-          - '-files ~= (?i)^(server|packages|ui)/(.*/)?[^/]*(deliver|retry|trace|custody|retention|purge|run-log|session-store|redaction|hire|hiring|credential|secret|oauth|personal)[^/]*$|^server/src/(secrets/|routes/secrets\.ts$)|^packages/paperclip-runner/src/protocol-actions/(hire-agent|read-secret-value)\.ts$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
-          - check-success = review
+          - and:
+              - -label = v2-review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - -label = solo
+              - -label = revert
+              - '#files >= 1'
+              - check-success = ci / Typecheck + Release Registry
+              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session-store|redaction)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+              - -check-failure = review
     # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
     # build it again; the after-landing line-check covers the merged line.
     merge_conditions: []
@@ -92,11 +106,32 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # Nothing waits for a reviewer's read, except changes to message delivery, Retry, traces,
-      # hiring, credentials and personal data: those need `review`. Reviewers read every head after.
+      # Every landing here needs the review gate's final verdict on its exact head, not just no failure
+      # (one PR merged 6 minutes before its verdict), plus the Paperclip Review check when labelled
+      # v2-review. The one exception: a labelled PR may land on the Paperclip Review check while `review`
+      # has not failed, when the PR workflow's Typecheck job passed and no changed path handles raw agent
+      # session traces or redact secrets: trace, custody, retention, purge, run-log, session-store or
+      # redaction in a server/ or packages/ file name, plus heartbeat/run-output.ts,
+      # run-evidence-migration.ts and maintenance/ephemeral-migration-data.ts. A trace lost or altered,
+      # or a credential written into a log, cannot be undone, so those still need `review`.
+      # Solo and revert PRs never take that path.
       - or:
-          - '-files ~= (?i)^(server|packages|ui)/(.*/)?[^/]*(deliver|retry|trace|custody|retention|purge|run-log|session-store|redaction|hire|hiring|credential|secret|oauth|personal)[^/]*$|^server/src/(secrets/|routes/secrets\.ts$)|^packages/paperclip-runner/src/protocol-actions/(hire-agent|read-secret-value)\.ts$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
-          - check-success = review
+          - and:
+              - -label = v2-review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - -label = solo
+              - -label = revert
+              - '#files >= 1'
+              - check-success = ci / Typecheck + Release Registry
+              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session-store|redaction)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+              - -check-failure = review
     merge_conditions: []
 priority_rules:
   - name: revert
