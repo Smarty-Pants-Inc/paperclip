@@ -92,6 +92,7 @@ import {
   inspectStagedRunAttachment,
   SemanticToolHandedOffError,
   SemanticToolNotDispatchedError,
+  attachRoundTripSpans,
   durableRecoveryInternals,
   inspectWarmRunTransition,
   isRunnerRecoveryMaintenanceCommand,
@@ -5464,6 +5465,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }, earlyClaim?: Promise<void>): Promise<void> {
     const { core, retainingSource } = this.#assertRunAttachmentAdmission();
+    try { this.options.onRunAttachmentStart?.(input.runId); } catch { /* An early request never changes attachment. */ }
     if (earlyClaim) {
       await earlyClaim;
       if (this.#releaseEpisode && Date.now() >= this.#releaseEpisode.deadline!) {
@@ -5575,6 +5577,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },
       };
+      if (this.options.recordAttachTiming) core.timeCommand(commandId);
       core.queueCommand("run.attach", payload, commandId, true);
       // ACPX run attachment checkpoints the old sidecar and starts a fresh
       // provider process. Pi must use the same absolute cold-admission budget
@@ -5591,6 +5594,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (attached?.status !== "completed") {
         throw new Error("native_runner_prp_run_rotation_failed");
       }
+      const roundTrip = this.options.recordAttachTiming ? core.commandTiming(commandId) : null;
+      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now())); } catch { /* Diagnostics only. */ }
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);

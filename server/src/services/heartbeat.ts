@@ -3127,7 +3127,7 @@ export function heartbeatService(
           explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
         environment: workspaceSelection,
         services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral },
-        onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values]; },
+        onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values, ...identityRedactor.protectedValues]; },
         onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
         onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
         onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
@@ -3143,6 +3143,7 @@ export function heartbeatService(
       readFailureReportSecrets = () => [
         ...resolvedFailureSecrets,
         ...identityRedactor.values,
+        ...identityRedactor.protectedValues,
         ...collectRunFailureSecretValues(runtimeConfig.env, secretKeys),
       ];
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
@@ -3904,6 +3905,7 @@ export function heartbeatService(
             taskResumeSessionId: preparedSession.taskResumeSessionId,
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
+            instructionsReplayed: preparedSession.instructionsReplayed,
             isFailedChatRunRetry,
             getFreshSessionHandoff,
           },
@@ -4198,6 +4200,10 @@ export function heartbeatService(
               ? err.original.message
               : String(err.original ?? "");
           const waitingForRetainedOwner = retryMessage === NATIVE_RETAINED_OWNER_WAIT;
+          // The same wait code also carries a retired Runner whose exit is not yet
+          // proven; say which, so the run log does not blame a controller lease.
+          const waitingForRetiredRunnerStop = waitingForRetainedOwner && err.original instanceof Error
+            && err.original.name === "NativeRetiredRunnerStopPendingError";
           const retryReasonCode = waitingForRetainedOwner ? NATIVE_RETAINED_OWNER_WAIT : /native_finalization_missing/i.test(
             retryMessage,
           )
@@ -4218,7 +4224,8 @@ export function heartbeatService(
             stream: "system",
             level: "warn",
             message:
-              waitingForRetainedOwner ? "native continuation waiting for the retained controller lease"
+              waitingForRetiredRunnerStop ? "native continuation waiting to confirm the previous runner process stopped"
+                : waitingForRetainedOwner ? "native continuation waiting for the retained controller lease"
                 : retryReasonCode === "semantic_result_missing"
                 ? "provider turn completed without a semantic result; same-run disposition recovery persisted"
                 : "native session transport interrupted; same-run resume persisted",
@@ -5091,7 +5098,12 @@ export function heartbeatService(
       }),
     registerNativeResultCommitWork: (
       coordinator: Parameters<ReturnType<typeof nativeResultCommitWork>["register"]>[0], canRun: () => boolean,
-    ) => nativeResultCommitWork(db).register(coordinator,
+    ) => nativeResultCommitWork(db, undefined, async run => {
+      await finalizeAgentStatus(run.agentId, run.status as "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted")
+        .catch(err => logger.warn({ err, runId: run.id }, "agent status settlement after a result commit deferred"));
+      await releaseIssueExecutionAndPromote(run)
+        .catch(err => logger.warn({ err, runId: run.id }, "queued messages after a result commit deferred to the stranded sweep"));
+    }).register(coordinator,
       () => canRun() && readTaskDrain(new Date()) === null,
       async () => {
         const state = await getSchedulingSuppression(true);

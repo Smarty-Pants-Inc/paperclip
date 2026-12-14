@@ -3,8 +3,8 @@ import type { Issue } from "@paperclipai/shared";
 import { agentChatsApi } from "@/api/agentChats";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
+import { useChatReadAtLatest } from "@/lib/open-chat-reading";
 
-const countUnreadChats = (chats: Issue[]) => chats.filter(chat => chat.isUnreadForMe).length;
 
 export function useCachedUnreadChatCount(companyId: string | null) {
   const session = useQuery({
@@ -17,7 +17,9 @@ export function useCachedUnreadChatCount(companyId: string | null) {
     queryKey: queryKeys.agentChats.list(companyId, userId),
     queryFn: () => agentChatsApi.list(companyId!),
     enabled: false,
-    select: countUnreadChats,
   });
-  return companyId && session.isSuccess ? chats.data ?? 0 : 0;
+  // A reply in the chat the person reads at its latest message is read as it lands.
+  const readAtLatest = useChatReadAtLatest();
+  const unread = chats.data?.filter((chat: Issue) => chat.isUnreadForMe && chat.id !== readAtLatest).length ?? 0;
+  return companyId && session.isSuccess ? unread : 0;
 }

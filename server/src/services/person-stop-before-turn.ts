@@ -242,18 +242,21 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     }
     const eligible = new Set(comments.filter(comment => comment.beforePress && comment.authorUserId === stop?.userId).map(comment => comment.id));
     const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
+    // Only the stopper's own earlier messages go back to their input box. Another person's earlier
+    // message was steered into the stopped turn too: it is admitted again like a later one, never dropped.
+    const readmit = comments.filter(comment => !comment.beforePress || !eligible.has(comment.id));
     // The issue lock serializes admission and replay. Lock only this issue's
     // wakes, once, in id order; never sweep an agent's other issues under it.
-    const wakes = comments.some(comment => !comment.beforePress) ? await tx.select().from(agentWakeupRequests).where(and(
+    const wakes = readmit.length ? await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     )).orderBy(asc(agentWakeupRequests.id)).for("update") : [];
     const delivered = await deliveredQueuedCommentIds(tx, { companyId: run.companyId, issueId, agentId: run.agentId,
-      commentIds: comments.filter(comment => !comment.beforePress).map(comment => comment.id) });
+      commentIds: readmit.map(comment => comment.id) });
     const readmittedKey = paused ? "pauseReturnedReadmitted" : "personStopReadmitted";
     const readmitted = { ...(asRecord(current.resultJson?.[readmittedKey]) ?? {}) };
     const pauseReturned: typeof comments = [];
-    for (const comment of comments.filter(comment => !comment.beforePress)) {
+    for (const comment of readmit) {
       if (delivered.has(comment.id)) continue;
       const queued = wakes.find(wake => wake.payload?.mutation !== "interaction" &&
         (wake.id === readmitted[comment.id] || queuedCommentIdsFromWakePayload(wake.payload).includes(comment.id))

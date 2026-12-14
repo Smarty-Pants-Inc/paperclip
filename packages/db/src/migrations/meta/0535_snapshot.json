@@ -1,5 +1,5 @@
 {
-  "id": "37f323f6-368b-4299-88a4-baf3d0151648",
+  "id": "f7e867c5-d56e-4a0d-b864-41c18f505e02",
   "prevId": "ad1b7804-6399-432f-9c80-5f916210740a",
   "version": "7",
   "dialect": "postgresql",
@@ -12447,6 +12447,13 @@
           "notNull": true,
           "default": "'{}'::jsonb"
         },
+        "authority_revision": {
+          "name": "authority_revision",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -16167,6 +16174,12 @@
         "summary_url": {
           "name": "summary_url",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "publication_sequence": {
+          "name": "publication_sequence",
+          "type": "bigint",
           "primaryKey": false,
           "notNull": false
         },
@@ -43976,24 +43989,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "answering_user_id": {
-          "name": "answering_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "authorizing_receipt_id": {
-          "name": "authorizing_receipt_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_at": {
-          "name": "held_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "correlation_id": {
           "name": "correlation_id",
           "type": "text",
@@ -44219,7 +44214,7 @@
       "checkConstraints": {
         "issue_question_response_deliveries_status_check": {
           "name": "issue_question_response_deliveries_status_check",
-          "value": "\"issue_question_response_deliveries\".\"status\" IN ('pending', 'delivering', 'delivered', 'fallback_queued', 'failed', 'held', 'reserved')"
+          "value": "\"issue_question_response_deliveries\".\"status\" IN ('pending', 'delivering', 'delivered', 'fallback_queued', 'failed')"
         },
         "issue_question_response_deliveries_mode_check": {
           "name": "issue_question_response_deliveries_mode_check",
@@ -47098,6 +47093,12 @@
         "created_by_run_id": {
           "name": "created_by_run_id",
           "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "registration_provenance": {
+          "name": "registration_provenance",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },

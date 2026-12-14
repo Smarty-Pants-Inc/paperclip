@@ -202,6 +202,8 @@ export function resolveQueuedMessageSender(params: {
 
 export interface TaskChatQueuedMessagesProps {
   agentStarting?: boolean; stopPending?: boolean;
+  /** The queue targets the live running reply and the server steers plain sends into it (no countdown). */
+  joinsLiveReply?: boolean;
   conversationMode?: boolean;
   /** A generic deferred-wake reason alone does not establish recovery. */
   executionRecoveryPending?: boolean;
@@ -230,7 +232,7 @@ export interface TaskChatQueuedMessagesProps {
 }
 
 function SortableQueuedMessage({
-  agentStarting, stopPending, waitingForRun,
+  agentStarting, stopPending, waitingForRun, joinsLiveReply,
   conversationMode,
   entry,
   queue,
@@ -246,7 +248,7 @@ function SortableQueuedMessage({
   onDiscard,
   onCancelAutoSteer,
 }: {
-  agentStarting?: boolean; stopPending?: boolean; waitingForRun: boolean;
+  agentStarting?: boolean; stopPending?: boolean; waitingForRun: boolean; joinsLiveReply?: boolean;
   conversationMode?: boolean;
   entry: IssueQueuedCommentEntry;
   queue: IssueQueuedCommentQueue;
@@ -358,8 +360,10 @@ function SortableQueuedMessage({
         </Tooltip>
       ) : null}
 
-      {stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
-        <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Sends when the agent starts" : "Queued"}</span>
+      {/* A starting run's first turn takes these messages: they join this turn, they are not queued behind it. */}
+      {!stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
+        <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"
+          : joinsLiveReply && !entry.comment.chatDeliveryIntent?.mode ? "Joins this turn when the agent is ready" : "Queued"}</span>
       ) : entry.steeringPending ? (
         <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
       ) : autoSteerSecondsLeft !== null ? (
@@ -478,7 +482,7 @@ export function TaskChatQueuedMessages(props: TaskChatQueuedMessagesProps) {
 }
 
 function TaskChatQueuedMessageQueue({
-  agentStarting, stopPending,
+  agentStarting, stopPending, joinsLiveReply,
   conversationMode,
   executionRecoveryPending = true,
   heldRequest = true,
@@ -826,7 +830,7 @@ function TaskChatQueuedMessageQueue({
             });
             return (
               <SortableQueuedMessage
-                agentStarting={agentStarting} stopPending={stopPending} waitingForRun={waitingForRun}
+                agentStarting={agentStarting} stopPending={stopPending} waitingForRun={waitingForRun} joinsLiveReply={joinsLiveReply}
                 conversationMode={conversationMode}
                 key={entry.comment.id}
                 entry={entry}
