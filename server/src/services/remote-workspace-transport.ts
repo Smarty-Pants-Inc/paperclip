@@ -65,8 +65,8 @@ export const REMOTE_WORKSPACE_SANDBOX_DISK_FULL =
   `${REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE}: the sandbox disk is full; free space in the sandbox before saving the workspace`;
 
 /** A capture refused on a lazy restore layer waits this long for the real disk, then fails with this reason. */
-const REMOTE_WORKSPACE_RESTORE_WAIT_MS = 300_000;
-const REMOTE_WORKSPACE_SANDBOX_RESTORING = "remote_workspace_sandbox_restoring: the workspace disk was still restoring after 300 s; nothing was saved";
+const REMOTE_WORKSPACE_RESTORE_WAIT_MS = 120_000;
+const REMOTE_WORKSPACE_SANDBOX_RESTORING = "remote_workspace_sandbox_restoring: the workspace disk was still restoring after 120 s; nothing was saved";
 
 const SANDBOX_PREPARE_DISK_FULL =
   /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? disk=full(?: |$)/;
