@@ -104,7 +104,8 @@ export async function fetchRecentIssueActivity(queryClient: QueryClient, issueRe
   const recent = cached
     ? await activityApi.recentForIssue(issueRef)
     : await readFromIssueChatBootstrap(queryClient, recentIssueActivityQueryKey(issueRef), issueRef, (item) => item.recentActivity, () => activityApi.recentForIssue(issueRef));
-  const previous = cached ?? [];
+  // Read the cache again after the await: a live row added meanwhile is newer than this read.
+  const previous = cached ? queryClient.getQueryData<ActivityEvent[]>(key) ?? cached : [];
   return [...new Map([...previous, ...recent].map((event) => [event.id, event])).values()];
 }
 
