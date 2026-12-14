@@ -22,6 +22,8 @@ queue_rules:
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
+      # A revert lands on the review gate's verdict too.
+      - check-success = review
     merge_conditions: []
   - name: fix-line-solo
     max_checks_retries: 1
@@ -82,7 +84,9 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      - -check-failure = review
+      # Every landing needs the review gate's final verdict on its exact head, not just no failure:
+      # one PR merged 6 minutes before its verdict.
+      - check-success = review
     merge_conditions: []
 priority_rules:
   - name: revert
