@@ -44,6 +44,24 @@ const activityRows = sql.join(foldableProviderActivities.map(([type, { schema, i
 
 const reasoning = reasoningItemFields(sql`envelope`, sql`p`, sql`e.run_id`, sql`e.event_type`);
 
+const answerItem = (item: ReturnType<typeof sql>) =>
+  sql`lower(replace(coalesce(${item}->>'type', ''), '_', '')) in ('agentmessage', 'assistantmessage')`;
+
+// A turn can write several answers; only its last one is presented as the
+// reply. An earlier completed answer of the same turn is work, like
+// commentary, so a compact open still has a mark that keeps it.
+const replacedAnswer = sql`(e.event_type = 'item.completed' and p->>'channel' = 'final' and ${answerItem(sql`i`)}
+  and nullif(trim(coalesce(p->>'text', i->>'text')), '') is not null
+  and exists (
+    select 1 from heartbeat_run_events later
+    cross join lateral (select later.payload->'prpEvent' as later_envelope) later_env
+    where later.company_id = e.company_id and later.run_id = e.run_id and later.seq > e.seq
+      and later.event_type = 'item.completed'
+      and later_envelope->'payload'->>'channel' = 'final'
+      and ${answerItem(sql`coalesce(later_envelope->'payload'->'item', later_envelope->'payload')`)}
+      and nullif(trim(coalesce(later_envelope->'payload'->>'text', later_envelope->'payload'->'item'->>'text')), '') is not null
+      and (later_envelope->>'turnId') is not distinct from (envelope->>'turnId')))`;
+
 // Compact opens need work marks, never reasoning words, tool bodies or logs.
 // Project each item once across start, progress and completion receipts.
 // The cursor and timestamp come from the same boundary, not separate minima.
@@ -65,7 +83,7 @@ export const runWorkPreview = sql<WorkMark[]>`
           case when reasoning then 'reasoning'
                when e.event_type = 'verification.recorded' or p->>'kind' = 'verification' then 'check'
                when activity.type is not null and activity.type in ('terminal.input.sent', 'memory.citation.referenced') then 'tool'
-               when activity.type is not null or p->>'channel' in ('progress','commentary') then 'progress'
+               when activity.type is not null or p->>'channel' in ('progress','commentary') or ${replacedAnswer} then 'progress'
                else 'tool' end kind,
           case when reasoning then ${reasoning.itemId}
             else coalesce(activity.schema || ':' || (p ->> activity.id_key), p->>'executionId', i->>'tool_use_id', i->>'id', envelope->>'itemId', e.seq::text) end identity,
@@ -95,6 +113,7 @@ export const runWorkPreview = sql<WorkMark[]>`
               or activity.type is not null
               or e.event_type = 'verification.recorded'
               or (e.event_type = 'item.completed' and (p->>'kind' = 'verification' or (p->>'channel' in ('progress','commentary') and nullif(trim(coalesce(p->>'text', i->>'text')), '') is not null)))
+              or ${replacedAnswer}
             ) end
       ) facts group by kind, identity
     ) calls where name is distinct from 'paperclip_finish'
