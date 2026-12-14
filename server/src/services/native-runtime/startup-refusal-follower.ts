@@ -2,14 +2,13 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunResults, type Db } from "@paperclipai/db";
 import { readProviderFailure } from "@paperclipai/shared";
 import { FAILED_BEFORE_PROVIDER_TURN_KEY, FAILED_BEFORE_PROVIDER_TURN_SCHEMA, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE,
-  readFailedBeforeProviderTurnRecord, type FailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
+  readFailedBeforeProviderTurnRecord, STARTUP_REFUSED_SESSION_CAUSE, type FailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
-/** The technical cause of a run whose provider refused to open its session (#23884). */
-export const STARTUP_REFUSED_SESSION_CAUSE = "provider_session_open_refused";
+export { STARTUP_REFUSED_SESSION_CAUSE };
 
 /** Commands that settle or close a Runner without doing provider work (durable-prp-control-plane.ts workCommandIds). */
 const MAINTENANCE_COMMANDS = new Set(["turn.stop", "runner.drain", "runner.suspend", "session.snapshot", "session.close"]);
