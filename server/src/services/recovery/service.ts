@@ -5929,11 +5929,14 @@ export function recoveryService(
           continue;
         }
 
+        // A boundary refusal already blocked the stage when it happened. Seen
+        // here in review, a person sent the stage back after fixing it, so the
+        // reviewer is asked again rather than blocked on the old refusal.
         if (
           didAutomaticRecoveryFail(
             participantLatestRun,
             EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
-          )
+          ) && !isMissingLowTrustBoundaryFailure(participantLatestRun)
         ) {
           const updated = await escalateStrandedAssignedIssue({
             issue,
