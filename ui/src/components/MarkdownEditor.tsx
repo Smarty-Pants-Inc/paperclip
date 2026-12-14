@@ -65,6 +65,8 @@ import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
+import { loadPlainText, plainTextEditorPlugin } from "../lib/plain-text-editor";
+import { $getRoot, $getSelection, $isRangeSelection, type LexicalEditor } from "lexical";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useEditorAutocomplete, useTaskMentionPicker, type SlashCommandOption } from "../context/EditorAutocompleteContext";
@@ -90,11 +92,7 @@ export interface MentionOption {
 
 interface MarkdownEditorProps {
   value: string;
-  /**
-   * `raw` is set when the value comes from the plain-text fallback, where the
-   * person edits the source directly: it is not the rich editor's export.
-   */
-  onChange: (value: string, source?: { raw: boolean }) => void;
+  onChange: (value: string) => void;
   ariaLabel?: string;
   placeholder?: string;
   className?: string;
@@ -117,10 +115,11 @@ interface MarkdownEditorProps {
   /** Render the rich editor without allowing edits. */
   readOnly?: boolean;
   /**
-   * Keep the newlines of a plain-text paste as line breaks instead of
-   * paragraphs, for a field whose text is sent as typed (a chat message).
+   * The value is plain text, edited and stored as typed (a chat message is an
+   * agent's prompt). No Markdown is imported or exported: no live formatting,
+   * no Markdown paste import, no auto-links. Mentions stay chips.
    */
-  plainTextPasteLineBreaks?: boolean;
+  plainText?: boolean;
 }
 
 export interface MarkdownEditorRef {
@@ -764,6 +763,14 @@ export function placeCaretAtEditableEnd(target: HTMLElement): boolean {
   return true;
 }
 
+/** Replace the active autocomplete token in plain text with the selected token. */
+function applyMentionToText(text: string, state: MentionState, option: AutocompleteOption): string {
+  const search = `${state.marker}${state.query}`;
+  const idx = text.lastIndexOf(search);
+  if (idx === -1) return text;
+  return text.slice(0, idx) + autocompleteMarkdown(option) + text.slice(idx + search.length);
+}
+
 /** Replace the active autocomplete token in the markdown string with the selected token. */
 function applyMention(markdown: string, state: MentionState, option: AutocompleteOption): string {
   const source = restoreTrailingMarkdownSpaces(markdown);
@@ -793,9 +800,14 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   onSubmit,
   submitKey = "mod-enter",
   readOnly = false,
-  plainTextPasteLineBreaks = false,
+  plainText = false,
 }: MarkdownEditorProps, forwardedRef) {
-  const editorValue = useMemo(() => prepareMarkdownForEditor(value), [value]);
+  // Plain text is its own editor form; Markdown goes through the editor rewrites.
+  const plainTextRef = useRef(plainText);
+  plainTextRef.current = plainText;
+  const toEditorForm = useCallback((text: string) => plainTextRef.current ? text : prepareMarkdownForEditor(text), []);
+  const toStoredForm = useCallback((text: string) => plainTextRef.current ? text : toStoredMarkdown(text), []);
+  const editorValue = useMemo(() => toEditorForm(value), [toEditorForm, value]);
   const submitKeyRef = useRef(submitKey);
   submitKeyRef.current = submitKey;
   function isSubmitShortcut(event: KeyboardEvent<HTMLElement>): boolean {
@@ -819,7 +831,37 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   const fallbackTextareaRef = useRef<HTMLTextAreaElement>(null);
   const valueRef = useRef(editorValue);
   valueRef.current = editorValue;
-  const latestValueRef = useRef(editorValue);
+  // Plain text mounts empty; the plain-text plugin loads it once the editor exists.
+  const latestValueRef = useRef(plainText ? "" : editorValue);
+  const lexicalEditorRef = useRef<LexicalEditor | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  // MDXEditor creates its Lexical editor in an effect, after its handle exists,
+  // and replays handle calls made before that. In plain-text mode those calls
+  // would import Markdown, so until the editor exists the text waits in
+  // `latestValueRef` and the plain-text plugin loads it (`onEditor`).
+  const plainTextPluginSeenRef = useRef(false);
+  const mountedRef = useRef(false);
+  /** Put `text` (editor form) into the editor, without Markdown import in plain-text mode. */
+  const setEditorContent = useCallback((text: string) => {
+    if (!plainTextRef.current) {
+      ref.current?.setMarkdown(text);
+      return;
+    }
+    const lexicalEditor = lexicalEditorRef.current;
+    if (lexicalEditor) loadPlainText(lexicalEditor, text);
+    // An editor without the plugin (none was ever created) takes the text through its handle.
+    else if (mountedRef.current && !plainTextPluginSeenRef.current) ref.current?.setMarkdown(text);
+  }, []);
+  useEffect(() => {
+    // Runs after MDXEditor's own effects, so its editor exists if it ever will.
+    mountedRef.current = true;
+    if (plainTextRef.current && !plainTextPluginSeenRef.current && latestValueRef.current) {
+      ref.current?.setMarkdown(latestValueRef.current);
+    }
+  }, []);
   const initialChildOnChangeRef = useRef(true);
   /**
    * After imperative `setMarkdown` (prop sync, mentions, image upload), MDXEditor may emit `onChange`
@@ -884,10 +926,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     if (valueRef.current !== latestValueRef.current) {
       // Re-apply the latest controlled value once MDXEditor exposes its imperative API.
       echoIgnoreMarkdownRef.current = valueRef.current;
-      instance.setMarkdown(valueRef.current);
+      setEditorContent(valueRef.current);
       latestValueRef.current = valueRef.current;
     }
-  }, []);
+  }, [setEditorContent]);
 
   const filteredMentions = useMemo<AutocompleteOption[]>(() => {
     if (!mentionState) return [];
@@ -908,6 +950,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
 
   const insertMarkdown = useCallback((markdown: string) => {
     if (readOnly) return;
+    const lexicalEditor = lexicalEditorRef.current;
+    if (!richEditorError && ref.current && plainText && lexicalEditor) {
+      // Plain text: inserted as typed characters at the caret.
+      ref.current.focus(() => lexicalEditor.update(() => {
+        const selection = $getSelection();
+        if ($isRangeSelection(selection)) selection.insertRawText(markdown);
+        else $getRoot().selectEnd().insertRawText(markdown);
+      }), { defaultSelection: "rootEnd" });
+      return;
+    }
     if (!richEditorError && ref.current) {
       // MDXEditor's insertMarkdown silently no-ops without a Lexical selection
       // (an editor that was never focused). Focus first — the callback runs
@@ -921,19 +973,19 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     }
     const textarea = fallbackTextareaRef.current;
     if (!textarea) {
-      onChange(`${value}${markdown}`, { raw: true });
+      onChange(`${value}${markdown}`);
       return;
     }
     const start = textarea.selectionStart ?? value.length;
     const end = textarea.selectionEnd ?? value.length;
     const next = `${value.slice(0, start)}${markdown}${value.slice(end)}`;
-    onChange(next, { raw: true });
+    onChange(next);
     requestAnimationFrame(() => {
       textarea.focus();
       const cursor = start + markdown.length;
       textarea.setSelectionRange(cursor, cursor);
     });
-  }, [onChange, readOnly, richEditorError, value]);
+  }, [onChange, plainText, readOnly, richEditorError, value]);
 
   useImperativeHandle(forwardedRef, () => ({
     focus: () => {
@@ -947,10 +999,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     clear: () => {
       latestValueRef.current = "";
       echoIgnoreMarkdownRef.current = "";
-      ref.current?.setMarkdown("");
+      setEditorContent("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [insertMarkdown, richEditorError]);
+  }), [insertMarkdown, richEditorError, setEditorContent]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1043,10 +1095,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               if (updated !== current) {
                 latestValueRef.current = updated;
                 echoIgnoreMarkdownRef.current = updated;
-                ref.current?.setMarkdown(updated);
+                setEditorContent(updated);
                 // `updated` derives from `latestValueRef`, which is editor
                 // space; the parent only ever sees stored space.
-                onChange(toStoredMarkdown(updated));
+                onChangeRef.current(toStoredForm(updated));
                 requestAnimationFrame(() => {
                   ref.current?.focus(undefined, { defaultSelection: "rootEnd" });
                 });
@@ -1060,6 +1112,28 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           }
         }
       : undefined;
+    if (plainText) {
+      return [
+        linkPlugin({ validateUrl: isSafeMarkdownLinkUrl, disableAutoLink: true }),
+        mentionDeletionPlugin(),
+        pasteNormalizationPlugin({ plainText: true }),
+        plainTextEditorPlugin({
+          onEditor: (editor) => {
+            lexicalEditorRef.current = editor;
+            if (!editor) return;
+            plainTextPluginSeenRef.current = true;
+            // A new editor (first mount, or "Retry rich editor") shows the current text.
+            loadPlainText(editor, latestValueRef.current);
+          },
+          onText: (text) => {
+            if (readOnlyRef.current || text === latestValueRef.current) return;
+            latestValueRef.current = text;
+            onChangeRef.current(text);
+          },
+        }),
+        imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }),
+      ];
+    }
     const all: RealmPlugin[] = [
       headingsPlugin(),
       listsPlugin(),
@@ -1069,7 +1143,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       linkDialogPlugin(),
       mentionDeletionPlugin(),
       listEditingPlugin({ submitKeyRef }),
-      pasteNormalizationPlugin({ plainTextLineBreaks: plainTextPasteLineBreaks }),
+      pasteNormalizationPlugin(),
       thematicBreakPlugin(),
       codeBlockPlugin({
         defaultCodeBlockLanguage: "txt",
@@ -1080,7 +1154,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     ];
     all.push(imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }));
     return all;
-  }, [hasImageUpload, plainTextPasteLineBreaks]);
+  }, [hasImageUpload, plainText, setEditorContent, toStoredForm]);
 
   // External transfers (Send/Stop) must reach the editor before the same paint
   // removes their source row or draws their thread echo.
@@ -1089,11 +1163,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       if (ref.current) {
         // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
         echoIgnoreMarkdownRef.current = editorValue;
-        ref.current.setMarkdown(editorValue);
+        setEditorContent(editorValue);
         latestValueRef.current = editorValue;
       }
     }
-  }, [editorValue]);
+  }, [editorValue, setEditorContent]);
 
   const decorateProjectMentions = useCallback(() => {
     const editable = containerRef.current?.querySelector('[contenteditable="true"]');
@@ -1274,14 +1348,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       if (!state) return false;
       if (option.kind === "action" && option.disabled) return false;
       const current = latestValueRef.current;
-      const next = preserveTrailingMarkdownSpaces(applyMention(current, state, option));
+      const next = plainTextRef.current
+        ? applyMentionToText(current, state, option)
+        : preserveTrailingMarkdownSpaces(applyMention(current, state, option));
       if (next !== current) {
         latestValueRef.current = next;
         echoIgnoreMarkdownRef.current = next;
-        ref.current?.setMarkdown(next);
+        setEditorContent(next);
         // `next` derives from `latestValueRef`, which is editor space; the
         // parent only ever sees stored space.
-        onChange(toStoredMarkdown(next));
+        onChange(toStoredForm(next));
       }
 
       const restoreSelection = (attemptsRemaining: number) => {
@@ -1312,13 +1388,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       mentionStateRef.current = null;
       skillEnterArmedRef.current = false;
       setMentionState(null);
-      if (isExactActionCommand(option, toStoredMarkdown(next))) {
+      if (isExactActionCommand(option, toStoredForm(next))) {
         // Let the parent render the inserted command before submitting it.
         requestAnimationFrame(() => onSubmitRef.current?.());
       }
       return true;
     },
-    [decorateProjectMentions, onChange],
+    [decorateProjectMentions, onChange, setEditorContent, toStoredForm],
   );
 
   const handleAutocompletePress = useCallback((
@@ -1379,7 +1455,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   const canDropFile = fileDropTarget === "editor" && Boolean(imageUploadHandler || onDropFile);
   const handlePasteCapture = useCallback((event: ClipboardEvent<HTMLDivElement>) => {
     const clipboard = event.clipboardData;
-    if (!clipboard || !ref.current) return;
+    if (!clipboard || !ref.current || plainTextRef.current) return;
     const types = new Set(Array.from(clipboard.types));
     if (types.has("Files") || types.has("text/html")) return;
     if (isPasteInsideCodeLikeElement(containerRef.current, event)) return;
@@ -1448,7 +1524,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           readOnly={readOnly}
           onChange={(event) => {
             if (readOnly) return;
-            onChange(event.target.value, { raw: true });
+            onChange(event.target.value);
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
@@ -1480,7 +1556,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             );
             if (!next) return;
             event.preventDefault();
-            onChange(next.value, { raw: true });
+            onChange(next.value);
             requestAnimationFrame(() => {
               if (fallbackTextareaRef.current) {
                 fallbackTextareaRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
@@ -1663,18 +1739,20 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
                   fallback,
                 )
           }
-          markdown={editorValue}
+          markdown={plainText ? "" : editorValue}
           iconComponentFor={editorIconFor}
           suppressHtmlProcessing
           placeholder={placeholder}
           readOnly={readOnly}
           onChange={(rawNext, initialMarkdownNormalize) => {
             if (readOnly) return;
+            // Plain text is read from the editor content by plainTextEditorPlugin.
+            if (plainText && lexicalEditorRef.current) return;
             // Reverse the editor-only rewrites: blockquotes the exporter escaped
             // as `\>` (so a `>`-prefixed line the user typed survives even when
             // the WYSIWYG shortcut didn't fire), and the `\<` transport escaping
             // that keeps bare angle brackets off the HTML parser.
-            const next = toStoredMarkdown(rawNext);
+            const next = toStoredForm(rawNext);
             const echo = echoIgnoreMarkdownRef.current;
             if (echo !== null) {
               echoIgnoreMarkdownRef.current = null;
@@ -1682,7 +1760,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               // space while `next` is in stored space. Accept either form —
               // otherwise every prop sync of a value containing an escaped
               // bracket reads as a real edit and notifies the parent.
-              if (next === echo || next === toStoredMarkdown(echo)) {
+              if (next === echo || next === toStoredForm(echo)) {
                 latestValueRef.current = echo;
                 return;
               }
@@ -1692,7 +1770,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               initialChildOnChangeRef.current = false;
               if (next === "" && editorValue !== "") {
                 echoIgnoreMarkdownRef.current = editorValue;
-                ref.current?.setMarkdown(editorValue);
+                setEditorContent(editorValue);
                 return;
               }
             }
@@ -1707,7 +1785,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             // hold editor space; storing `next` would make every edit containing
             // an escaped bracket look like a pending prop sync and trigger a
             // redundant `setMarkdown` that resets the caret.
-            latestValueRef.current = prepareMarkdownForEditor(next);
+            latestValueRef.current = toEditorForm(next);
             onChange(next);
           }}
           onBlur={() => onBlur?.()}
