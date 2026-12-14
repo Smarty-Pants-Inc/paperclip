@@ -47,11 +47,19 @@ const CONTENT_REF_KEY = /^(?:ref|refs)$|(?:Ref|Refs)$/;
 /** A single identifier token, the shape of a discriminator value. */
 const IDENTIFIER_TOKEN = /^[A-Za-z][A-Za-z0-9_]*$/;
 /**
- * Typed discriminator fields that the native port and result normalization compare against values
- * no schema declares (a provider notice `category`, a detail `name`, a legacy `requestedCapability`).
- * A single identifier token in one of these fields is a discriminator, not prose, and keeps its value.
+ * The exact paths where the native port and result normalization compare a discriminator that no
+ * schema declares, as `parent key → field`. A single identifier token at one of these paths keeps its
+ * value. The same field name elsewhere (a blocker owner's `name`, a tool execution's `name`) is free
+ * text and is masked.
+ * - `payload.category`: a provider notice category (paperclip-control-plane-port, provider.notice.recorded).
+ * - `details[].name`: that notice's detail names (paperclip-control-plane-port, returnedCommentIds).
+ * - `attentionRequests[].requestedCapability`: a legacy attention-request kind (result normalization).
  */
-const DISCRIMINATOR_KEY = /^(?:category|name|requestedCapability)$/;
+const DISCRIMINATOR_PATHS: ReadonlyMap<string, string> = new Map([
+  ["category", "payload"],
+  ["name", "details"],
+  ["requestedCapability", "attentionRequests"],
+]);
 
 /**
  * Protected text is masked as whole values only: prose is never split into lines, so ordinary
@@ -73,19 +81,20 @@ export function protectedOutputForms(texts: readonly string[]): string[] {
 /**
  * Free text and content references only. Typed protocol fields keep their values, and so does any
  * string that is exactly protocol vocabulary (a schema enum or const, such as a blocker scope) or a
- * single identifier token in a typed discriminator field.
+ * single identifier token at one of the discriminator paths above.
  */
-function redactProtectedValues<T>(input: T, values: readonly string[], key?: string): T {
+function redactProtectedValues<T>(input: T, values: readonly string[], key?: string, parentKey?: string): T {
   if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key) && !CONTENT_REF_KEY.test(key))) return input;
   if (typeof input === "string") {
     const discriminator = protocolEnumValues.has(input)
-      || (key !== undefined && DISCRIMINATOR_KEY.test(key) && IDENTIFIER_TOKEN.test(input));
+      || (key !== undefined && parentKey !== undefined && DISCRIMINATOR_PATHS.get(key) === parentKey && IDENTIFIER_TOKEN.test(input));
     return (discriminator ? input : replaceValues(input, values)) as T;
   }
-  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key)) as T;
+  // Array entries keep the array's own key and parent, so `details[].name` sees parent `details`.
+  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key, parentKey)) as T;
   if (!input || typeof input !== "object" || input instanceof Date) return input;
   return Object.fromEntries(Object.entries(input).map(([entryKey, entry]) =>
-    [entryKey, redactProtectedValues(entry, values, entryKey)])) as T;
+    [entryKey, redactProtectedValues(entry, values, entryKey, key)])) as T;
 }
 
 function redactOutputSecretValues<T>(input: T, values: readonly string[], key?: string): T {
