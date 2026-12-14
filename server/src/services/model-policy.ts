@@ -20,15 +20,22 @@ import { HttpError, unprocessable } from "../errors.js";
  * unexpired recorded exception for that agent, role or the row's class names exactly that model and level,
  * links its approval (an http or https URL) and meets the floors. Both values must be named; nothing is
  * inherited.
+ *
+ * A caller that knows the provider of the AI connection the pick will run on passes it as `providerFamily`; when it is
+ * one of the table's families, only the row's picks of that family are admitted or listed (a recorded exception is
+ * unchanged). A refusal names the picks that are allowed for the row, as they must be sent.
  */
 export type ModelPolicyPoint = "hire" | "task_create" | "task_reassign";
-type Pick = { model: string; thinking: string };
+type Pick = { model: string; thinking: string; provider_family: string };
 type Row = { class: string; v1_roles: string[]; v2_roles: string[]; v2_agents: string[]; v2_points: string[]; allowed: Pick[] };
 type PolicyException = { seat_or_role: string; model: string; thinking: string; reason: string; recorded_by: string; until: string; link: string };
 export type ModelPolicy = { version: number; sha256: string; rows: Row[]; floors: Record<string, string>; exceptions: unknown[] };
 
 /** The table's levels; a Pi level outside them (off, minimal) is never admitted under a policy. */
 export const MODEL_POLICY_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+
+/** The table's provider families. A connection of another provider (a gateway such as openrouter) filters nothing. */
+const MODEL_POLICY_FAMILIES = ["openai", "anthropic"];
 
 const named = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 
@@ -175,21 +182,29 @@ function matchingException(policy: ModelPolicy, row: Row, subjects: string[], mo
 /** Admits one new agent or task assignment, or throws 422 model_policy_required (before any write). */
 export function assertModelPolicy(policy: ModelPolicy, request: {
   point: ModelPolicyPoint; role: string | null | undefined; agentId?: string | null; model: unknown; thinking: unknown; now?: Date;
-  adapterModelId?: boolean; thinkingField?: string;
+  adapterModelId?: boolean; thinkingField?: string; providerFamily?: string | null;
 }): void {
   const role = named(request.role) ? request.role.trim() : "";
   const agentId = named(request.agentId) ? request.agentId.trim() : "";
+  const family = named(request.providerFamily) && MODEL_POLICY_FAMILIES.includes(request.providerFamily) ? request.providerFamily : null;
   // The agent first (an existing agent named in v2_agents), then its role at this point.
   const agentRows = agentId ? policy.rows.filter(entry => entry.v2_agents.includes(agentId)) : [];
   const row = agentRows.length === 1 ? agentRows[0]
     : !agentRows.length && role ? policy.rows.find(entry => entry.v2_roles.includes(role) && entry.v2_points.includes(request.point))
     : undefined;
+  // The row's picks this assignee's connection can serve, and of those the ones that meet the floors.
+  const servable = (row?.allowed ?? []).filter(pick => !family || pick.provider_family === family);
+  const allowed = servable.filter(pick => aboveFloor(policy, pick.model, pick.thinking));
+  const scope = `${agentRows.length ? `agent ${agentId}` : `role ${role}`} (row ${row?.class})${family ? ` on its ${family} connection` : ""}`;
+  const listed = !row ? "" : allowed.length
+    ? ` Allowed for ${scope}: ${allowed.map(pick => `${pick.model} at ${pick.thinking}`).join(", ")}.`
+    : ` No model is allowed for ${scope}.`;
   const refuse = (reason: string, fields: string[] = []) => unprocessable(
     `model_policy_required: name an allowed ${request.adapterModelId ? "model ID" : "provider/model"} and reasoning level; see hiring-models and policy ${policy.sha256}; `
-    + `an off-table pick needs a matching recorded exception. ${reason}`,
+    + `an off-table pick needs a matching recorded exception. ${reason}${listed}`,
     { code: "model_policy_required", policy: policy.sha256, point: request.point, role, ...(agentId ? { agentId } : {}), row: row?.class ?? null,
-      allowed: (row?.allowed ?? []).filter(pick => aboveFloor(policy, pick.model, pick.thinking))
-        .map(pick => ({ model: pick.model, thinking: pick.thinking })),
+      ...(family ? { providerFamily: family } : {}),
+      allowed: allowed.map(pick => ({ model: pick.model, thinking: pick.thinking })),
       ...(fields.length ? { fields } : {}) },
   );
   const model = named(request.model) ? request.model.trim() : "";
@@ -203,7 +218,12 @@ export function assertModelPolicy(policy: ModelPolicy, request: {
   }
   if (!row) throw refuse(`No policy row holds agent ${JSON.stringify(agentId || null)} or role ${JSON.stringify(role)} at ${request.point}; an unmapped agent and role are refused.`);
   if (!aboveFloor(policy, model, thinking)) throw refuse(`${model} at ${thinking} is below the policy's floor or not a policy level.`);
-  if (row.allowed.some(pick => pick.model === model && pick.thinking === thinking)) return;
+  const sent = (pick: Pick) => pick.model === model && pick.thinking === thinking;
+  if (servable.some(sent)) return;
   if (matchingException(policy, row, [agentId, role].filter(Boolean), model, thinking, request.now ?? new Date())) return;
+  const otherFamily = row.allowed.find(sent);
+  if (otherFamily) {
+    throw refuse(`${model} at ${thinking} is for the ${otherFamily.provider_family} provider, and this assignee's AI connection is ${family}, which cannot run it.`);
+  }
   throw refuse(`${model} at ${thinking} is not allowed for row ${row.class}, and no unexpired recorded exception for this agent, role or class names it.`);
 }

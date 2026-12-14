@@ -60,6 +60,15 @@ export function isNativePiAgent(agent: { adapterType: string; adapterConfig: unk
   return agent?.adapterType === "paperclip_runner" && parseObject(agent.adapterConfig).provider === "pi_rpc";
 }
 
+type PolicyAssignee = { id?: string; adapterType: string; adapterConfig: unknown; role?: string | null; runtimeConfig?: unknown };
+
+/** The provider of the assignee's own bound AI connection (shared, delegated or responsible user), which serves its
+ * Pi runs; null for a router pool or no binding. The model policy admits only picks of that family. */
+function assigneeConnectionProvider(assignee: PolicyAssignee | null): string | null {
+  const binding = aiRuntimeConnectionBindingSchema.safeParse(parseObject(assignee?.runtimeConfig).aiConnection).data;
+  return binding && binding.mode !== "router" ? binding.provider : null;
+}
+
 /** A new native Pi agent (hire, create, approval) against the deployment's model policy, when it sets one. */
 export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>, agentId?: string | null): void {
   const policy = loadModelPolicy();
@@ -75,7 +84,7 @@ export function assertPiHireModelPolicy(role: unknown, config: Record<string, un
  * override, and naming one without the other is refused. A person or another adapter takes neither field.
  * Returns the override to save, or undefined (nothing named and nothing required). */
 export function nativeToolAssigneeOverrides(
-  assignee: { id?: string; adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  assignee: PolicyAssignee | null,
   pick: { model?: unknown; reasoningLevel?: unknown },
   point: Exclude<ModelPolicyPoint, "hire">,
 ): { adapterConfig: Record<string, unknown> } | undefined {
@@ -94,7 +103,8 @@ export function nativeToolAssigneeOverrides(
   const policy = loadModelPolicy();
   if (policy) {
     try {
-      assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, model, thinking: reasoningLevel });
+      assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, model, thinking: reasoningLevel,
+        providerFamily: assigneeConnectionProvider(assignee) });
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
       throw unprocessable(`${error.message} Name both model and reasoningLevel in this tool's input (company skill `
@@ -124,14 +134,15 @@ export function hasPiTaskModelChoice(overrides: unknown): boolean {
  * names both the provider/model and the level (nothing is inherited from the assignee), checked against the
  * assignee's role. Other assignees and servers without a policy keep stock behavior. */
 export function assertAgentTaskModelPolicy(
-  assignee: { id?: string; adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  assignee: PolicyAssignee | null,
   overrides: unknown,
   point: Exclude<ModelPolicyPoint, "hire">,
 ): void {
   if (!isNativePiAgent(assignee)) return;
   const policy = loadModelPolicy();
   if (!policy) return;
-  assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, ...readPiTaskModelChoice(overrides) });
+  assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, ...readPiTaskModelChoice(overrides),
+    providerFamily: assigneeConnectionProvider(assignee) });
 }
 
 /** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761): an incomplete request

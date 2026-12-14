@@ -950,6 +950,7 @@ export function buildHostServices(
       role: agentsTable.role,
       adapterConfig: agentsTable.adapterConfig,
       adapterType: agentsTable.adapterType,
+      runtimeConfig: agentsTable.runtimeConfig,
     }).from(agentsTable).where(and(eq(agentsTable.companyId, companyId), eq(agentsTable.id, assigneeAgentId)));
     try {
       assertAgentTaskModelPolicy(assignee ?? null, overrides, point);
