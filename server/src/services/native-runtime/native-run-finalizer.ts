@@ -30,6 +30,7 @@ import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.j
 import { assertNativeCaseHandoffResult } from "./native-case-handoff.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
+import { githubReviewVerdictOwed } from "../chat-channels/github/review-verdict.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
@@ -2230,7 +2231,12 @@ export async function finalizeNativeRun(input: {
       const alreadyEmittedByCommittedDecision = decision.effects.some(
         (effect) => effect.kind === "cancel_continuations",
       );
-      const clearExecutionFailure = input.projectRunStatus && finalizationPhase === "committed" && terminalState === "succeeded";
+      // A completed turn of a review run whose only deliverable, the verdict, is
+      // still owed did not succeed. The task's status decision above is unchanged.
+      const missingVerdict = input.projectRunStatus && finalizationPhase === "committed" && terminalState === "succeeded"
+        ? await githubReviewVerdictOwed(input.db, run) : null;
+      const clearExecutionFailure = input.projectRunStatus && finalizationPhase === "committed" && terminalState === "succeeded"
+        && !missingVerdict;
       const finalizationMetadata = {
         ...(providerExplanation ? { providerFailure: providerExplanation } : {}),
         ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
@@ -2267,7 +2273,7 @@ export async function finalizeNativeRun(input: {
         statusVersionAfter: Number(committed.issue.statusVersion),
         workspaceFinalizeStatus: input.workspaceFinalizeStatus,
       };
-      const projectedStatus = terminalState === "succeeded" ? "succeeded" as const
+      const projectedStatus = missingVerdict ? "failed" as const : terminalState === "succeeded" ? "succeeded" as const
         : terminalState === "cancelled" ? "cancelled" as const : "failed" as const;
       // Workspace persistence may finish after Stop has already cancelled the
       // run. Preserve that terminal outcome while retaining the accepted result
@@ -2287,7 +2293,8 @@ export async function finalizeNativeRun(input: {
       // reported a failed terminal without a classified failure. A recorded
       // runner turn failure names that cause.
       const projectsFailedStatus = input.projectRunStatus && projectedStatus === "failed";
-      const explained = projectsFailedStatus
+      const explained = missingVerdict ? explainFailedRun(missingVerdict, { error: sql`null`, errorCode: sql`null` })
+        : projectsFailedStatus
         ? explainFailedRun(explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED, { error: nextError, errorCode: nextErrorCode })
         : null;
       const projectedError = explained?.error ?? sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.error}

@@ -74,6 +74,7 @@ import {
 } from "./chat-github-events.js";
 import { logActivity } from "./activity-log.js";
 import { githubReleaseHeadGuard, githubReleasePcrEdges } from "./chat-channels/github/release-ledger.js";
+import { recordGitHubReviewStop } from "./chat-channels/github/review-verdict.js";
 import { deferredChatWakeDeclineForError, findIndependentInboundChatWake, recordDeferredChatWakeDecline, resumeDeferredChatWake } from "./durable-chat-wakeup.js";
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -642,6 +643,13 @@ export function githubChatReviewService(
             "Paperclip processes that request"
           : "no newer automatic review is queued for it, so this review is no longer needed. Stop this review and finish " +
             "the task as done";
+    // The run keeps why it was stopped, so its missing verdict is not counted.
+    await recordGitHubReviewStop(db, source.run.id, {
+      reasonCode: "github_review_superseded",
+      reason: closed ? "pull_closed" : requestedCommit !== currentCommit ? "superseded_head" : "no_longer_needed",
+      requestedCommit,
+      currentCommit,
+    });
     return conflict(
       `${target}${next}: do not call review tools again, do not post the review as an ordinary comment, ` +
         "and do not block the task or ask anyone to request a review.",
