@@ -2176,6 +2176,8 @@ type TaskSessionConfigFreshnessDecision = {
   reset: boolean;
   reasons: string[];
   changedCategories: EffectiveRunSessionConfigCategory[];
+  /** Changed categories the caller allowed the saved session to carry forward. */
+  keptChangedCategories: EffectiveRunSessionConfigCategory[];
   storedFingerprint: string | null;
   nextFingerprint: string | null;
 };
@@ -3286,12 +3288,19 @@ export function resolveTaskSessionConfigFreshness(input: {
   compatibleConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
   wakeResetReason?: string | null;
   preserveLegacySessionWithoutConfigMetadata?: boolean;
+  /**
+   * Categories whose change alone keeps the saved session: the next turn
+   * resumes it and reads the new values. Applies only when the saved session
+   * recorded a fingerprint for every category, so the change is known exactly.
+   */
+  compatibleChangedCategories?: readonly EffectiveRunSessionConfigCategory[];
 }): TaskSessionConfigFreshnessDecision {
   if (!input.hasTaskSession) {
     return {
       reset: false,
       reasons: [],
       changedCategories: [],
+      keptChangedCategories: [],
       storedFingerprint: null,
       nextFingerprint: input.configMetadata?.fingerprint ?? null,
     };
@@ -3315,6 +3324,7 @@ export function resolveTaskSessionConfigFreshness(input: {
   }
 
   let changedCategories: EffectiveRunSessionConfigCategory[] = [];
+  let keptChangedCategories: EffectiveRunSessionConfigCategory[] = [];
   if (input.configMetadata) {
     if (!storedConfig && !input.preserveLegacySessionWithoutConfigMetadata) {
       changedCategories = [...input.configMetadata.categories];
@@ -3338,9 +3348,23 @@ export function resolveTaskSessionConfigFreshness(input: {
         previous: storedConfig.categoryFingerprints,
         next: input.configMetadata.categoryFingerprints,
       });
-      reasons.push(
-        `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
+      const allowed = input.compatibleChangedCategories ?? [];
+      const storedEveryCategory = EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.every(
+        (category) => readNonEmptyString(storedConfig.categoryFingerprints[category]) !== null,
       );
+      if (
+        allowed.length > 0 &&
+        storedEveryCategory &&
+        changedCategories.length > 0 &&
+        changedCategories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length &&
+        changedCategories.every((category) => allowed.includes(category))
+      ) {
+        keptChangedCategories = changedCategories;
+      } else {
+        reasons.push(
+          `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
+        );
+      }
     }
   }
 
@@ -3350,6 +3374,7 @@ export function resolveTaskSessionConfigFreshness(input: {
     reset: reasons.length > 0,
     reasons,
     changedCategories,
+    keptChangedCategories,
     storedFingerprint: storedConfig?.fingerprint ?? null,
     nextFingerprint: input.configMetadata?.fingerprint ?? null,
   };
