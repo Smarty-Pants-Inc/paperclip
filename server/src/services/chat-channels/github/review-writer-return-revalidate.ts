@@ -8,7 +8,6 @@ import {
   githubReviewReturnAuthority, githubReviewReturnAuthorityChange, githubReviewReturnAuthorityUsable,
 } from "../../chat-github-client.js";
 import { githubChatReviewService, readReturnOrder } from "../../chat-github-reviews.js";
-import { instanceSettingsService } from "../../instance-settings.js";
 import { resolveRegisteredPullRequestWriter, type RegisteredWriter } from "./review-writer-owner.js";
 import {
   REVIEW_RETURN_TASK_STATUSES, isReviewReturnOpen, lockReviewReturn,
@@ -118,13 +117,14 @@ async function revalidateLocked(
     .where(and(eq(chatEndpointResources.id, row.payload.resourceId), eq(chatEndpointResources.companyId, companyId))).for("share");
   await tx.execute(sql`select pg_advisory_xact_lock_shared(hashtextextended(${`github-config:${row.endpointId}`}, 0))`);
 
-  // Switches and bound authority.
-  if (!(await instanceSettingsService(tx).getExperimentalReadOnly(tx)).enableGitHubReviewReturn)
-    return { kind: "terminal", reason: "disabled" };
+  // Bound authority (the repository opt-in is read with the continuing authority below).
   const bound = row.payload.authority;
   if (!bound) return { kind: "terminal", reason: "connection_changed", detail: { why: "unbound" } };
-  const current = await githubReviewReturnAuthority(tx, { companyId, endpointId: row.endpointId, resourceId: row.payload.resourceId })
-    .catch(() => null);
+  const current = await tx.transaction(savepoint => githubReviewReturnAuthority(savepoint,
+    { companyId, endpointId: row.endpointId, resourceId: row.payload.resourceId })).catch((error: unknown) => {
+    if (isLockTimeout(error)) throw error;
+    return null;
+  });
   if (!current) return { kind: "terminal", reason: "connection_changed", detail: { why: "unavailable" } };
   const changed = githubReviewReturnAuthorityChange(bound, current);
   if (changed) return { kind: "terminal", reason: changed === "resourceEnabled" ? "disabled" : "connection_changed", detail: { field: changed } };
@@ -132,8 +132,10 @@ async function revalidateLocked(
   // Continuing publication authority, and the repository's current opt-in.
   let policy;
   try {
-    ({ policy } = await githubChatReviewService(tx).returnPublicationAuthority(row.payload.assessmentActionId, companyId));
-  } catch {
+    ({ policy } = await tx.transaction(savepoint =>
+      githubChatReviewService(savepoint as unknown as Db).returnPublicationAuthority(row.payload.assessmentActionId, companyId)));
+  } catch (error) {
+    if (isLockTimeout(error)) throw error;
     return { kind: "terminal", reason: "connection_changed", detail: { why: "publication_authority" } };
   }
   if (policy.returnFailuresToRegisteredTask !== true) return { kind: "terminal", reason: "disabled", detail: { why: "opt_out" } };
@@ -151,7 +153,8 @@ async function revalidateLocked(
   if (order.decision === "void") return { kind: "terminal", reason: "superseded", detail: { order: "void", why: order.reason } };
 
   // 5. Owner, last: the non-blocking registration lock, then a fresh recount.
-  const resolved = await resolveRegisteredPullRequestWriter(tx, {
+  // Always inside the gate's savepoint (revalidateReturn), so this is a transaction.
+  const resolved = await resolveRegisteredPullRequestWriter(tx as unknown as Parameters<typeof resolveRegisteredPullRequestWriter>[0], {
     companyId, canonicalUrl: row.payload.canonicalUrl, bound: boundOwner,
   });
   if (resolved.kind === "wait") return { kind: "wait", reason: resolved.reason };

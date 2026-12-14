@@ -2,7 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatGitHubReviews, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { GitHubReviewAssessment } from "@paperclipai/shared";
 import {
-  selectPaperclipReviewReturnFindings, renderPaperclipReviewReturn,
+  orderPaperclipReviewReturnFindings, selectPaperclipReviewReturnFindings, renderPaperclipReviewReturn,
   type PaperclipReviewReturnEnvelope, type PaperclipReviewReturnFinding,
 } from "@paperclipai/adapter-utils/server-utils";
 import { validateGitHubReviewAssessment } from "../chat-github-review-policy.js";
@@ -110,7 +110,9 @@ export async function sealFirstTurnReviewReturn(
     const assessment = review?.assessment as GitHubReviewAssessment | null | undefined;
     if (!row || !assessment) return { kind: "refused", reason: "source_missing" };
     const all = findingsOf(assessment);
-    const included = prior.noticeOnly ? [] : all.filter(finding => prior.includedOrdinals.includes(finding.ordinal));
+    // Same order as the seal rendered (severity first), so the digest repeats.
+    const included = prior.noticeOnly ? [] : orderPaperclipReviewReturnFindings(
+      all.filter(finding => prior.includedOrdinals.includes(finding.ordinal)));
     const text = renderPaperclipReviewReturn(envelopeFor(row, assessment), included, prior.omittedKeys);
     if (sha256(text) !== prior.projectionDigest) return { kind: "refused", reason: "projection_changed" };
     protect(run.id, text, included);

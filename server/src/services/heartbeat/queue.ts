@@ -2057,6 +2057,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       void emitAgentTaskRun(db, queuedCommentClaim.run);
       return null;
     }
+    let reviewReturnCancelledRun: typeof heartbeatRuns.$inferSelect | null = null;
     const claimed = queuedCommentClaim
       ? queuedCommentClaim.run
       : await withChatControlRecoveryGate(run, "claim", async (tx) => {
@@ -2119,6 +2120,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (cancelledRun && run.wakeupRequestId)
                   await claimTx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: claimedAt,
                     error: "review_return_withdrawn", updatedAt: claimedAt }).where(eq(agentWakeupRequests.id, run.wakeupRequestId));
+                reviewReturnCancelledRun = cancelledRun ?? null;
                 return null;
               }
             }
@@ -2143,6 +2145,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           throw error;
         });
+    if (reviewReturnCancelledRun) {
+      // The same follow-through as the claim's other cancellations: the run's
+      // event, its live status, and the issue's next queued work.
+      const cancelledRun: typeof heartbeatRuns.$inferSelect = reviewReturnCancelledRun;
+      await appendRunEvent(cancelledRun, { eventType: "lifecycle", stream: "system", level: "info",
+        message: "The review return no longer applies to this task; the run was cancelled before it started.",
+        payload: { code: "review_return_withdrawn" } });
+      publishLiveEvent({ companyId: cancelledRun.companyId, type: "heartbeat.run.status", payload: {
+        runId: cancelledRun.id, agentId: cancelledRun.agentId, status: cancelledRun.status,
+        invocationSource: cancelledRun.invocationSource, triggerDetail: cancelledRun.triggerDetail,
+        error: cancelledRun.error ?? null, errorCode: cancelledRun.errorCode ?? null,
+        startedAt: cancelledRun.startedAt ? new Date(cancelledRun.startedAt).toISOString() : null,
+        finishedAt: cancelledRun.finishedAt ? new Date(cancelledRun.finishedAt).toISOString() : null,
+      } });
+      publishRunLifecyclePluginEvent(cancelledRun);
+      await releaseIssueExecutionAndPromote(cancelledRun, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      return null;
+    }
     if (!claimed) return null;
 
     publishLiveEvent({

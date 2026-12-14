@@ -3,7 +3,6 @@ import { chatGitHubConfigurations, chatGitHubReviews, type Db } from "@paperclip
 import type { GitHubReviewAssessment } from "@paperclipai/shared";
 import { githubReviewReturnAuthority } from "../../chat-github-client.js";
 import { effectiveGitHubReviewPolicy } from "../../chat-github-review-policy.js";
-import { instanceSettingsService } from "../../instance-settings.js";
 import {
   REVIEW_RETURN_EXPIRY_MS, reviewAssessmentDigest, reviewReturnDisposition, stageReviewWriterReturn,
   type ReviewReturnPayload,
@@ -11,8 +10,8 @@ import {
 
 /**
  * Stage the review-writer return row in the commit that marks an assessment
- * publication processed. Only while the instance switch and the repository's
- * current policy both opt in: `deliver` for a complete failure, `retire` for
+ * publication processed. Only while the repository's current policy opts in
+ * (`returnFailuresToRegisteredTask`; absent means off): `deliver` for a complete failure, `retire` for
  * anything else. Reads no secret and no GitHub text.
  */
 export async function stageGitHubReviewWriterReturn(
@@ -33,8 +32,6 @@ export async function stageGitHubReviewWriterReturn(
     publicationSequence: number | null;
   },
 ): Promise<string | null> {
-  const experimental = await instanceSettingsService(tx).getExperimentalReadOnly(tx);
-  if (!experimental.enableGitHubReviewReturn) return null;
   const [config] = await tx.select({ configuration: chatGitHubConfigurations.configuration })
     .from(chatGitHubConfigurations).where(and(
       eq(chatGitHubConfigurations.companyId, input.companyId), eq(chatGitHubConfigurations.endpointId, input.endpointId),
@@ -42,9 +39,11 @@ export async function stageGitHubReviewWriterReturn(
   if (!config || effectiveGitHubReviewPolicy(config.configuration, input.review.repositoryId).returnFailuresToRegisteredTask !== true)
     return null;
   const disposition = reviewReturnDisposition(input.assessment, input.conclusion);
+  // A failed read must not leave the publication commit's transaction aborted:
+  // read inside a savepoint, and bind no authority (the gates then end the row).
   const authority = disposition === "deliver"
-    ? await githubReviewReturnAuthority(tx, { companyId: input.companyId, endpointId: input.endpointId, resourceId: input.resourceId })
-      .catch(() => null)
+    ? await tx.transaction(savepoint => githubReviewReturnAuthority(savepoint, {
+      companyId: input.companyId, endpointId: input.endpointId, resourceId: input.resourceId })).catch(() => null)
     : null;
   const now = new Date();
   const payload: ReviewReturnPayload = {
