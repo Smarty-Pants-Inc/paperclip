@@ -1,5 +1,7 @@
 import { providerTurnStartBefore, providerTurnToolCallSourceSeq } from "./provider-turn-tool-order.js";
 import type { RunnerAttachmentDownloadGrant } from "../contracts/harness-driver.js";
+import type { FromSchema } from "json-schema-to-ts";
+import type { usageSchema } from "../protocol/generated/schema-bundle.js";
 import { readProviderFailure } from "../contracts/provider-failure.generated.js";
 import { isSandboxDiskFullFailure } from "../contracts/sandbox-disk-full.js";
 import { confirmAntigravityProbeNativeRetirement } from "../drivers/acpx/antigravity-probe-retirement.js";
@@ -124,6 +126,7 @@ import {
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
 import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY, RUNNERD_SYNTHESIZED_FALLBACK } from "../drivers/codex/codex-driver-values.js";
 import { crashPoint } from "../crash-point.js";
+import { safeProcessGroupTarget } from "../process-group-signal.js";
 import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } from "./terminal-call-freshness.js";
 
 // URL directory conversion preserves a trailing separator while path-derived
@@ -2159,7 +2162,8 @@ export function resolveRunnerdSessionIdentity(input: unknown): {
       ? undefined
       : started.providerSessionId);
   return {
-    processId: typeof processId === "number" ? processId : null,
+    // A provider pid is a real child process: never 0 or 1, never a fraction.
+    processId: typeof processId === "number" && Number.isSafeInteger(processId) && processId > 1 ? processId : null,
     threadId:
       typeof threadId === "string" && threadId.length > 0 ? threadId : null,
     sessionId:
@@ -2490,9 +2494,23 @@ export function rehydrateRunnerdUsageNotification(
       // durable replay cannot certify an incomplete delta as a free receipt.
       runDeltaComplete: rawParams.runDeltaAvailable === true,
       ...runnerdContextUsage(rawParams.context),
+      ...runnerdReasoningEffort(rawParams.reasoningEffort),
       ...runnerdUpstreamUsage(rawParams),
     },
   };
+}
+
+type ReasoningEffort = FromSchema<typeof usageSchema.properties.reasoningEffort>;
+
+function runnerdReasoningEffort(value: unknown): { reasoningEffort?: ReasoningEffort } {
+  const effort = record(value);
+  const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+  const served = effort.served === "none" || (typeof effort.served === "number" && Number.isSafeInteger(effort.served) && effort.served > 0)
+    ? effort.served : levels.find(level => level === effort.served);
+  const configured = levels.find(level => level === effort.configured);
+  if (served === undefined || configured !== effort.configured || configured === served
+    || Object.keys(effort).some(key => key !== "served" && key !== "configured")) return {};
+  return { reasoningEffort: { served, ...(configured ? { configured } : {}) } };
 }
 
 function runnerdUpstreamUsage(rawParams: Record<string, unknown>): { upstreamProvider?: string; providerRequestId?: string } {
@@ -3544,7 +3562,8 @@ async function settleRetainedRunnerdSessionOwned(
           .map(([pid]) => pid);
         for (const signal of ["SIGTERM", "SIGKILL"] as const) {
           for (const pid of owned) {
-            if (!maintenanceProcessAbsent(pid)) {
+            if (!maintenanceProcessAbsent(pid)
+              && safeProcessGroupTarget(pid, "runnerd-codex-transport:settleRetainedRunnerdSession")) {
               try {
                 process.kill(-pid, signal);
               } catch {
@@ -7593,10 +7612,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
     this.#core = core;
     this.#followCommittedEvents(core);
-    if (this.options.adoptExistingRunner) {
+    if (this.options.adoptExistingRunner || this.options.withdrawOwedRunnerClose) {
       const withdrawn = core.withdrawUndeliveredTerminalCommands();
       if (withdrawn.length > 0) {
-        this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before reattaching the live runner`);
+        this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before ${this.options.adoptExistingRunner
+          ? "reattaching the live runner" : "relaunching the gone runner"}`);
       }
     }
     this.#carriedCommandCount = Math.max(

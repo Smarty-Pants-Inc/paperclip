@@ -11834,8 +11834,12 @@ export function createToolGatewayService(
       agentId: string;
       runId: string;
       permittedNotInstalledConnections: Array<{ id: string; name: string }>;
+      /** Permitted and installed, but left out of this run for their health. */
+      permittedNeedAttentionConnections?: Array<{ id: string; name: string; healthStatus: string; healthMessage: string | null }>;
+      deliveredServerCount?: number;
     }) {
-      if (input.permittedNotInstalledConnections.length === 0) return;
+      const needAttention = input.permittedNeedAttentionConnections ?? [];
+      if (input.permittedNotInstalledConnections.length === 0 && needAttention.length === 0) return;
       const [run] = await db
         .select({
           issueId: sql<
@@ -11851,22 +11855,41 @@ export function createToolGatewayService(
           ),
         )
         .limit(1);
-      await writeAudit({
-        companyId: input.companyId,
-        agentId: input.agentId,
-        runId: input.runId,
-        issueId: run?.issueId ?? null,
-        action: "tool_gateway.runtime_mcp_delivery",
-        details: {
-          decision: "diagnostic",
-          reasonCode: "permitted_connections_not_installed",
-          deliveredServerCount: 0,
-          permittedNotInstalledCount:
-            input.permittedNotInstalledConnections.length,
-          permittedNotInstalledConnections:
-            input.permittedNotInstalledConnections,
-        },
-      });
+      if (input.permittedNotInstalledConnections.length) {
+        await writeAudit({
+          companyId: input.companyId,
+          agentId: input.agentId,
+          runId: input.runId,
+          issueId: run?.issueId ?? null,
+          action: "tool_gateway.runtime_mcp_delivery",
+          details: {
+            decision: "diagnostic",
+            reasonCode: "permitted_connections_not_installed",
+            deliveredServerCount: 0,
+            permittedNotInstalledCount:
+              input.permittedNotInstalledConnections.length,
+            permittedNotInstalledConnections:
+              input.permittedNotInstalledConnections,
+          },
+        });
+      }
+      // A diagnostic of a run: the handoff of a run with no row (a probe or a stale id) writes none.
+      if (needAttention.length && run) {
+        await writeAudit({
+          companyId: input.companyId,
+          agentId: input.agentId,
+          runId: input.runId,
+          issueId: run?.issueId ?? null,
+          action: "tool_gateway.runtime_mcp_delivery",
+          details: {
+            decision: "diagnostic",
+            reasonCode: "permitted_connections_need_attention",
+            deliveredServerCount: input.deliveredServerCount ?? 0,
+            permittedNeedAttentionCount: needAttention.length,
+            permittedNeedAttentionConnections: needAttention,
+          },
+        }).catch(() => logger.warn({ runId: input.runId }, "Could not record the connection health diagnostic; continuing tool delivery"));
+      }
     },
 
     async listNamedGateways(

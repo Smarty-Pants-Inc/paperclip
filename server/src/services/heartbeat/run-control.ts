@@ -1,4 +1,4 @@
-import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, notKeptByCompanyPauseSql, saveCompanyPauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -1111,6 +1111,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } else {
         await applyWakeQueuePostCommitEffects(postCommitEffects);
       }
+      // A completion report held while this conversation turn had not reached the provider goes now, at run end.
+      const conversationId = source?.issueId;
+      if (conversationId && isUuidLike(conversationId)) await (await import("../chat-completion-delivery.js"))
+        .releaseHeldChatCompletionReports(db, { companyId: run.companyId, conversationId })
+        .catch(err => logger.warn({ err, runId: run.id }, "held chat completion report release deferred to its lease"));
       const [completed] = await db.select({
         id: heartbeatRuns.id,
         status: heartbeatRuns.status,
@@ -2000,7 +2005,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (uniqueAgentIds.length === 0) return 0;
 
     return db.transaction(async tx => {
-      if (options.preservePauseDeferred) await saveCompanyPauseMessages(tx as unknown as Db, uniqueAgentIds);
+      if (options.preservePauseDeferred) await savePauseMessages(tx as unknown as Db, uniqueAgentIds);
       const wakeups = await tx
         .select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
         .from(agentWakeupRequests)

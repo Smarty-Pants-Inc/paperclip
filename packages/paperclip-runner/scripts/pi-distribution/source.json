@@ -1,0 +1,108 @@
+{
+  "source": "50c8fb1c0bd216cc29052a6ef12db3efd4ff7e61",
+  "tree": "f9e356b63aee9344426d9145b7c48f802b30bf78",
+  "scope": "Runner provider pack and host setup use unreleased snapshot 50c8fb1c: upstream Pi a7a798eb (beyond the 1.10.0 tag) plus three changes on our fork. This is not the npm 1.10.0 release.",
+  "stageSha256": "0f1b2f66a8648d235fe1da9213dc652ef250a49354f5c8d8e1c83327a9ed490a",
+  "manifestSha256": "109cffe700a373ad8f7a7cb434ff54dc2ff9dfdab5b42a1bce1dbe0a76b530dc",
+  "consumerLockSha256": "54a0050f7fbaac9b94221e7315c4775c7da3033d1c7a2f49c38aeb8e1aa5549b",
+  "packages": [
+    {
+      "name": "@earendil-works/pi-agent-core",
+      "path": "tarballs/earendil-works-pi-agent-core-1.10.0.tgz",
+      "bytes": 63442,
+      "sha256": "41225b05f746b11f076c34a356d5ad991f8c0987f0f7a4587f116ebec318f3d2",
+      "version": "1.10.0",
+      "integrity": "sha512-dxsOeeJIWmTJyWPFvQkfCZcQCLlmqcmRRNnxjzJ6RbgedqqPqs1XfxyXgKd1zllgk7oXAk54Iw6tFb+1F6GC5g==",
+      "local": "tarballs/earendil-works-pi-agent-core-1.10.0-771b0e79e248.tgz"
+    },
+    {
+      "name": "@earendil-works/pi-ai",
+      "path": "tarballs/earendil-works-pi-ai-1.10.0.tgz",
+      "bytes": 976077,
+      "sha256": "67f4e9c900f84c4121712f447ad01536501f1890fe745e092327c1b39dc01c1d",
+      "version": "1.10.0",
+      "integrity": "sha512-Pvs8LipiUHeTzDxT3Pd1EaBbiGQ+VfJOFQ2hkD4r6xPeVbVQuOqVhI/bUu101gZmpZaxcpgVQbCCF1lgLfFuuQ==",
+      "local": "tarballs/earendil-works-pi-ai-1.10.0-3efb3c2e2a62.tgz"
+    },
+    {
+      "name": "@earendil-works/pi-codemode",
+      "path": "tarballs/earendil-works-pi-codemode-1.10.0.tgz",
+      "bytes": 154101,
+      "sha256": "fb68b089b495bae2548cfca26bab4ce6b14708692f38a3d33ec1a2deb98a5395",
+      "version": "1.10.0",
+      "integrity": "sha512-IRnv8LrzH/6W7Eb84MZpOMZiMazBX6BrOvOeOGOoFVF09Aan7nAvv4RuFJ68PB33Jpt+GeZsdWKLqdA0ymXXBA==",
+      "local": "tarballs/earendil-works-pi-codemode-1.10.0-2119eff0baf3.tgz"
+    },
+    {
+      "name": "@earendil-works/pi-coding-agent",
+      "path": "tarballs/earendil-works-pi-coding-agent-1.10.0.tgz",
+      "bytes": 8136321,
+      "sha256": "5bece9ae30d2aaa6bd84e6f39149a66dc47c2bacd320e5832395fac70ace09e6",
+      "version": "1.10.0",
+      "integrity": "sha512-fz8SNyE6zyH0gXFgMiDW4AkgKJ0XiENrxOPkVctYKjfttl3983tHwwS3LBx787uozDTMnn2ntSohynZXRU9Q0A==",
+      "local": "tarballs/earendil-works-pi-coding-agent-1.10.0-7f3f1237213a.tgz"
+    },
+    {
+      "name": "@earendil-works/pi-mcp",
+      "path": "tarballs/earendil-works-pi-mcp-1.10.0.tgz",
+      "bytes": 195960,
+      "sha256": "8f3a7dedd4edfbb4a969f0db17033c9c83ea98cffbf8469de14fbee50dd1be95",
+      "version": "1.10.0",
+      "integrity": "sha512-T9Pzmk0j7Ip/7EPfpQPPy9mrA5xqbgWQRpOQDNSp35g1k1eshY2u6bEqjuDIZ+Z3y+NUt3aVsjJdLNssX7Uh+A==",
+      "local": "tarballs/earendil-works-pi-mcp-1.10.0-4fd3f39a4d23.tgz"
+    },
+    {
+      "name": "@earendil-works/pi-schema",
+      "path": "tarballs/earendil-works-pi-schema-1.10.0.tgz",
+      "bytes": 145287,
+      "sha256": "853418d66c4de3e7287fbbb97d2d82e75e27bb95d3d241157a0a406652658506",
+      "version": "1.10.0",
+      "integrity": "sha512-2yQtBsO8dc1bigIStpMI5QPwV+Y0nAlm4vgY0DIQfttaMyG8R0/eLPGsKEOH1FKkvcb7m5HXSyuHeH43SjjXoA==",
+      "local": "tarballs/earendil-works-pi-schema-1.10.0-db242d06c3bc.tgz"
+    },
+    {
+      "name": "@earendil-works/pi-telemetry",
+      "path": "tarballs/earendil-works-pi-telemetry-1.10.0.tgz",
+      "bytes": 51975,
+      "sha256": "f99251ba6fec486209105467907dae43087ee2c7cb368bba4fb911149e0e8aed",
+      "version": "1.10.0",
+      "integrity": "sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==",
+      "local": "tarballs/earendil-works-pi-telemetry-1.10.0-ef447c832fe8.tgz"
+    },
+    {
+      "name": "@earendil-works/pi-tui",
+      "path": "tarballs/earendil-works-pi-tui-1.10.0.tgz",
+      "bytes": 580667,
+      "sha256": "b51bbfaaa811bf17760aac4b3a4511890bbd656a2284a53b12af8e2b6f93a2ac",
+      "version": "1.10.0",
+      "integrity": "sha512-CWOHRDxZIBVLlgrHASZ55dz9XsBNBp1ePtXPx/vuBaj/5KG8xezfJCZN5DSAp7Z8FW299jNHtCNG6+bH2ON4lg==",
+      "local": "tarballs/earendil-works-pi-tui-1.10.0-096387443c59.tgz"
+    }
+  ],
+  "excluded": [
+    {
+      "name": "@earendil-works/chord",
+      "path": "tarballs/earendil-works-chord-1.10.0.tgz",
+      "bytes": 4470990,
+      "sha256": "0be7a67e678548dc6934ff59d59b740b58e1ba1d71544cfab07885ca2c0e8410",
+      "version": "1.10.0",
+      "integrity": "sha512-k1+7lLx0evAfypIMhkFwg89CLXNFtJP6AFZTP0emhN8iD8WVR60VPfYUr9VlJodEMuR9X/rHYuB9jk2auP1JfA=="
+    },
+    {
+      "name": "@earendil-works/pi-durable",
+      "path": "tarballs/earendil-works-pi-durable-1.10.0.tgz",
+      "bytes": 1157775,
+      "sha256": "43697763b6d80d751d86c0b4e36a1624333b7abd494b49576596067e2ce63587",
+      "version": "1.10.0",
+      "integrity": "sha512-3dv71fKv/kkE0c1iutXY40j7beyEtNOQ90Bu0PQO74GeMURtrDZyBvFyN5BfmvBamYiiwesm7BSG/jxg+Q2ujw=="
+    },
+    {
+      "name": "@earendil-works/pi-env",
+      "path": "tarballs/earendil-works-pi-env-1.10.0.tgz",
+      "bytes": 132954,
+      "sha256": "e02565876f6e09d6fdc537655fb30d65b4bec073a400bb708b610309cfd5cc8f",
+      "version": "1.10.0",
+      "integrity": "sha512-5iBOi3MK1aeAyGweDJpiqEOxoD3uHd/qb9b8zByli76irFa3r0j6U1pgh2I/sJYt7tRHyVo0NUg0Mv53ukC9gA=="
+    }
+  ]
+}

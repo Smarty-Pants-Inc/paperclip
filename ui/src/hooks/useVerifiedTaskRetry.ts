@@ -10,8 +10,11 @@ import { queryKeys } from "../lib/queryKeys";
 type HeldRun = { runId?: string; id?: string; status?: string; createdAt?: string | Date | null; contextIssueId?: string | null };
 
 /** The failed run the task offers a Retry for; the server picks it as this task's latest counted attempt. */
-const offeredRunId = (issue: Pick<Issue, "interruption"> | undefined) =>
-  issue?.interruption?.state === "failed" && issue.interruption.canRetry ? issue.interruption.observedRunId ?? null : null;
+const offeredRunId = (issue: Pick<Issue, "interruption"> | undefined, allowModelRetry: boolean) => {
+  const presentation = issue?.interruption;
+  return (presentation?.state === "failed" && presentation.canRetry) || (allowModelRetry && presentation?.canRetryWithModel)
+    ? presentation.observedRunId ?? null : null;
+};
 
 /** The newest run of this task the page holds (`id:status`). A change only asks for a new read. */
 function newestHeldRun(queryClient: QueryClient, refs: readonly string[], issueId: string) {
@@ -43,8 +46,8 @@ export function useRetryDrawn(runId: string | null | undefined, onDrawn: ((runId
  * full-detail read (not joined to an earlier one) must name R again with no newer run of this task seen meanwhile.
  * A later run of this task asks for a new read; a failed read stays disabled. The server checks R again on the press.
  */
-export function useVerifiedTaskRetry(queryClient: QueryClient, issue: Issue | undefined, issueRef: string | undefined) {
-  const runId = offeredRunId(issue), issueId = issue?.id;
+export function useVerifiedTaskRetry(queryClient: QueryClient, issue: Issue | undefined, issueRef: string | undefined, allowModelRetry = false) {
+  const runId = offeredRunId(issue, allowModelRetry), issueId = issue?.id;
   const refsKey = [...new Set([issueId, issue?.identifier, issueRef].filter((ref): ref is string => !!ref))].join("\n");
   const subscribe = useCallback((onChange: () => void) => queryClient.getQueryCache().subscribe(onChange), [queryClient]);
   const held = useSyncExternalStore(subscribe, () => issueId ? newestHeldRun(queryClient, refsKey.split("\n"), issueId) : "");
@@ -65,14 +68,14 @@ export function useVerifiedTaskRetry(queryClient: QueryClient, issue: Issue | un
       if (heldNow.current !== sentHeld) return setReadAgain((n) => n + 1); // a newer run was seen meanwhile
       seedIssueDetailProjections(queryClient, fresh, issueId);
       seedIssueDetailCache(queryClient, fresh, { issueRef: issueId });
-      setVerdict({ runId, held: sentHeld, result: offeredRunId(fresh) === runId ? "enabled" : "removed" });
+      setVerdict({ runId, held: sentHeld, result: offeredRunId(fresh, allowModelRetry) === runId ? "enabled" : "removed" });
     }, () => {
       if (!live) return;
       if (heldNow.current !== sentHeld) return setReadAgain((n) => n + 1); // superseded like a late success
       setVerdict({ runId, held: sentHeld, result: "error" });
     });
     return () => { live = false; };
-  }, [queryClient, runId, issueId, refsKey, drawnRunId, current, readAgain]);
+  }, [queryClient, runId, issueId, refsKey, drawnRunId, current, readAgain, allowModelRetry]);
   const state = !runId ? "none" : current === "enabled" || current === "removed" ? current : "waiting";
   return { runId, state, onDrawn } as const;
 }

@@ -8,27 +8,26 @@ import { taskBrowsersQueryKey } from "@/lib/task-browsers-refresh";
 export const TASK_BROWSERS_REFETCH_MS = 3000;
 
 /**
- * Poll while the company live connection is closed, and while any browser can
- * still change state. With the connection open, every browser lifecycle step
+ * Poll only while the company live connection is closed (or the list has not
+ * loaded). With the connection open, every browser lifecycle step
  * (`browser.started`, `browser.ready`, `browser.run_finished`, `browser.closed`
- * and controls) logs task activity, and `LiveUpdatesProvider` refreshes the
- * list on that activity (`refreshTaskBrowsers`).
+ * and controls) logs task activity, the reconciler announces any other change
+ * to the listed fields (`browser.task.updated`), and `LiveUpdatesProvider`
+ * refreshes the list on both (`refreshTaskBrowsers`).
  */
 export function taskBrowsersRefetchInterval(
   connected: boolean,
   state: { status: "pending" | "error" | "success"; data: TaskBrowser[] | undefined },
 ): number | false {
   if (!connected || state.status !== "success" || !Array.isArray(state.data)) return TASK_BROWSERS_REFETCH_MS;
-  return state.data.some(browser => browser.status !== "closed" && browser.status !== "failed")
-    ? TASK_BROWSERS_REFETCH_MS
-    : false;
+  return false;
 }
 
 export { taskBrowsersQueryKey };
 
 export function useTaskBrowsers(issueId?: string, companyId?: string | null) {
   // Socket open and reconnect reconcile active queries, including this one.
-  // Browser activity refreshes it through `refreshTaskBrowsers`.
+  // Browser activity and `browser.task.updated` refresh it through `refreshTaskBrowsers`.
   const connected = useHasCompanyLiveConnection(companyId);
   const enabled = Boolean(issueId) && !issueId?.startsWith("chat:");
   return useQuery({

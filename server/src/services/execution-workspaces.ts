@@ -34,7 +34,7 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "./workspace-host-provision.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js";
-import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings } from "./task-workspace-lineage.js";
+import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings, isOwnProjectSharedWorkspace } from "./task-workspace-lineage.js";
 import { executionWorkspaceRepositoryService, canonicalRepositoryRoot } from "./execution-workspace-repositories.js";
 import { assertSelectedWorkspaceTrust, type TaskWorkspaceCreationTrustContext } from "./task-repository-acquisition.js";
 import { forbidden } from "../errors.js";
@@ -1558,6 +1558,10 @@ function keepTaskSandboxSize(settings: Record<string, unknown> | null, saved: ty
 export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: { companyId: string; issueId: string; runId?: string }) {
   const [task] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
   if (!task?.executionWorkspaceId || task.workspacePendingSelection) return false;
+  const [workspace] = await tx.select({ mode: executionWorkspaces.mode, projectWorkspaceId: executionWorkspaces.projectWorkspaceId })
+    .from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId),
+      eq(executionWorkspaces.id, task.executionWorkspaceId)));
+  if (workspace && isOwnProjectSharedWorkspace(workspace, task)) return false;
   if (!await bindsRelativesExecutionWorkspace(tx, { companyId: input.companyId, executionWorkspaceId: task.executionWorkspaceId, task })) {
     return false;
   }

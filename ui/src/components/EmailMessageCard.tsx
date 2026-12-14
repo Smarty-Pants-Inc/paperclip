@@ -1,5 +1,5 @@
 import { createContext, useContext, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Mail, Paperclip } from "lucide-react";
 import type {
   EmailMessage,
@@ -7,6 +7,7 @@ import type {
   EmailThreadSummary,
 } from "@paperclipai/shared";
 import { useEmailThread } from "@/hooks/useEmailThread";
+import { useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { issuesApi } from "@/api/issues";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -21,6 +22,11 @@ export function EmailThreadProvider({
   children: ReactNode;
 }) {
   const thread = useEmailThread(companyId, issueId);
+  // A socket open or reconnect can invalidate a read already in flight, which
+  // may predate the subscription; with no timer on a healthy socket, read again.
+  // This provider wraps the thread in every task interface, once per page.
+  useRereadAfterJoinedInvalidation(useQueryClient(), ["email-thread", companyId, issueId],
+    Boolean(companyId && issueId) && !issueId.startsWith("chat:"));
   return (
     <EmailContext.Provider value={thread.data ?? null}>
       {children}

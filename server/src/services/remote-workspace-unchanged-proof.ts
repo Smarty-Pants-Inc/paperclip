@@ -8,13 +8,12 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { runOwnerFenceHeldSql } from "./remote-workspace-writer-hold.js";
 import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherited-runner-retry.js";
-import { readFailedBeforeProviderTurnRecord } from "./native-runtime/failed-before-provider-turn.js";
+import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE,
+  STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
+import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
-
-const PROVIDER_TURN_EVENT_TYPES = ["turn.started", "turn.completed", "turn.failed", "provider.event", "provider.rpc_result",
-  "tool.execution.started", "item.started", "item.completed"];
 
 export { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA, type UnchangedBaseline };
 
@@ -76,10 +75,15 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     && (hasRequiredWorkspaceRecovery(run.resultJson) || hasWorkspaceRestoreFailure(run.resultJson))) {
     return { proven: false, reason: "workspace_recovery_required" };
   }
-  const beforeProviderTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null
+  const failedBeforeTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson);
+  const beforeProviderTurn = failedBeforeTurn !== null
     // A follow-up stopped before its first turn has the same proof in its own journal.
     || await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
-  if (run.sessionIdAfter !== null) return { proven: false, reason: "process_recorded" };
+  // A recorded provider session is the run's own, except the session a warm follow-up
+  // inherited when the controller refused its turn before sending it (refused-turn-follower.ts).
+  if (run.sessionIdAfter !== null && (failedBeforeTurn?.technicalCause !== REFUSED_TURN_COMMAND_CAUSE
+    || run.sessionIdAfter !== await inheritedSessionId(tx, workspace.companyId, runId, run.runnerProfileJson)))
+    return { proven: false, reason: "process_recorded" };
   if (!beforeProviderTurn && (run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null)
     && !await carriesInheritedRunnerIdentity(tx, run)) return { proven: false, reason: "process_recorded" };
   const profile = object(run.runnerProfileJson);
@@ -111,7 +115,13 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   const [operation] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
     sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
-    sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`)).limit(1);
+    sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
+    // A writer whose provider refused its session before any turn changed no file after its own first save,
+    // which produced the baseline version by capturing the folder. Every other writer keeps that save counted.
+    ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
+      and ${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata}->>'boundary' = 'initial'
+      and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
+      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []))).limit(1);
   if (operation) return { proven: false, reason: "workspace_operation_recorded" };
   if (beforeProviderTurn) {
     const [unsettled] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(

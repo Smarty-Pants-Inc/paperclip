@@ -953,6 +953,8 @@ function shouldDeferIssueRefetchForVisibleAgentActivity(
   if (actorType !== "agent" && actorType !== "system") return false;
   if (action !== "issue.updated") return false;
   if (readString(details?.source) === "comment") return false;
+  // Defer only for the reader in front of the task; an unfocused window reads the change now.
+  if (!(options?.isForegrounded ?? isPageForegrounded())) return false;
 
   const context = resolveVisibleIssueRouteContext(
     queryClient,
@@ -2594,6 +2596,24 @@ function handleLiveEvent(
         void invalidateAfterInFlightRead(queryClient, queryKeys.issues.queuedComments(ref));
       }
     }
+    return;
+  }
+
+  if (event.type === "email.thread.updated") {
+    // A committed change to the task's email messages or sends (`useEmailThread`).
+    const issueId = readString(payload.issueId);
+    if (issueId) {
+      for (const ref of resolveIssueQueryRefs(queryClient, expectedCompanyId, issueId, payload)) {
+        void invalidateAfterInFlightRead(queryClient, ["email-thread", expectedCompanyId, ref]);
+      }
+    }
+    return;
+  }
+
+  if (event.type === "browser.task.updated") {
+    // A change to the browser list the reconciler made without task activity (`useTaskBrowsers`).
+    const issueId = readString(payload.issueId);
+    if (issueId) refreshTaskBrowsers(queryClient, issueId);
     return;
   }
 
