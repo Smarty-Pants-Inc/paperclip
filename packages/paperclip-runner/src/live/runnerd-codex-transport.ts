@@ -92,6 +92,7 @@ import {
   inspectStagedRunAttachment,
   SemanticToolHandedOffError,
   SemanticToolNotDispatchedError,
+  attachRoundTripSpans,
   durableRecoveryInternals,
   inspectWarmRunTransition,
   isRunnerRecoveryMaintenanceCommand,
@@ -2255,11 +2256,11 @@ const COMPACTION_TURN = "paperclipCompactionTurn";
 
 /**
  * Compaction runs as a provider turn so it keeps the normal turn binding.
- * Codex compacts through app-server `thread/compact/start`; Claude's ACP agent
- * compacts when prompted with its `/compact` command.
+ * Codex uses `thread/compact/start`. Pi also requires a typed control so an
+ * older runner cannot turn the request into a prompt. Only Claude uses text.
  */
 export function runnerdCompactionTurnPayload(provider: string): Record<string, unknown> {
-  if (provider === "codex") return { compact: true };
+  if (provider === "pi_rpc" || provider === "codex") return { compact: true };
   if (provider === "acpx") return { text: "/compact" };
   throw new Error(`Context compaction is not supported by the ${provider} provider`);
 }
@@ -5122,8 +5123,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // generic command timeout and replace an otherwise healthy warm runner.
     const reconnectGraceMs = Math.min(this.options.runnerReconnectGraceMs ?? 5_000,
       this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()));
+    // Independent evidence of an idle warm return: no pending command and no Runner event for 2 s.
+    const core = this.#core, quietSince = core?.committedEventProgressAt() ?? null;
+    const settledBefore = core !== null && quietSince !== null && Date.now() - quietSince >= 2_000
+      && !core.store.state.commands.some(command => command.status === "pending");
     await waitForWarmAttachmentReadiness({
       graceMs: reconnectGraceMs,
+      settledBefore,
       waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(deadline),
       snapshot: (deadline) => this.#commandResult(
         "session.snapshot",
@@ -5464,6 +5470,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }, earlyClaim?: Promise<void>): Promise<void> {
     const { core, retainingSource } = this.#assertRunAttachmentAdmission();
+    try { this.options.onRunAttachmentStart?.(input.runId); } catch { /* An early request never changes attachment. */ }
     if (earlyClaim) {
       await earlyClaim;
       if (this.#releaseEpisode && Date.now() >= this.#releaseEpisode.deadline!) {
@@ -5575,6 +5582,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },
       };
+      if (this.options.recordAttachTiming) core.timeCommand(commandId);
       core.queueCommand("run.attach", payload, commandId, true);
       // ACPX run attachment checkpoints the old sidecar and starts a fresh
       // provider process. Pi must use the same absolute cold-admission budget
@@ -5591,6 +5599,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (attached?.status !== "completed") {
         throw new Error("native_runner_prp_run_rotation_failed");
       }
+      const roundTrip = this.options.recordAttachTiming ? core.commandTiming(commandId) : null;
+      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now())); } catch { /* Diagnostics only. */ }
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);

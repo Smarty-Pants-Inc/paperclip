@@ -1,0 +1,180 @@
+# Native harness Pi session export
+
+A finite, read-only tool that projects the parent Pi conversation
+(`session.jsonl`) out of verified native harness backups, for an external
+importer of historical sessions. It is not a restore. It writes nothing to the
+database, the store or a harness, and it never writes any other archive member.
+
+Code:
+
+- `server/src/services/native-runtime/native-harness-object.ts`: the object
+  reference, AAD, ciphertext receipt, key unwrap and decipher. Restore and the
+  export both use it.
+- `server/src/services/native-runtime/native-harness-backup-archive.ts`:
+  `nativeHarnessArchiveGuard`, the per-entry archive rules both readers apply.
+- `server/src/services/native-runtime/native-harness-session-export.ts`: the
+  export library.
+- `server/src/maintenance/native-harness-session-export.ts`: the entry.
+- `server/scripts/build-native-harness-session-export-tool.mjs`: builds the tool.
+
+## What one row does
+
+1. Select the backup row by the exact company, backup ID, scope digest and
+   manifest SHA-256, then require status `current`. The operator contract is current
+   rows only; a caller that needs superseded rows must ask for them.
+2. Read the backup's run in the same company. Its agent must equal the operator's
+   mapping.
+3. Check the object reference (`paperclip.native-harness-object.v1`, canonical
+   key, size bound). Its byte size must equal the operator's pinned size.
+4. Unwrap the per-object key with the server's master key, used in place.
+5. GET the operator's pinned S3 version into a private file. The request carries
+   `VersionId`, on resume as well, and the response must report that version.
+   The ciphertext size and SHA-256 must equal the reference.
+6. Pass 1: decipher the held ciphertext into a hash only. The GCM tag and the
+   recorded plaintext size and SHA-256 must pass. No plaintext is written.
+7. Pass 2: decipher the same, unchanged file again. Every tar header gets
+   restore's rules. The manifest is read in memory and must hash to the row's
+   manifest. Only `runner/pi-sessions/<sha256(normalizedSessionId)>/session.jsonl`
+   is written, to a private staging file, at most 64 MiB. Every other member
+   is drained unread. The pass repeats the ciphertext, tag and plaintext checks.
+8. Bind the session. The header must be the external importer's: fatal UTF-8 JSON
+   `{"type":"session","id":<Pi id>}` ending in the first 64 KiB. Its ID must equal the
+   manifest's `providerSessionIdentity.providerSessionId`, and the backend ID
+   when present. The run's issue, normalized session and runner instance must
+   equal the row and manifest. The ID must equal the operator's mapping.
+
+After every row is staged, rows with a duplicate agent and session pair are
+dropped. Each binding is read again; any change drops that row as
+`export_row_changed`. Publication then creates each `root/<backupId>/` and
+hard-links the staged file into it. A hard link never replaces an existing name.
+It syncs, reads back size, SHA-256 and mode, and only then writes the inventory,
+coverage and report.
+
+## Request (`paperclip.native-harness-session-export-request.v1`)
+
+```json
+{
+  "v": 1,
+  "schema": "paperclip.native-harness-session-export-request.v1",
+  "company": "<uuid>",
+  "accessRef": "<approved non-secret evidence id>",
+  "rows": [{ "backupId": "<uuid>", "scopeDigest": "<64 hex>", "manifestSha256": "sha256:<64 hex>",
+             "objectVersionId": "<S3 VersionId from HeadObject>", "objectBytes": 1234,
+             "agent": "<uuid>", "sessionId": "<Pi session uuid>" }],
+  "runs": [{ "runId": "<uuid>", "backupId": "<uuid of the covering row>", "agent": "<uuid>",
+             "sessionId": "<uuid>", "lastEntryAt": "<ISO time of the run's last session entry>" }]
+}
+```
+
+Rows, scope digests and agent/session pairs must be distinct. Every run names a
+requested row with the same agent and session. `accessRef` refuses `? & = % @`,
+so a signed URL cannot pass. There can be at most 1000 rows and 10,000 runs, and
+the file is at most 1 MiB, mode without group or other write, and owned by the
+running user.
+
+## Output (`OUT_DIR`, empty, mode 0700, owned by the running user, no alias)
+
+- `root/<backupId>/session.jsonl` (0600 in 0700 directories): exactly the
+  importer's export root.
+- `inventory.json`: the external importer's native inventory (`v`, `source`, `scope`,
+  `company`, `sessions[]` with `agent`, `sessionId`, `backupId`, `scopeDigest`,
+  `manifestSha256`, `accessRef`, `bytes`, `sha256`). Exported rows only, and
+  only when at least one row exported and publication completed.
+- `coverage.json` (`paperclip.native-harness-session-coverage.v1`, bound to the
+  inventory SHA-256): one record per requested run. A run is `covered` when its
+  session's last entry timestamp is at or after the run's `lastEntryAt`, and
+  `stale` when it is earlier. It is `unknown` when the session failed, when the
+  run's company or agent does not match, or when there is no timestamp. Stale
+  and unknown runs earn no deletion credit.
+- `report.jsonl`: one `row` record per requested row (IDs, row status, size,
+  SHA-256 and code; never transcript bytes), then the `summary`. Stdout has the
+  same records.
+- `.staging/`: removed when empty. If it remains, publication is incomplete; it
+  holds verified copies for reconciliation. Never clean it blindly.
+
+Exit codes: `0` all rows exported; `2` some rows failed (run complete); `3`
+publication incomplete: do not consume, transfer or apply anything; `1`
+refused before any row. On refusal stderr is only
+`{"schema":"paperclip.native-harness-session-export.v1","state":"blocked","failure":"<code>"}`.
+
+Row codes: `ok`, `export_row_not_found`, `export_row_status_invalid`,
+`export_row_changed`, `export_run_missing`, `export_run_binding_mismatch`,
+`export_reference_invalid`, `export_object_pin_mismatch`,
+`export_object_version_mismatch`, `export_object_version_unavailable`,
+`export_key_unwrap_failed`, `export_binding_mismatch`, `export_key_invalid`,
+`export_object_size_mismatch`, `export_object_hash_mismatch`,
+`export_download_stalled`, `export_deadline`, `export_storage_unavailable`,
+`export_decrypt_failed`, `export_plaintext_mismatch`, `export_scratch_changed`,
+`export_archive_invalid`, `export_archive_order_unexpected`,
+`export_manifest_mismatch`, `export_manifest_unsupported`, `export_not_pi`,
+`export_session_identity_conflict`, `export_session_missing`,
+`export_session_not_regular`, `export_session_too_large`,
+`export_session_header_invalid`, `export_session_mapping_conflict`,
+`export_duplicate_session`, `export_publication_incomplete`, `export_stopped`,
+`export_failed`.
+
+Setup codes: `export_mode_required`, `export_root_user_refused`,
+`export_arguments_invalid`, `export_request_pin`, `export_request_invalid`,
+`export_request_duplicate`, `export_output_invalid`, `export_database_unset`,
+`export_database_not_read_only`, `export_storage_not_s3`,
+`export_managed_cloud_unsupported`, `export_key_binding_unset`,
+`export_key_file_unsafe`, `export_key_unavailable`, `export_failed`.
+
+## Configuration and secrets
+
+The entry checks its gate (`PAPERCLIP_NATIVE_HARNESS_SESSION_EXPORT=true`), refuses
+euid 0, and checks its arguments before it loads any server module. It never
+loads `server/src/config.ts` (dotenv, worktree repair, subprocesses), the
+storage registry, restore or `initializeNativeHarnessPrestageKey`. The build
+fails if any of them enters the bundle.
+
+It reads only these inherited variables:
+
+- `DATABASE_URL`;
+- `PAPERCLIP_STORAGE_PROVIDER=s3` and `PAPERCLIP_STORAGE_S3_{BUCKET,REGION,ENDPOINT,PREFIX,FORCE_PATH_STYLE}`;
+- either `PAPERCLIP_SECRETS_MASTER_KEY` or `PAPERCLIP_SECRETS_MASTER_KEY_FILE`.
+
+A key file must be an absolute path to a regular file of the running user, mode
+without group or other bits, one link and no alias. The tool refuses a key file
+that fails this rather than fixing its mode, and it never creates a key. It
+refuses a managed Cloud instance.
+
+Database sessions open with `default_transaction_read_only=on`, which the tool
+checks with `SHOW` before it reads, plus lock and statement timeouts. Every read
+runs in an explicit read-only transaction. The only storage capability is a GET
+of one pinned key and version.
+
+Nothing from an error is printed: the key unwrap error carries a master-key
+fingerprint, and JSON errors quote their input. Console output from
+dependencies is silenced. JavaScript cannot guarantee that memory is zeroed;
+the per-object key buffer is filled with zeros after each row.
+
+## Build the tool
+
+From the reviewed commit, with a clean tree and the frozen lockfile:
+
+```sh
+pnpm install --frozen-lockfile
+node server/scripts/build-native-harness-session-export-tool.mjs "$TOOL_DIR"
+(cd "$TOOL_DIR" && sha256sum -c SHA256SUMS)
+```
+
+`$TOOL_DIR` then holds `native-harness-session-export.mjs` (every dependency
+bundled, plain Node 24, no `node_modules`), `BUILD.json` (source commit,
+`dirty: false`, every input with its SHA-256) and `SHA256SUMS`. The tool's
+SHA-256 must equal the one recorded in the review.
+
+## Running it
+
+Run the tool with the serving deployment's own Node 24 runtime, as the server's
+user, with the server's existing database, storage and key bindings inherited
+and an empty private `OUT_DIR`. Run it as a one-off container from the serving
+image, pinned by image ID and with the tool directory mounted read-only. That
+leaves the serving image and container unchanged.
+
+Run a one-row canary first, then the full request, each into its own fresh
+`OUT_DIR`. Before consuming anything, read every exported file back by size and
+SHA-256 against its report row and the inventory. Require `publication:
+complete`, and require one identical set of backup IDs across the request, the
+report, the tree and the inventory. Then run the external importer's own audit
+against the copy. The deployment's operator runbook holds the exact commands.

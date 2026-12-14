@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useChatReadAtLatest } from "@/lib/open-chat-reading";
 import type { Agent } from "@paperclipai/shared";
 import { AgentConversationSidebar } from "./AgentConversationSidebar";
 import { queryViewKind } from "./QueryView";
@@ -67,8 +68,10 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     if (activeId && !ids.includes(activeId)) ids.unshift(activeId);
     return ids;
   }, [chats.data, activeId]);
+  const readAtLatest = useChatReadAtLatest();
   const unreadAgentIds = useMemo(() => (chats.data ?? [])
-    .flatMap(chat => chat.isUnreadForMe && chat.conversationAgentId ? [chat.conversationAgentId] : []), [chats.data]);
+    .flatMap(chat => chat.isUnreadForMe && chat.id !== readAtLatest && chat.conversationAgentId ? [chat.conversationAgentId] : []),
+  [chats.data, readAtLatest]);
   // Prefer the latest visible message; chats without messages retain their title/role fallback.
   const listed = useMemo(() => detailed ? chats.data ?? [] : [], [detailed, chats.data]);
   const previews = useMemo(() => Object.fromEntries(listed.filter(chat => chat.latestMessagePreview != null || !chat.title.startsWith("Chat with ")).map(chat => [chat.conversationAgentId!, chat.latestMessagePreview || chat.title])), [listed]);
