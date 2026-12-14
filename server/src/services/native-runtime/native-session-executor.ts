@@ -10104,6 +10104,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "native_provider_runtime_missing" ||
     sourceFailureCode === "native_provider_model_rejected" ||
     sourceFailureCode === "pi_pack_readmission_held" ||
+    sourceFailureCode === "native_pack_switch_interrupted" ||
     sourceFailureCode === "native_provider_approval_required" ||
     sourceFailureCode === "native_event_replay_conflict" ||
     sourceFailureCode === "command_journal_full" ||
@@ -10399,6 +10400,7 @@ function classifyNativeSessionFailure(
   | "native_provider_runtime_missing"
   | "native_provider_model_rejected"
   | "pi_pack_readmission_held"
+  | "native_pack_switch_interrupted"
   | typeof NATIVE_CURRENT_WAKE_COMMENTS_UNREAD
   | typeof NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ
   | "provider_session_open_rejected"
@@ -10481,6 +10483,7 @@ function classifyNativeSessionFailure(
   }
   if (/classification=runtime_package_missing\)/.test(message))
     return "native_provider_runtime_missing";
+  if (message === "native_pack_switch_interrupted") return "native_pack_switch_interrupted";
   if (/^pi_pack_readmission_/.test(message)) return "pi_pack_readmission_held";
   if (/native_provider_model_rejected/i.test(message))
     return "native_provider_model_rejected";
@@ -22165,7 +22168,18 @@ async function createRunnerdBackendWithinSessionClaim(
       if (piReadmission) {
         if (piDecision) {
           if (!written) throw Error("pi_pack_readmission_held:receipt");
-          await fencePiPack(input.db, input.execution.binding, piDecision, "verified");
+          try {
+            await fencePiPack(input.db, input.execution.binding, piDecision, "verified");
+          } catch (error) {
+            // The resumed session has not yet been handed to the turn loop.
+            // Settle our own attachment before relinquishing its lease; do not
+            // manufacture a user cancellation or infer a successful switch.
+            if (!(error instanceof Error) || !/^pi_pack_readmission_held:(stop|contended)$/.test(error.message)) throw error;
+            await input.onLog?.("stderr", `[paperclip-runner] ${error.message}\n`);
+            try { await session.close({ reason: "Pi pack switch interrupted before first turn" }); }
+            catch { throw error; }
+            throw Error("native_pack_switch_interrupted", { cause: error });
+          }
         }
         await input.onLog?.("stdout", `[paperclip-runner] pi_pack_admitted source=${providerPackAuthority.saved ? "saved" : "configured"} digest=${providerPackAuthority.manifest.digest} receipt=${written}\n`);
       }

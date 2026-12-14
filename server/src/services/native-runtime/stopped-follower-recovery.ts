@@ -52,13 +52,13 @@ export async function importStoppedFollowerRecovery(db: Db, input: {
     if (!current) return false;
     const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true });
     if (!source) return false;
-    const follower = await stoppedFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: source.id });
+    const follower = await stoppedFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: source.id, includeInterruptedPack: true });
     if (!follower || follower.issueId !== input.issueId) return false;
     const written = await db.transaction(async tx => {
       const owners = await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, input.companyId),
         inArray(nativeRunFinalizations.runId, [source.id, follower.inheritedFromRunId]))).for("update");
       const owner = owners.find(row => row.runId === source.id);
-      if (!owner || owner.phase !== "terminal_failure" || owner.failureCode !== "native_retry_cancelled"
+      if (!owner || owner.phase !== "terminal_failure" || owner.failureCode !== (source.status === "failed" ? "native_pack_switch_interrupted" : "native_retry_cancelled")
         || owner.resultId || owner.leaseOwner) return false;
       const runs = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
