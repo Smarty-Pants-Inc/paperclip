@@ -487,14 +487,22 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     assignmentsPreparation,
     assignmentsPreparation.then(() => time("configuration_connection_instructions", async () => {
       // Tell the run about a permitted connection the left-out rule drops for its health. Optional
-      // context: a failed read leaves the notice out and never stops the run.
-      const leftOutForHealth = preconfiguredHome || !hasAssignedMcpGateway(db) ? [] : await connectionsLeftOutForHealth({ db, agent, runId: run.id })
-        .catch((error) => {
-          logger.warn({ err: error, runId: run.id }, "Connections left out for their health could not be read; the run continues without the notice");
-          return [];
-        });
+      // context: a failed read leaves the notice out and never stops the run. The two reads are
+      // independent, so they run together; each has its own span.
       const binding = { companyId: agent.companyId, agentId: agent.id, runId: run.id };
-      return { snapshot: await resolveAssignedConnectionInstructionsForRun(db, binding), leftOutForHealth };
+      // Both settle before an error is raised, as every preparation branch does.
+      const [leftOutForHealth, snapshot] = await Promise.allSettled([
+        preconfiguredHome || !hasAssignedMcpGateway(db) ? [] : time("configuration_connection_health",
+          () => connectionsLeftOutForHealth({ db, agent, runId: run.id }))
+          .catch((error) => {
+            logger.warn({ err: error, runId: run.id }, "Connections left out for their health could not be read; the run continues without the notice");
+            return [];
+          }),
+        time("configuration_connection_instruction_read", () => resolveAssignedConnectionInstructionsForRun(db, binding)),
+      ]);
+      if (snapshot.status === "rejected") throw snapshot.reason;
+      // The health read catches its own failure, so it is always fulfilled.
+      return { snapshot: snapshot.value, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [] };
     })),
   ]);
   if (preparedSkills.status === "rejected") throw preparedSkills.reason;
