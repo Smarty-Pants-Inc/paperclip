@@ -11,6 +11,9 @@ import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
 const LIMIT = 10;
+// Earlier messages of the same session only fill the byte budget the bounded
+// categories leave unused, so an older matter survives a forced fresh session.
+const EARLIER_LIMIT = 100;
 
 export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean; [key: string]: unknown };
 
@@ -103,7 +106,7 @@ export async function buildNativeSessionHandoff(input: {
     db.select(commentFields).from(issueComments).where(and(commentScope, isNull(issueComments.authorAgentId)))
       .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1),
     db.select(commentFields).from(issueComments).where(commentScope)
-      .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(LIMIT + 1),
+      .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(LIMIT + EARLIER_LIMIT + 1),
     // Only conversational summaries are history. Never replay a toolAction,
     // connection authorization payload, credentials, or approval as live authority.
     db.select({ id: issueThreadInteractions.id, kind: issueThreadInteractions.kind, status: issueThreadInteractions.status,
@@ -185,8 +188,10 @@ export async function buildNativeSessionHandoff(input: {
     const sourceTrust = historicalTrust(row.id, executionPolicy);
     entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "run_summary" });
   }
+  // Last, newest first: never displaces a slot above; the renderer drops what does not fit.
+  recent.slice(LIMIT, LIMIT + EARLIER_LIMIT).forEach(row => addComment(row, "message"));
   if (!entries.length) return null;
-  const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
+  const omittedEntriesAtLeast = Number(recent.length > LIMIT + EARLIER_LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
   // Give each indispensable category an early slot before filling the budget
   // with older messages. A long recent exchange cannot crowd out every answer
   // or the current plan.
