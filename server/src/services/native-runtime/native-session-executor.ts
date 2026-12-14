@@ -8455,7 +8455,15 @@ function matchesRemoteWarmExecution(
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
 ): boolean {
-  return matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume);
+  if (matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume)) return true;
+  // A Pi session whose environment only changed its Runner lifecycle (warm or per turn,
+  // idle window) keeps its session: recover it from the settled warm Runner, then
+  // retire that Runner. canReuseProcess still compares the exact digest, so the
+  // recovery closes the old process and resumes the session cold under the new policy.
+  return previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc" &&
+    canonicalJson(previous.session.lifecyclePolicy) !== canonicalJson(current.session.lifecyclePolicy) &&
+    matchesNativeSessionContinuation({ ...previous, session: { ...previous.session, lifecyclePolicy: current.session.lifecyclePolicy } } as NativeExecutionInput,
+      current, "remote", toolRefreshOnResume);
 }
 
 /** The retained pack's hash must name a real selection of this exact predecessor.

@@ -2802,6 +2802,8 @@ export function buildSessionConfigCategoryValues(input: {
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
   retainPiModel?: boolean;
+  /** Hash a Pi session's Runner lifecycle keys as sessions saved before they left the fingerprint did. */
+  retainPiEnvironmentLifecycle?: boolean;
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
     input.secretManifest,
@@ -2840,7 +2842,8 @@ export function buildSessionConfigCategoryValues(input: {
     instructions: input.instructions,
     issueOverrides: piTurn ? piTurn.issueOverrides : input.issueOverrides,
     workspaceConfig,
-    environment: legacy ? input.environment : sessionEnvironment(input.environment),
+    environment: legacy ? input.environment
+      : sessionEnvironment(input.environment, { piReattach: piTurn !== null && input.retainPiEnvironmentLifecycle !== true }),
     envBindings: {
       environment: { env: input.environmentEnv },
       project: { env: input.projectEnv },
@@ -2870,6 +2873,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
   retainPiModel?: boolean;
+  retainPiEnvironmentLifecycle?: boolean;
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
   /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
   previousSkillVersions?: Readonly<Record<string, string>>;
@@ -2935,6 +2939,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     agentIdentityKeyId: input.agentIdentityKeyId,
     legacyComposition: input.legacyComposition,
     retainPiModel: input.retainPiModel,
+    retainPiEnvironmentLifecycle: input.retainPiEnvironmentLifecycle,
   });
   let fingerprints = createEffectiveRunConfigFingerprints({ session: categoryValues, secretManifest });
   if (previousPi && fingerprints.sessionFingerprint.fingerprint !== previousPi.fingerprint) {
