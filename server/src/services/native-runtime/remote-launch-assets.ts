@@ -97,6 +97,11 @@ type LaunchAssetsInput = {
   stageDirectory: (input: StageAsset) => Promise<void>;
   stageRuntimeBundle?: (input: StageAsset) => Promise<void>;
   stageRuntimeBundles?: (assets: readonly StageAsset[]) => Promise<void>;
+  /**
+   * Sync-in targets: stage small runtime-context bundles and the context file in one
+   * command. Resolves null when nothing was sent, so the separate syncs run as before.
+   */
+  stageLaunchBatch?: (input: { directories: readonly StageAsset[]; files: readonly StageAsset[] }) => Promise<{ kept: number } | null>;
   isolatedCodexSkills?: { workspaceRoot: string };
   trace?: NativeRunTrace;
 };
@@ -219,6 +224,20 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       const targets = [context.target.instructions.bundle, ...context.target.skills.map((skill: NativeRuntimeContextSnapshot["skills"][number]) => skill.bundle)];
       const assets = sources.map((bundle, index) => ({ sourcePath: bundle.rootPath,
         targetPath: targets[index]!.rootPath, mode: 0o555 }));
+      const contextFile = {
+        sourcePath: resolve(input.root, "runtime-context.json"),
+        targetPath: posix.join(context.filesystemRoot, "runtime-context.json"),
+        mode: 0o600,
+      };
+      if (input.runner.syncIn && input.stageLaunchBatch) {
+        // One command replaces the presence check, one sync per bundle and the file sync.
+        // A present bundle with the same paths and bytes is kept, as the check kept it.
+        const stageBatch = () => input.stageLaunchBatch!({ directories: assets, files: [contextFile] });
+        const batched = input.trace
+          ? await input.trace.measure("stage.asset.runtime_context.batch", stageBatch, { attributes: { bundles: assets.length } })
+          : await stageBatch();
+        if (batched) return;
+      }
       if (input.stageRuntimeBundle && !input.runner.syncIn) {
         const bundlesToStage = await missingRuntimeBundles(input.runner, assets);
         const stage = async () => {
@@ -243,11 +262,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         // Callers without runtime-bundle staging stay unchanged.
         for (const { sourcePath, targetPath, mode } of assets) await input.stageDirectory({ sourcePath, targetPath, mode });
       }
-      await input.stageFile({
-        sourcePath: resolve(input.root, "runtime-context.json"),
-        targetPath: posix.join(context.filesystemRoot, "runtime-context.json"),
-        mode: 0o600,
-      });
+      await input.stageFile(contextFile);
     });
   };
   const stageCodexSkills = async () => {
