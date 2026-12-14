@@ -647,7 +647,7 @@ export async function resumeConversationForReset(db: Db, comment: typeof issueCo
 }
 
 /** Why the conversation outbox holds a person's message, and when the hold lifts. */
-export type ConversationDeliveryHold = { reason: string; message: string; retryAt: number };
+export type ConversationDeliveryHold = { reason: string; cause: string; message: string; retryAt: number };
 
 /**
  * The agent's daily run or cost limit holds a chat message, as queue
@@ -665,6 +665,7 @@ export async function conversationDeliveryHold(
   return {
     reason: cap.reason,
     retryAt: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1),
+    cause: `${agent.name} reached its ${limit}.`,
     message: `${agent.name} reached its ${limit}. Your message is saved and sends automatically when the limit resets at 00:00 UTC.`,
   };
 }
@@ -677,7 +678,7 @@ export async function conversationDeliveryHold(
 export async function conversationChainHold(
   db: Db,
   agent: typeof agents.$inferSelect,
-): Promise<{ reason: string; message: string } | null> {
+): Promise<{ reason: string; cause: string; message: string } | null> {
   const invokability = await evaluateAgentInvokabilityFromDb(db, isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
   if (invokability.invokable || !invokability.invalidOrgChain) return null;
   const ancestor = (invokability.details.orgChainHealth as AgentOrgChainHealth | undefined)?.firstInvalidAncestor;
@@ -685,7 +686,7 @@ export async function conversationChainHold(
     : ancestor?.status === "missing" ? `${agent.name}'s reporting chain names a manager that no longer exists.`
     : ancestor?.status === "cycle" ? `${agent.name}'s reporting chain loops back at ${ancestor.name}.`
     : `${agent.name}'s reporting chain is invalid.`;
-  return { reason: invokability.reason,
+  return { reason: invokability.reason, cause,
     message: `${cause} Your message is saved and sends automatically once ${agent.name} reports through active managers again.` };
 }
 
@@ -700,7 +701,11 @@ export async function heldConversationComments(
   ));
   if (!agent) return null;
   // The chain first: a daily limit that resets still leaves it unable to run.
-  const hold = await conversationChainHold(db, agent) ?? await conversationDeliveryHold(db, agent);
+  // When both hold the message, the person is told both conditions.
+  const chain = await conversationChainHold(db, agent);
+  const limit = await conversationDeliveryHold(db, agent);
+  const hold = chain && limit ? { reason: chain.reason, message: `${chain.cause} ${limit.cause} Your message is saved and sends`
+    + ` automatically once ${agent.name} reports through active managers again and the limit resets at 00:00 UTC.` } : chain ?? limit;
   if (!hold) return null;
   const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
   return comments.length ? { hold, comments } : null;
