@@ -15,7 +15,7 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
-import { answerCustody } from "../question-response-delivery.js";
+import { answerCustody, wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
 import { personStopHoldsRunEndRecovery, preservePersonStopResultSql } from "../person-stop-result.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
@@ -1659,9 +1659,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     if (!wakeupRequestId) return;
     await db.transaction(async tx => {
       const [current] = await tx.select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status,
-        runId: agentWakeupRequests.runId, issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'` })
+        runId: agentWakeupRequests.runId, issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
+        heldAnswer: wakeHoldsUnsettledAnswer })
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
-      if (!current || current.status === "cancelled") return;
+      // A Stop can reopen the run's own wake as its answer's saved hold. Closing it would let the
+      // author's next message join another turn without that answer.
+      if (!current || current.status === "cancelled" || current.heldAnswer) return;
       if (current.status !== (patch?.status ?? status) || patch?.payload !== undefined || patch?.runId !== undefined) {
         const runId = patch?.runId ?? current.runId;
         const issueId = current.issueId && /^[0-9a-f-]{36}$/i.test(current.issueId) ? current.issueId : undefined;

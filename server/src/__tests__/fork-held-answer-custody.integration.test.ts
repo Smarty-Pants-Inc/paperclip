@@ -475,6 +475,61 @@ describe("Stop-held question answers", () => {
     expect((await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: next.id, agentId }))?.split("BALSA")).toHaveLength(2);
   });
 
+  it("cancelling the queued run an answer started keeps the answer's hold, so the author's message joins no other run without it", async () => {
+    const companyId = id(), issueId = id(), agentId = id(), userId = id(), runId = id();
+    const earlier = new Date(Date.now() - 30_000);
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+    await db.insert(companies).values({ id: companyId, name: "Queued stop hold", issuePrefix: "QHOLD", defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+    const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier }).returning();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "answered", sourceRunId: asking.id, resolvedByUserId: userId, resolvedAt: earlier,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: "ACACIA" }], summaryMarkdown: "Which word? ACACIA" } }).returning();
+    await db.insert(deliveries).values({ ...questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction),
+      status: "fallback_queued", deliveryMode: "wake_fallback" });
+    // The answer's fallback wake queued this run; it has not started.
+    const [wake] = await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: userId, requestedAt: earlier, idempotencyKey: `question-response:${card.id}`,
+      payload: { issueId, interactionId: card.id, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered" } }).returning();
+    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, status: "queued", wakeupRequestId: wake.id,
+      responsibleUserId: userId, contextSnapshot: { issueId, interactionId: card.id } }).returning();
+    await db.update(wakes).set({ runId }).where(eq(wakes.id, wake.id));
+    // The person's Stop on that queued run, in the route's order: hold what woke it, then cancel the run.
+    await returnWakeComments(db, run, { pressedAt: new Date().toISOString(), userId });
+    await heartbeatService(db).cancelRun(runId, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
+    const [hold] = await db.select().from(wakes).where(eq(wakes.id, wake.id));
+    // Another run of the task is starting when the person writes again; their message waits behind it.
+    const otherId = id();
+    await db.insert(runs).values({ companyId, agentId, issueId, id: otherId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", responsibleUserId: userId, contextSnapshot: { issueId } });
+    await db.update(issues).set({ executionRunId: otherId }).where(eq(issues.id, issueId));
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Now finish the draft" }).returning();
+    const [sent] = await db.insert(wakes).values({ companyId, agentId, status: "deferred_issue_execution", source: "issue",
+      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: message.id,
+        _paperclipWakeContext: { issueId, wakeReason: "issue_commented", wakeCommentId: message.id, wakeCommentIds: [message.id] } } }).returning();
+    const opening = await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: otherId, agentId });
+    expect({ hold: hold.status, reason: (hold.payload?.executionWait as { reason?: string } | undefined)?.reason,
+      otherRunTookTheMessage: (opening ?? "").includes(message.body), otherRunTookTheAnswer: (opening ?? "").includes("ACACIA") })
+      .toEqual({ hold: "deferred_issue_execution", reason: "person_stop_answer", otherRunTookTheMessage: false, otherRunTookTheAnswer: false });
+    // The message then starts its own run, which brings the answer once.
+    await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, otherId));
+    const own = await db.transaction(async tx => {
+      const store = createFreshIssueRunStore(tx, companyId);
+      const admitted = await store.insertQueuedRun({ agentId, scopeKind: "issue", issueId, invocationSource: "issue", triggerDetail: "comment",
+        responsibleUserId: userId, wakeupRequestId: sent.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+        contextSnapshot: { issueId, wakeCommentId: message.id } }, { userId, commentId: message.id });
+      await store.bindReceipts({ wakeId: sent.id, runId: admitted.id });
+      return admitted;
+    });
+    await db.update(issues).set({ executionRunId: own.id }).where(eq(issues.id, issueId));
+    await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId }).where(eq(runs.id, own.id));
+    expect((await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: own.id, agentId }))?.split("ACACIA")).toHaveLength(2);
+  });
+
   it("a held answer reaches the next run with the person's exact text", async () => {
     const text = "Use TAMARACK:\n\n    const kept = 1;\n  two  spaces stay\n";
     const f = await stopped("TAMARACK", { text });
