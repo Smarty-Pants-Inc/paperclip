@@ -189,6 +189,28 @@ interface ConnectionLeaseRecord {
   revokedAt: string | null;
 }
 
+/** Controller-side round trip of one command (epoch ms). sentAt is when the frame reached the wire. */
+export interface CommandRoundTripTiming {
+  commandId: string; queuedAt: number; sentAt?: number; firstFrameAt?: number; resultAt?: number;
+  /** Checkpoint writes from queueing to the result (at most 16). */
+  flushes: Array<{ startedAt: number; endedAt: number }>;
+}
+
+/** Rows for a completed attachment's run.attach round trip, under runner.transport.attach. */
+export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number) {
+  const spans: Array<{ name: string; parentName: string; startedAtMs: number; endedAtMs: number }> = [];
+  const add = (name: string, startedAtMs?: number, endedAtMs?: number) => {
+    if (startedAtMs !== undefined && endedAtMs !== undefined && endedAtMs >= startedAtMs)
+      spans.push({ name: `runner.attach.${name}`, parentName: "runner.transport.attach", startedAtMs, endedAtMs });
+  };
+  add("send", timing.queuedAt, timing.sentAt);
+  add("runner_reply", timing.sentAt, timing.firstFrameAt);
+  for (const flush of timing.flushes) add("checkpoint_flush", flush.startedAt, flush.endedAt);
+  add("result", timing.firstFrameAt, timing.resultAt);
+  add("observe", timing.resultAt, completedAt);
+  return spans;
+}
+
 export interface StagedRunAttachment {
   readonly sourceIdentity: DurableRecoveryIdentity;
   readonly targetIdentity: DurableRecoveryIdentity;
@@ -2581,6 +2603,14 @@ export class DurablePrpControlPlane {
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
   }
 
+  /** Diagnostic timestamps for one command's round trip. They never change delivery. */
+  #commandTiming: CommandRoundTripTiming | null = null;
+  timeCommand(commandId: string): void { this.#commandTiming = { commandId, queuedAt: Date.now(), flushes: [] }; }
+  commandTiming(commandId: string): CommandRoundTripTiming | null {
+    const timing = this.#commandTiming;
+    return timing?.commandId === commandId ? { ...timing, flushes: [...timing.flushes] } : null;
+  }
+
   flushCheckpoint(): Promise<void> {
     if (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision
       || this.#queuedRevision === this.#store.revision) {
@@ -2609,7 +2639,10 @@ export class DurablePrpControlPlane {
       const checkpoint = { ...snapshot, ...checkpointChanges(snapshot.records, snapshot.runId,
         this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpoint) };
       try {
+        const timing = this.#commandTiming, startedAt = Date.now();
+        const timed = timing !== null && timing.resultAt === undefined && timing.flushes.length < 16;
         await persist(checkpoint);
+        if (timed) timing.flushes.push({ startedAt, endedAt: Date.now() });
         this.#lastCheckpoint = checkpoint;
         this.#publishedState = published;
         this.#persistedRevision = revision;
@@ -2633,6 +2666,7 @@ export class DurablePrpControlPlane {
   #sendJson(connection: AuthorityConnection, value: unknown): void {
     if (!this.#persistCheckpoint) {
       connection.sendJson(value);
+      this.#noteCommandSent(value);
       return;
     }
     const checkpoint = this.flushCheckpoint();
@@ -2640,7 +2674,7 @@ export class DurablePrpControlPlane {
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
-      .then(() => connection.sendJson(frame))
+      .then(() => { connection.sendJson(frame); this.#noteCommandSent(frame); })
       .catch(() => {
         if (checkpointFailure !== null && this.#protocolIntegrityError === null) {
           this.#eventCommitFailed(connection, `checkpoint_flush_failed:${safeErrorCauseCode(checkpointFailure)}`);
@@ -3428,14 +3462,16 @@ export class DurablePrpControlPlane {
       this.#stagedTargetCheckpointPublished = null;
     }
     this.#store.save();
-    void this.flushCheckpoint().catch(() => undefined);
+    let sent = false;
     if (deliverImmediately) {
       for (const connection of this.#connections) {
         if (connection.secureChannel !== null) {
-          this.#sendNextCommand(connection);
+          sent = this.#sendNextCommand(connection) || sent;
         }
       }
     }
+    // A sent frame already waits for the checkpoint write that carries this command (#sendJson).
+    if (!sent) void this.flushCheckpoint().catch(() => undefined);
     return command;
   }
 
@@ -3535,6 +3571,7 @@ export class DurablePrpControlPlane {
             }
             return;
           }
+          this.#noteCommandFrame(decrypted);
           if (decrypted.kind === "command_result" && this.#answerOnArrival(connection, decrypted)) return;
           frame = { decrypted };
         } else {
@@ -4540,15 +4577,16 @@ export class DurablePrpControlPlane {
     };
   }
 
-  #sendNextCommand(connection: AuthorityConnection): void {
+  /** Sends the next pending command; true when a command frame was queued for the wire. */
+  #sendNextCommand(connection: AuthorityConnection): boolean {
     if (
       connection.terminalLifecycleCommandId !== null ||
       connection.replayOnly ||
       this.#store.state.warmTransition
     )
-      return;
+      return false;
     const [command] = this.#nextPendingCommand();
-    if (command === undefined || connection.deliveredAtAttach.has(command.commandId)) return;
+    if (command === undefined || connection.deliveredAtAttach.has(command.commandId)) return false;
     if (this.#isTerminalLifecycleCommand(command)) {
       connection.terminalLifecycleCommandId = command.commandId;
     }
@@ -4563,6 +4601,20 @@ export class DurablePrpControlPlane {
         this.#wireCommand(command),
       ),
     );
+    return true;
+  }
+
+  #noteCommandSent(frame: unknown): void {
+    const timing = this.#commandTiming, sent = frame as { kind?: unknown; payload?: { commandId?: unknown } } | null;
+    if (timing && sent?.kind === "command" && sent.payload?.commandId === timing.commandId) timing.sentAt ??= Date.now();
+  }
+
+  #noteCommandFrame(frame: { kind?: unknown; payload?: unknown }): void {
+    const timing = this.#commandTiming;
+    if (timing?.sentAt === undefined || timing.resultAt !== undefined) return;
+    timing.firstFrameAt ??= Date.now();
+    if (frame.kind === "command_result" && (frame.payload as Record<string, unknown> | undefined)?.commandId === timing.commandId)
+      timing.resultAt = Date.now();
   }
 
   #commandResult(
@@ -5041,7 +5093,10 @@ export class DurablePrpControlPlane {
     }
     if (!isCurrentOwner()) return;
     this.#eventCommittedAt = Date.now();
-    if (!critical && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
+    // While a run.attach waits on the previous run's outbox, its critical events (not tool inputs) share
+    // one checkpoint write and one ACK at the end of the burst. Nothing is acknowledged before it is durable.
+    const batched = !critical || (!isSemanticInput && this.#store.state.commands.some(entry => entry.status === "pending" && entry.type === "run.attach"));
+    if (batched && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
       connection.unacknowledgedEvents += 1;
       return;
     }

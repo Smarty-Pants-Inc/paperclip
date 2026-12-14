@@ -1,7 +1,7 @@
 import { AgentAvatar } from "./AgentAvatar";
 import { deriveInitials } from "./Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState, type CSSProperties } from "react";
 import { Link } from "@/lib/router";
 import { X } from "lucide-react";
 import {
@@ -104,9 +104,40 @@ function AnimatedToast({
   );
 }
 
+/**
+ * On a phone chat page, the bottom of the toast stack sits above the chat
+ * composer (measured) instead of over it. Elsewhere, and from md up, the class default holds.
+ */
+function useComposerToastBottom(active: boolean): CSSProperties | undefined {
+  const [bottom, setBottom] = useState<string | undefined>();
+  useLayoutEffect(() => {
+    if (!active || typeof window === "undefined" || !window.matchMedia) return;
+    const phone = window.matchMedia("(max-width: 767.98px)");
+    const dock = document.querySelector<HTMLElement>('[data-testid="task-chat-composer-dock"]');
+    if (!dock) { setBottom(undefined); return; }
+    const measure = () => {
+      const rect = dock.getBoundingClientRect();
+      setBottom(phone.matches && rect.height > 0
+        ? `calc(${Math.max(0, window.innerHeight - rect.top)}px + var(--toast-composer-gap))` : undefined);
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(dock);
+    window.addEventListener("resize", measure);
+    phone.addEventListener?.("change", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      phone.removeEventListener?.("change", measure);
+    };
+  }, [active]);
+  return bottom ? { bottom } : undefined;
+}
+
 export function ToastViewport() {
   const toasts = useToastState();
   const { dismissToast } = useToastActions();
+  const composerBottom = useComposerToastBottom(toasts.length > 0);
 
   if (toasts.length === 0) return null;
 
@@ -114,6 +145,7 @@ export function ToastViewport() {
     <aside
       aria-live="polite"
       aria-atomic="false"
+      style={composerBottom}
       className="pointer-events-none fixed inset-x-3 bottom-(--mobile-nav-overlay-bottom) z-(--z-120) max-w-sm px-1 sm:inset-x-auto sm:left-3 sm:w-full md:bottom-3"
     >
       <ol className="flex w-full flex-col-reverse gap-2">

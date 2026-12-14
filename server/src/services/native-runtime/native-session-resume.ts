@@ -747,6 +747,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
   refreshTools?: boolean;
   /** smarty-dev#25608: the fingerprint replayed these skills for this exact saved task session. */
   allowPiSkillVersionChange?: boolean;
+  /** The fingerprint kept this exact saved task session across an instructions edit. */
+  allowPiInstructionChange?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -776,6 +778,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+        allowPiInstructionChange: input.allowPiInstructionChange,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -789,6 +792,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+        allowPiInstructionChange: input.allowPiInstructionChange,
       })
     : null;
   if (checkpoint)
@@ -859,12 +863,33 @@ export function piSkillVersionsOnlyChanged(
   }) === current.aggregateDigest;
 }
 
+/**
+ * A Pi launch, a resumed session included, carries the agent's
+ * instructions in the run's own launch, so an edited AGENTS.md reaches a resumed
+ * Pi session at its next turn. Every other runtime-context input must still match.
+ * Only a cold resume may use this: a live warm process still holds its admitted
+ * text and is never reattached.
+ */
+export function piInstructionsOnlyChanged(
+  previous: NativeRuntimeContextSnapshot,
+  current: NativeRuntimeContextSnapshot,
+  toolRefreshOnResume?: boolean,
+): boolean {
+  if (JSON.stringify(previous.instructions) === JSON.stringify(current.instructions)) return false;
+  return canonicalNativeRuntimeContextDigest({
+    ...previous, instructions: current.instructions, ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
+  }) === current.aggregateDigest;
+}
+
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
-  allowPiSkillVersionChange?: boolean): boolean {
+  allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
+  const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
   return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
-    (allowPiSkillVersionChange === true && previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc" &&
-      piSkillVersionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume));
+    (allowPiSkillVersionChange === true && pi &&
+      piSkillVersionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
+    (allowPiInstructionChange === true && pi &&
+      piInstructionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume));
 }
 
 /**
@@ -889,6 +914,8 @@ export function rebindNativeSessionCheckpoint(input: {
   refreshTools?: boolean;
   /** smarty-dev#25608: the fingerprint replayed these skills for this exact saved task session. */
   allowPiSkillVersionChange?: boolean;
+  /** The fingerprint kept this exact saved task session across an instructions edit. */
+  allowPiInstructionChange?: boolean;
 }): PersistedNativeSession | null {
   // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
   const warnRefusal = (check: string, expected: unknown, found: unknown): void => {
@@ -1002,7 +1029,8 @@ export function rebindNativeSessionCheckpoint(input: {
     !providerMatches ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
-    !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange)
+    !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
+      input.allowPiInstructionChange)
   ) {
     // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
     try {
@@ -1025,7 +1053,8 @@ export function rebindNativeSessionCheckpoint(input: {
         warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
       }
       else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
-          !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange)) {
+          !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
+      input.allowPiInstructionChange)) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
     } catch { /* measuring only */ }
@@ -1079,6 +1108,7 @@ export function rebindNativeSessionCheckpoint(input: {
       agentId: current.binding.agentId,
     },
     cursor: null,
+    ...("runStartCursor" in rawCheckpoint && { runStartCursor: null }),
     semanticResult: null,
     terminal: null,
     activeTurnId: null,

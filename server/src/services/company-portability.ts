@@ -6,6 +6,7 @@ import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
 import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { isModelPolicyConfigured } from "./model-policy.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { execFile } from "node:child_process";
@@ -5832,12 +5833,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           const requestHire = options?.interactionTransaction
             ? (...args: Parameters<ReturnType<typeof createAgentLifecycle>["requestHire"]>) => requestAgentHireInTransaction(db, options.interactionPublications ?? [], ...args)
             : (...args: Parameters<ReturnType<typeof createAgentLifecycle>["requestHire"]>) => agentsLifecycle().requestHire(...args);
-          let created = await requestHire(targetCompany.id, {
-            ...patch,
-            runner: agentRunner(patch.adapterType),
-            ...automationPausePatch,
-            status: pauseAutomations ? "paused" : "idle",
-          }, { createdByUserId: actorUserId, createdByAgentId: actorAgentId, createdByAgentCompanyId: actorAgentCompanyId ?? undefined });
+          let created = await requestHire(targetCompany.id, { ...patch, runner: agentRunner(patch.adapterType), ...automationPausePatch,
+            status: pauseAutomations ? "paused" : "idle" }, { createdByUserId: actorUserId, createdByAgentId: actorAgentId,
+            createdByAgentCompanyId: actorAgentCompanyId ?? undefined, ...(isModelPolicyConfigured() ? { importAgentKey: manifestAgent.slug } : {}) });
           created = await applyImportedCeoHiringDenial(targetCompany.id, created, manifestAgent.permissions) ?? created;
           await access.ensureMembership(targetCompany.id, "agent", created.id, "member", "active");
           await access.setPrincipalPermission(

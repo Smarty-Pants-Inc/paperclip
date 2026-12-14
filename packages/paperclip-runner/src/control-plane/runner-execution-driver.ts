@@ -1,5 +1,5 @@
 import type { RunnerLaunchPreparer } from "../live/runner-provider-launch.js";
-import type { DurablePrpControlPlane, RunnerProcessConnection, RunnerProcessHandle, RunnerProcessLaunchSpec } from "./durable-prp-control-plane.js";
+import type { attachRoundTripSpans, DurablePrpControlPlane, RunnerProcessConnection, RunnerProcessHandle, RunnerProcessLaunchSpec } from "./durable-prp-control-plane.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 
 /** Environment ownership shared by local, SSH, and sandbox Runner execution.
@@ -38,6 +38,10 @@ export interface RunnerExecutionDriver {
    * Adoption with this hook requires prepareLaunch and its retained configuration binding.
    */
   authorizeRunnerAdoption?: (configurationId: string, identity: DurableRecoveryIdentity) => Promise<void>;
+  /** Rows naming a completed run.attach round trip of the attaching run, for diagnostics only. Must not throw. */
+  recordAttachTiming?: (runId: string, spans: ReturnType<typeof attachRoundTripSpans>) => void;
+  /** A held Runner starts attaching this run; work for its registration may begin now. Must not throw. */
+  onRunAttachmentStart?: (runId: string) => void;
   /** Prepare resources and register or acquire the connection before launch. */
   controlPlaneRegistration?: (
     authority: DurablePrpControlPlane,

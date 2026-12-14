@@ -44,7 +44,7 @@ type Recovery = Pick<
   "cause" | "nextAction"
 > &
   Partial<
-    Pick<typeof issueRecoveryActions.$inferSelect, "status" | "evidence">
+    Pick<typeof issueRecoveryActions.$inferSelect, "status" | "evidence" | "ownerType" | "kind">
   >;
 
 type SetupExecutionProjection = ExecutionProjection & {
@@ -175,6 +175,8 @@ export async function executionProjectionsForRuns(
           nextAction: issueRecoveryActions.nextAction,
           evidence: issueRecoveryActions.evidence,
           status: issueRecoveryActions.status,
+          ownerType: issueRecoveryActions.ownerType,
+          kind: issueRecoveryActions.kind,
         })
         .from(issueRecoveryActions)
         .where(
@@ -592,7 +594,12 @@ export function projectExecution(
         : "Reconnecting",
     );
   }
-  if (coordinator?.phase === "terminal_failure" || recoveryAction || cleanupQuarantined) {
+  // A failed attempt's agent-owned record stays open while restart recovery runs the same
+  // run again under a live lease. That run is the recovery: show it, not a person's task.
+  const agentCarriesLiveRun = recoveryAction?.kind === "active_run_watchdog" && recoveryAction.ownerType === "agent"
+    && run.status === "running"
+    && coordinator?.phase === "observed" && !!coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now;
+  if (coordinator?.phase === "terminal_failure" || (recoveryAction && !agentCarriesLiveRun) || cleanupQuarantined) {
     if (
       !cleanupQuarantined &&
       coordinator?.failureCode === "native_provider_terminal_failed" &&
