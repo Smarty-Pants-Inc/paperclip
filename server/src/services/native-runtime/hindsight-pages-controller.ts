@@ -67,9 +67,8 @@ const unavailableStart = (box: string, why: string): PagesRunStart =>
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 /** The generation digest kept in each run's record: sha256 over the sorted `path:sha256` lines of the inventory. */
-export function hindsightPagesGenerationDigest(digests: Record<string, string>): string {
-  return sha256(Object.keys(digests).sort().map(path => `${path}:${digests[path]}\n`).join(""));
-}
+export const hindsightPagesGenerationDigest = (digests: Record<string, string>): string =>
+  sha256(Object.keys(digests).sort().map(path => `${path}:${digests[path]}\n`).join(""));
 
 type Readback = {
   base: { mode: string; uid: number; gid: number } | null; epoch?: number; selector?: string | null;
@@ -86,8 +85,7 @@ class Guest {
     try {
       const result = await this.runner.execute({ ...invocation, ...(stdin === undefined ? {} : { stdin }),
         timeoutMs: COMMAND_TIMEOUT_MS, bypassSession: true });
-      const last = result.stdout.trim().split("\n").pop() ?? "";
-      obj = JSON.parse(last) as Record<string, unknown>;
+      obj = JSON.parse(result.stdout.trim().split("\n").pop() ?? "") as Record<string, unknown>;
       if (!obj || typeof obj !== "object") throw new Error("no_output");
     } catch (error) {
       // A lost or unreadable reply is never assumed to be success; the next readback settles it.
@@ -362,9 +360,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   return finish(why ? null : rec.accepted, why, rec);
 }
 
-function reason(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 120);
-}
+const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 120);
 
 /**
  * The record kept in the controller DB, on the lease row (`metadata.hindsightPages`), never on the box. A box is
@@ -437,10 +433,14 @@ export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatew
   return { toolSets, pageLike, scope: sha256(JSON.stringify([binding.gatewayPublicId, toolSets])) };
 }
 
+// The gateway's result (normalizeMcpToolResult): content is the joined text; data keeps the MCP content[] and structuredContent.
+type ToolResult = { content?: unknown; structuredContent?: unknown; error?: unknown; isError?: boolean; data?: { content?: unknown; structuredContent?: unknown; isError?: boolean } } | null | undefined;
 function toolPayload(result: unknown): unknown {
-  const value = result as { structuredContent?: unknown; content?: Array<{ type?: string; text?: string }> } | null;
-  if (value?.structuredContent !== undefined) return value.structuredContent;
-  const text = value?.content?.find(part => part.type === "text")?.text;
+  const value = result as ToolResult, structured = value?.structuredContent ?? value?.data?.structuredContent, content = value?.content;
+  if (structured !== undefined && structured !== null) return structured;
+  if (content && typeof content === "object" && !Array.isArray(content)) return content; // already the payload
+  const parts = (Array.isArray(content) ? content : Array.isArray(value?.data?.content) ? value.data.content : []) as Array<{ type?: string; text?: string } | null>;
+  const text = typeof content === "string" ? content : parts.find(part => part?.type === "text")?.text;
   if (typeof text !== "string") return value; try { return JSON.parse(text); } catch { return text; }
 }
 
@@ -456,7 +456,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   const call = async (tool: string, parameters: Record<string, unknown>) => {
     const result = await gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken, tool, parameters });
     if (result.status !== "completed" && result.status !== "replayed") throw new Error(`tool_incomplete:${tool}`);
-    if ((result.result as { isError?: boolean } | undefined)?.isError) throw new Error(`tool_error:${tool}`);
+    const outcome = result.result as ToolResult; if (outcome?.isError || outcome?.data?.isError || outcome?.error) throw new Error(`tool_error:${tool}`);
     return toolPayload(result.result);
   };
   if (toolSets.length === 0) throw new Error("no_knowledge_tools");
