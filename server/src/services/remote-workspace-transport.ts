@@ -795,7 +795,7 @@ export type RemoteWorkspaceSavePhaseTiming = {
   /** Provider download of the captured archive. */
   transferMs?: number;
   /** The tree's metadata matched the last full capture, so its receipt was reused without reading the files. */
-  unchangedTree?: boolean;
+  unchangedTree?: boolean; /** A refused capture waited this long for a restored disk, then ran once more. */ restoreWaitMs?: number; restoreRetried?: boolean;
   byteSize?: number;
   entries?: number;
 };
@@ -942,11 +942,11 @@ async function captureSandboxWorkspaceArchive(input: {
     return {...result,layout};
    };
    let result=await readPair(canonical,'captured',true)??await readPair(directory,'legacy',false),attempt;
-   try{if(!result){
+   let restoreWaitMs;try{if(!result){
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
-    const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}});
+    let before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),captured;const run=()=>promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,timeout:Number(budget)>0?Number(budget)+5000:0,killSignal:'SIGKILL',env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}});const mountOf=async()=>{const real=await fs.realpath(root);let found;for(const line of (await fs.readFile('/proc/self/mountinfo','utf8')).split('\n')){const f=line.split(' '),sep=f.indexOf('-'),point=(f[4]??'').replace(/\\([0-7]{3})/g,(_,o)=>String.fromCharCode(parseInt(o,8)));if(sep>4&&(real===point||real.startsWith(point==='/'?'/':point+'/'))&&(!found||point.length>=found.point.length))found={point,type:f[sep+1]};}return found;},fuse=mount=>/^fuse(?:blk|\.|$)/.test(mount?.type??''),mounted=await mountOf().catch(()=>null);
+    try{captured=await run();}catch(error){if(!fuse(mounted)||!/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw error;const started=Date.now();for(;;){const now=await mountOf().catch(()=>null);if(now&&!fuse(now)&&Date.now()-started<120000)break;if(Date.now()-started>=120000)throw Error('remote_workspace_sandbox_restoring: the workspace disk was still restoring after 120 s; nothing was saved');await new Promise(done=>setTimeout(done,1000));}restoreWaitMs=Date.now()-started;await fs.rm(archive,{force:true});before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);captured=await run();}
     await fs.writeFile(receipt,JSON.stringify(JSON.parse(captured.stdout)),{mode:0o600,flag:'wx'});
     await readPair(attempt,'captured',true);
     try{await fs.rename(attempt,canonical);attempt=undefined}catch(e){if(!['EEXIST','ENOTEMPTY'].includes(e.code))throw e;}
@@ -957,7 +957,7 @@ async function captureSandboxWorkspaceArchive(input: {
    }
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
    const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
-   process.stdout.write(JSON.stringify(Number.isSafeInteger(availableBytes)&&availableBytes>=0?{...result,availableBytes}:result));}finally{if(attempt)await fs.rm(attempt,{recursive:true,force:true});}
+   process.stdout.write(JSON.stringify({...result,...(Number.isSafeInteger(availableBytes)&&availableBytes>=0?{availableBytes}:{}),...(restoreWaitMs===undefined?{}:{restoreWaitMs})}));}finally{if(attempt)await fs.rm(attempt,{recursive:true,force:true});}
   })().catch(error=>{
    const gitOperation='remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace';
    process.stderr.write(typeof error?.stderr==='string'&&error.stderr.trim()===gitOperation?gitOperation
@@ -970,17 +970,17 @@ async function captureSandboxWorkspaceArchive(input: {
       +(own?' '+(helper?own.split(' ').map(field=>'helper_'+field).join(' '):own):'');
     })());process.exitCode=1;
   });`;
-  // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
+  // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree. A capture refused on a lazy FUSE restore layer waits up to 120 s for the real disk, then runs once more.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
-  const { layout, availableBytes, ...receipt } = JSON.parse(await command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs)) as {
-    manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
+  const { layout, availableBytes, restoreWaitMs, ...receipt } = JSON.parse(await command(input.target, "capture",
+    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, 2 * captureTimeoutMs + 120_000)) as {
+    manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number; restoreWaitMs?: number;
   };
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
     ? availableBytes : undefined;
   if (!["legacy", "captured"].includes(layout) || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) || !/^[a-f0-9]{64}$/.test(receipt.sha256)
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0) throw new Error("remote_workspace_capture_receipt_invalid");
-  timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
+  timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize; if (Number.isSafeInteger(restoreWaitMs) && restoreWaitMs! >= 0) Object.assign(timing, { restoreWaitMs, restoreRetried: true });
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
   const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
   // These exact bytes are already saved: publication needs only the manifest, which the

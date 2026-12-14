@@ -1008,7 +1008,7 @@ export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | n
     "remote_workspace_archive_source_invalid", "remote_workspace_archive_credential_in_git_remote",
     "remote_workspace_archive_unsupported_git_setting", "remote_workspace_archive_manifest_too_large",
     "remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace",
-    diskFull,
+    "remote_workspace_sandbox_restoring: the workspace disk was still restoring after 120 s; nothing was saved", diskFull,
   ];
   if (typeof failure.message === "string" && (validation.includes(failure.message)
     // This allowlist also runs in the relay and controller; a bare prefix
