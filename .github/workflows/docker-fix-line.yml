@@ -106,6 +106,7 @@ jobs:
       # its manifest separate so a full cache export cannot overwrite it.
       - name: Export native Runner cache
         if: steps.native.outputs.export == 'true'
+        background: true
         uses: &build-action docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         continue-on-error: true
         env: &cache-env
