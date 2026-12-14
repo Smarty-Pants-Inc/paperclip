@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNull, lte, max, or, sql } from "drizzle-orm";
 import {
   chatActions,
   chatEndpoints,
@@ -80,7 +80,7 @@ const RETRY_LIMIT = 8;
 const READY_MUTATION = "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }";
 const DRAFT_MUTATION = "mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { isDraft } } }";
 const backoff = (attempt: number) => new Date(Date.now() + Math.min(300_000, 1000 * 2 ** attempt));
-/** A write GitHub did not take (401, 408, 429) is sent again after 60 s, doubling up to 3600 s, at most RETRY_LIMIT times. */
+/** A write GitHub did not take (401, 408, 429) is sent again after 60 s, doubling up to 3600 s, at most RETRY_LIMIT times, by any wake. */
 const notSentBackoff = (attempt: number) => new Date(Date.now() + Math.min(3_600_000, 60_000 * 2 ** attempt));
 const UNSETTLED_APPLICATION = ["pending", "applied"];
 
@@ -688,12 +688,9 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     input: { kind: string; target: string; headSha: string; readBefore?: Record<string, unknown> },
     call: () => Promise<T>, verify: (body: T) => boolean | "rejected"): Promise<Step> {
     if ((await client.currentAuthorityRevision()) !== client.authorityRevision) return { kind: "again", code: "authority_changed" };
-    // A write GitHub did not take is sent again later, a bounded number of times. Each
-    // not-sent attempt keeps its backoff, so another wake of the PR does not send it early.
-    const [{ notSent, waitUntil }] = await db.select({ notSent: sql<number>`count(*)::int`,
-      waitUntil: sql<string | null>`max(${chatGitHubReleaseIntents.nextReadAt})` }).from(chatGitHubReleaseIntents).where(and(
+    const [{ notSent, wait }] = await db.select({ notSent: count(), wait: max(chatGitHubReleaseIntents.nextReadAt) })
+      .from(chatGitHubReleaseIntents).where(and(eq(chatGitHubReleaseIntents.pullNumber, generation?.pullNumber ?? scope.pullNumber),
       eq(chatGitHubReleaseIntents.endpointId, scope.endpointId), eq(chatGitHubReleaseIntents.repositoryId, scope.repositoryId),
-      eq(chatGitHubReleaseIntents.pullNumber, generation?.pullNumber ?? scope.pullNumber),
       eq(chatGitHubReleaseIntents.kind, input.kind), eq(chatGitHubReleaseIntents.target, input.target),
       generation ? eq(chatGitHubReleaseIntents.releaseId, generation.id) : isNull(chatGitHubReleaseIntents.releaseId),
       eq(chatGitHubReleaseIntents.state, "not_sent")));
@@ -702,8 +699,7 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
         code: "release_effect_not_sent", releaseId: generation?.id, detail: { kind: input.kind, target: input.target } });
       return { kind: "done", code: "effect_not_sent_exhausted", detail: { kind: input.kind } };
     }
-    if (waitUntil && Date.parse(waitUntil) > Date.now())
-      return { kind: "again", code: "intent_not_sent_waiting", dueAt: new Date(waitUntil), detail: { kind: input.kind } };
+    if (wait && wait.getTime() > Date.now()) return { kind: "again", code: "intent_not_sent_waiting", dueAt: wait };
     const intent = await lease.commit(async tx => {
       if (generation) {
         const [current] = await tx.select({ version: chatGitHubReleases.version }).from(chatGitHubReleases)
@@ -733,11 +729,9 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
 
   async function finishIntent(scope: ReleaseScope, lease: Lease, intent: Intent, generation: Release | null,
     outcome: Outcome, detail: Record<string, unknown>, notSentBefore = 0): Promise<Step> {
-    // An unknown write is read again after its backoff; a not-sent write is sent again after its own.
     const nextReadAt = outcome === "unknown" ? backoff(0) : outcome === "not_sent" ? notSentBackoff(notSentBefore) : null;
     await lease.commit(async tx => {
-      await tx.update(chatGitHubReleaseIntents).set({ state: outcome, outcome: detail,
-        nextReadAt, updatedAt: new Date() })
+      await tx.update(chatGitHubReleaseIntents).set({ state: outcome, outcome: detail, nextReadAt, updatedAt: new Date() })
         .where(eq(chatGitHubReleaseIntents.id, intent.id));
       const [current] = generation ? await tx.select().from(chatGitHubReleases).where(eq(chatGitHubReleases.id, generation.id)) : [];
       if (outcome === "rejected") {
