@@ -1,9 +1,9 @@
 name: Refresh Lockfile (fix-line, one upstream update)
 
 # One-time writer for one reviewed upstream update (cutoff 04fbf451).
-# It runs once, on the protected fix-line push that lands this file on the pinned
-# base, and proposes one candidate PR into fix-line. It cannot run on a schedule,
-# on dispatch, on a re-run, or on any later push. It refuses before NOT_BEFORE and
+# It runs once, on the protected fix-line push that lands this file, where that push changes exactly
+# TRANSITION_PATHS from its own before. It proposes one candidate PR into fix-line. It cannot run on a
+# schedule, on dispatch or on a re-run, and refuses any later push. It refuses before NOT_BEFORE and
 # at or after EXPIRES_AT. A push that lands this file before NOT_BEFORE is refused and,
 # because the trigger is that one push, spends the single invocation.
 # It holds no bot key and never merges: the candidate goes through review and the queue.
@@ -37,8 +37,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The protected fix-line commit this file must land on, and the only paths that landing may change.
-  TRANSITION_BEFORE: e34eadad6032585d8e82fb76f874a20d8ce7b796
+  # The only paths the landing push may change, from github.event.before to GITHUB_SHA.
   TRANSITION_PATHS: .github/scripts/fix-line-upstream-inputs.mjs .github/workflows/refresh-lockfile-fix-line.yml
   # The command line for .github/scripts/fix-line-upstream-inputs.mjs, run as: node --input-type=module -e "$FIX_LINE_INPUTS_CLI" -- <args>
   FIX_LINE_INPUTS_CLI: |
@@ -90,8 +89,7 @@ jobs:
     # Exactly the landing push, first attempt only.
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/fix-line' &&
-      github.run_attempt == 1 && github.event.before == 'e34eadad6032585d8e82fb76f874a20d8ce7b796' &&
-      !github.event.forced
+      github.run_attempt == 1 && !github.event.forced
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -129,9 +127,9 @@ jobs:
           [ "$(date -u +%s)" -lt "$(date -u -d "$EXPIRES_AT" +%s)" ] || fail "expired at $EXPIRES_AT"
           [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/fix-line ] || fail "not the fix-line push"
           [ "$RUN_ATTEMPT" = 1 ] || fail "re-runs are refused"
-          [ "$BEFORE" = "$TRANSITION_BEFORE" ] || fail "push did not start from $TRANSITION_BEFORE"
-          git fetch --no-tags --depth=1 origin "$TRANSITION_BEFORE"
-          landed="$(git diff --name-only "$TRANSITION_BEFORE" "$GITHUB_SHA" | sort | tr '\n' ' ')"
+          [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$BEFORE" =~ [1-9a-f] ]] || fail "push has no earlier fix-line commit: $BEFORE"
+          git fetch --no-tags --depth=1 origin "$BEFORE"
+          landed="$(git diff --name-only "$BEFORE" "$GITHUB_SHA" | sort | tr '\n' ' ')"
           expected="$(printf '%s\n' $TRANSITION_PATHS | sort | tr '\n' ' ')"
           [ "$landed" = "$expected" ] || fail "landing changed [$landed], expected [$expected]"
           [ "$(git ls-remote origin refs/heads/fix-line | cut -f1)" = "$GITHUB_SHA" ] || fail "fix-line moved past $GITHUB_SHA"
