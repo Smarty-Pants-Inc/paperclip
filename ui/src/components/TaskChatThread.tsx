@@ -2625,6 +2625,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Run membership does not mean a turn draws this reply: a resumed run's
       // transcript may contain only its newest turn. Dedupe after assembling
       // the turns, by the saved replies actually selected as their finals.
+      // The live or settling runner lane draws its final from the transcript, which selects no saved
+      // reply: keep the just-saved copy of that same final out of the backbone (#26311). Only an
+      // identical text is that copy; a resumed run's earlier replies differ and stay.
+      if (heldPaperclipRunnerRunId && heldPaperclipRunnerFinalText &&
+        normalizedMessageText(comment.body) === normalizedMessageText(heldPaperclipRunnerFinalText) &&
+        isRunnerResponseComment({ comment, runId: heldPaperclipRunnerRunId, runStartedAtMs: tailOwnerStartedAtMs,
+          finalText: heldPaperclipRunnerFinalText })) return;
       if (
         comment.origin === "fast_response" &&
         comment.fastResponseSourceCommentId &&
@@ -2871,6 +2878,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     steeringAnchorByCommentId,
     replyPlacementByCommentId,
     returnedCommentIds,
+    heldPaperclipRunnerRunId,
+    heldPaperclipRunnerFinalText,
+    tailOwnerStartedAtMs,
   ]);
 
   const legacyTimelineAnchorsByRun = useMemo(() => {
