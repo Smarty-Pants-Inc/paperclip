@@ -3019,6 +3019,9 @@ export async function buildPaperclipWakePayload(input: {
     interactionKind,
     interactionStatus,
     interactionId,
+    // Answers a Stop held that this run adopted: the resumed prompt carries them (native-continuation.ts).
+    ...(Array.isArray(input.contextSnapshot.stopHeldAnswerIds) ? { stopHeldAnswerIds: input.contextSnapshot.stopHeldAnswerIds
+      .filter((id): id is string => typeof id === "string") } : {}),
     sourceRunId: readNonEmptyString(input.contextSnapshot.sourceRunId),
     externalChatQuestionResponse: externalChatProvider
       ? (input.contextSnapshot[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ?? null)

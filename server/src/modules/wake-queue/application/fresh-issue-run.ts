@@ -129,15 +129,14 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const commentScope = canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId)
       ? { kind: "all" as const }
       : exactWakeId ? { kind: "exact" as const, wakeId: exactWakeId } : null;
-    // A person's own Send or Continue (never an automatic or system wake, never another answer) adopts the answers
-    // their Stop held, so each is acted on once, by this run.
-    const liftsStopHold = receipt.requestedByActorType === "user" && source !== "automation" &&
-      !isInteractionResolutionWakePayload(parseObject(payload));
+    // Only a person's own wake can adopt the answers their Stop held: never another answer, never an automatic or
+    // system wake. Which of those lift the hold is verified once a held answer is found (below).
+    const personWake = receipt.requestedByActorType === "user" && !isInteractionResolutionWakePayload(parseObject(payload));
     const readCandidates = () => store.readCommentCandidates({
       issueId: issue.id,
       agentId,
       handoffRunId,
-      receiptScope: commentScope ?? (liftsStopHold ? { kind: "all" } : null),
+      receiptScope: commentScope ?? (personWake ? { kind: "all" } : null),
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
       ...(input.conversationResetCommentId ? { conversationResetCommentId: input.conversationResetCommentId } : {}),
     });
@@ -152,7 +151,14 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
-    const heldAnswers = liftsStopHold ? candidates.filter(wake => isPersonStopHeldAnswer(wake.payload)) : [];
+    // The person's explicit Continue (a server-verified manual wake or Task Retry) or their own comment on this task
+    // (whatever the comment wake's source) adopts the held answers, so each is acted on once, by this run.
+    const held = personWake ? candidates.filter(wake => isPersonStopHeldAnswer(wake.payload)) : [];
+    const wakeCommentId = readNonEmptyString(contextSnapshot.wakeCommentId);
+    const liftsStopHold = held.length > 0 && (parseObject(payload).manualUserWake === true ||
+      Boolean(readNonEmptyString(contextSnapshot.taskRetryRequestId)) ||
+      (wakeCommentId !== null && (await store.readUndeliveredLegacyCommentIds(issue.id, agentId, [wakeCommentId])).length > 0));
+    const heldAnswers = liftsStopHold ? held : [];
     const adopted = candidates.filter((wake) => !heldAnswers.includes(wake) && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
       wake.id === input.boardRetryReceiptId || (commentScope !== null && isOrdinaryBoardComment(wake))));
@@ -180,6 +186,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
 
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();
+    // The run's resumed prompt carries these answers too (native-continuation.ts), not only its bootstrap context.
+    if (heldAnswers.length) contextSnapshot.stopHeldAnswerIds = heldAnswers.flatMap(wake => {
+      const id = readNonEmptyString(parseObject(wake.payload).interactionId);
+      return id ? [id] : [];
+    });
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
