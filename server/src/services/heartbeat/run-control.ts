@@ -240,6 +240,7 @@ export function providerResourceDispositionForTerminalRun(
   desired: ProviderResourceDisposition | undefined,
   status: string | null | undefined,
   errorCode?: string | null,
+  pauseStopped = false,
 ): ProviderResourceDisposition | undefined {
   // The provider process crashed on a signal while it resumed the saved
   // session. The cause can be the sandbox's machine, so the sandbox is always
@@ -248,7 +249,9 @@ export function providerResourceDispositionForTerminalRun(
   // run's durable error code, so it also holds after a server restart.
   if (errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && status !== "succeeded") return "stop_and_retain";
   if (desired !== "keep_running") return desired;
-  return status === "succeeded" ? desired : "stop_and_retain";
+  // A paused agent keeps no warm sandbox. A turn its pause let finish ends as
+  // succeeded, and its sandbox is stopped and kept now, not after the warm window.
+  return status === "succeeded" && !pauseStopped ? desired : "stop_and_retain";
 }
 
 export async function terminateHeartbeatRunProcess(input: {
@@ -429,10 +432,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     // Recovery can finish workspace copy-back outside the executor's finally.
     // Successful copy-back does not earn warm retention for a failed turn.
     const status = leaseOwnerRun?.status ?? input.status;
+    // Only a warm retention for a succeeded run can change on a pause: read the
+    // pause's marker for that case alone, without loading the run's result.
+    const pauseStopped = input.providerResourceDisposition === "keep_running" && status === "succeeded"
+      && (await db.select({ marked: sql<boolean>`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pauseStop'` })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)))[0]?.marked === true;
     let providerResourceDisposition = providerResourceDispositionForTerminalRun(
       input.providerResourceDisposition,
       status,
       leaseOwnerRun?.errorCode,
+      pauseStopped,
     );
     // The preparation owner proved the dispatch gate never opened. Do not
     // close the prior warm owner: runtime returns only reusable leases untouched.

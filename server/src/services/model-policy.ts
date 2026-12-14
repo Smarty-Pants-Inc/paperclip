@@ -7,11 +7,11 @@ import { HttpError, unprocessable } from "../errors.js";
  * read from a pinned copy of the shared table. The deployment supplies the file and its expected digest
  * (PAPERCLIP_MODEL_POLICY_FILE, PAPERCLIP_MODEL_POLICY_SHA256); Core holds no policy. With neither set there is no
  * policy; with either set, a copy that is missing, malformed or not that digest refuses everything (fail closed).
- * The digest is SHA-256 over canonical JSON {"version", "rows", "exceptions", "floors"} (sorted keys, compact, UTF-8);
+ * The digest is SHA-256 over canonical JSON {"version", "rows", "exceptions", "floors"} (sorted keys, compact, UTF-8).
  * Floors are required. The row is the agent's own (`v2_agents`, at most one row), else its role's at the point; none is refused. A pick
  * is admitted when the row allows it, of the assignee connection's `providerFamily` when the caller passes one the
  * table names, and it meets the floors; or when an unexpired recorded exception for that agent, role or class names
- * that model and level with an http(s) approval link. Nothing is inherited. A refusal names the allowed picks.
+ * that model and level (an import hire: also `import:` and its package key) with an http(s) approval link. Nothing is inherited. A refusal names the allowed picks.
  */
 export type ModelPolicyPoint = "hire" | "task_create" | "task_reassign";
 type Pick = { model: string; thinking: string; provider_family: string };
@@ -168,10 +168,14 @@ function matchingException(policy: ModelPolicy, row: Row, subjects: string[], mo
 export function assertModelPolicy(policy: ModelPolicy, request: {
   point: ModelPolicyPoint; role: string | null | undefined; agentId?: string | null; model: unknown; thinking: unknown; now?: Date;
   adapterModelId?: boolean; thinkingField?: string; providerFamily?: string | null;
+  /** An import hire's package key: adds the exact subject `import:KEY`, dropped if it names a row's class or role. */
+  packageKey?: string | null;
 }): void {
   const role = named(request.role) ? request.role.trim() : "";
   const agentId = named(request.agentId) ? request.agentId.trim() : "";
   const family = ["openai", "anthropic"].includes(request.providerFamily ?? "") ? request.providerFamily : null;
+  const subject = named(request.packageKey) ? `import:${request.packageKey}` : "";
+  const packageKey = subject && !policy.rows.some(entry => [entry.class, ...entry.v1_roles, ...entry.v2_roles].includes(subject)) ? subject : "";
   // The agent first (an existing agent named in v2_agents), then its role at this point.
   const agentRows = agentId ? policy.rows.filter(entry => entry.v2_agents.includes(agentId)) : [];
   const row = agentRows.length === 1 ? agentRows[0]
@@ -201,7 +205,7 @@ export function assertModelPolicy(policy: ModelPolicy, request: {
   if (!row) throw refuse(`No policy row holds agent ${JSON.stringify(agentId || null)} or role ${JSON.stringify(role)} at ${request.point}; an unmapped agent and role are refused.`);
   if (!aboveFloor(policy, model, thinking)) throw refuse(`${model} at ${thinking} is below the policy's floor or not a policy level.`);
   if (servable.some(pick => pick.model === model && pick.thinking === thinking)) return;
-  if (matchingException(policy, row, [agentId, role].filter(Boolean), model, thinking, request.now ?? new Date())) return;
+  if (matchingException(policy, row, [agentId, packageKey, role].filter(Boolean), model, thinking, request.now ?? new Date())) return;
   const other = row.allowed.find(pick => pick.model === model && pick.thinking === thinking);
   if (other) throw refuse(`${model} at ${thinking} is for the ${other.provider_family} provider; this assignee's AI connection is ${family}, which cannot run it.`);
   throw refuse(`${model} at ${thinking} is not allowed for row ${row.class}, and no unexpired recorded exception for this agent, role or class names it.`);

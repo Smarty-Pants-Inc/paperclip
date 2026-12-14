@@ -5,7 +5,7 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { workspaceOperations } from "@paperclipai/db";
+import { issues, workspaceOperations } from "@paperclipai/db";
 import type { WorkspaceOperation, WorkspaceOperationPhase, WorkspaceOperationStatus } from "@paperclipai/shared";
 import { asc, desc, eq, gte, inArray, isNull, lt, or, and } from "drizzle-orm";
 import { conflict, notFound } from "../errors.js";
@@ -600,6 +600,10 @@ export function workspaceOperationService(db: Db) {
           async function writeState<T>(write: (database: Db) => Promise<T>): Promise<T> {
             if (recordInput.phase !== "workspace_finalize" || (!input.heartbeatRunId && !executionWorkspaceId && !input.issueId)) return write(db);
             return retryTransientLockContention(() => db.transaction(async tx => {
+              // The row's foreign keys lock its run before its task. Take the task first, so a
+              // finalize keeps the task -> run order that execution recovery holds both in.
+              if (input.issueId) await tx.select({ id: issues.id }).from(issues)
+                .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("key share");
               if (executionWorkspaceId) await notifyTerminalWorkspaceWork(tx, `workspace:${executionWorkspaceId}`);
               else if (input.issueId) await notifyTerminalWorkspaceWork(tx, `issue:${input.issueId}`);
               if (!input.heartbeatRunId) {
