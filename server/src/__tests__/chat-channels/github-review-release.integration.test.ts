@@ -251,10 +251,12 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
   }
 
   describe("GitHub review release step", () => {
-    it("lets only the lowest-numbered open PR on a head write Paperclip Review results on it", async () => {
+    it("lets only the PR that holds a head's claim write Paperclip Review results on it", async () => {
       const f = await releaseFixture();
       f.github.addPull(417, f.head);
       // PR 417 publishes first through the real path, which takes the head's claim before its write.
+      // The claim goes to the first PR that writes. Which PR on the head may release is decided later,
+      // by the lowest open PR number (see the next case).
       await expect(f.publishPass(f.head, "pass-417", 5, await f.reviewTaskFor(417))).resolves.toMatchObject({ status: "processed" });
       expect(await f.claims()).toEqual([[417, f.head, "open"]]);
       const owned = f.github.runs.map(run => run.id);
@@ -422,7 +424,7 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
       expect(f.github.runs.filter(run => run.name === "review/handoff")).toHaveLength(1);
     });
 
-    it("treats GitHub 408 and 429 as not sent: the send is retried later and nothing is withdrawn", async () => {
+    it("treats GitHub 408 and 429 as not sent: the write is sent again and nothing is withdrawn", async () => {
       const f = await releaseFixture({ readyMarks: false });
       f.github.fail((method, url, body) => body?.name === "review/released",
         () => Response.json({ message: "secondary rate limit" }, { status: 429 }));
