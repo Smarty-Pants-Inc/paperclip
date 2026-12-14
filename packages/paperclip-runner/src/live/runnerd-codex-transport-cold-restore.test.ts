@@ -175,6 +175,10 @@ it("cold resume reuses fresh run.attach snapshot across thread/read and thread/t
     });
     const read = await resumed.transport.request("thread/read", { threadId: thread.id, includeTurns: false });
     expect(read.thread).toMatchObject({ id: thread.id, sessionId: thread.sessionId, turns: [] });
+    // Let run.attach's own outbox events (session.resumed, session.capabilities.updated,
+    // run.attached, provider_startup_ownership) commit between thread/read and thread/turns/list,
+    // matching the driver's awaited ownership write on real boxes.
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
     const turns = await resumed.transport.request("thread/turns/list", {
       threadId: thread.id,
       sortDirection: "asc",

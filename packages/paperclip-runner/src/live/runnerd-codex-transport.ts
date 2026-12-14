@@ -4842,13 +4842,32 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     if (method === "thread/turns/list" || method === "thread/items/list") {
       if (params.threadId !== this.#threadId) throw new Error("codex_history_identity_mismatch");
+      const hasInterveningTurnProgress = (sinceSourceSeq: number): boolean => {
+        const committed = this.#core?.store.state.committedEvents ?? [];
+        for (let index = committed.length - 1; index >= 0; index -= 1) {
+          const event = committed[index]!;
+          if (event.sourceSeq <= sinceSourceSeq) break;
+          if (
+            event.eventType === "turn.started" ||
+            event.eventType === "turn.completed" ||
+            event.eventType === "turn.failed" ||
+            event.eventType === "turn.cancelled" ||
+            event.eventType === "turn.interrupted" ||
+            event.eventType === "run.terminal" ||
+            event.eventType === "session.closed" ||
+            event.eventType === "session.destroyed"
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
       let turns: Array<Record<string, unknown>>;
       if (
         method === "thread/turns/list" &&
         this.#freshRecoveryThreadRead !== null &&
         this.#freshRecoveryThreadRead.threadId === this.#threadId &&
-        (this.#core?.store.state.committedEvents.at(-1)?.sourceSeq ?? 0) ===
-          this.#freshRecoveryThreadRead.highestSourceSeq
+        !hasInterveningTurnProgress(this.#freshRecoveryThreadRead.highestSourceSeq)
       ) {
         turns = this.#freshRecoveryThreadRead.turns;
         this.#freshRecoveryThreadRead = null;
