@@ -40,7 +40,7 @@ const validateLinks = (links: Map<string, string>) => {
     }
   }
 };
-const boundedArchive = (limit = MAX_NATIVE_HARNESS_OBJECT_BYTES) => {
+export const boundedNativeHarnessArchive = (limit = MAX_NATIVE_HARNESS_OBJECT_BYTES) => {
   let bytes = 0;
   return new Transform({ transform(chunk, _encoding, callback) {
     bytes += chunk.length;
@@ -55,7 +55,7 @@ export async function captureNativeHarnessArchive(root: string, target: string, 
   if (!(await readNativeHarnessBackupSourceInput(() => lstat(root))).isDirectory()) throw fail();
   const archive = tar.pack();
   let outputFailure: unknown;
-  const output = pipeline(archive, boundedArchive(maxArchiveBytes), createWriteStream(target, { flags: "wx", mode: 0o600 }), { signal });
+  const output = pipeline(archive, boundedNativeHarnessArchive(maxArchiveBytes), createWriteStream(target, { flags: "wx", mode: 0o600 }), { signal });
   void output.catch(error => { outputFailure = error; });
   let count = 0, bytes = 0;
   const links = new Map<string, string>();
@@ -100,40 +100,67 @@ export async function captureNativeHarnessArchive(root: string, target: string, 
   }
 }
 
-export async function restoreNativeHarnessArchive(source: string, target: string, signal?: AbortSignal) {
-  await mkdir(target, { mode: 0o700 });
-  const archive = tar.extract(), names = new Set<string>(), links = new Map<string, string>();
-  const directories: Array<{ path: string; mode: number }> = [], directoryNames = new Set<string>();
+/**
+ * The per-entry rules every reader of a harness archive applies: safe unique
+ * names within the entry and byte bounds, parent before child, only directory,
+ * file and symlink entries, empty directory and link bodies, safe link targets,
+ * a manifest, and no path through a link. Restore and the session export share
+ * it; each reader keeps its own writes. Call `entry` for every header in order
+ * before acting on it, and `finish` once the archive ends.
+ */
+export function nativeHarnessArchiveGuard() {
+  const names = new Set<string>(), links = new Map<string, string>(), directoryNames = new Set<string>();
   let bytes = 0;
-  archive.on("entry", (header, body, next) => {
-    body.on("error", () => undefined);
-    void (async () => {
+  return {
+    entry(header: tar.Headers, signal?: AbortSignal) {
       signal?.throwIfAborted();
       const name = header.type === "directory" ? header.name.replace(/\/$/u, "") : header.name;
       if (!safeName(name) || names.has(name) || names.size >= MAX_NATIVE_HARNESS_ENTRIES
         || !["directory", "file", "symlink"].includes(header.type ?? "") || !Number.isSafeInteger(header.size ?? 0)
         || (header.size ?? 0) < 0 || (bytes += header.size ?? 0) > MAX_NATIVE_HARNESS_BYTES) throw fail();
       names.add(name);
-      const file = join(target, name), mode = (header.mode ?? 0o600) & 0o777;
       const parent = posix.dirname(name);
       if (parent !== "." && !directoryNames.has(parent)) throw fail();
       if (header.type === "directory") {
         if (header.size) throw fail();
-        await mkdir(file, { mode: 0o700 }); directories.push({ path: file, mode }); directoryNames.add(name);
-        for await (const _ of body) throw fail();
+        directoryNames.add(name);
       } else if (header.type === "symlink") {
         if (header.size || !header.linkname || !safeLink(name, header.linkname)) throw fail();
         links.set(name, header.linkname);
-        await symlink(header.linkname, file);
-        for await (const _ of body) throw fail();
+      }
+      return name;
+    },
+    /** A directory or link entry carries no body. */
+    async empty(body: AsyncIterable<unknown>) { for await (const _ of body) throw fail(); },
+    finish() {
+      if (!names.has("manifest.json")) throw fail();
+      validateLinks(links);
+    },
+  };
+}
+
+export async function restoreNativeHarnessArchive(source: string, target: string, signal?: AbortSignal) {
+  await mkdir(target, { mode: 0o700 });
+  const archive = tar.extract(), guard = nativeHarnessArchiveGuard();
+  const directories: Array<{ path: string; mode: number }> = [];
+  archive.on("entry", (header, body, next) => {
+    body.on("error", () => undefined);
+    void (async () => {
+      const name = guard.entry(header, signal);
+      const file = join(target, name), mode = (header.mode ?? 0o600) & 0o777;
+      if (header.type === "directory") {
+        await mkdir(file, { mode: 0o700 }); directories.push({ path: file, mode });
+        await guard.empty(body);
+      } else if (header.type === "symlink") {
+        await symlink(header.linkname!, file);
+        await guard.empty(body);
       } else {
         await pipeline(body, createWriteStream(file, { flags: "wx", mode }), { signal });
         await chmod(file, mode);
       }
     })().then(() => next(), error => archive.destroy(error as Error));
   });
-  await pipeline(createReadStream(source), boundedArchive(), archive, { signal });
-  if (!names.has("manifest.json")) throw fail();
-  validateLinks(links);
+  await pipeline(createReadStream(source), boundedNativeHarnessArchive(), archive, { signal });
+  guard.finish();
   for (const directory of directories.reverse()) await chmod(directory.path, directory.mode);
 }
