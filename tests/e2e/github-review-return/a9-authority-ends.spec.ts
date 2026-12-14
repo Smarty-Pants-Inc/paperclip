@@ -52,8 +52,9 @@ test.describe("A9: opt-in and authority changes end open returns", () => {
       await api(`/chat-endpoints/${s.endpointId}/resources`, { resources: resources.map((r: any) => ({ id: r.id, enabled: true })) }, "PUT");
     } },
     { name: "reconnected with a rotated key", apply: async (s) => {
+      // A configured connection repairs its credentials through the reconnect flow; configure refuses it.
       const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-      await api(`/chat-endpoints/${s.endpointId}/setup`, { action: "configure", credentials: { appId: String(s.k.APP_ID), privateKey } });
+      await api(`/chat-endpoints/${s.endpointId}/setup`, { action: "reconnect", credentials: { appId: String(s.k.APP_ID), privateKey } });
     } },
     { name: "requester's access revoked", apply: async (s) => { await api(`/chat-endpoints/${s.endpointId}/principals/${s.principalId}/link`, undefined, "DELETE"); } },
   ];
