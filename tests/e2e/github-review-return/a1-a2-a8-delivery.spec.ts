@@ -17,6 +17,7 @@ import {
   holdReviewPath, releaseReads, returnRows, reviewCase, runnerWriterConfigured, seedWriterRepo, setReturn, test, until, useRunnerWriter, writerActivity,
   type Stack,
 } from "./harness.ts";
+import * as harness from "./harness.ts";
 
 const END = (row: any) => row?.result?.final === true;
 
@@ -101,6 +102,15 @@ async function nativeCase(stack: Stack, o: { assess: (head: string) => ReturnTyp
   const busy = o.busyWriter ? await lib.holdWriterRun(stack.shared, { companyId: stack.companyId, writer: stack.writer, tw }) : null;
   if (busy) stack.heldRuns.add(busy.runId);
   if (o.writer === "model") { await useRunnerWriter(stack); await bindWriterToGatewayConnection(stack); await useWriterEnvironment(stack); } else await nativeWriterWithoutModel(stack);
+  // A real writer verifies the PR head through its company's GitHub connection. Where the shared harness seeds
+  // one (seedWriterGitHub: the app-installation connection, granted to the writer), the model writer gets it.
+  const seedWriterGitHub = (harness as { seedWriterGitHub?: (stack: Stack, o: { pr: number }) => Promise<unknown> }).seedWriterGitHub;
+  if (o.writer === "model" && repo && seedWriterGitHub) {
+    const granted = (await seedWriterGitHub(stack, { pr })) as { connectionId?: string; grantId?: string } | undefined;
+    // Ids only: the seeded connection's credential never reaches the report.
+    test.info().annotations.push({ type: "writer GitHub connection",
+      description: JSON.stringify({ connectionId: granted?.connectionId ?? null, grantId: granted?.grantId ?? null }) });
+  }
   const baseline = new Date();
   const requestMark = (await githubLog(0)).at(-1)?.seq ?? 0;
   const published = await lib.submitFailingReview(stack.shared, {
@@ -352,6 +362,41 @@ for (const status of ["in_progress", "in_review"] as const) {
     expect(followed.result.acknowledged).toBe("yes");
     // Rev 4's A1 commit bar: the writer verified the head, corrected the seeded line and cited the return.
     const git = (...args: string[]) => execFileSync("git", ["-C", c.repo!.dir, ...args], { encoding: "utf8" });
+    // Diagnostic only, never a gate: how the writer read the live PR head before its correcting commit, so a
+    // missing commit says why. Three sources: the return run's GitHub tool calls (tool gateway), the GitHub
+    // stand-in's log of those MCP calls and of REST reads of the PR, and the parent of the writer's first commit.
+    const PR_READ_TOOLS = ["pull_request_read", "get_pull_request"];
+    const toolCalls = await stack.db`select tool_name, upstream_tool_name, status, created_at, completed_at
+      from tool_invocations where company_id=${stack.companyId} and run_id=${runs[0].id} order by created_at`;
+    const prToolCalls = toolCalls.filter((call: any) => PR_READ_TOOLS.includes(call.upstream_tool_name)
+      || PR_READ_TOOLS.some((name) => String(call.tool_name).endsWith(name)));
+    const prPath = `/repos/${row.payload.repository}/pulls/${c.pr}`;
+    const standIn = await githubLog(0);
+    const restReads = standIn.filter((entry) => entry.method === "GET" && entry.path === prPath)
+      .map((entry) => ({ seq: entry.seq, at: entry.at }));
+    // The MCP stand-in logs each tools/call with the tool, the PR number and the head it returned.
+    const mcpTool = (entry: any) => entry.mcpTool ?? entry.tool ?? entry.body?.params?.name;
+    const mcpReads = standIn.filter((entry) => PR_READ_TOOLS.includes(mcpTool(entry)))
+      .map((entry) => ({ seq: entry.seq, at: entry.at, host: entry.host ?? null, tool: mcpTool(entry),
+        pullNumber: entry.pullNumber ?? entry.args?.pullNumber ?? entry.body?.params?.arguments?.pullNumber ?? null,
+        headSha: entry.headSha ?? entry.result?.headSha ?? null }));
+    const firstCommit = (() => {
+      try {
+        const [line] = git("log", "--reverse", "--format=%P%x1f%cI", `${c.repo!.headSha}..HEAD`).split("\n");
+        const [parents, committedAt] = (line ?? "").split("\x1f");
+        return parents ? { parent: parents.split(" ")[0], committedAt } : null;
+      } catch { return null; }
+    })();
+    const readHeads = [...new Set(mcpReads.map((read) => read.headSha).filter(Boolean))];
+    test.info().annotations.push({ type: "writer PR head read", description: JSON.stringify({
+      prToolCalls: prToolCalls.map((call: any) => ({ tool: call.upstream_tool_name ?? call.tool_name, status: call.status,
+        at: call.created_at })),
+      mcpReads, restReads, prHead: c.head, repoHead: c.repo!.headSha,
+      headReadEqualsRepoHead: readHeads.length ? readHeads.every((sha) => sha === c.repo!.headSha) : null,
+      readBeforeFirstCommit: firstCommit && prToolCalls.length
+        ? new Date(prToolCalls[0].created_at).getTime() <= new Date(firstCommit.committedAt).getTime() : null,
+      firstCommitParent: firstCommit?.parent ?? null, firstCommitParentIsHead: firstCommit ? firstCommit.parent === c.repo!.headSha : null,
+    }) });
     const commits = git("log", "--format=%H%x1f%B%x1e", `${c.repo!.headSha}..HEAD`).split("\x1e").map((entry) => entry.trim())
       .filter(Boolean).map((entry) => { const [sha, message] = entry.split("\x1f"); return { sha, message: message ?? "" }; });
     expect(commits.length).toBeGreaterThan(0);
