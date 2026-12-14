@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
   agents,
@@ -6,6 +6,7 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issues,
+  issueThreadInteractions,
   nativeRunFinalizations,
   statusDecisions,
   type Db,
@@ -817,4 +818,32 @@ export async function loadWaitingOnOpenSubtasks(
       sql`${issues.status} not in ('done', 'cancelled')`,
     ));
   return new Set(rows.flatMap((row) => (row.parentId ? [row.parentId] : [])));
+}
+
+/**
+ * Stopped runs whose wake delivered a person's accepted card that no later run
+ * has delivered. A Stop returns a message to its author's draft, but an
+ * accepted card has no draft: its acceptance stays owed, and only the person's
+ * Retry may deliver it (a Stop is never replayed automatically).
+ */
+export async function loadOwedAcceptedCardRunIds(db: Db, companyId: string,
+  runs: readonly { id: string; status: string }[]): Promise<Set<string>> {
+  const ids = runs.filter(run => run.status === "cancelled").map(run => run.id);
+  if (!ids.length) return new Set();
+  const delivered = alias(heartbeatRuns, "accepted_card_delivered");
+  const rows = await db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(issueThreadInteractions, and(
+      eq(issueThreadInteractions.companyId, heartbeatRuns.companyId),
+      sql`${issueThreadInteractions.id}::text = ${heartbeatRuns.contextSnapshot}->>'interactionId'`,
+      sql`${issueThreadInteractions.issueId}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`,
+      inArray(issueThreadInteractions.status, ["accepted", "answered"]),
+      inArray(issueThreadInteractions.continuationPolicy, ["wake_assignee", "wake_assignee_on_accept"])))
+    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, ids),
+      eq(heartbeatRuns.status, "cancelled"),
+      notExists(db.select({ id: delivered.id }).from(delivered).where(and(
+        eq(delivered.companyId, heartbeatRuns.companyId), eq(delivered.agentId, heartbeatRuns.agentId),
+        eq(delivered.status, "succeeded"),
+        sql`${delivered.contextSnapshot}->>'issueId' = ${heartbeatRuns.contextSnapshot}->>'issueId'`,
+        sql`${delivered.contextSnapshot}->>'interactionId' = ${heartbeatRuns.contextSnapshot}->>'interactionId'`)))));
+  return new Set(rows.map(row => row.runId));
 }
