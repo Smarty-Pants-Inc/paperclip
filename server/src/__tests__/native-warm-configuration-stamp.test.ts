@@ -201,7 +201,19 @@ describeDatabase("warm conversation configuration stamp", () => {
       expect({ name, ...await readNativeConfigurationStampParts(db, withLease) })
         .toMatchObject({ name, stamp: null, failedGates: ["leaseLive"] });
     }
-    await db.update(environmentLeases).set(warm as never).where(eq(environmentLeases.id, lease.id));
+    // A stored deadline that passed still holds while the provider attests a renewal for the
+    // row's own run (Boat does not write its TTL refreshes back).
+    const [held] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded",
+      runtimeMode: "native", nativeIssueId: f.issue.id }).returning();
+    const renewed = (runId: string, until: number) => ({ ...warm, heartbeatRunId: held.id, expiresAt: new Date(Date.now() - 1_000),
+      metadata: { agentId: f.agentId, runLeaseRenewal: { runId, until } } });
+    await db.update(environmentLeases).set(renewed(held.id, Date.now() + 600_000) as never).where(eq(environmentLeases.id, lease.id));
+    expect(await readNativeConfigurationStamp(db, withLease)).toBe(live);
+    for (const [runId, until] of [[randomUUID(), Date.now() + 600_000], [held.id, Date.now() - 1_000]] as const) {
+      await db.update(environmentLeases).set(renewed(runId, until) as never).where(eq(environmentLeases.id, lease.id));
+      expect(await readNativeConfigurationStamp(db, withLease)).toBeNull();
+    }
+    await db.update(environmentLeases).set({ ...warm, heartbeatRunId: null } as never).where(eq(environmentLeases.id, lease.id));
     expect(await readNativeConfigurationStamp(db, withLease)).toBe(live);
     expect(await readNativeConfigurationStamp(db, { ...f.scope, leaseId: randomUUID() })).toBeNull();
   });

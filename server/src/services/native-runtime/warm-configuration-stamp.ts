@@ -174,8 +174,13 @@ function partsQuery(scope: NativeConfigurationStampScope) {
           and not jsonb_exists_any(coalesce(l.metadata, '{}'::jsonb), array[${SANDBOX_STOP_AND_RETAIN_KEY},
             ${NATIVE_WORKSPACE_EXPORT_RESUME_KEY}, ${ORPHANED_SANDBOX_RECOVERY_KEY}]::text[])
           and coalesce(l.metadata->>'pendingCleanupInFlight', 'false') <> 'true'
-          -- The stored deadline: a renewal that is not written back fails this gate (full path).
-          and (l.expires_at is null or l.expires_at > now()))`} as "leaseLive",
+          -- The stored deadline, unless the provider attests a renewal for the row's own run
+          -- (providerRenewsLeaseForRun, environment-run-orchestrator.ts:251-255): Boat's TTL
+          -- refreshes are not written back to expires_at.
+          and (l.expires_at is null or l.expires_at > now()
+            or (l.metadata->'runLeaseRenewal'->>'runId' = l.heartbeat_run_id::text
+              and jsonb_typeof(l.metadata->'runLeaseRenewal'->'until') = 'number'
+              and (l.metadata->'runLeaseRenewal'->>'until')::numeric > extract(epoch from clock_timestamp()) * 1000)))`} as "leaseLive",
       -- No other run has published this conversation's session since the warm entry's run.
       ${scope.priorRunId === undefined ? sql`true` : sql`exists(select 1 from agent_task_sessions t
         where t.company_id = ${companyId} and t.agent_id = ${agentId} and t.task_key = ${issueId}
