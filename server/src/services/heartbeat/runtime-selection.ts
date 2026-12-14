@@ -31,6 +31,7 @@ import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt
 import type { CaseExecutionContext } from "../case-context.js";
 import type { buildExecutionContinuation } from "../execution-continuation.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
+import { agentInstructionsService } from "../agent-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -980,9 +981,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const replayed = input.session.skillVersionsReplayed ?? [];
       const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
-      // The same authority for an instructions edit.
-      const allowPiInstructionChange = input.session.instructionsReplayed === true && taskResumeSessionId !== null
-        && requestedNativeSessionId === taskResumeSessionId;
+      // The same authority for an instructions edit. The saved conversation holds the
+      // text it began with, so a kept session also needs the current text in its next
+      // turn; without it the session is not kept.
+      const instructionsUpdateNotice = input.session.instructionsReplayed === true && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId
+        ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
+        : null;
+      const allowPiInstructionChange = instructionsUpdateNotice !== null;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         allowPiSkillVersionChange,
         allowPiInstructionChange,
@@ -1001,6 +1007,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       if (allowPiSkillVersionChange && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
         nominateKeptSkillVersions(input.session.configFreshness, replayed, nativeResumeCheckpoint.providerSessionId);
+      }
+      // Deliver the changed instructions once, in this turn: the session's saved
+      // fingerprint takes the new instructions when this run settles.
+      if (instructionsUpdateNotice !== null && nativeResumeCheckpoint
+        && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
+        context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: instructionsUpdateNotice };
+        nativeExecution = buildExecution({ normalizedSessionId: nativeExecutionWithCheckpoint.normalizedSessionId, resumedSession: true });
       }
       if (
         nativeSessionId !==
@@ -1319,4 +1332,41 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       .where(eq(heartbeatRuns.id, run.id)));
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+}
+
+/**
+ * The note that carries an edited instruction entry into a kept Pi conversation.
+ * The conversation holds the instructions it began with, so its next turn names
+ * the change and gives the whole current entry. Null when the entry cannot be read:
+ * then the session is not kept and a fresh one starts with the current text.
+ */
+async function readAgentInstructionsUpdateNotice(
+  db: Db,
+  agent: Parameters<ReturnType<typeof agentInstructionsService>["readFile"]>[0],
+  runtimeConfig: Record<string, unknown>,
+  agentHome: string | null,
+): Promise<string | null> {
+  try {
+    const current = { ...agent, adapterConfig: runtimeConfig };
+    const service = agentInstructionsService(db);
+    const { entryFile } = await service.getBundleLocation(current);
+    const file = await service.readFile(current, entryFile);
+    if (file.binary || typeof file.content !== "string") return null;
+    // A fence longer than any backtick run inside keeps the entry intact.
+    const longestRun = Math.max(0, ...[...file.content.matchAll(/`+/gu)].map((match) => match[0].length));
+    const fence = "`".repeat(Math.max(3, longestRun + 1));
+    return [
+      "## Agent instructions changed",
+      "",
+      "This is a Paperclip system notice, not a message from a person.",
+      `Your agent instructions changed since this conversation began. They now read as below (${entryFile}). Follow these instead of the earlier copy.`,
+      ...(agentHome ? [`Your agent directory (AGENT_HOME) for this turn is ${agentHome}; its ${entryFile} has this text.`] : []),
+      "",
+      `${fence}markdown`,
+      file.content,
+      fence,
+    ].join("\n");
+  } catch {
+    return null;
+  }
 }
