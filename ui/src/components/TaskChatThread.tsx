@@ -4701,7 +4701,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A steered message is already in this reply; the agent reads it after its current step.
       activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
         statusLineInputAt > toMs(statusLineRun.createdAt)
-        ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply" : "Message on its way"
+        ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
+          : statusLineFollowup?.deliveryPreview === "steer" ? "Sending into this reply…" : "Message on its way"
         : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
         ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
@@ -6103,7 +6104,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onAdd={handleThreadAdd}
                           modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
-                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog } : undefined}
+                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog,
+                              // With no queue yet the server has nothing to probe and says temporarily_unavailable,
+                              // but it steers a plain Send into this live reply by default (no countdown).
+                              steersByDefault: !queuedMessageAutoSteerDelayMs && (props.chatSteeringDisposition === "available" ||
+                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)) } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
