@@ -26,7 +26,7 @@ import {
   scheduleIssueDetailPaintMeasure,
   recordIssueDetailReadiness,
 } from "@/lib/issue-detail-performance";
-import { hasWorkspaceRestoreFailure, isVisibleRunReplyComment } from "@paperclipai/shared";
+import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
@@ -1465,7 +1465,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const byRun = new Map<string, typeof projectedComments>();
     for (const comment of projectedComments) {
       const runId = replyRunId(comment);
-      if (!runId || !isVisibleRunReplyComment(comment)) continue;
+      if (!runId || comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") continue;
       const owned = byRun.get(runId) ?? [];
       owned.push(comment);
       byRun.set(runId, owned);
