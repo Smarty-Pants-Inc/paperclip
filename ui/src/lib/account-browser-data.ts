@@ -1,0 +1,280 @@
+import { hashKey, type QueryClient } from "@tanstack/react-query";
+import { queryKeys } from "./queryKeys";
+import { DEVICE_STORAGE_KEYS } from "./device-storage";
+import { QUERY_CACHE_CLEARED, QUERY_CACHE_PREFIX, REVISION_PREFIX, revokeSavedReads } from "./persisted-query-cache";
+import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./staged-issue-files";
+
+/**
+ * Account data that the UI keeps in this browser: drafts, setup state, staged
+ * task files, the saved page cache and anything else a page writes to Web
+ * Storage. It must not outlive the account that wrote it.
+ *
+ * Sign-out clears it. Sign-out can also happen where this page cannot see it
+ * (another tab or site, another device, an expired session), so the account
+ * that owns the data is recorded too. When the server reports a different
+ * account, or no account, the data is cleared before the next account can
+ * read it.
+ *
+ * The rule fails closed: every Web Storage key is account data unless it is on
+ * `DEVICE_STORAGE_KEY_PREFIXES`. A key added later is cleared unless someone
+ * deliberately lists it there.
+ *
+ * Two owners are recorded, because the data lives in two scopes. The owner in
+ * `localStorage` covers data shared by every tab. The owner in
+ * `sessionStorage` covers this tab's own data, which another tab cannot reach
+ * and therefore cannot clear.
+ */
+export const BROWSER_DATA_OWNER_KEY = "paperclip:browser-data-owner";
+export const SIGNED_OUT_OWNER = "signed-out";
+
+/**
+ * Keys that are kept: the device keys each owner module registers in
+ * `device-storage.ts`, and this module's own bookkeeping. Everything else is
+ * cleared. The saved page cache is listed because it has its own revocation
+ * protocol, which `revokeSavedReads` follows.
+ */
+export const DEVICE_STORAGE_KEY_PREFIXES: readonly string[] = [
+  ...Object.values(DEVICE_STORAGE_KEYS),
+  BROWSER_DATA_OWNER_KEY,
+  STAGED_FILES_PENDING_DELETE_KEY,
+  QUERY_CACHE_PREFIX,
+  QUERY_CACHE_CLEARED,
+  REVISION_PREFIX,
+];
+
+type StorageName = "localStorage" | "sessionStorage";
+
+function storageArea(name: StorageName): Storage | null {
+  try { return typeof window === "undefined" ? null : window[name]; } catch { return null; }
+}
+
+export const isAccountStorageKey = (key: string) =>
+  !DEVICE_STORAGE_KEY_PREFIXES.some(prefix => key.startsWith(prefix));
+
+/**
+ * Recovery records are not drafts: each is this browser's only copy of
+ * something the user already submitted. They are a message Pi's Stop handed
+ * back (its comment is deleted once the copy exists), a comment send that is
+ * not confirmed yet, with its draft and uploaded attachments, and the keyed
+ * requests that resend themselves (`pending-send.ts`, the background queues,
+ * channel sends, a new task's upload receipts). Clearing one can lose the
+ * text, so it is kept for its verified owner: the account the server now
+ * reports keeps its records in place, and the account this browser recorded
+ * as leaving has them parked under its ID, out of every other account's
+ * reach, until the server reports that account again. A record of any other
+ * or unknown owner, and every ordinary draft, is cleared like the rest.
+ */
+const PARKED_RECOVERY_PREFIX = "paperclip:browser-data-recovery:v1:";
+const SUBMISSION_SUFFIX = ":submission:v1";
+const SUBMITTED_DRAFT_SUFFIXES = ["", ":attachments:v1", ":included-stopped:v1", SUBMISSION_SUFFIX];
+const STOPPED_RETURN = /^(.+):(?:stopped-comment:v1:[^:]*|stopped-order:v1)$/;
+const CHAT_DRAFT_OWNER = /^(?:paperclip:agent-chat-draft:recovered:)?paperclip:agent-chat-draft:[^:]+:([^:]+):[^:]+$/;
+const QUEUED_SEND_OWNER = /:queue:([^:]+)(?::request:[^:]*)?$/;
+const CHANNEL_SEND_PREFIX = "paperclip:board-send:v2:";
+const CREATE_UPLOAD_RECEIPTS_PREFIX = "paperclip:issue-draft:create-uploads:";
+
+function parseJson(raw: string | null): unknown {
+  try { return raw === null ? null : JSON.parse(raw); } catch { return null; }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+
+/** An agent chat draft key names its account; other draft keys are shared by every account. */
+const chatDraftOwner = (draftKey: string) => CHAT_DRAFT_OWNER.exec(draftKey)?.[1] ?? null;
+
+const parkedKey = (owner: string, key: string) => `${PARKED_RECOVERY_PREFIX}${JSON.stringify([owner, key])}`;
+
+function parkedEntry(key: string): [owner: string, key: string] | null {
+  if (!key.startsWith(PARKED_RECOVERY_PREFIX)) return null;
+  const entry = parseJson(key.slice(PARKED_RECOVERY_PREFIX.length));
+  return Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "string" ? [entry[0], entry[1]] : null;
+}
+
+/**
+ * The owner of one recovery record: an account ID, or `null` when only the
+ * owner recorded for this storage area can vouch for it. `undefined`: not a
+ * recovery record.
+ */
+function recoveryOwner(key: string, raw: string | null): string | null | undefined {
+  const parked = parkedEntry(key);
+  if (parked) return parked[0];
+  const stopped = STOPPED_RETURN.exec(key);
+  if (stopped) return chatDraftOwner(stopped[1]);
+  if (key.startsWith(CREATE_UPLOAD_RECEIPTS_PREFIX)) return null;
+  const value = parseJson(raw);
+  if (isRecord(value) && value.version === 1 && value.key === key && typeof value.idempotencyKey === "string") {
+    return key.slice(key.lastIndexOf(":") + 1);
+  }
+  const queued = QUEUED_SEND_OWNER.exec(key);
+  if (queued && (Array.isArray(value) || (isRecord(value) && typeof value.idempotencyKey === "string"))) return queued[1];
+  if (key.startsWith(CHANNEL_SEND_PREFIX) && isRecord(value) && typeof value.idempotencyKey === "string") {
+    const scope = parseJson(key.slice(CHANNEL_SEND_PREFIX.length));
+    return Array.isArray(scope) && typeof scope[0] === "string" ? scope[0] : undefined;
+  }
+  return undefined;
+}
+
+/** Recovery records among `keys`, with their owners. A send not confirmed yet keeps its whole draft. */
+function recoveryOwners(storage: Storage, keys: readonly string[]): Map<string, string | null> {
+  const owners = new Map<string, string | null>();
+  const present = new Set(keys);
+  for (const key of keys) {
+    const raw = storage.getItem(key);
+    const owner = recoveryOwner(key, raw);
+    if (owner !== undefined) owners.set(key, owner);
+    if (!key.endsWith(SUBMISSION_SUFFIX)) continue;
+    const draftKey = key.slice(0, -SUBMISSION_SUFFIX.length);
+    const submission = parseJson(raw);
+    if (!isRecord(submission) || submission.version !== 1 || submission.draftKey !== draftKey || typeof submission.attemptId !== "string") continue;
+    const submitter = typeof submission.requestOwner === "string" ? submission.requestOwner : chatDraftOwner(draftKey);
+    for (const suffix of SUBMITTED_DRAFT_SUFFIXES) {
+      if (present.has(draftKey + suffix)) owners.set(draftKey + suffix, submitter);
+    }
+  }
+  return owners;
+}
+
+const accountOwner = (owner: string | null) => owner && owner !== SIGNED_OUT_OWNER ? owner : null;
+
+/**
+ * Removes every account key from one storage area, except the recovery
+ * records of the account `leaving` it (the owner it recorded) and the account
+ * `arriving`. The arriving account's parked records come back.
+ */
+function clearAccountKeys(name: StorageName, leaving: string | null = null, arriving: string | null = null) {
+  const storage = storageArea(name);
+  if (!storage) return;
+  try {
+    // Read every key first: removal can reorder native Storage enumeration.
+    const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i))
+      .filter((key): key is string => key !== null && isAccountStorageKey(key));
+    const owners = recoveryOwners(storage, keys);
+    const from = accountOwner(leaving), to = accountOwner(arriving);
+    const returning: Array<[parked: string, key: string]> = [];
+    for (const key of keys) {
+      const found = owners.get(key);
+      const owner = found === null ? from : found;
+      const parked = parkedEntry(key);
+      if (owner && owner === to) {
+        if (parked) returning.push([key, parked[1]]);
+        continue;
+      }
+      if (owner && owner === from) {
+        if (parked) continue;
+        const value = storage.getItem(key);
+        storage.removeItem(key);
+        // A parking write refused by storage loses the copy rather than leaving it in reach.
+        try {
+          if (value !== null) storage.setItem(parkedKey(owner, key), value);
+        } catch { /* Storage full. */ }
+        continue;
+      }
+      storage.removeItem(key);
+    }
+    // After the sweep, so a record that returns cannot collide with one just cleared.
+    for (const [parked, key] of returning) {
+      try {
+        const value = storage.getItem(parked);
+        if (value === null || storage.getItem(key) !== null) continue;
+        storage.setItem(key, value);
+        storage.removeItem(parked);
+      } catch { /* Left parked: it returns on this account's next arrival. */ }
+    }
+  } catch {
+    // Storage can be unavailable (private windows). Nothing was saved then.
+  }
+}
+
+function read(name: StorageName, key: string): string | null {
+  try { return storageArea(name)?.getItem(key) ?? null; } catch { return null; }
+}
+
+function write(name: StorageName, key: string, value: string | null) {
+  try {
+    const storage = storageArea(name);
+    if (value === null) storage?.removeItem(key);
+    else storage?.setItem(key, value);
+  } catch { /* Storage unavailable. */ }
+}
+
+/**
+ * Clears the data every tab shares, keeping the saved pages of `keepUserId`.
+ * Web Storage is cleared, and the staged-file store's pending-delete marker
+ * written, before the first await, so callers can record the new owner right
+ * after calling this. An unconfirmed deletion is finished by the store's next
+ * open, before anything reads it.
+ */
+async function clearSharedAccountData(keepUserId: string | null, previousOwner: string | null): Promise<void> {
+  clearAccountKeys("localStorage", previousOwner, keepUserId);
+  revokeSavedReads(keepUserId, previousOwner && previousOwner !== SIGNED_OUT_OWNER ? [previousOwner] : []);
+  await deleteStagedIssueFileStore();
+}
+
+/** Sign-out: clears the account's browser data and records that no account owns it. */
+export async function clearBrowserDataForSignOut(): Promise<void> {
+  clearAccountKeys("sessionStorage", read("sessionStorage", BROWSER_DATA_OWNER_KEY), null);
+  write("sessionStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
+  const deleting = clearSharedAccountData(null, read("localStorage", BROWSER_DATA_OWNER_KEY));
+  write("localStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
+  await deleting;
+}
+
+/**
+ * Compares the account the server reports (`null` when signed out) with the
+ * accounts that own the stored data, and clears the data whose owner differs
+ * or is unknown. Data saved before any owner was recorded is unknown too: an
+ * earlier build may have left another account's drafts behind, so it is
+ * cleared rather than adopted. Each owner is written only after its data is
+ * cleared.
+ */
+export async function reconcileBrowserDataOwner(userId: string | null): Promise<void> {
+  const next = userId ?? SIGNED_OUT_OWNER;
+  const shared = read("localStorage", BROWSER_DATA_OWNER_KEY);
+  const tab = read("sessionStorage", BROWSER_DATA_OWNER_KEY);
+
+  if (tab !== next) clearAccountKeys("sessionStorage", tab, userId);
+  write("sessionStorage", BROWSER_DATA_OWNER_KEY, next);
+
+  if (shared === next) return;
+  const deleting = clearSharedAccountData(userId, shared);
+  write("localStorage", BROWSER_DATA_OWNER_KEY, next);
+  await deleting;
+}
+
+function sessionUserId(session: unknown): string | null {
+  if (!session || typeof session !== "object") return null;
+  const value = session as { user?: { id?: unknown } | null; session?: { userId?: unknown } | null };
+  const id = value.user?.id ?? value.session?.userId;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+/**
+ * Watches the session the server reports. Restored or locally written session
+ * data does not count: only a completed session read decides the owner. When
+ * another tab records a different owner, this tab clears its own data at
+ * once, because the other tab cannot reach it.
+ */
+export function startBrowserDataOwnerGuard(
+  client: QueryClient,
+  eventTarget: Window | null = typeof window === "undefined" ? null : window,
+): () => void {
+  const sessionHash = hashKey(queryKeys.auth.session);
+  const unsubscribe = client.getQueryCache().subscribe((event) => {
+    if (event.type !== "updated" || event.action.type !== "success" || event.action.manual) return;
+    if (hashKey(event.query.queryKey) !== sessionHash) return;
+    void reconcileBrowserDataOwner(sessionUserId(event.query.state.data));
+  });
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== BROWSER_DATA_OWNER_KEY || event.newValue === null) return;
+    const tab = read("sessionStorage", BROWSER_DATA_OWNER_KEY);
+    if (tab === event.newValue) return;
+    clearAccountKeys("sessionStorage", tab, event.newValue);
+    write("sessionStorage", BROWSER_DATA_OWNER_KEY, event.newValue);
+  };
+  eventTarget?.addEventListener("storage", onStorage);
+  return () => {
+    unsubscribe();
+    eventTarget?.removeEventListener("storage", onStorage);
+  };
+}
