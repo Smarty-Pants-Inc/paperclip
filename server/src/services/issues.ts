@@ -109,6 +109,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -12390,7 +12391,7 @@ export function issueService(db: Db) {
           await notifyChatInboundWakeNotices(tx, { companyId: receiptExisting.companyId });
           await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })
             .where(and(eq(agentWakeupRequests.companyId, receiptExisting.companyId),
-              eq(agentWakeupRequests.requestedByActorType, "user"),
+              eq(agentWakeupRequests.requestedByActorType, "user"), notStopHeldAnswer,
               sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId') = ${id}`));

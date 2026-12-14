@@ -6,7 +6,7 @@ import {
   withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { PERSON_STOP_ANSWER_HOLD } from "../../../lib/person-stop-answer-hold.js";
+import { isPersonStopHeldAnswer, usersWithStopHeldAnswers } from "../../../lib/person-stop-answer-hold.js";
 import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
@@ -34,10 +34,13 @@ type SaveWakeReceipt =
 
 type DeferredCommentCandidate = {
   id: string;
+  requestedByActorId: string | null;
   reason: string | null;
   idempotencyKey: string | null;
-  payload: unknown;
+  payload: Record<string, unknown> | null;
 };
+
+export type AnswerContinuation = { userId: string; commentId?: string; retryId?: string };
 
 export type FreshIssueRunStore<Run> = {
   saveReceipt(input: SaveWakeReceipt): Promise<{ id: string } | undefined>;
@@ -51,7 +54,7 @@ export type FreshIssueRunStore<Run> = {
   }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[] }>;
   readUndeliveredLegacyCommentIds(issueId: string, agentId: string, commentIds: string[]): Promise<string[]>;
   notifyRunMilestones(issueId: string): Promise<void>;
-  insertQueuedRun(seed: QueuedRunSeed): Promise<Run>;
+  insertQueuedRun(seed: QueuedRunSeed, continuation?: AnswerContinuation): Promise<Run>;
   bindReceipts(input: {
     wakeId: string;
     runId: string;
@@ -88,9 +91,18 @@ type FreshIssueRunInput = {
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
-export function isPersonStopHeldAnswer(payloadValue: unknown): boolean {
-  const payload = parseObject(payloadValue);
-  return isInteractionResolutionWakePayload(payload) && parseObject(payload.executionWait).reason === PERSON_STOP_ANSWER_HOLD;
+/** Use the initiating receipt, not the responsible user or a merged run context.
+ * The store checks the author's saved message before adopting their answers. */
+export function answerContinuation(
+  receipt: Pick<WakeReceiptSeed, "requestedByActorType" | "requestedByActorId" | "payload" | "reason">,
+  context: Record<string, unknown>, retryId?: string,
+): AnswerContinuation | undefined {
+  const { requestedByActorId: userId, payload } = receipt;
+  if (receipt.requestedByActorType !== "user" || !userId || isInteractionResolutionWakePayload(payload)) return;
+  if (retryId) return { userId, retryId };
+  if (payload?.manualUserWake === true && !payload.mutation && receipt.reason !== "context_compaction") return { userId };
+  const commentId = readNonEmptyString(context.wakeCommentId);
+  if (commentId && isUuidLike(commentId)) return { userId, commentId };
 }
 
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
@@ -129,14 +141,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const commentScope = canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId)
       ? { kind: "all" as const }
       : exactWakeId ? { kind: "exact" as const, wakeId: exactWakeId } : null;
-    // Only a person's own wake can adopt the answers their Stop held: never another answer, never an automatic or
-    // system wake. Which of those lift the hold is verified once a held answer is found (below).
-    const personWake = receipt.requestedByActorType === "user" && !isInteractionResolutionWakePayload(parseObject(payload));
     const readCandidates = () => store.readCommentCandidates({
       issueId: issue.id,
       agentId,
       handoffRunId,
-      receiptScope: commentScope ?? (personWake ? { kind: "all" } : null),
+      receiptScope: commentScope,
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
       ...(input.conversationResetCommentId ? { conversationResetCommentId: input.conversationResetCommentId } : {}),
     });
@@ -151,19 +160,17 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
-    // The person's explicit Continue (a server-verified manual wake or Task Retry) or their own comment on this task
-    // (whatever the comment wake's source) adopts the held answers, so each is acted on once, by this run.
-    const held = personWake ? candidates.filter(wake => isPersonStopHeldAnswer(wake.payload)) : [];
-    const wakeCommentId = readNonEmptyString(contextSnapshot.wakeCommentId);
-    const liftsStopHold = held.length > 0 && (parseObject(payload).manualUserWake === true ||
-      Boolean(readNonEmptyString(contextSnapshot.taskRetryRequestId)) ||
-      (wakeCommentId !== null && (await store.readUndeliveredLegacyCommentIds(issue.id, agentId, [wakeCommentId])).length > 0));
-    const heldAnswers = liftsStopHold ? held : [];
-    const adopted = candidates.filter((wake) => !heldAnswers.includes(wake) && (wake.id === executionWaitRequestId ||
-      wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (commentScope !== null && isOrdinaryBoardComment(wake))));
-    // A held answer brings no comment of its own: every run's context already carries the task's answers.
-    const adoptedWakeIds = [...adopted, ...heldAnswers].map((wake) => wake.id);
+    const continuation = answerContinuation(receipt, contextSnapshot, input.boardRetryReceiptId ?? input.failedChatRetryReceiptId);
+    const awaitingAdoption = usersWithStopHeldAnswers(candidates);
+    const adopted = candidates.filter(wake => {
+      if (isPersonStopHeldAnswer(wake.payload)) return false;
+      if (wake.id === executionWaitRequestId || wake.id === input.queuedCommentInterruptId ||
+          wake.id === input.queuedCommentRequestId || wake.id === input.boardRetryReceiptId) return true;
+      if (wake.requestedByActorId && awaitingAdoption.has(wake.requestedByActorId) &&
+          (wake.requestedByActorId !== continuation?.userId || continuation.retryId)) return false;
+      return commentScope !== null && isOrdinaryBoardComment(wake);
+    });
+    const adoptedWakeIds = adopted.map(wake => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
     const primary = promotedPrimary ?? await store.saveReceipt({
@@ -186,11 +193,6 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
 
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();
-    // The run's resumed prompt carries these answers too (native-continuation.ts), not only its bootstrap context.
-    if (heldAnswers.length) contextSnapshot.stopHeldAnswerIds = heldAnswers.flatMap(wake => {
-      const id = readNonEmptyString(parseObject(wake.payload).interactionId);
-      return id ? [id] : [];
-    });
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
@@ -209,7 +211,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         scheduledRetryAttempt: input.reconciledRestoreRetryCount,
         scheduledRetryReason: "transient_failure",
       } : {}),
-    });
+    }, continuation);
     await input.recordContinuationDelivery(run.id);
     await store.bindReceipts({
       wakeId: primary.id,

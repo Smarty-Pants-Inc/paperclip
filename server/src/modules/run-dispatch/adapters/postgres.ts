@@ -5,6 +5,7 @@ import { readNativeWorkspaceSyncReference } from "../../../services/native-runti
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
 import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
+import { restoreUndispatchedAnswers } from "../../../lib/person-stop-answer-hold.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
@@ -1266,6 +1267,7 @@ export function createPostgresRunDispatchAdapter(
 
       const deferredWakeRequestId = expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         ? await deferUnstartedUserComment(tx, row, issueId, now) : null;
+      if (expectedStatus === "queued" || providerDispatchNotStarted) await restoreUndispatchedAnswers(tx, row);
       // A retry's system receipt still settles when its user's message was
       // saved on the originating user receipt.
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {

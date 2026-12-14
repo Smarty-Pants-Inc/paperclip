@@ -5,7 +5,7 @@ import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governan
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
-import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
@@ -112,7 +112,7 @@ export async function saveCompanyPauseMessages(tx: Db, agentIds: string[]) {
   const owed = and(inArray(agentWakeupRequests.agentId, agentIds), personSavedCommentSql, ordinaryCompanyPauseSql,
     sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') <> 'pause_lifted'`,
     // A Stop-held answer keeps its own hold: the lifted pause never sends it, only its person's Send or Continue.
-    sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'reason', '') <> ${PERSON_STOP_ANSWER_HOLD}`,
+    notStopHeldAnswer,
     // The lifted pause sends only the task assignee's saved messages.
     sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
       and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'

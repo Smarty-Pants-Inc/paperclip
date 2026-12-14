@@ -43,6 +43,7 @@ import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMuta
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
+import { isPersonStopHeldAnswer, usersWithStopHeldAnswers } from "../../../lib/person-stop-answer-hold.js";
 import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, type ChatDispatchIssue } from "./chat-dispatch-group.js";
 
 type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -343,6 +344,7 @@ export async function findAutomaticSteeringHead(
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
   const steerAnswers = includeAnswers;
+  const awaitingAdoption = usersWithStopHeldAnswers(wakes);
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
     if (steerAnswers && isInteractionWake(wake)) {
@@ -357,6 +359,7 @@ export async function findAutomaticSteeringHead(
       }
       continue;
     }
+    if (wake.requestedByActorId && awaitingAdoption.has(wake.requestedByActorId)) continue;
     const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id));
     if (!ids.length) continue;
     const comments = await executor.select().from(issueComments).where(and(
@@ -512,7 +515,7 @@ export async function readBoardQueuedComments(input: {
   });
   if (group) queue.revision = group.revision;
   if (wake && queuedInteractionId(wake.payload)) {
-    if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
+    if (response?.source.requiresFreshSession || isPersonStopHeldAnswer(wake.payload)) queue.steeringDisposition = "unsupported";
     const entry = response && comments.some(comment => comment.id === response.comment.id) ? queuedInteractionEntry(response, input.actor) : null;
     queue.entries = entry ? [entry] : [];
   } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
@@ -597,7 +600,7 @@ async function readLockedBoardQueue(
   steeringRun?: IssueQueueRun | null,
 ) {
   if (
-    !wake ||
+    !wake || isPersonStopHeldAnswer(wake.payload) ||
     parseObject(wake.payload).issueId !== input.issue.id ||
     (queuedCommentIdsFromWakePayload(wake.payload).length === 0 && !queuedInteractionId(wake.payload)) ||
     // A tool action's outcome is never a message to steer, interrupt or discard.

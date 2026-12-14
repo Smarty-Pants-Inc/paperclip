@@ -1,4 +1,5 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
+import { notStopHeldAnswer, restoreUndispatchedAnswers, stopHeldAnswersFor } from "../../lib/person-stop-answer-hold.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
@@ -1788,6 +1789,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     )
                     .returning();
                   if (!cancelled) return { kind: "stale" as const, run: null };
+                  await restoreUndispatchedAnswers(tx as unknown as Db, cancelled);
                   await tx
                     .update(agentWakeupRequests)
                     .set({
@@ -1908,6 +1910,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ),
                   )
                   .returning();
+                if (cancelled) await restoreUndispatchedAnswers(tx as unknown as Db, cancelled);
                 await tx
                   .update(agentWakeupRequests)
                   .set({
@@ -2449,7 +2452,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (resolvedPersonQueues.has(key)) continue;
       resolvedPersonQueues.add(key);
       // A later request hint is not permission to overtake an earlier person.
+      // A Stop-held answer is not itself a request to resume after recovery.
       const saved = await db.select().from(agentWakeupRequests).where(and(
+        notStopHeldAnswer,
         eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         eq(agentWakeupRequests.requestedByActorType, "user"),
@@ -3929,7 +3934,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
-              eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
+              eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId), notStopHeldAnswer,
               eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
               // A user message can join a queue originally created by a
               // system wake. Admission validates the saved user comment or board click.
@@ -4766,6 +4771,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .returning();
             if (cancelled.length > 0) {
               cancelledRunsToEmit.push(cancelled[0]);
+              if (!cancelled[0].startedAt) await restoreUndispatchedAnswers(tx as unknown as Db, cancelled[0]);
               if (activeExecutionRun.wakeupRequestId) {
                 await tx
                   .update(agentWakeupRequests)
@@ -5355,6 +5361,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
 
+            // A queued or running turn cannot take just the message and leave
+            // its author's answer behind. Give the Send its own promotion.
+            const [needsAdoption] = opts.requestedByActorType === "user" && opts.requestedByActorId &&
+              (wakeCommentId || opts.manualUserWake) && payload?.mutation !== "interaction"
+              ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+                .where(stopHeldAnswersFor(issue.companyId, agentId, issue.id, opts.requestedByActorId)).limit(1) : [];
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -5369,7 +5381,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold ? false : opts.allowRunCoalescing,
+              allowRunCoalescing: isConversation(issue) || pendingResumeHold || needsAdoption ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,
@@ -5604,6 +5616,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
               eq(agentWakeupRequests.requestedByActorType, "user"),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+              notStopHeldAnswer,
               incomingReceiptId ? wakeDispatchesBefore(incomingReceiptId, issue.companyId)
                 : wakeDispatchesBeforeNewReceipt(incomingRequestedAt),
               // Input-only handbacks join this run's first turn; they do not

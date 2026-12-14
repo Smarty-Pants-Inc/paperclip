@@ -101,7 +101,9 @@ import type {
   WakeQueueHost,
   WakeQueueTransaction,
 } from "../application/ports.js";
-import type { FreshIssueRunStore } from "../application/fresh-issue-run.js";
+import type { AnswerContinuation, FreshIssueRunStore } from "../application/fresh-issue-run.js";
+import { stopHeldAnswersFor } from "../../../lib/person-stop-answer-hold.js";
+import { readTaskRetryIntent } from "../../../services/task-retry.js";
 import type { IssueWakeAdmissionOutcome } from "../application/issue-wake-admission.js";
 import type { RunSummary } from "../application/types.js";
 
@@ -264,6 +266,41 @@ function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
     getRoutineEnv: deps.getRoutineEnv,
     resolveSessionBeforeForWakeup: deps.resolveSessionBeforeForWakeup,
   };
+}
+
+/** Both fresh admission and release hold the task lock. Answer custody is independent
+ * of the comment batch: even an exact interrupt can take all of this person's answers. */
+async function insertIssueRun(tx: Db, seed: typeof heartbeatRuns.$inferInsert, continuation?: AnswerContinuation) {
+  const { companyId, agentId, contextSnapshot } = seed;
+  const issueId = readNonEmptyString(contextSnapshot?.issueId);
+  const held = continuation && issueId ? await tx.select({ id: agentWakeupRequests.id,
+    interactionId: sql<string>`${agentWakeupRequests.payload}->>'interactionId'`,
+  }).from(agentWakeupRequests).where(stopHeldAnswersFor(companyId, agentId, issueId, continuation.userId))
+    .orderBy(...wakeDispatchOrder).for("update") : [];
+  if (held.length && issueId && continuation?.retryId) {
+    // Background recovery and budget resumption also dispatch Task Retry on
+    // behalf of a user. Only the original, deliberate click lifts a Stop.
+    const [receipt] = await tx.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.id, continuation.retryId), eq(agentWakeupRequests.requestedByActorId, continuation.userId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    ));
+    const retry = readTaskRetryIntent(receipt?.payload);
+    if (retry?.generationId !== continuation.retryId || retry.initiatedBy || retry.actorId !== continuation.userId ||
+        receipt.idempotencyKey === `task-retry:budget-resume:${retry.sourceRunId}`) held.length = 0;
+  } else if (held.length && issueId && continuation?.commentId &&
+      !(await undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, [continuation.commentId], continuation.userId)).length) {
+    held.length = 0;
+  }
+  const [run] = await tx.insert(heartbeatRuns).values(held.length ? {
+    ...seed, contextSnapshot: { ...contextSnapshot, stopHeldAnswerIds: held.map(row => row.interactionId) },
+  } : seed).returning();
+  if (held.length) {
+    const now = new Date();
+    await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: run.id, finishedAt: now, updatedAt: now })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, held.map(row => row.id))));
+  }
+  return run;
 }
 
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun): WakeQueueTransaction {
@@ -643,25 +680,21 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, context: input.contextSnapshot });
-      const newRun = await tx
-        .insert(heartbeatRuns)
-        .values({
-          companyId: input.deferredAgent.companyId,
-          agentId: input.deferredAgent.id,
-          invocationSource: input.source,
-          triggerDetail: input.triggerDetail,
-          status: "queued",
-          wakeupRequestId: input.wakeId,
-          retryOfRunId: input.authorizedFailedChatRetry
-            ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
-            : null,
-          contextSnapshot: input.contextSnapshot,
-          responsibleUserId: input.responsibleUserId,
-          sessionIdBefore: input.sessionBefore,
-          continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
-        })
-        .returning()
-        .then((rows) => rows[0]);
+      const newRun = await insertIssueRun(tx, {
+        companyId: input.deferredAgent.companyId,
+        agentId: input.deferredAgent.id,
+        invocationSource: input.source,
+        triggerDetail: input.triggerDetail,
+        status: "queued",
+        wakeupRequestId: input.wakeId,
+        retryOfRunId: input.authorizedFailedChatRetry
+          ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
+          : null,
+        contextSnapshot: input.contextSnapshot,
+        responsibleUserId: input.responsibleUserId,
+        sessionIdBefore: input.sessionBefore,
+        continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
+      }, input.answerContinuation);
 
       // `claimDeferredWakeForPromotion` already moved this row off
       // `deferred_issue_execution` inside this same transaction, so no
@@ -1807,6 +1840,7 @@ export function createFreshIssueRunStore(
         ? await tx.select({
             id: agentWakeupRequests.id,
             reason: agentWakeupRequests.reason,
+            requestedByActorId: agentWakeupRequests.requestedByActorId,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
             payload: agentWakeupRequests.payload,
           }).from(agentWakeupRequests).where(and(
@@ -1830,12 +1864,9 @@ export function createFreshIssueRunStore(
     notifyRunMilestones(issueId) {
       return notifyChatRunMilestones(tx, { companyId, issueId });
     },
-    async insertQueuedRun(seed) {
+    async insertQueuedRun(seed, continuation) {
       await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
-      const [run] = await tx.insert(heartbeatRuns).values({
-        ...seed, companyId, status: "queued",
-      }).returning();
-      return run;
+      return insertIssueRun(tx, { ...seed, companyId, status: "queued" }, continuation);
     },
     async bindReceipts({ wakeId, runId, failedChatRetryReceiptId, adopted }) {
       const inCompany = eq(agentWakeupRequests.companyId, companyId);

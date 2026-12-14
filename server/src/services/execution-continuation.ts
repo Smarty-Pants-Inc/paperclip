@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -362,6 +363,13 @@ export async function buildExecutionContinuation(input: {
       and(
         eq(issueThreadInteractions.companyId, companyId),
         eq(issueThreadInteractions.issueId, issueId),
+        // A fresh bootstrap normally sees the whole task. Do not leak an unread
+        // answer into another person's or an automatic turn before adoption.
+        sql`not exists (select 1 from ${agentWakeupRequests}
+          where ${agentWakeupRequests.companyId} = ${companyId}
+            and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${issueThreadInteractions.id}::text
+            and ${agentWakeupRequests.status} = 'deferred_issue_execution'
+            and ${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${PERSON_STOP_ANSWER_HOLD})`,
       ),
     )
     .orderBy(

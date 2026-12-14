@@ -36,7 +36,8 @@ import type {
 } from "./ports.js";
 import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
-import { isPersonStopHeldAnswer } from "./fresh-issue-run.js";
+import { answerContinuation } from "./fresh-issue-run.js";
+import { isPersonStopHeldAnswer } from "../../../lib/person-stop-answer-hold.js";
 
 const ISSUE_DISPOSITION_REPAIR_RETRY_REASON = "issue_disposition_repair";
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS = new Set([
@@ -176,7 +177,8 @@ async function runReleaseDrain(
       preservedWakeIds.push(candidate.id);
       continue;
     }
-    // An answer a Stop handed back unread waits for the person's next Send or Continue, never for a release.
+    // Never promote a Stop-held answer by itself. A promoted Send or Continue
+    // adopts it when the new run is bound, regardless of receipt order.
     if (isPersonStopHeldAnswer(candidate.payload)) {
       preservedWakeIds.push(candidate.id);
       continue;
@@ -613,6 +615,8 @@ async function promoteDeferredWake(
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
     payload: promotedPayload,
+    answerContinuation: answerContinuation(workingCandidate, promotedContextSnapshot,
+      promotedReason === "task_retry" ? workingCandidate.id : undefined),
     responsibleUserId,
     sessionBefore,
     authorizedFailedChatRetry: workingCandidate.authorizedFailedChatRetry,
