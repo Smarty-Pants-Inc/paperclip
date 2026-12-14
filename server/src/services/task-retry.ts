@@ -302,6 +302,15 @@ function isTaskRetryContention(error: unknown) {
   return error instanceof NativeChatReviewPresentationContentionError || isExternalChatWaitAuthorizationContention(error);
 }
 
+/** A task under a board hold (a paused subtree on it or an ancestor, such as a custody hold)
+ * refuses every Retry by code, a click or an automatic one, and names the hold: Retry never
+ * touches work the hold keeps stopped. The page shows the same words (task-interruption-presentation). */
+export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: string }) {
+  const { readTaskRetryHold, taskRetryHoldMessage, TASK_RETRY_HELD_CODE } = await import("./task-retry-hold.js");
+  const hold = await readTaskRetryHold(db, issue);
+  if (hold) throw conflict(taskRetryHoldMessage(hold), { code: TASK_RETRY_HELD_CODE, hold });
+}
+
 /** Persist a deliberate click under dispatch's issue-first lock order. This
  * transaction never contacts a provider. The normal wake queue owns execution. */
 export async function requestTaskRetry(input: TaskRetryRequest) {
@@ -326,6 +335,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId))).for("update");
     if (!issue) throw notFound("Task not found");
+    await assertTaskNotHeld(db, issue);
     assertTaskRetryConversationAllowed(issue, input.actorId);
     const key = `task-retry:${input.idempotencyKey}`;
     const [sameRequest] = await tx.select().from(agentWakeupRequests).where(and(

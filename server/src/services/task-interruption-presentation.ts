@@ -6,6 +6,7 @@ import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavai
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, gte, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, type TaskRetryHold } from "./task-retry-hold.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { agents, agentWakeupRequests, approvals, chatActions, companies, environmentLeases, heartbeatRuns, issueApprovals, issueRecoveryActions,
@@ -135,6 +136,8 @@ type ProjectionState = {
   project?: Pick<typeof projects.$inferSelect, "pausedAt" | "pauseReason">;
   company?: Pick<typeof companies.$inferSelect, "status" | "pauseReason">;
   paused: boolean;
+  /** The paused subtree's hold on this task, named for a Retry refusal. */
+  treeHold?: TaskRetryHold;
   approval: boolean;
   question?: boolean;
   /** A board-owned workspace-owner fence on this run that no automatic proof has released. */
@@ -313,7 +316,7 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   if (input.question && !["done", "cancelled"].includes(issue.status) && !["running", "queued"].includes(input.run?.status ?? "")
       && presentation?.responsibility !== "user")
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
-      canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait,
+      canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait && !input.paused,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
   if (presentation?.canRetry && input.run?.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED && input.cleanupSettling)
     presentation = { ...presentation, canRetry: false };
@@ -329,6 +332,10 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
+  // A board hold refuses Retry by code (task-retry): never offer it, and say why in the 409's words.
+  const hold: TaskRetryHold | null = input.paused && input.treeHold ? input.treeHold : null;
+  if (hold && presentation && presentation.state !== "resolved")
+    presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
   return presentation;
 }
 
@@ -769,7 +776,8 @@ export async function taskInterruptionPresentations(
       .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
     projectIds.length ? db.select({ id: projects.id, pausedAt: projects.pausedAt, pauseReason: projects.pauseReason }).from(projects)
       .where(and(eq(projects.companyId, companyId), inArray(projects.id, projectIds))) : [],
-    db.select({ issueId: issueTreeHoldMembers.issueId }).from(issueTreeHoldMembers).innerJoin(issueTreeHolds, and(
+    db.select({ issueId: issueTreeHoldMembers.issueId, holdId: issueTreeHolds.id, rootIssueId: issueTreeHolds.rootIssueId,
+      reason: issueTreeHolds.reason }).from(issueTreeHoldMembers).innerJoin(issueTreeHolds, and(
       eq(issueTreeHolds.companyId, issueTreeHoldMembers.companyId), eq(issueTreeHolds.id, issueTreeHoldMembers.holdId)))
       .where(and(eq(issueTreeHoldMembers.companyId, companyId), inArray(issueTreeHoldMembers.issueId, ids),
         sql`${issueTreeHolds.status} = 'active'`, sql`${issueTreeHolds.mode} = 'pause'`)),
@@ -967,6 +975,14 @@ export async function taskInterruptionPresentations(
   const agentMap = new Map(agentRows.map(agent => [agent.id, agent]));
   const projectMap = new Map(projectRows.map(project => [project.id, project]));
   const pauses = new Set(pauseRows.map(row => row.issueId));
+  // The hold that refuses Retry on each paused task, named as the API's 409 names it.
+  const holdPlacers = await treeHoldPlacers(db, companyId, [...new Set(pauseRows.map(row => row.holdId))]);
+  const holdRootIds = [...new Set(pauseRows.map(row => row.rootIssueId))];
+  const holdRoots = holdRootIds.length ? new Map((await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, holdRootIds)))).map(row => [row.id, row.identifier])) : new Map();
+  const treeHoldByIssue = new Map(pauseRows.map(row => [row.issueId, { kind: "tree_hold" as const, holdId: row.holdId,
+    rootIssueId: row.rootIssueId, rootIdentifier: holdRoots.get(row.rootIssueId) ?? null, ownTask: row.rootIssueId === row.issueId,
+    reason: row.reason ?? null, placedBy: holdPlacers.get(row.holdId) ?? null }]));
   const admissionWaitMap = byIssue(admissionWaits);
   const confirmableLaunches = new Set(launchWaits.filter(entry => launchRefusals.get(entry.run.id) === null).map(entry => entry.issueId));
   // A null agent rules out a conversation. Sparse projections still need the lookup.
@@ -1012,6 +1028,7 @@ export async function taskInterruptionPresentations(
       projectAccessProjectId: denied?.includes(issue.projectId ?? "") ? issue.projectId : null,
       workspaceSelectionAvailable: required?.available ?? false,
       ...pauseInputs(agentMap.get(issue.assigneeAgentId ?? ""), companyRows[0], pauses.has(issue.id), options?.liftPause === true),
+      treeHold: treeHoldByIssue.get(issue.id),
       project: projectMap.get(issue.projectId ?? ""), approval: approvalsSet.has(issue.id), question: questions.has(issue.id),
       ownerStopRequired: ownerStopRequired.has(`${issue.id}:${facts.run?.id}`),
       unidentifiedLaunchConfirmable: confirmableLaunches.has(issue.id),

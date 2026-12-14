@@ -49,9 +49,11 @@ export function isPreviousServerStopCause(cause: string | null | undefined) {
 }
 
 /** Requests preservation; the existing worker owns stop, copyback and verification. */
-export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange }: {
+export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false }: {
   className?: string; action: IssueRecoveryAction | null; issueId?: string; companyId?: string; showStatus?: boolean;
   onRecoveryControlChange?: (owns: boolean) => void;
+  /** A board hold refuses Retry (the task's notice names it): never say Retry is the way on. */
+  retryHeld?: boolean;
 }) {
   // A restart killed the copyback owner of retained saved-work recovery. Recovery
   // and any accepted Retry wait on its receipt; the confirmation is the one action.
@@ -65,7 +67,7 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
   if (action && issueId && companyId && isRetainedExport(action, issueId, companyId)) {
     return <RetainedFilesRecovery key={`${companyId}:${issueId}:${action.id}:${action.evidence.runId}`}
       action={action} issueId={issueId} companyId={companyId} className={className}
-      onRecoveryControlChange={onRecoveryControlChange} />;
+      onRecoveryControlChange={onRecoveryControlChange} retryHeld={retryHeld} />;
   }
   // An ephemeral server cannot judge a pre-upgrade controller row by PID.
   if (action?.cause === CONTROLLER_HOST_UNVERIFIED && issueId && companyId
@@ -237,9 +239,9 @@ function unverifiedSourceText(inspected: WorkspaceSourceInspection | undefined):
     : `Paperclip can’t verify the saved files’ recorded source (${code}).`;
 }
 
-function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange }: {
+function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld }: {
   action: IssueRecoveryAction; issueId: string; companyId: string; className?: string;
-  onRecoveryControlChange?: (owns: boolean) => void;
+  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean;
 }) {
   const runId = action.evidence.runId as string;
   const owner = useDraftOwner();
@@ -379,18 +381,18 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       : userActionSaveRest === "sandbox_disk_full" && !waiting
         ? "The sandbox disk filled up while Paperclip was saving the files. Use Retry to reclaim caches and save them without repeating the agent’s work."
       : userActionSaveRest === "git_operation_in_progress" && !waiting
-        ? "A Git operation (such as a merge or rebase) was still in progress when Paperclip saved the files, so the save cannot finish. "
-          + CONTINUE_FROM_SAVED_STATE
+        ? "A Git operation (such as a merge or rebase) was still in progress when Paperclip saved the files, so the save cannot finish."
+          + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
       : userActionSaveRest === "unsupported_git_setting" && !waiting
         ? "A Git repository in the workspace has a setting or file that Paperclip does not save"
           + (refusedGitSetting(current ?? action) ? ` (${refusedGitSetting(current ?? action)})` : "")
-          + ", so the save cannot finish. " + CONTINUE_FROM_SAVED_STATE
+          + ", so the save cannot finish." + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
       : failedReceipt ? "File recovery has not finished. The saved source remains protected."
       : restoring ? "Recovering saved files. Work remains paused until recovery is verified."
         : waiting ? "File recovery is queued. Waiting for verified saved files."
           : "The saved files need recovery before work can continue."}</p>
     {canMutate ? <>
-      {current && verified && retryable && !waiting && !userActionSaveRest && (!pending || unconfirmed && checkedUnconfirmed || confirmedFailedAttempt) ? <Button variant="outline" size="sm"
+      {current && verified && retryable && !waiting && !userActionSaveRest && !retryHeld && (!pending || unconfirmed && checkedUnconfirmed || confirmedFailedAttempt) ? <Button variant="outline" size="sm"
         className="self-start" disabled={request.isPending || check.isPending}
         onClick={() => request.mutate(confirmedFailedAttempt)}>{request.isPending ? "Requesting file recovery…"
           : confirmedFailedAttempt ? "Try file recovery again" : "Recover saved files"}</Button> : null}
