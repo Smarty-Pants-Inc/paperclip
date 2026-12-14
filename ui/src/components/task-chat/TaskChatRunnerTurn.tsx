@@ -426,7 +426,14 @@ function RunnerTurnContent({
   const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
     item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
   ).map((item) =>
-    item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
+    item.kind === "message" && item.id !== final?.id ? {
+      ...item,
+      interstitial: true,
+      // A turn can write several answers; each was visible live. Only the
+      // answer and its own copy stay final, so an earlier answer is kept as
+      // prose instead of being skipped as the reply and drawn nowhere.
+      ...(final && item.channel === "final" && item.text.trim() !== final.text.trim() ? { channel: "progress" as const } : {}),
+    } : item,
   ));
   // The latest streaming prose may acquire its final channel only at seal.
   // Give it the answer's shell now instead of replacing a timeline paragraph.
