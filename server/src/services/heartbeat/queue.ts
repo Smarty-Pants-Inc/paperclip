@@ -1,5 +1,6 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { notStopHeldAnswer, stopHeldAnswersFor } from "../../lib/person-stop-answer-hold.js";
+import { wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
@@ -4792,12 +4793,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       "Execution lock released after issue reassigned to a different agent",
                     updatedAt: new Date(),
                   })
-                  .where(
-                    eq(
-                      agentWakeupRequests.id,
-                      activeExecutionRun.wakeupRequestId,
-                    ),
-                  );
+                  // A refused Stop can have reopened this wake as its answer's
+                  // saved hold: only that answer's custody closes it.
+                  .where(and(
+                    eq(agentWakeupRequests.id, activeExecutionRun.wakeupRequestId),
+                    sql`not ${wakeHoldsUnsettledAnswer}`,
+                  ));
               }
               activeExecutionRun = null;
             }
