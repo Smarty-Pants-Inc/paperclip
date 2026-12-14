@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueTreeHolds, issues, type Db } from "@paperclipai/db";
 import { isUniqueViolation } from "../db-errors.js";
 import { logActivity } from "./activity-log.js";
@@ -307,9 +307,14 @@ export async function resumeTurnStoppedRun(db: Db, runId: string, wakeup: Wakeup
   const holdId = (run?.resultJson?.treeHoldTurnStop as { holdId?: unknown } | undefined)?.holdId;
   if (!run?.issueId || typeof holdId !== "string"
     || !["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return;
-  const [hold] = await db.select({ status: issueTreeHolds.status, releaseMetadata: issueTreeHolds.releaseMetadata })
-    .from(issueTreeHolds).where(and(eq(issueTreeHolds.companyId, run.companyId), eq(issueTreeHolds.id, holdId)));
-  if (hold?.status === "released" && (hold.releaseMetadata as { wakeAgents?: unknown } | null)?.wakeAgents === true) return;
+  // A release that woke its tasks ("Wake affected agents") saved a wake for this task. While that wake
+  // still waits it is the restart; one that merged into this finishing run was spent with it.
+  const [waiting] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${run.issueId}`, isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution')`,
+    sql`${agentWakeupRequests.createdAt} >= ${run.createdAt.toISOString()}::timestamptz`)).limit(1);
+  if (waiting) return;
   if ((run.resultJson?.treeHoldResume as { state?: unknown } | undefined)?.state === "pending") {
     await deliverPendingPage(db, wakeup, new Date(), [run]);
     return;

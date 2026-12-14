@@ -1297,10 +1297,14 @@ export function issueTreeControlService(db: Db) {
       sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
     )).orderBy(sql`${heartbeatRuns.createdAt} desc`).limit(1);
     // A pause that stopped only the live turn leaves a run that ended through its result.
-    const turnStopHoldId = (run?.resultJson?.treeHoldTurnStop as { holdId?: unknown } | undefined)?.holdId;
+    const turnStop = run?.resultJson?.treeHoldTurnStop as { holdId?: unknown; stoppedAt?: unknown } | undefined;
+    const turnStopHoldId = turnStop?.holdId;
     // Such a run may still be finishing when its pause is released: it is owed, and claimed now.
+    // Its pause is judged at the moment the turn stop was taken, not when the run later ends.
     const turnStopped = run?.status !== "cancelled" && typeof turnStopHoldId === "string";
-    const endedAt = run?.finishedAt ?? (turnStopped ? new Date() : null);
+    const stoppedAt = turnStopped && typeof turnStop?.stoppedAt === "string" ? new Date(turnStop.stoppedAt) : null;
+    const endedAt = stoppedAt && !Number.isNaN(stoppedAt.getTime()) ? stoppedAt
+      : run?.finishedAt ?? (turnStopped ? new Date() : null);
     if (!run || (run.status !== "cancelled" && !turnStopped) || !endedAt
       || run.agentId !== issue.assigneeAgentId || run.resultJson?.treeHoldResume !== undefined) return null;
     // Only a cancellation recorded while a covering pause was active is owed.

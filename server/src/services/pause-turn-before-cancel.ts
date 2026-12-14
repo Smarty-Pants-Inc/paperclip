@@ -51,7 +51,7 @@ export async function stopTaskPauseTurn(db: Db, runId: string, userId: string | 
   // result, not cancelled, so it names the hold that stopped its turn. A cancelled run ignores the mark.
   // The first pause to stop the turn owns its resume; an overlapping one keeps that hold.
   await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
-    ${JSON.stringify({ treeHoldTurnStop: { holdId } })}::jsonb` })
+    ${JSON.stringify({ treeHoldTurnStop: { holdId, stoppedAt: new Date().toISOString() } })}::jsonb` })
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running"),
       sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'treeHoldTurnStop')`));
   if (!crossProcessWorkEnabled()) return stopTurnAsPersonStop(db, run, userId);
