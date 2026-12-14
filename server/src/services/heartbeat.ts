@@ -3127,7 +3127,7 @@ export function heartbeatService(
           explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
         environment: workspaceSelection,
         services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral },
-        onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values]; },
+        onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values, ...identityRedactor.protectedValues]; },
         onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
         onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
         onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
@@ -3143,6 +3143,7 @@ export function heartbeatService(
       readFailureReportSecrets = () => [
         ...resolvedFailureSecrets,
         ...identityRedactor.values,
+        ...identityRedactor.protectedValues,
         ...collectRunFailureSecretValues(runtimeConfig.env, secretKeys),
       ];
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
@@ -5091,7 +5092,12 @@ export function heartbeatService(
       }),
     registerNativeResultCommitWork: (
       coordinator: Parameters<ReturnType<typeof nativeResultCommitWork>["register"]>[0], canRun: () => boolean,
-    ) => nativeResultCommitWork(db).register(coordinator,
+    ) => nativeResultCommitWork(db, undefined, async run => {
+      await finalizeAgentStatus(run.agentId, run.status as "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted")
+        .catch(err => logger.warn({ err, runId: run.id }, "agent status settlement after a result commit deferred"));
+      await releaseIssueExecutionAndPromote(run)
+        .catch(err => logger.warn({ err, runId: run.id }, "queued messages after a result commit deferred to the stranded sweep"));
+    }).register(coordinator,
       () => canRun() && readTaskDrain(new Date()) === null,
       async () => {
         const state = await getSchedulingSuppression(true);

@@ -1,8 +1,10 @@
-import type { Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, or, sql } from "drizzle-orm";
 import { aiConnectionMetadataSchema, aiRoutingBaseUrl, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../errors.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { listGatewayModels } from "../services/gateway-models.js";
+import { cachedGatewayModels, listGatewayModels } from "../services/gateway-models.js";
+import { readPinnedPiChatModels } from "../services/native-runtime/remote-provider-pack.js";
 import { parseObject } from "./utils.js";
 import { isUnchosenPiTaskLevel, PI_TASK_LEVEL_KEYS, PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { assertModelPolicy, loadModelPolicy, type ModelPolicyPoint } from "../services/model-policy.js";
@@ -192,15 +194,22 @@ export function validatePiReasoningSelection(
   }
 }
 
-/** PATCH-only preflight. Call before any persistence transaction, never from
- * synchronous run normalization: a catalog outage must not block a save/run.
- */
-export async function validatePiGatewayModelSelection(
+type PiSelectionAgent = { id: string; companyId: string; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown };
+
+type PiChatScope = {
+  id: string;
+  environmentId: () => Promise<string | undefined>;
+  // Send only prechecks the initial conversation: an existing Pi session owns its own catalog.
+  initialSend?: { credentialDb: Db };
+};
+
+async function getPiGatewaySelection(
   db: Db,
-  agent: { id: string; companyId: string; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown },
+  agent: PiSelectionAgent,
   responsibleUserId: string | null,
-  overrides?: unknown,
-): Promise<void> {
+  overrides: unknown,
+  credentialDb: Db,
+) {
   const saved = parseObject(agent.adapterConfig);
   if (agent.adapterType !== "paperclip_runner" || saved.provider !== "pi_rpc") return;
   const config = overrides === undefined ? saved : projectPaperclipRunnerTaskConfig(
@@ -219,16 +228,67 @@ export async function validatePiGatewayModelSelection(
   if (!selection) return; // Existing connection validation owns access/config errors.
   const route = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai).data?.routing;
   if (!route || !["gateway", "local"].includes(route.kind)) return;
-  const models = await listGatewayModels(aiRoutingBaseUrl(route, "pi_rpc"), async (): Promise<Record<string, string>> => {
+  const headers = async (): Promise<Record<string, string>> => {
     if (route.auth === "none") return {};
-    const credential = await service.runtimeCredential(selection);
+    // The refresh can outlive the comment transaction.
+    const credential = await aiConnectionService(credentialDb).runtimeCredential(selection);
     return route.auth === "api_key" ? { "x-api-key": credential } : { Authorization: `Bearer ${credential}` };
-  });
+  };
+  return { config, model: config.model, url: aiRoutingBaseUrl(route, "pi_rpc"), connectionId: selection.connection.id, headers, protocol: route.protocol };
+}
+
+/** Start a refresh on chat open without holding up the response. */
+export async function warmPiGatewayModelCatalog(db: Db, agent: PiSelectionAgent, userId: string, overrides: unknown) {
+  const selection = await getPiGatewaySelection(db, agent, userId, normalizePiIssueModelSelection(agent, overrides), db);
+  if (selection) await listGatewayModels(selection.url, selection.headers, selection.connectionId);
+}
+
+async function piChatHasRun(db: Db, companyId: string, chatId: string) {
+  const [earlier] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId),
+    or(eq(heartbeatRuns.issueId, chatId), eq(heartbeatRuns.nativeIssueId, chatId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${chatId}`,
+      sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${chatId}`),
+  )).limit(1);
+  return !!earlier;
+}
+
+export async function validatePiGatewayModelSelection(
+  db: Db,
+  agent: PiSelectionAgent,
+  responsibleUserId: string | null,
+  overrides?: unknown,
+  managedChat?: PiChatScope,
+): Promise<void> {
+  const initialSend = managedChat?.initialSend;
+  if (managedChat?.initialSend && await piChatHasRun(db, agent.companyId, managedChat.id)) return;
+  const effectiveOverrides = initialSend ? normalizePiIssueModelSelection(agent, overrides) : overrides;
+  const selection = await getPiGatewaySelection(db, agent, responsibleUserId, effectiveOverrides, initialSend?.credentialDb ?? db);
+  if (!selection) return;
+  const { config, model, protocol, url, connectionId, headers } = selection;
+  // Sends never wait on the gateway. Explicit settings writes retain the
+  // bounded preflight before persistence; a failed catalog still allows them.
+  const models = initialSend
+    ? cachedGatewayModels(url, connectionId, headers)
+    : await listGatewayModels(url, headers, connectionId);
+  if (!models) return;
   // Strip only the managed provider prefix. A namespaced gateway ID retains
   // all subsequent slashes (for example paperclip/qwen/qwen3 -> qwen/qwen3).
-  const id = config.model.startsWith("paperclip/") ? config.model.slice("paperclip/".length) : config.model;
-  if (models && !models.has(id)) {
-    throw unprocessable(`Pi cannot use model ${JSON.stringify(config.model)}: not offered by the gateway`);
+  const id = model.startsWith("paperclip/") ? model.slice("paperclip/".length) : model;
+  if (!models.has(id)) {
+    throw unprocessable(`Pi cannot use model ${JSON.stringify(model)}: not offered by the gateway`);
+  }
+  const provider = protocol === "responses" ? "openai" : protocol === "messages" ? "anthropic" : null;
+  if (!provider || !managedChat || !model.startsWith("paperclip/")) return;
+  const environmentId = await managedChat.environmentId();
+  if (!environmentId) return;
+  const catalog = await readPinnedPiChatModels(provider, environmentId);
+  if (!catalog || (!initialSend && await piChatHasRun(db, agent.companyId, managedChat.id))) return;
+  const levels = catalog.get(id);
+  if (!levels) throw unprocessable(`Pi cannot use model ${JSON.stringify(model)}: it is not in the chat catalog for this connection.`);
+  const level = piRpcThinking(config);
+  if (!levels.includes(level)) {
+    throw unprocessable(`${id} does not offer ${level} reasoning. Choose ${levels.join(", ")}.`);
   }
 }
 
