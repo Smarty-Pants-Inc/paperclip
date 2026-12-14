@@ -64,10 +64,6 @@ export const REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE = "remote_workspace_sandbox
 export const REMOTE_WORKSPACE_SANDBOX_DISK_FULL =
   `${REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE}: the sandbox disk is full; free space in the sandbox before saving the workspace`;
 
-/** A capture refused on a lazy restore layer waits this long for the real disk, then fails with this reason. */
-const REMOTE_WORKSPACE_RESTORE_WAIT_MS = 120_000;
-const REMOTE_WORKSPACE_SANDBOX_RESTORING = "remote_workspace_sandbox_restoring: the workspace disk was still restoring after 120 s; nothing was saved";
-
 const SANDBOX_PREPARE_DISK_FULL =
   /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? disk=full(?: |$)/;
 
@@ -799,9 +795,7 @@ export type RemoteWorkspaceSavePhaseTiming = {
   /** Provider download of the captured archive. */
   transferMs?: number;
   /** The tree's metadata matched the last full capture, so its receipt was reused without reading the files. */
-  unchangedTree?: boolean;
-  /** A refused capture waited this long for a resumed box's restored disk, then ran once more. */
-  restoreWaitMs?: number; restoreRetried?: boolean;
+  unchangedTree?: boolean; /** A refused capture waited this long for a restored disk, then ran once more. */ restoreWaitMs?: number; restoreRetried?: boolean;
   byteSize?: number;
   entries?: number;
 };
@@ -951,21 +945,8 @@ async function captureSandboxWorkspaceArchive(input: {
    let restoreWaitMs;try{if(!result){
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
-    let before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),captured;
-    const run=()=>promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}});
-    // A box resumed from a stop can serve the workspace from a lazy FUSE restore layer that a real disk later replaces.
-    // A read there can change a file's metadata, so a refused capture waits until the root's mount is no longer FUSE and runs once more.
-    const mountOf=async()=>{const real=await fs.realpath(root);let found;for(const line of (await fs.readFile('/proc/self/mountinfo','utf8')).split('\n')){
-     const f=line.split(' '),sep=f.indexOf('-'),point=(f[4]??'').replace(/\\([0-7]{3})/g,(_,o)=>String.fromCharCode(parseInt(o,8)));
-     if(sep>4&&(real===point||real.startsWith(point==='/'?'/':point+'/'))&&(!found||point.length>=found.point.length))found={point,type:f[sep+1]};}return found;};
-    const fuse=mount=>/^fuse(?:blk|\.|$)/.test(mount?.type??''),mounted=await mountOf().catch(()=>null);
-    try{captured=await run();}catch(error){
-     if(!fuse(mounted)||!/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw error;
-     const started=Date.now();
-     for(;;){const now=await mountOf().catch(()=>null);if(now&&!fuse(now))break;
-      if(Date.now()-started>=${REMOTE_WORKSPACE_RESTORE_WAIT_MS})throw Error(${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_RESTORING)});await new Promise(done=>setTimeout(done,1000));}
-     restoreWaitMs=Date.now()-started;await fs.rm(archive,{force:true});
-     before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);captured=await run();}
+    let before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),captured;const run=()=>promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}});const mountOf=async()=>{const real=await fs.realpath(root);let found;for(const line of (await fs.readFile('/proc/self/mountinfo','utf8')).split('\n')){const f=line.split(' '),sep=f.indexOf('-'),point=(f[4]??'').replace(/\\([0-7]{3})/g,(_,o)=>String.fromCharCode(parseInt(o,8)));if(sep>4&&(real===point||real.startsWith(point==='/'?'/':point+'/'))&&(!found||point.length>=found.point.length))found={point,type:f[sep+1]};}return found;},fuse=mount=>/^fuse(?:blk|\.|$)/.test(mount?.type??''),mounted=await mountOf().catch(()=>null);
+    try{captured=await run();}catch(error){if(!fuse(mounted)||!/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw error;const started=Date.now();for(;;){const now=await mountOf().catch(()=>null);if(now&&!fuse(now))break;if(Date.now()-started>=120000)throw Error('remote_workspace_sandbox_restoring: the workspace disk was still restoring after 120 s; nothing was saved');await new Promise(done=>setTimeout(done,1000));}restoreWaitMs=Date.now()-started;await fs.rm(archive,{force:true});before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);captured=await run();}
     await fs.writeFile(receipt,JSON.stringify(JSON.parse(captured.stdout)),{mode:0o600,flag:'wx'});
     await readPair(attempt,'captured',true);
     try{await fs.rename(attempt,canonical);attempt=undefined}catch(e){if(!['EEXIST','ENOTEMPTY'].includes(e.code))throw e;}
@@ -989,19 +970,17 @@ async function captureSandboxWorkspaceArchive(input: {
       +(own?' '+(helper?own.split(' ').map(field=>'helper_'+field).join(' '):own):'');
     })());process.exitCode=1;
   });`;
-  // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
+  // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree. A capture refused on a lazy FUSE restore layer waits up to 120 s for the real disk, then runs once more.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
-  // A capture that waits for a restore runs the helper a second time.
   const { layout, availableBytes, restoreWaitMs, ...receipt } = JSON.parse(await command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, 2 * captureTimeoutMs + REMOTE_WORKSPACE_RESTORE_WAIT_MS)) as {
+    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, 2 * captureTimeoutMs + 120_000)) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number; restoreWaitMs?: number;
   };
-  if (Number.isSafeInteger(restoreWaitMs) && restoreWaitMs! >= 0) Object.assign(timing, { restoreWaitMs, restoreRetried: true });
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
     ? availableBytes : undefined;
   if (!["legacy", "captured"].includes(layout) || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) || !/^[a-f0-9]{64}$/.test(receipt.sha256)
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0) throw new Error("remote_workspace_capture_receipt_invalid");
-  timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
+  timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize; if (Number.isSafeInteger(restoreWaitMs)) Object.assign(timing, { restoreWaitMs, restoreRetried: true });
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
   const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
   // These exact bytes are already saved: publication needs only the manifest, which the
