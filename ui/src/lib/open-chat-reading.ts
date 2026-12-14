@@ -26,30 +26,46 @@ function update() {
   for (const listener of listeners) listener();
 }
 
+/** One ResizeObserver per thread, on the BORDER boxes of the thread and its scroll body: the
+ * Coordinator dock grows the scroll body's bottom padding, which no content box shows. */
+const layouts = new Map<HTMLElement, { observer: ResizeObserver; callbacks: Set<() => void> }>();
+
+/** Call `callback` in the same frame as any size change of the thread or its scroll body. */
+export function observeThreadLayout(viewport: HTMLElement, callback: () => void): () => void {
+  if (typeof ResizeObserver === "undefined") return () => {};
+  let entry = layouts.get(viewport);
+  if (!entry) {
+    const callbacks = new Set<() => void>();
+    const observer = new ResizeObserver(() => { for (const fn of callbacks) fn(); });
+    observer.observe(viewport, { box: "border-box" });
+    for (const child of Array.from(viewport.children)) observer.observe(child, { box: "border-box" });
+    entry = { observer, callbacks };
+    layouts.set(viewport, entry);
+  }
+  const current = entry;
+  current.callbacks.add(callback);
+  return () => {
+    current.callbacks.delete(callback);
+    if (current.callbacks.size === 0) { current.observer.disconnect(); layouts.delete(viewport); }
+  };
+}
+
 /**
  * Track the open chat's thread. Its receipt state is read again when the
- * thread scrolls (the scroller keeps a followed thread at its latest message
- * by scrolling), when focus or visibility changes, and one frame after the
- * thread changes size without a scroll.
+ * thread scrolls, when focus or visibility changes, and in the same frame as
+ * a size change of the thread or its scroll body (a growing draft in the
+ * dock moves the bottom without a scroll).
  */
 export function watchOpenChat(id: string, viewport: HTMLElement): () => void {
   openChat = { id, viewport };
-  let frame: number | null = null;
-  const later = () => {
-    if (frame !== null) return;
-    frame = requestAnimationFrame(() => { frame = null; update(); });
-  };
   viewport.addEventListener("scroll", update, { passive: true });
   const unsubscribe = subscribePageVisibility(update);
-  const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(later);
-  sizes?.observe(viewport);
-  for (const child of Array.from(viewport.children)) sizes?.observe(child);
+  const unobserve = observeThreadLayout(viewport, update);
   update();
   return () => {
-    if (frame !== null) cancelAnimationFrame(frame);
     viewport.removeEventListener("scroll", update);
     unsubscribe();
-    sizes?.disconnect();
+    unobserve();
     if (openChat?.viewport === viewport) openChat = null;
     update();
   };

@@ -4,7 +4,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
-import { chatReadReceiptDue, watchOpenChat } from "@/lib/open-chat-reading";
+import { chatReadReceiptDue, observeThreadLayout, watchOpenChat } from "@/lib/open-chat-reading";
 
 type Seen = { id: string; at: number };
 const READ_RETRY_DELAYS = [500, 1_500];
@@ -123,11 +123,13 @@ export function useAgentChatRead(id: string, createdAt: string | undefined, enab
     const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(check, { root: viewport });
     observer?.observe(element);
     viewport?.addEventListener("scroll", check, { passive: true });
+    // A reply that already intersects can become fully visible by a resize alone.
+    const unobserve = viewport ? observeThreadLayout(viewport, check) : () => {};
     document.addEventListener("visibilitychange", check);
     window.addEventListener("focus", check);
     const frame = requestAnimationFrame(check);
     return () => {
-      cancelAnimationFrame(frame); observer?.disconnect();
+      cancelAnimationFrame(frame); observer?.disconnect(); unobserve();
       viewport?.removeEventListener("scroll", check);
       document.removeEventListener("visibilitychange", check); window.removeEventListener("focus", check);
     };
