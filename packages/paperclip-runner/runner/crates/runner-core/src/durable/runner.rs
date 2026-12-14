@@ -1432,6 +1432,12 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                                 &receipt,
                             ) {
                                 Ok(()) => {
+                                    // The same ready state a reconnect reaches: the new
+                                    // authority is serving on this connection.
+                                    state.last_connection_protocol_version =
+                                        Some(connection.protocol_version);
+                                    state.lifecycle = "ready".to_owned();
+                                    state.recoverable_failure = None;
                                     complete_warm_activation(&mut state, &store)?;
                                     executor.rotate_authority(&config);
                                     sent_source_seq = state.acked_source_seq;
