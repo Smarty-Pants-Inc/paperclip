@@ -504,11 +504,6 @@ const commentAttachmentIdsSchema = z.lazy(() => z.array(z.string().uuid())
 const addIssueCommentRouteSchema = addIssueCommentSchema.extend({
   attachmentIds: commentAttachmentIdsSchema.optional(),
 });
-// A board composer's literal body: the same request, stored as sent.
-const addIssueLiteralCommentRouteSchema = addIssueCommentRouteSchema.extend({
-  body: z.string().min(1),
-  literalBody: z.literal(true),
-});
 const updateIssueRouteSchema = updateIssueSchema.extend({
   attachmentIds: commentAttachmentIdsSchema.optional(),
   interrupt: z.boolean().optional(),
@@ -21073,9 +21068,8 @@ export function issueRoutes(
 
   router.post(
     "/issues/:id/comments",
-    // A /swarm request without a request text gets the route's documented refusal, not a validation error.
-    (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema
-      : req.body?.literalBody === true ? addIssueLiteralCommentRouteSchema : addIssueCommentRouteSchema)(req, res, next),
+    // A /swarm request without a request text gets the route's documented refusal; a literalBody (board composer) is stored as sent.
+    (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : req.body?.literalBody === true ? addIssueCommentRouteSchema.extend({ body: z.string().min(1) }) : addIssueCommentRouteSchema)(req, res, next),
     async (req, res) => {
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
