@@ -42,17 +42,51 @@ export const PLAIN_TEXT_LOAD_TAG = "paperclip-plain-text-load";
 
 const NODE_SYNTAX = /(!?)\[([^\]\n]*)\]\(([^()\s]+)(?: "([^"\n]*)")?\)/g;
 
-/** Inline nodes for `text`: text, a line break per newline, a chip for internal mention syntax, an image for image syntax. */
+function imageSyntax(alt: string, src: string, title: string | undefined) {
+  return `![${alt}](${src}${title !== undefined ? ` "${title}"` : ""})`;
+}
+
+/** The ranges of a line that are inline code (a backtick run up to the next run of the same length). */
+function inlineCodeRanges(line: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const runs = [...line.matchAll(/`+/g)];
+  for (let i = 0; i < runs.length; i++) {
+    const open = runs[i]!;
+    const close = runs.slice(i + 1).find((run) => run[0].length === open[0].length);
+    if (!close) continue;
+    ranges.push([open.index ?? 0, (close.index ?? 0) + close[0].length]);
+    i = runs.indexOf(close);
+  }
+  return ranges;
+}
+
+/**
+ * Inline nodes for `text`: text, a line break per newline, a chip for internal
+ * mention syntax, an image for image syntax. Code (a fenced block or an inline
+ * code span) stays text, and syntax becomes a node only when writing the node
+ * back gives the same bytes.
+ */
 function $plainTextNodes(text: string): LexicalNode[] {
   const nodes: LexicalNode[] = [];
+  let fence: string | null = null;
   for (const [index, line] of text.split("\n").entries()) {
     if (index > 0) nodes.push($createLineBreakNode());
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence !== null || marker) {
+      if (fence === null) fence = marker!;
+      else if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = null;
+      if (line) nodes.push($createTextNode(line));
+      continue;
+    }
+    const code = inlineCodeRanges(line);
     let last = 0;
     for (const match of line.matchAll(NODE_SYNTAX)) {
       const [whole, bang, label, href, title] = match;
       const image = bang === "!";
       if (!image && (!label || title !== undefined || !parseMentionChipHref(href))) continue;
       const start = match.index ?? 0;
+      if (start < last || code.some(([from, to]) => start < to && start + whole.length > from)) continue;
+      if ((image ? imageSyntax(label, href, title) : `[${label}](${href})`) !== whole) continue;
       if (start > last) nodes.push($createTextNode(line.slice(last, start)));
       nodes.push(image
         ? $createImageNode({ src: href, altText: label, title })
@@ -85,10 +119,7 @@ function inlineText(node: LexicalNode): string {
     const url = node.getURL();
     return parseMentionChipHref(url) ? `[${label}](${url})` : label;
   }
-  if ($isImageNode(node)) {
-    const title = node.getTitle();
-    return `![${node.getAltText()}](${node.getSrc()}${title ? ` "${title}"` : ""})`;
-  }
+  if ($isImageNode(node)) return imageSyntax(node.getAltText(), node.getSrc(), node.getTitle());
   if ($isElementNode(node)) return node.getChildren().map(inlineText).join("");
   return node.getTextContent();
 }
