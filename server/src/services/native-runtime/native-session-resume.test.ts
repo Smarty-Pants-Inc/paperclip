@@ -1786,6 +1786,33 @@ describe("rebindNativeSessionCheckpoint", () => {
     if (rebound) expect(rebound.sessionId).toBe("provider-thread-123");
   });
 
+  // smarty-dev#25608: one company skill edit started a new provider thread for every Pi task that loads it.
+  it("keeps the Pi provider thread when only an assigned skill's saved version changed", () => {
+    const skill = (versionId: string, digest: string, runtimeName = "hiring-models") => ({ key: "company/c/hiring-models", runtimeName, versionId,
+      bundle: { ...nativeRuntimeContextFixture().instructions.bundle, digest: digest.repeat(64), rootPath: `/leases/${versionId}` } });
+    const pi = (runId: string, version: ReturnType<typeof skill>) => {
+      const value = execution(runId);
+      value.provider = { kind: "pi_rpc", model: "fixture/model" };
+      value.session.driverKind = "pi_rpc";
+      value.runtimeContext.skills = [version];
+      value.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(value.runtimeContext);
+      return value;
+    };
+    const source = previousRun({ nativeExecutionInput: pi(previousRunId, skill("version-1", "1")) });
+    source.runnerProfileJson.sessionCheckpoint.driverKind = "pi_rpc";
+    const resume = (edited: ReturnType<typeof skill>) => buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId,
+      buildExecution: ({ normalizedSessionId: sessionId }) => {
+        const current = pi(currentRunId, edited);
+        current.session.normalizedSessionId = sessionId;
+        return current;
+      } });
+    const kept = resume(skill("version-2", "2"));
+    expect(kept.normalizedSessionId).toBe(normalizedSessionId);
+    expect(kept.checkpoint).toMatchObject({ sessionId: "provider-thread-123", identity: { runId: currentRunId } });
+    // A renamed skill is a different skill listing: it still starts a new thread.
+    expect(resume(skill("version-2", "2", "hiring-models-renamed")).checkpoint).toBeNull();
+  });
+
   it("rotates a carried session id when no checkpoint source exists", () => {
     const calls: boolean[] = [];
     const result = buildNativeExecutionWithCheckpoint({

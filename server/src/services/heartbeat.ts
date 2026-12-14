@@ -3614,6 +3614,9 @@ export function heartbeatService(
                 : `Skipping saved session resume because ${sessionResetReason}.`,
             ]
           : []),
+        ...(preparedSession.skillVersionsUpdated.length > 0
+          ? [`Kept the saved session; updated skills load their new files this turn: ${preparedSession.skillVersionsUpdated.map(change => change.key).join(", ")}.`]
+          : []),
       ];
       context.paperclipWorkspace = {
         cwd: executionWorkspace.cwd,
