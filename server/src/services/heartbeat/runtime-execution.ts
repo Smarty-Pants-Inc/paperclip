@@ -63,6 +63,7 @@ import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
 import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
+import { preparePiPackDispatch } from "../native-runtime/pi-pack-dispatch.js";
 import {
   buildNativeProviderEnvironment,
   executePaperclipNativeSession,
@@ -713,6 +714,17 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       identityRedactor.addSecretValues(await outputSecretStore.valuesForRun(run.companyId, run.id));
       const stopCleanup = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
         && await readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner);
+      // Finish pack inspection before the dispatch gate. Its callback must
+      // enter the adapter directly, without waiting for provider I/O.
+      const runnerRemoteProviderPackPath = providerPackPathForEnvironment(executionTarget?.environmentId, runtimeEnv) ?? null;
+      const instructionWorkingCopy = nativeInstructionWorkingCopy();
+      const packDispatch = await preparePiPackDispatch({
+        db, execution: nativeExecution, runnerExecutionTarget: executionTarget, runnerRemoteProviderPackPath,
+        instructionWorkingCopy, onLog, protocol: adapterEnv.PAPERCLIP_AI_PROVIDER_PROTOCOL,
+        useRunnerd: agent.adapterType === "paperclip_runner" && !stopCleanup && !options.nativeSessionBackendFactory,
+        restartRecovery: runOptions.nativeRestartRecovery, refreshTools: context.refreshTools === true,
+        signal: executionControl.controller.signal,
+      });
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
@@ -725,7 +737,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               execution: nativeExecution,
               observability,
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
-              refreshTools: context.refreshTools === true,
+              refreshTools: packDispatch.refreshTools,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
               conversationMode: isConversation(issueContext),
               turnTimeoutMs: Math.max(0, asNumber(runtimeConfig.timeoutSec, 0)) * 1_000,
@@ -734,6 +746,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
+              checkPiPack: packDispatch.checkPiPack,
               // A provider crash on a resume keeps the session; the box may sit on a faulty machine, so it is stopped and kept, not kept warm or destroyed.
               onProviderCrashSandboxStop: () => input.effects.onProviderResourceDisposition("stop_and_retain"),
               backend:
@@ -779,7 +792,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onEvent: onAdapterEvent,
               onSpanEvent: input.output.onSpanEvent,
               onDeferredSpanEvents: input.output.onDeferredSpanEvents,
-              instructionWorkingCopy: nativeInstructionWorkingCopy(),
+              instructionWorkingCopy,
 
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
               preparationSpans: nativeRunnerPreparationSpans,
@@ -841,8 +854,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runnerRemoteCodexNpmSpec:
                 runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC?.trim() ||
                 null,
-              runnerRemoteProviderPackPath:
-                providerPackPathForEnvironment(executionTarget?.environmentId, runtimeEnv) ?? null,
+              runnerRemoteProviderPackPath,
               stopTaskForReassignment: async (target) => {
                 await settleLiveRunnerGoalBeforeInterrupt(db, target);
                 if (!target.runId) return;

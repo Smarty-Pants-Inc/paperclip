@@ -27,6 +27,11 @@ function assertManifest(manifest: ProviderPackIdentity): void {
   }
 }
 
+export type PackAuthority<T> = {
+  manifest: T; runnerArtifact: RunnerArtifactIdentity; select: (manifest: T) => void; verified: () => void;
+  saved: boolean; piDigestSlot: boolean; piSuccessor: (manifest: T) => PackAuthority<T>;
+};
+
 export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentity>(input: {
   stateDirectory: string;
   binding: ProviderPackBinding;
@@ -34,15 +39,18 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
   matchesSavedProviderDigest?: (digest: string) => boolean;
   reattach: boolean;
   retainProviderPack?: boolean;
+  /** A Pi continuation cannot infer the old pack from today's default. */
+  requireSaved?: boolean;
   current: () => T;
   runnerArtifact: () => RunnerArtifactIdentity;
-}): { manifest: T; runnerArtifact: RunnerArtifactIdentity; select: (manifest: T) => void; verified: () => void } {
+}): PackAuthority<T> {
   const root = lstatSync(input.stateDirectory);
   if (!root.isDirectory() || root.isSymbolicLink()) {
     throw new Error("runner_remote_provider_artifact_incompatible: provider pack authority directory is unsafe");
   }
   const path = join(input.stateDirectory, filename);
   let manifest: T | undefined;
+  let piDigestSlot = false;
   let runnerArtifact: RunnerArtifactIdentity | undefined;
   if (input.reattach || input.retainProviderPack) {
     let fd: number | undefined;
@@ -65,27 +73,42 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
       if (typeof saved.runnerArtifact?.version !== "string" || !saved.runnerArtifact.version
         || !/^sha256:[a-f0-9]{64}$/.test(saved.runnerArtifact.digest)) throw new Error("invalid runner artifact identity");
       manifest = saved.manifest as T;
+      piDigestSlot = saved.piDigestSlot === true;
       if (input.reattach) runnerArtifact = saved.runnerArtifact;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        if (input.requireSaved) throw Error("pi_pack_readmission_held:invalid_authority", { cause: error });
         throw new Error("runner_remote_provider_artifact_incompatible: saved provider pack authority is invalid or does not match this execution", { cause: error });
       }
     } finally {
       if (fd !== undefined) closeSync(fd);
     }
   }
+  const saved = manifest !== undefined;
+  if (input.requireSaved && !saved) throw Error("pi_pack_readmission_held:missing_authority");
   manifest ??= input.current();
   assertManifest(manifest);
   runnerArtifact ??= input.runnerArtifact();
   const selectedRunner = structuredClone(runnerArtifact);
   let selected = structuredClone(manifest);
-  const serialize = (manifest: T) => {
-    const receipt = JSON.stringify({ schema, binding: input.binding, manifest, runnerArtifact: selectedRunner });
+  const serialize = (manifest: T, slot = piDigestSlot) => {
+    const receipt = JSON.stringify({ schema, binding: input.binding, manifest, runnerArtifact: selectedRunner,
+      ...(slot ? { piDigestSlot: true } : {}) });
     if (Buffer.byteLength(receipt) > maximumBytes) throw new Error("runner_remote_provider_artifact_incompatible: provider pack authority exceeds its size limit");
     return receipt;
   };
+  function publish(receipt: string) {
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, receipt, { flag: "wx", mode: 0o600 });
+      renameSync(temporary, path);
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  }
   let receipt = serialize(selected);
   return {
+    saved, piDigestSlot,
     get manifest() { return selected; },
     select: (manifest: T) => {
       if (input.reattach || input.retainProviderPack) throw new Error("runner_remote_provider_artifact_incompatible: cannot replace an attached pack authority");
@@ -95,14 +118,21 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
       selected = next;
     },
     runnerArtifact: selectedRunner,
-    verified: () => {
-      const temporary = `${path}.${randomUUID()}.tmp`;
-      try {
-        writeFileSync(temporary, receipt, { flag: "wx", mode: 0o600 });
-        renameSync(temporary, path);
-      } finally {
-        rmSync(temporary, { force: true });
-      }
+    verified: () => publish(receipt),
+    piSuccessor: next => {
+      const refuse = (): never => { throw Error("pi_pack_readmission_authority_mismatch"); };
+      if (!saved || input.reattach || !input.retainProviderPack || !selected.payload.pi_rpc || !next.payload.pi_rpc
+          || next.digest === selected.digest || next.payload.compatibility?.pi_rpc !== selected.payload.compatibility?.pi_rpc
+          || canonicalProviderPackJson(next.payload.target) !== canonicalProviderPackJson(selected.payload.target)) refuse();
+      assertManifest(next);
+      const successor = serialize(next, true);
+      // The held execution claim serializes publication. No grant survives a changed predecessor.
+      return { manifest: structuredClone(next), runnerArtifact: selectedRunner, saved: false, piDigestSlot: true,
+        select: refuse, piSuccessor: refuse, verified() {
+          const prior = resolveRemoteProviderPackAuthority(input);
+          if (!prior.saved || prior.manifest.digest !== selected.digest) refuse();
+          publish(successor);
+        } };
     },
   };
 }

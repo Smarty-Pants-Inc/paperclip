@@ -274,8 +274,10 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   // result (stoppedFollowerDidNoProviderWork). Its lease row for this exact sandbox binds the read; it too
   // accepts nothing by itself: the Runner's own state must still say `suspended` for that run.
   const stoppedFollower = !startFailureStopped && Boolean(owner && !owner.resultId && owner.phase === "terminal_failure"
-    && owner.failureCode === "native_retry_cancelled" && (!owner.recoveryState || owner.recoveryState === "blocked")
-    && await stoppedFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: input.runId }));
+    && (owner.failureCode === "native_retry_cancelled" || owner.failureCode === "native_pack_switch_interrupted")
+    && (!owner.recoveryState || owner.recoveryState === "blocked")
+    && await stoppedFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: input.runId,
+      includeInterruptedPack: owner.failureCode === "native_pack_switch_interrupted" }));
   // A warm follow-up whose turn the controller refused unsent ends the same way, after the same handover and a
   // completed suspend (refusedTurnFollowerDidNoProviderWork). It too binds only this read of its sandbox: the
   // Runner's own state must still say `suspended` for that run.

@@ -5,6 +5,7 @@ import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROVIDER_PROGRESS_EVENT_TYPES, PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import type { DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { runnerdStateSuspendedBeforeTurn } from "./native-bootstrap-proof.js";
+import { interruptedPackHandover } from "./pi-pack-interruption.js";
 
 /** Events that mean the provider session opened or worked. Taking over the warm
  * process (`native.process_start_requested`) is not one of them. */
@@ -66,13 +67,15 @@ export type StoppedFollower = { issueId: string; inheritedFromRunId: string };
  * contrary evidence, or a failed read, answers null: today's handling stays.
  */
 export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, input: {
-  companyId: string; runId: string;
+  companyId: string; runId: string; includeInterruptedPack?: boolean;
 }): Promise<StoppedFollower | null> {
   try {
     const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
       nativeIssueId: heartbeatRuns.nativeIssueId, resultJson: heartbeatRuns.resultJson, runnerProfileJson: heartbeatRuns.runnerProfileJson })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
-    if (!run || run.status !== "cancelled" || !run.nativeIssueId || !hasAcknowledgedNativeRunStopReceipt(run)) return null;
+    if (!run?.nativeIssueId) return null;
+    const pack = input.includeInterruptedPack && run.status === "failed";
+    if (!pack && (run.status !== "cancelled" || !hasAcknowledgedNativeRunStopReceipt(run))) return null;
     const profile = object(run.runnerProfileJson);
     const inherited = profile.inheritedProcessIdentityRunId;
     if (typeof inherited !== "string" || !inherited || inherited === run.id) return null;
@@ -91,6 +94,7 @@ export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, i
     const journal = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id });
     const perTurn = object(object(object(profile.nativeExecutionInput).session).lifecyclePolicy).mode === "per_turn";
     if (!journal || !handedOverThenSuspended(journal, run.id, inherited, perTurn)) return null;
+    if (pack && !await interruptedPackHandover(db, run, inherited, journal)) return null;
     return { issueId: run.nativeIssueId, inheritedFromRunId: inherited };
   } catch {
     return null;
