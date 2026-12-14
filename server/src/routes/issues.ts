@@ -1,3 +1,4 @@
+import { parseWorkProductHandIn, type HandInRequest, type HandInResult } from "../services/change-attempts/hand-in.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -12929,11 +12930,26 @@ export function issueRoutes(
       )
         return;
       const actor = getActorInfo(req);
+      const { handIn: handInInput, ...createBody } = req.body as Record<string, unknown> & { handIn?: unknown };
+      let handIn: HandInRequest | null = null;
+      if (handInInput) {
+        const parsed = parseWorkProductHandIn(createBody, handInInput);
+        if (!parsed) {
+          res.status(422).json({ error: "A hand-in needs a github commit work product whose URL and metadata name one repository and 40-character SHA, and a pull request URL in that repository.", code: "hand_in_invalid" });
+          return;
+        }
+        // Only an authenticated agent run is a writer; a board-named createdByRunId never is.
+        if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId?.trim()) {
+          res.status(422).json({ error: "A hand-in must come from an agent's authenticated run.", code: "hand_in_requires_agent_run" });
+          return;
+        }
+        handIn = { ...parsed, agentId: req.actor.agentId, runId: req.actor.runId.trim() };
+      }
       const createInput = {
-        ...req.body,
+        ...createBody,
         projectId: req.body.projectId ?? issue.projectId ?? null,
         sourceTrust: await sourceTrustForActorWrite(issue, actor),
-      };
+      } as typeof req.body;
       const createdByRunId = await resolveWorkProductCreatedByRunId(
         req,
         res,
@@ -12989,6 +13005,7 @@ export function issueRoutes(
               .limit(1)
               .then((rows) => rows[0] ?? null)
           : null;
+      let handInResult: HandInResult | null = null;
       const product = existingRunAttachmentProduct
         ? await workProductsSvc.update(
             existingRunAttachmentProduct.id,
@@ -13000,6 +13017,7 @@ export function issueRoutes(
             issue.companyId,
             createInput,
             actor.agentId,
+            handIn ? { request: handIn, onResult: (result) => { handInResult = result; } } : undefined,
           );
       if (!product) {
         res.status(422).json({ error: "Invalid work product payload" });
@@ -13032,7 +13050,9 @@ export function issueRoutes(
         workProduct: product,
         actor,
       });
-      res.status(201).json(product);
+      res.status(201).json(handIn
+        ? { ...product, handIn: handInResult ?? { state: "not_recorded", reason: "watch_off" } }
+        : product);
     },
   );
 

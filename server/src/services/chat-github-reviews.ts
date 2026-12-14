@@ -76,6 +76,8 @@ import { logActivity } from "./activity-log.js";
 import { deferredChatWakeDeclineForError, findIndependentInboundChatWake, recordDeferredChatWakeDecline, resumeDeferredChatWake } from "./durable-chat-wakeup.js";
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { changeAttemptsWatching } from "./change-attempts/config.js";
+import { notifyChangeAttempts } from "./change-attempts/notify.js";
 import { logger } from "../middleware/logger.js";
 
 type Session = {
@@ -1556,6 +1558,9 @@ export function githubChatReviewService(
           } else throw forbidden("Unknown GitHub publication");
           await lease.commit(async (tx) => {
             await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubPublications);
+            // Retry rule watch: "look at this pull request", before the processed write; it reads PCR's rows later.
+            if (operation === "assessment" && changeAttemptsWatching())
+              await notifyChangeAttempts(tx, { companyId: action.companyId, repositoryId: source.repositoryId, number: source.number });
             await tx
               .update(chatActions)
               .set({

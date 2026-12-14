@@ -21,6 +21,7 @@ import {
 import type { ImportIssueWorkProductRow } from "./import-write-types.js";
 import { emitArtifactCreatedAfterCommit } from "./product-telemetry.js";
 import { logger } from "../middleware/logger.js";
+import { captureHandIn, prepareHandInCapture, type HandInRequest, type HandInResult } from "./change-attempts/hand-in.js";
 
 type IssueWorkProductRow = typeof issueWorkProducts.$inferSelect;
 type WorkProductTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -302,8 +303,11 @@ export function workProductService(
       return row ? toIssueWorkProduct(row) : null;
     },
 
-    createForIssue: async (issueId: string, companyId: string, data: Omit<typeof issueWorkProducts.$inferInsert, "issueId" | "companyId">, actorAgentId?: string | null) => {
+    createForIssue: async (issueId: string, companyId: string, data: Omit<typeof issueWorkProducts.$inferInsert, "issueId" | "companyId">, actorAgentId?: string | null,
+      handIn?: { request: HandInRequest; onResult(result: HandInResult): void }) => {
       const row = await db.transaction(async (tx) => {
+        // The retry rule's locks come first: epoch (shared), pull request, head, then the task row below.
+        const capture = handIn ? await prepareHandInCapture(tx, companyId, handIn.request) : null;
         await assertAgentInteraction(tx, { companyId, actorAgentId, operation: "edit", issueId,
           texts: [data.title, data.summary ?? ""], lock: true });
         await notifyNativeStatusReassessment(tx, { companyId, issueId });
@@ -344,6 +348,8 @@ export function workProductService(
           emitArtifactCreatedAfterCommit({ companyId, type: created.type, provider: created.provider, creationFlow: "direct",
             taskId: issueId, task, runOwnerUserId: null });
         }
+        if (created && capture && handIn) handIn.onResult(await captureHandIn(tx, { capture, companyId, issueId,
+          workProductId: created.id, sourceTrust: created.sourceTrust ?? null, request: handIn.request }));
         return created;
       });
       return row ? toIssueWorkProduct(row) : null;

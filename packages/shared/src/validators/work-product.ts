@@ -78,6 +78,18 @@ export const issueWorkProductMetadataSchema = z
 
 export type IssueWorkProductMetadata = z.infer<typeof issueWorkProductMetadataSchema>;
 
+const gitSha = z.string().regex(/^[0-9a-f]{40}$/, "a full 40-character lowercase commit SHA");
+
+export const issueWorkProductHandInSchema = z.object({
+  pullRequestUrl: z.string().url(),
+  branch: z.string().trim().min(1).max(255),
+  treeSha: gitSha.optional().nullable(),
+  /** The handed-in head whose failed required review this commit repairs. */
+  repairsHeadSha: gitSha.optional().nullable(),
+}).strict();
+
+export type IssueWorkProductHandIn = z.infer<typeof issueWorkProductHandInSchema>;
+
 export const createIssueWorkProductSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
   executionWorkspaceId: z.string().guid().optional().nullable(),
@@ -94,12 +106,17 @@ export const createIssueWorkProductSchema = z.object({
   summary: z.string().optional().nullable(),
   metadata: issueWorkProductMetadataSchema.optional().nullable(),
   createdByRunId: z.string().guid().optional().nullable(),
+  /**
+   * Create only. A writer run declares this GitHub commit, already pushed to the pull request, as handed in as done
+   * for review. The server records it for the retry rule's watch; it starts and reassigns nobody.
+   */
+  handIn: issueWorkProductHandInSchema.optional(),
 });
 
 export type CreateIssueWorkProduct = z.infer<typeof createIssueWorkProductSchema>;
 
 export const updateIssueWorkProductSchema = objectWithoutDefaults(
-  createIssueWorkProductSchema,
+  createIssueWorkProductSchema.omit({ handIn: true }),
 ).partial();
 
 export type UpdateIssueWorkProduct = z.infer<typeof updateIssueWorkProductSchema>;

@@ -98,6 +98,12 @@ export function isModelPolicyConfigured(env: NodeJS.ProcessEnv = process.env): b
 /** The pinned policy copy, or null when this server configures none. Read and validated on each check, so a
  * replaced file is seen at once; a copy that does not carry and hash to the expected digest is never used. */
 export function loadModelPolicy(env: NodeJS.ProcessEnv = process.env): ModelPolicy | null {
+  return loadModelPolicyWithSource(env)?.policy ?? null;
+}
+
+/** The validated policy together with the parsed object it was validated from, read once from the pinned bytes
+ * (for readers of row fields admission does not use, such as a retry ladder). Fails exactly as loadModelPolicy. */
+export function loadModelPolicyWithSource(env: NodeJS.ProcessEnv = process.env): { policy: ModelPolicy; raw: Record<string, unknown> } | null {
   if (!isModelPolicyConfigured(env)) return null;
   const file = env.PAPERCLIP_MODEL_POLICY_FILE?.trim() ?? "";
   const expected = env.PAPERCLIP_MODEL_POLICY_SHA256?.trim().toLowerCase() ?? "";
@@ -117,7 +123,7 @@ export function loadModelPolicy(env: NodeJS.ProcessEnv = process.env): ModelPoli
     if (!["version", "rows", "exceptions", "floors"].every(key => key in raw)) throw new Error("version, rows, exceptions and floors are required");
     const digest = modelPolicyDigest(raw as DigestFields);
     if (digest !== expected) throw new Error(`its version, rows, exceptions and floors hash to ${digest}, not the configured ${expected}`);
-    return validate(raw);
+    return { policy: validate(raw), raw };
   } catch (error) {
     throw refuse(`the policy file is not the pinned table (${error instanceof Error ? error.message : String(error)})`);
   }
@@ -145,6 +151,11 @@ function aboveFloor(policy: ModelPolicy, model: string, thinking: string): boole
     !matchesPattern(model, pattern) || MODEL_POLICY_LEVELS.indexOf(thinking) >= MODEL_POLICY_LEVELS.indexOf(floor));
 }
 
+/** Whether a pick meets the policy's effective floors (the same check admission applies). */
+export function modelPolicyMeetsFloor(policy: ModelPolicy, model: string, thinking: string): boolean {
+  return aboveFloor(policy, model, thinking);
+}
+
 /** An absolute http(s) URL with a host and no user info, not fetched (as the table's own reader checks). */
 function approvalUrl(value: string): boolean {
   if ([...value].some(char => /\s/.test(char) || char.charCodeAt(0) < 32 || char === "\\" || char === "\x7f")) return false;
@@ -170,6 +181,17 @@ function matchingException(policy: ModelPolicy, row: Row, subjects: string[], mo
       && entry.model === model && entry.thinking === thinking
       && approvalUrl(entry.link!) && calendarDate(entry.until!) && entry.until! >= today;
   }) ?? null;
+}
+
+/** The row an agent resolves to at a point, by the same rule admission uses: the agent first, then its role. */
+export function modelPolicyRowFor(policy: ModelPolicy, request: { point: ModelPolicyPoint; role: string | null | undefined; agentId?: string | null }): string | null {
+  const role = named(request.role) ? request.role.trim() : "";
+  const agentId = named(request.agentId) ? request.agentId.trim() : "";
+  const agentRows = agentId ? policy.rows.filter(entry => entry.v2_agents.includes(agentId)) : [];
+  if (agentRows.length > 1) return null;
+  const row = agentRows.length === 1 ? agentRows[0]
+    : role ? policy.rows.find(entry => entry.v2_roles.includes(role) && entry.v2_points.includes(request.point)) : undefined;
+  return row?.class ?? null;
 }
 
 /** Admits one new agent or task assignment, or throws 422 model_policy_required (before any write). */
