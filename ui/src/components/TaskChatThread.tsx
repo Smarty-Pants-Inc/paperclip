@@ -3717,6 +3717,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
       let combinedBoardFinalId: string | undefined;
       let combinedBoardCommentAnchor: string | undefined;
+      const keepsCommentAnchor = (id: string) => {
+        const comment = commentsById.get(id);
+        return Boolean(comment && messageItemsById.has(id) && (comment.clientId ?? comment.id) === comment.id);
+      };
       const settledSegmentFinalResponse = (
         segmentIndex: number,
         parsed: readonly TaskChatItem[],
@@ -3900,7 +3904,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           savedFinalIsStopMarker,
           nativeStopMarkerId,
           savedStopMarkerId: continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
-          finalCommentAnchorId: combinedBoardCommentAnchor,
+          // A saved reply drawn here leaves the standalone thread (responseIds
+          // below), and with it its comment permalink; the turn keeps the
+          // anchor unless a row under a different client key still has it.
+          finalCommentAnchorId: combinedBoardCommentAnchor ??
+            (savedFinal && keepsCommentAnchor(finalResponse.id) ? finalResponse.id : undefined),
+          savedResponseAnchorIds: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? [])
+            .filter(keepsCommentAnchor),
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
