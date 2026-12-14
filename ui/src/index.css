@@ -2451,6 +2451,18 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   flex: 1 1 0;
   justify-content: flex-end;
 }
+/* There the model chip keeps its usual 112px when the line has room and
+   narrows, button and all, to a 44px target at least when it does not, so
+   it never reaches under Stop or Send. */
+[data-composer-layout="phone-row"] [data-input-line="own"] [data-testid="task-chat-composer-selection"] {
+  flex: 0 1 calc(var(--spacing) * 28);
+  min-width: var(--sz-44px);
+}
+[data-composer-layout="phone-row"] [data-input-line="own"] .composer-run-settings-stacked-trigger {
+  width: 100%;
+  min-width: var(--sz-44px);
+  max-width: 100%;
+}
 [data-composer-layout="phone-row"] .task-chat-phone-controls {
   display: flex;
   align-items: flex-end;

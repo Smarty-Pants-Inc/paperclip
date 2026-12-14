@@ -976,20 +976,32 @@ export function TaskChatComposer({
   // Phone row: the text keeps a readable minimum width (index.css). When the
   // controls beside it leave less, the text takes its own line above them.
   const [phoneRowElement, setPhoneRowElement] = useState<HTMLDivElement | null>(null);
-  const fitPhoneRow = useCallback(() => {
+  const phoneRowFit = useRef("");
+  const fitPhoneRow = useCallback((force = false) => {
     const row = phoneRowElement;
     if (!row) return;
+    // The fit depends on the row width and the controls beside the text, not on the text.
+    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
+    const key = [row.clientWidth, ...controls.map(group => `${group.querySelectorAll("*").length}:${group.textContent}`)].join("|");
+    if (!force && key === phoneRowFit.current) return;
+    phoneRowFit.current = key;
     row.removeAttribute("data-input-line");
     if (row.scrollWidth > row.clientWidth) row.setAttribute("data-input-line", "own");
   }, [phoneRowElement]);
-  // Each render can add or remove a control (Stop, delivery menu, mode chip, model label).
-  useLayoutEffect(fitPhoneRow);
+  // A render can add or remove a control (Stop, delivery menu, mode chip).
+  useLayoutEffect(() => fitPhoneRow());
   useLayoutEffect(() => {
-    if (!phoneRowElement || typeof ResizeObserver === "undefined") return;
-    // Width changes (rotation, label fonts) reach the row's children.
-    const observer = new ResizeObserver(fitPhoneRow);
-    for (const child of Array.from(phoneRowElement.children)) observer.observe(child);
-    return () => observer.disconnect();
+    const row = phoneRowElement;
+    if (!row) return;
+    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
+    // A control's own subtree can change without a render here (the model label).
+    const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => fitPhoneRow());
+    for (const group of controls) mutations?.observe(group, { childList: true, characterData: true, subtree: true });
+    // The row width, and a control group's size (label fonts), can change without a mutation.
+    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => fitPhoneRow(entries.some(entry => entry.target !== row)));
+    sizes?.observe(row);
+    for (const group of controls) sizes?.observe(group);
+    return () => { mutations?.disconnect(); sizes?.disconnect(); };
   }, [phoneRowElement, fitPhoneRow]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
   useEffect(() => {
