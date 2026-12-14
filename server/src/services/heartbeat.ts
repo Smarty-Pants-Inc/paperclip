@@ -3904,6 +3904,7 @@ export function heartbeatService(
             taskResumeSessionId: preparedSession.taskResumeSessionId,
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
+            instructionsReplayed: preparedSession.instructionsReplayed,
             isFailedChatRunRetry,
             getFreshSessionHandoff,
           },

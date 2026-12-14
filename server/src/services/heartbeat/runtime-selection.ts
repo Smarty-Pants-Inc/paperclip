@@ -130,6 +130,8 @@ export interface HeartbeatRuntimeSelectionInput {
     configFreshness?: Record<string, unknown>;
     /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
+    /** The fingerprint kept the saved session across an instructions edit. */
+    instructionsReplayed?: boolean;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
@@ -978,8 +980,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const replayed = input.session.skillVersionsReplayed ?? [];
       const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
+      // The same authority for an instructions edit.
+      const allowPiInstructionChange = input.session.instructionsReplayed === true && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         allowPiSkillVersionChange,
+        allowPiInstructionChange,
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
