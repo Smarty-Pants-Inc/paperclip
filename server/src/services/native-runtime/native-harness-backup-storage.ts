@@ -27,6 +27,7 @@ import { canonicalProviderPackJson } from "./remote-provider-pack-verification.j
 import type { SettledControllerArchiveOwner } from "./native-controller-archive-source.js";
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { replacementPinsBackup } from "../operator-replacement-retention.js";
 
 const SCHEMA = "paperclip.native-harness-object.v1";
 type Binding = { companyId: string; scopeDigest: string; id: string };
@@ -485,6 +486,9 @@ export async function deleteRetiredNativeHarnessBackup(db: Db, storage: StorageS
   const [row] = await db.select().from(nativeHarnessBackups).where(and(
     eq(nativeHarnessBackups.id, id), eq(nativeHarnessBackups.status, "retired")));
   if (!row) return false;
+  // Recheck right before irreversible object I/O: a replacement requested after
+  // retirement still pins its exact backup until it settles.
+  if (await replacementPinsBackup(db, { companyId: row.companyId, manifestSha256: row.manifestSha256 })) return false;
   const ref = reference(row);
   if (ref.providerArtifacts) await releaseRetiredNativeProviderArtifacts({ db, storage, companyId: row.companyId,
     runId: row.runId, backupId: row.id, receipt: ref.providerArtifacts, signal });

@@ -1,5 +1,9 @@
 import { createReusableLeaseHandoff, preserveReusableLeaseHandoff, SUPERSEDED_REUSABLE_SANDBOX_KEY, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
+import { findClaimedReplacement } from "./operator-replacement.js";
+import {
+  attachReplacement, checkOrdinaryAcquisition, lockReplacementTask, operatorAllocationAvailable, replacementCreation,
+} from "./operator-replacement-acquisition.js";
 import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
@@ -78,25 +82,47 @@ export const KEPT_SANDBOX_LEASE_POLICIES = ["reuse_by_environment", "retain_on_f
  * no lease row exists), so a bounded fresh attempt re-proves every check.
  * `attach` must therefore only write through `tx`.
  */
-export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null; issueId?: string | null },
-  attach: (tx: Db) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
+export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null; issueId?: string | null;
+    executionWorkspaceId?: string | null; provider?: string | null; providerLeaseId?: string | null },
+  attach: (tx: Db, replacement?: typeof attachedCreation) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
   return retryTransientLockContention(() => db.transaction(async tx => {
     // Take the task row first, in a checkout's order (task, then run), so the lease insert's
     // key-share lock on it cannot close the cycle described above; the workspace still can.
-    if (scope.issueId) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId))).for("key share");
+    const database = tx as unknown as Db;
+    const move = scope.heartbeatRunId ? await findClaimedReplacement(database, scope.companyId, scope.heartbeatRunId) : null;
+    if (move) await lockReplacementTask(database, move, true);
+    else if (scope.issueId) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId))).for("key share");
     await assertEnvironmentCompanyBinding(tx as unknown as Db, scope.environmentId, scope.companyId);
     const [operation] = await tx.select().from(sandboxCreationOperations)
       .where(and(eq(sandboxCreationOperations.id, id), eq(sandboxCreationOperations.companyId, scope.companyId),
         eq(sandboxCreationOperations.originalEnvironmentId, scope.environmentId))).for("update");
-    if (scope.heartbeatRunId) {
+    if (!move && scope.heartbeatRunId) {
       const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, scope.heartbeatRunId), eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.status, "running"),
       )).for("update");
       if (!run || operation?.runId !== scope.heartbeatRunId) throw new Error("Sandbox creation run authority changed");
     }
+    if (move || (operation && replacementCreation(operation))) {
+      if (!move || !operation) throw conflict("operator_replacement_claim_closed");
+      const lease = await attachReplacement(database, move, operation, scope, async () => {
+        if (!operation.leaseId) return attach(database, attachedCreation);
+        const existing = await environmentService(database).getLeaseById(operation.leaseId);
+        if (!existing) throw conflict("operator_replacement_target_missing");
+        return existing;
+      });
+      if (operation.state === "pending") {
+        await tx.update(sandboxCreationOperations).set({ state: "attached", leaseId: lease.id, updatedAt: new Date() })
+          .where(eq(sandboxCreationOperations.id, id));
+        await notifyEnvironmentCleanup(tx, { companyId: scope.companyId, runId: operation.runId });
+      }
+      return lease;
+    }
     if (operation?.state === "attached" && operation.leaseId) {
-      const existing = await environmentService(tx as unknown as Db).getLeaseById(operation.leaseId);
-      if (existing?.status === "active") return existing;
+      const existing = await environmentService(database).getLeaseById(operation.leaseId);
+      if (existing?.status === "active") {
+        if (existing.environmentId) await checkOrdinaryAcquisition(database, { ...existing, environmentId: existing.environmentId });
+        return existing;
+      }
     }
     if (!operation || operation.state !== "pending") throw new Error("Sandbox creation ownership has already transferred");
     const lease = await attach(tx as unknown as Db);
@@ -117,6 +143,9 @@ export async function assertEnvironmentCompanyBinding(db: Db, environmentId: str
     throw forbidden("The selected environment belongs to another company.", { code: "environment_company_mismatch" });
   }
 }
+
+// Only the fenced creation transaction may insert the provisional lease.
+const attachedCreation = Symbol("attachedCreation");
 
 type EnvironmentRow = typeof environments.$inferSelect;
 type EnvironmentLeaseRow = typeof environmentLeases.$inferSelect;
@@ -1564,11 +1593,11 @@ export function environmentService(db: Db) {
        * member. All other callers keep the plain, non-transactional insert.
        */
       assertCompanyBinding?: boolean;
-    }): Promise<EnvironmentLease> => {
+    }, attachment?: typeof attachedCreation): Promise<EnvironmentLease> => {
       if (input.creationOperationId) {
         const { creationOperationId, ...leaseInput } = input;
-        return attachSandboxCreation(db, creationOperationId, { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId, issueId: input.issueId },
-          tx => environmentService(tx).acquireLease({ ...leaseInput, assertCompanyBinding: true }));
+        return attachSandboxCreation(db, creationOperationId, leaseInput,
+          (tx, replacement) => environmentService(tx).acquireLease({ ...leaseInput, assertCompanyBinding: true }, replacement));
       }
       const now = new Date();
       const replacementLeaseId = input.replacesReusableLeaseId ? randomUUID() : null;
@@ -1623,6 +1652,9 @@ export function environmentService(db: Db) {
               if (input.assertCompanyBinding) {
                 await assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId);
               }
+              if (attachment !== attachedCreation || input.replacesReusableLeaseId || input.reusesReusableLeaseId) {
+                await checkOrdinaryAcquisition(tx as unknown as Db, input);
+              }
               if (input.replacesReusableLeaseId) {
                 await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
                 const retired = await tx
@@ -1636,7 +1668,7 @@ export function environmentService(db: Db) {
                   })
                   .where(
                     and(
-                      eq(environmentLeases.id, input.replacesReusableLeaseId),
+                      eq(environmentLeases.id, input.replacesReusableLeaseId), operatorAllocationAvailable(),
                       eq(environmentLeases.companyId, input.companyId),
                       eq(environmentLeases.environmentId, input.environmentId),
                       sql`${environmentLeases.provider} is not distinct from ${input.provider ?? null}`,
@@ -1693,7 +1725,7 @@ export function environmentService(db: Db) {
                   })
                   .where(
                     and(
-                      eq(environmentLeases.id, input.reusesReusableLeaseId),
+                      eq(environmentLeases.id, input.reusesReusableLeaseId), operatorAllocationAvailable(),
                       eq(environmentLeases.companyId, input.companyId),
                       eq(environmentLeases.environmentId, input.environmentId),
                       input.executionWorkspaceId
@@ -1738,6 +1770,7 @@ export function environmentService(db: Db) {
               if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
                 companyId: input.companyId, runId: input.heartbeatRunId,
               });
+              if (input.providerLeaseId) await checkOrdinaryAcquisition(tx as unknown as Db, input);
               return tx.insert(environmentLeases).values(values).returning().then(rows => rows[0] ?? null);
             });
       if (!row) {
@@ -1775,7 +1808,7 @@ export function environmentService(db: Db) {
             sql`${executionWorkspaces.metadata}->'remoteWorkspace'->'location'->>'leaseId' = ${id}`,
           )).orderBy(asc(executionWorkspaces.id)).for("update");
         }
-        const condition = and(eq(environmentLeases.id, id), options?.expectedPendingCleanupAttemptId
+        const condition = and(eq(environmentLeases.id, id), operatorAllocationAvailable(), options?.expectedPendingCleanupAttemptId
           ? and(eq(environmentLeases.status, "pending_cleanup"),
               sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${options.expectedPendingCleanupAttemptId}`)
           : undefined, options?.expectedState
@@ -1972,7 +2005,7 @@ export function environmentService(db: Db) {
         .where(
           and(
             eq(environmentLeases.heartbeatRunId, heartbeatRunId),
-            eq(environmentLeases.status, "active"),
+            eq(environmentLeases.status, "active"), operatorAllocationAvailable(),
           ),
         )
         .returning();

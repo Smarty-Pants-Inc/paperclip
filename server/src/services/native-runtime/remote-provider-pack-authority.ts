@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { redactSensitiveText } from "../../redaction.js";
 import { canonicalProviderPackJson, type ProviderPackIdentity } from "./remote-provider-pack-verification.js";
+
+import { crashPoint } from "@paperclipai/shared/crash-points";
 
 export type ProviderPackBinding = {
   companyId: string;
@@ -25,6 +27,12 @@ function assertManifest(manifest: ProviderPackIdentity): void {
     || manifest.digest !== `sha256:${createHash("sha256").update(canonicalProviderPackJson(manifest.payload)).digest("hex")}`) {
     throw new Error("runner_remote_provider_artifact_incompatible: saved provider pack authority is invalid");
   }
+}
+
+function serializeAuthority(binding: ProviderPackBinding, manifest: ProviderPackIdentity, runnerArtifact: RunnerArtifactIdentity) {
+  const receipt = JSON.stringify({ schema, binding, manifest, runnerArtifact });
+  if (Buffer.byteLength(receipt) > maximumBytes) throw new Error("runner_remote_provider_artifact_incompatible: provider pack authority exceeds its size limit");
+  return receipt;
 }
 
 export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentity>(input: {
@@ -79,11 +87,7 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
   runnerArtifact ??= input.runnerArtifact();
   const selectedRunner = structuredClone(runnerArtifact);
   let selected = structuredClone(manifest);
-  const serialize = (manifest: T) => {
-    const receipt = JSON.stringify({ schema, binding: input.binding, manifest, runnerArtifact: selectedRunner });
-    if (Buffer.byteLength(receipt) > maximumBytes) throw new Error("runner_remote_provider_artifact_incompatible: provider pack authority exceeds its size limit");
-    return receipt;
-  };
+  const serialize = (manifest: T) => serializeAuthority(input.binding, manifest, selectedRunner);
   let receipt = serialize(selected);
   return {
     get manifest() { return selected; },
@@ -105,6 +109,56 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
       }
     },
   };
+}
+
+export type ProviderPackRelease = { manifest: ProviderPackIdentity; runnerArtifact: RunnerArtifactIdentity };
+
+/** No current-release fallback: a move must first prove the source's saved identity. */
+export function readBoundProviderPack(stateDirectory: string, binding: ProviderPackBinding): ProviderPackRelease {
+  const unavailable = (): never => { throw new Error("runner_remote_provider_artifact_incompatible: saved pack authority missing"); };
+  const { manifest, runnerArtifact } = resolveRemoteProviderPackAuthority({ stateDirectory, binding,
+    reattach: true, current: unavailable, runnerArtifact: unavailable });
+  return { manifest, runnerArtifact };
+}
+
+/** Called only by the fenced owner of a committed, publication-pending move. An
+ * ordinary verified() is deliberately not a durable cutover receipt. Replaying
+ * after an ambiguous rename must repeat both syncs, even on identical bytes. */
+export function publishPendingProviderPack(input: {
+  stateDirectory: string; binding: ProviderPackBinding; previous: ProviderPackRelease; target: ProviderPackRelease;
+}): void {
+  const { stateDirectory, binding, previous, target } = input;
+  assertManifest(target.manifest);
+  const receipt = serializeAuthority(binding, target.manifest, target.runnerArtifact);
+  const same = (a: ProviderPackRelease, b: ProviderPackRelease) => canonicalProviderPackJson(a) === canonicalProviderPackJson(b);
+  // Only a missing file can be reconstructed from the committed target. A
+  // binding mismatch or an unrelated release is not permission to replace it.
+  const saved = resolveRemoteProviderPackAuthority({ stateDirectory, binding, reattach: true,
+    current: () => target.manifest, runnerArtifact: () => target.runnerArtifact });
+  const found = { manifest: saved.manifest, runnerArtifact: saved.runnerArtifact };
+  if (!same(found, previous) && !same(found, target)) {
+    throw new Error("runner_remote_provider_artifact_incompatible: move authority changed");
+  }
+  const path = join(stateDirectory, filename);
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    try {
+      writeFileSync(fd, receipt);
+      crashPoint("native.replacement.before_file_sync");
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(temporary, path);
+    crashPoint("native.replacement.after_rename_before_directory_sync");
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+  const parent = openSync(stateDirectory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(parent); } finally { closeSync(parent); }
+  if (!same(readBoundProviderPack(stateDirectory, binding), target)) {
+    throw new Error("runner_remote_provider_artifact_incompatible: move publication readback mismatch");
+  }
 }
 
 export function providerPackWorkspaceId(workspaceId: string, runId: string, environmentLeaseId: string): string {

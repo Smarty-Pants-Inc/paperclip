@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
+import { operatorAllocationAvailable } from "./operator-replacement-allocation.js";
 
 type Lease = typeof environmentLeases.$inferSelect;
 type Binding = Pick<Lease, "id" | "companyId" | "environmentId" | "executionWorkspaceId" | "issueId" |
@@ -103,7 +104,7 @@ export async function supersedeReusableSandboxLease(db: Db, lease: Lease, input:
     updatedAt: new Date(),
   }).where(and(
     eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id),
-    eq(environmentLeases.status, lease.status), eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+    eq(environmentLeases.status, lease.status), eq(environmentLeases.leasePolicy, "reuse_by_environment"), operatorAllocationAvailable(),
     eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId),
     sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`,
   )).returning({ id: environmentLeases.id });

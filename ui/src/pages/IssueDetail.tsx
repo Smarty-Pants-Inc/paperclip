@@ -9081,6 +9081,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onRetry={verifiedRetry.runId ? () => taskRetry.retryRun(verifiedRetry.runId!) : taskRetry.retry} retryWaiting={verifiedRetry.state === "waiting"}
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} /></TaskStatusBoundary>
           )}
+          {resolvedDetailTab === "chat" && issue.messageSavedForNextTurn && (
+            <p role="status" className="text-sm text-muted-foreground">
+              Your message was saved, not sent. It will go with the next turn. You don&apos;t need to resend it.
+            </p>
+          )}
           {resolvedDetailTab === "chat" && issue.executionBlocker?.canReconstructWorkspace && (
             <div className={shellSectionClass}>
               <WorkspaceReconstructionRecovery key={`${issue.id}:${issue.executionBlocker.recoveryActionId}`}

@@ -1,0 +1,4 @@
+-- paperclip:migration-compat online_compatible: Both unique indexes build concurrently and exclude NULL. Existing leases and writes from the previous release leave the new nullable column NULL.
+ALTER TABLE "environment_leases" ADD COLUMN IF NOT EXISTS "operator_replacement" jsonb;--> statement-breakpoint
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "environment_leases_operator_replacement_open_idx" ON "environment_leases" USING btree ((1)) WHERE "environment_leases"."operator_replacement"->>'phase' IN ('requested','claimed');--> statement-breakpoint
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "environment_leases_operator_replacement_recovery_idx" ON "environment_leases" USING btree (("operator_replacement"->>'recoveryRunId')) WHERE "environment_leases"."operator_replacement"->>'recoveryRunId' IS NOT NULL;
