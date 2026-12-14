@@ -1171,6 +1171,19 @@ async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
 }
 
 const warmNativeSessions = new Map<string, WarmNativeSession>();
+
+/**
+ * True when this process holds an idle warm owner left by exactly this run. The
+ * next run of the conversation retires such an owner, which saves its last turn,
+ * before it restores the conversation on another sandbox.
+ */
+export function hasIdleWarmNativeOwnerOfRun(input: { companyId: string; agentId: string; issueId: string; runId: string }): boolean {
+  for (const entry of warmNativeSessions.values()) {
+    if (entry.companyId === input.companyId && entry.agentId === input.agentId && entry.issueId === input.issueId
+      && entry.runId === input.runId && !entry.released && !entry.busy && !entry.closeOnReleaseReason) return true;
+  }
+  return false;
+}
 // Launch/recovery identifies the OS process; session publication binds that receipt to the
 // authenticated Runner. A controller restart or replacement session never inherits a hint.
 const preparationProcesses = new WeakMap<AdapterExecutionTarget, { check: string; generation: string }>();

@@ -23,6 +23,7 @@ import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } fr
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON } from "./session-continuity.js";
+import { piEnvironmentMoveKeepsSession } from "./pi-environment-move.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -254,7 +255,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
     && canSwitchPiSessionModel(runtimeConfig, issueAssigneeOverrides);
-  const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
+  const configFreshness = resolveTaskSessionConfigFreshness({
     hasTaskSession: taskSession != null,
     // The complete fingerprint still gates continuation. Keep the exact model for the writer.
     configuredModel: piModelMaySwitch ? null : configuredModel,
@@ -266,6 +267,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     preserveLegacySessionWithoutConfigMetadata:
       acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
   });
+  // A move to another environment restores a Pi conversation there when its last turn is saved
+  // (pi-environment-move.ts); without a saved last turn the move resets as before.
+  const keptAcrossEnvironmentMove = piSession && taskSession != null && configFreshness.reset && !wakeSessionResetReason
+    && await piEnvironmentMoveKeepsSession(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef?.id ?? null,
+      lastRunId: taskSession.lastRunId ?? null, changedCategories: configFreshness.changedCategories, reasons: configFreshness.reasons,
+      storedVersionMatches: storedConfig?.version === sessionConfigMetadata.version,
+      selectedEnvironmentDriver: selectedEnvironmentForConfig?.driver ?? null });
+  const sessionConfigFreshness = keptAcrossEnvironmentMove ? { ...configFreshness, reset: false, reasons: [] } : configFreshness;
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
   const resetForWake = shouldResetTaskSessionForWake(context);
   let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset;
