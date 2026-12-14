@@ -1111,6 +1111,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } else {
         await applyWakeQueuePostCommitEffects(postCommitEffects);
       }
+      // A completion report held while this conversation turn had not reached the provider goes now, at run end.
+      const conversationId = source?.issueId;
+      if (conversationId && isUuidLike(conversationId)) await (await import("../chat-completion-delivery.js"))
+        .releaseHeldChatCompletionReports(db, { companyId: run.companyId, conversationId })
+        .catch(err => logger.warn({ err, runId: run.id }, "held chat completion report release deferred to its lease"));
       const [completed] = await db.select({
         id: heartbeatRuns.id,
         status: heartbeatRuns.status,

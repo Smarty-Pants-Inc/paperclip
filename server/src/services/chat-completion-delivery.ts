@@ -11,6 +11,7 @@ import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./native-runtime/stopped-follower.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 /** Run event: the conversation agent read its handed-off task after it was done. */
@@ -36,21 +37,46 @@ export class ChatCompletionSupersededError extends Error {
   }
 }
 
-/** #23884: the conversation's latest attempt is a turn that is still queued or starting, or a Pi chat turn the
- * provider refused at startup for its model, which waits on the person (choose a model and Retry, or send again).
- * A report woken now would be saved behind that turn without its input, or start on the refused model on top of it,
- * and either takes over its Retry. The report stays in its outbox until that turn ran or the person acted. */
+/** #23884: the conversation's latest attempt is a PERSON's turn (never a completion report) that has not reached the
+ * provider yet (queued, or running with no provider-work event), or a person's Pi chat turn the provider refused at
+ * startup for its model, which waits on the person (choose a model and Retry, or send again). A report woken now would
+ * be saved behind that turn without its input, or start on the refused model on top of it, and either takes over its
+ * Retry. The report stays in its outbox (HELD_FOR_TURN) until that turn ends (releaseHeldChatCompletionReports).
+ * Other agents keep the busy queue's ordinary deferral. */
 async function conversationTurnHoldsReport(db: Connection, input: { companyId: string; conversationId: string; agentId: string }) {
-  const [latest] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+  // Only a Pi chat agent's turn can be refused at startup for its model (isPiChatStartupModelRejection).
+  const [agent] = await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig }).from(agents)
+    .where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
+  if (agent?.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc") return false;
+  const [latest] = await db.select({ run: heartbeatRuns, person: sql<boolean>`${heartbeatRuns.contextSnapshot}->'chatCompletionDeliveryIds' is null
+      and (${heartbeatRuns.contextSnapshot} ? 'wakeCommentId' or exists (select 1 from agent_wakeup_requests asked
+        where asked.company_id = ${heartbeatRuns.companyId} and asked.id = ${heartbeatRuns.wakeupRequestId}
+          and asked.requested_by_actor_type = 'user'))`,
+    providerWork: sql<boolean>`exists (select 1 from heartbeat_run_events work where work.company_id = ${heartbeatRuns.companyId}
+      and work.run_id = ${heartbeatRuns.id} and work.event_type in (${sql.join(PROVIDER_WORK_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}))`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), taskAttemptCondition(),
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
       ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.conversationId}`))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (latest && activeRuns.includes(latest.status)) return true;
-  if (latest?.errorCode !== "native_provider_model_rejected") return false;
-  const provider = latest.runnerProfileJson?.nativeExecutionInput as { provider?: { kind?: unknown } } | undefined;
-  return isPiChatStartupModelRejection(latest, typeof provider?.provider?.kind === "string" ? provider.provider.kind : null,
-    await readPiChatTerminalAttempt(db, latest));
+  if (!latest?.person) return false;
+  if (activeRuns.includes(latest.run.status)) return !latest.providerWork;
+  if (latest.run.errorCode !== "native_provider_model_rejected") return false;
+  const provider = latest.run.runnerProfileJson?.nativeExecutionInput as { provider?: { kind?: unknown } } | undefined;
+  return isPiChatStartupModelRejection(latest.run, typeof provider?.provider?.kind === "string" ? provider.provider.kind : null,
+    await readPiChatTerminalAttempt(db, latest.run));
+}
+
+const HELD_FOR_TURN = "chat_completion_held";
+
+/** The conversation's turn ended (any outcome). A report held for it goes now, as a deferred wake would be promoted at
+ * run end, instead of after its claim lease. Only deliveries this hold marked are released; backoff stays. */
+export async function releaseHeldChatCompletionReports(db: Db, input: { companyId: string; conversationId: string }) {
+  const released = await db.update(deliveries).set({ nextAttemptAt: new Date(), error: null }).where(and(
+    eq(deliveries.companyId, input.companyId), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
+    eq(deliveries.error, HELD_FOR_TURN), sql`${deliveries.taskId} in (select ${handoffs.taskId} from ${handoffs}
+      where ${handoffs.conversationId} = ${input.conversationId})`)).returning({ id: deliveries.id });
+  if (released.length) await notifyDeliveryWork(db, DELIVERY_QUEUES.chatCompletion);
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
@@ -478,8 +504,12 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         await notifyDeliveryWork(db, DELIVERY_QUEUES.chatCompletion);
         return;
       }
-      // Stays pending; its lease lapses and the sweep offers it again once that turn ran or the person acted.
-      if (await conversationTurnHoldsReport(db, held)) return;
+      // Stays pending and marked; the turn's end releases it (releaseHeldChatCompletionReports), its lease otherwise.
+      if (await conversationTurnHoldsReport(db, held)) {
+        await db.update(deliveries).set({ error: HELD_FOR_TURN }).where(and(eq(deliveries.id, id),
+          inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId), eq(deliveries.nextAttemptAt, claimed.nextAttemptAt)));
+        return;
+      }
       const run = await heartbeat.wakeup(row.handoff.agentId, {
         source: "automation", triggerDetail: "system", reason: CHAT_COMPLETION_WAKE_REASON, idempotencyKey: key, allowRunCoalescing: false,
         requestedByActorType: "system", requestedByActorId: "chat_completion_delivery",
