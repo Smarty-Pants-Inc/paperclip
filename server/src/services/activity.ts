@@ -304,7 +304,9 @@ export function activityService(db: Db) {
             and progress.created_by_run_id = ${heartbeatRuns.id}
             and progress.company_id = ${heartbeatRuns.companyId}
             and progress.issue_id = ${issueId}
+            -- A comment recorded as an answer (the presentation or the Board reply) is never progress.
             and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}'
+            and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}'
         ) end,
         'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'operator'
