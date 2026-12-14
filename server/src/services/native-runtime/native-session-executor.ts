@@ -12436,7 +12436,33 @@ async function executePaperclipNativeSessionWithinScope(
 
 /** The retired incarnation's exit is not proven: cleanup only. Restart
  * recovery claims the run again once this claim's lease has lapsed. */
-class NativeRetiredRunnerStopPendingError extends NativeControllerRecoveryWaitingError {}
+export class NativeRetiredRunnerStopPendingError extends NativeControllerRecoveryWaitingError {
+  override name = "NativeRetiredRunnerStopPendingError";
+}
+
+/**
+ * A retirement recorded before its attempt read any Runner identity names no
+ * incarnation: the Runner of that attempt died at start (for example on an
+ * ingress bind conflict) before the controller saw its identity. The sandbox's
+ * own identity marker still names the last Runner launched for this session.
+ * When it names this exact Runner instance, that is the incarnation to stop or
+ * read as gone; anything else (no marker, another instance, an unreadable
+ * marker) proves nothing and the retirement keeps waiting (bounded by restart
+ * recovery).
+ */
+async function retiredRunnerIncarnationFromMarker(runner: CommandManagedRuntimeRunner,
+  remoteCwd: string, execution: NativeExecutionInput, retired: NativeRetiredRunner): Promise<NativeRetiredRunner["incarnation"]> {
+  const markerPath = posix.join(remoteRunnerStateDirectory(remoteCwd, nativeSessionKey(execution)), "runner-process.identity");
+  const marker = await runner.execute({
+    command: "sh", args: ["-c", REMOTE_RECOVERY_MARKER_READ_SCRIPT, "paperclip-runner-retired-identity", markerPath],
+    bypassSession: true, timeoutMs: 20_000,
+  }).catch(() => null);
+  if (!marker || marker.exitCode !== 0 || marker.timedOut) return null;
+  const nonce = marker.stdout.split("\n")[0] ?? "";
+  if (!/^[a-zA-Z0-9_-]+$/.test(nonce)) return null;
+  const identity = parseRemoteRunnerProcessIdentity(marker.stdout, { nonce, runnerInstanceId: retired.runnerInstanceId });
+  return identity ? { nonce, pid: identity.pid, processStartFingerprint: identity.processStartFingerprint ?? null, markerPath } : null;
+}
 
 /**
  * Stops the retired incarnation a restart claim names and records its exit on
@@ -12452,7 +12478,10 @@ async function completeRetiredRemoteRunnerStop(input: Parameters<typeof executeP
   }
   const target = input.runnerExecutionTarget;
   const sandbox = target?.kind === "remote" && target.transport === "sandbox" ? target : null;
-  const evidence = await stopRetiredRemoteRunner({ runner: sandbox && !sandbox.runnerTask ? sandbox.runner : undefined, retired,
+  const runner = sandbox && !sandbox.runnerTask ? sandbox.runner : undefined;
+  const incarnation = retired.incarnation
+    ?? (runner && sandbox ? await retiredRunnerIncarnationFromMarker(runner, sandbox.remoteCwd, input.execution, retired) : null);
+  const evidence = await stopRetiredRemoteRunner({ runner, retired: incarnation === retired.incarnation ? retired : { ...retired, incarnation },
     sandboxRestartKey: sandboxProcessRestartKey(target), sandboxLeaseAcquisition: sandbox?.sandboxLeaseAcquisition });
   if (!evidence) {
     await input.onLog?.("stderr", "[paperclip-runner] retired runner stop is not proven; recovery waits\n").catch(() => undefined);

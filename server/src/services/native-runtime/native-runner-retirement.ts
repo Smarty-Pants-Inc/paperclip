@@ -85,6 +85,8 @@ export type NativeRetiredRunner = {
   incarnation: Omit<NativeRunnerIncarnation, "runnerInstanceId"> | null;
   /** A successor already proved this incarnation exited; nothing is stopped again. */
   stopEvidence?: NativeRetiredRunnerStopEvidence;
+  /** When the owner retired it; bounds how long restart recovery waits for its exit. */
+  retiredAt?: string;
 };
 
 /** Reads the retirement of this Runner instance from a coordinator row, with its recorded exit if any. */
@@ -108,6 +110,8 @@ export function readNativeRunnerRetirement(value: unknown, runnerInstanceId: str
         processStartFingerprint: typeof incarnation.processStartFingerprint === "string" ? incarnation.processStartFingerprint : null,
       } : null,
     ...(stopEvidence ? { stopEvidence } : {}),
+    ...(typeof retirement.retiredAt === "string" && !Number.isNaN(Date.parse(retirement.retiredAt))
+      ? { retiredAt: retirement.retiredAt } : {}),
   };
 }
 

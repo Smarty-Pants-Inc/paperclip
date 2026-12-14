@@ -1989,13 +1989,21 @@ export async function claimNativeRestartRecoveries(input: {
       // proven, waits until a controller stops that Runner. Such a claim is not a restart without
       // progress: it keeps its attempt and restarts the interruption clock instead of running it
       // down, so the run stays recoverable rather than failing with the Runner left alive.
+      // That wait is bounded: once the retirement has gone unproven for the interruption
+      // deadline, the clock runs from the retirement and the deadline ends the run, so a
+      // retirement nothing can prove never loops forever (#22054).
+      const retiredAtMs = runnerRetirement?.retiredAt ? Date.parse(runnerRetirement.retiredAt) : NaN;
+      const retiredRunnerWaitExpired = Number.isFinite(retiredAtMs)
+        && now.getTime() - retiredAtMs >= NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS;
       const retiredRunnerWait = runnerRetirement !== null && !runnerRetirement.stopEvidence
-        && classification.claimKind === "reattach_remote_runner";
+        && classification.claimKind === "reattach_remote_runner" && !retiredRunnerWaitExpired;
       const restartCredit = retiredRunnerWait
         ? { keepsAttempt: true, noProgressRestarts: previousNoProgressRestarts(row.coordinator.recoveryHistory) }
         : progressRestartCredit;
       const resumeKeepsAttempt = restartCredit.keepsAttempt;
-      const interruptionStartedAt = retiredRunnerWait ? now.getTime() : progressInterruptionStartedAt;
+      const interruptionStartedAt = retiredRunnerWait ? now.getTime()
+        : retiredRunnerWaitExpired && runnerRetirement !== null && !runnerRetirement.stopEvidence
+          ? Math.min(retiredAtMs, progressInterruptionStartedAt) : progressInterruptionStartedAt;
       const interruptionExpired = now.getTime() - interruptionStartedAt >= NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS;
       if (stopCleanup && classification.claimKind !== "reattach_remote_runner") {
         return { kind: "blocked", runId: row.run.id, reason: "native_stop_requires_existing_remote_session" } as const;

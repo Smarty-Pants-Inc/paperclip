@@ -4186,6 +4186,10 @@ export function heartbeatService(
               ? err.original.message
               : String(err.original ?? "");
           const waitingForRetainedOwner = retryMessage === NATIVE_RETAINED_OWNER_WAIT;
+          // The same wait code also carries a retired Runner whose exit is not yet
+          // proven; say which, so the run log does not blame a controller lease.
+          const waitingForRetiredRunnerStop = waitingForRetainedOwner && err.original instanceof Error
+            && err.original.name === "NativeRetiredRunnerStopPendingError";
           const retryReasonCode = waitingForRetainedOwner ? NATIVE_RETAINED_OWNER_WAIT : /native_finalization_missing/i.test(
             retryMessage,
           )
@@ -4206,7 +4210,8 @@ export function heartbeatService(
             stream: "system",
             level: "warn",
             message:
-              waitingForRetainedOwner ? "native continuation waiting for the retained controller lease"
+              waitingForRetiredRunnerStop ? "native continuation waiting to confirm the previous runner process stopped"
+                : waitingForRetainedOwner ? "native continuation waiting for the retained controller lease"
                 : retryReasonCode === "semantic_result_missing"
                 ? "provider turn completed without a semantic result; same-run disposition recovery persisted"
                 : "native session transport interrupted; same-run resume persisted",
