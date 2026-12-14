@@ -11,7 +11,7 @@ import {
 import type { AskUserQuestionsInteraction } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createFreshIssueRunStore } from "../modules/wake-queue/adapters/postgres.js";
-import { readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { createQueuedCommentSteeringAdapter, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { deleteAgentDependencies } from "../services/agent-deletion.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
@@ -23,7 +23,7 @@ import { materializeNativeProviderCapacityRetry } from "../services/native-runti
 import { invalidateNativeReplacementDiscovery, NATIVE_PRE_CLAIM_FAILURE_CODE, reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
 import { returnQueuedStopInput, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
-import { questionResponseDeliveryValues } from "../services/question-response-delivery.js";
+import { answerCustody, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
 
 let database: EmbeddedPostgresTestDatabase;
 let db: Db;
@@ -292,6 +292,74 @@ describe("Stop-held question answers", () => {
       { userId: f.userId, retryId: requestId });
     });
     expect((await f.start(retry.id))?.match(/MOSS/g)).toHaveLength(1);
+  });
+
+  it.each([
+    { word: "LARCH", chat: false, outcome: "read" }, { word: "BEECH", chat: true, outcome: "read" },
+    { word: "ASH", chat: false, outcome: "refused" }, { word: "ELM", chat: true, outcome: "returned" },
+  ])("12: steer the author's message with its answer ($word: $outcome)", async ({ word, chat, outcome }) => {
+    const f = await stopped(word, { chat });
+    const { companyId, issueId, agentId, userId } = f;
+    const runId = id(), turnId = id(), sourceInstanceId = id();
+    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    let seq = 0;
+    async function append(eventType: string, kind?: string, itemId?: string) {
+      const prpEvent = { turnId, itemId, payload: { kind } };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType, payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: ++seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    }
+    await append("turn.accepted");
+    await append("item.started", "userMessage", `${turnId}:input`);
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Send now" }).returning();
+    const [wake] = await db.insert(wakes).values({ companyId, agentId, status: "deferred_issue_execution", source: "issue", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: message.id,
+        _paperclipWakeContext: { issueId, wakeCommentId: message.id, wakeCommentIds: [message.id] } } }).returning();
+    expect(await findAutomaticSteeringHead(db, task, run, true)).toMatchObject({ queueId: wake.id, commentId: message.id });
+    const actor = { actorType: "user" as const, actorId: userId, agentId: null, agentApiKeyId: null, runId: null };
+    const board = await readBoardQueuedComments({ executor: db, issue: task, activeRun: run, actor,
+      queueState: { wake, state: "deferred", queueRun: null } });
+    const input = { issue: task, actor, queueId: wake.id, revision: board.revision, targetRunId: runId, commentId: message.id };
+    const adapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+    const text = await adapter.withLockedTarget(input, async (locked, tx, current) => {
+      const queue = await locked.readPendingQueue();
+      const entry = queue.entries.find(item => item.comment.id === message.id);
+      if (!current || !entry) throw new Error("missing steering target");
+      await locked.assertDeliveryAllowed();
+      return answerCustody.steer(tx, { companyId, issueId, agentId, runId }, current, message.id, turnId, entry.comment.body);
+    });
+    expect(text).toContain(message.body);
+    expect(text).toContain("Which word?");
+    expect(text.split(word)).toHaveLength(2);
+    if (outcome === "refused") {
+      await adapter.withLockedTarget(input, (_locked, tx) => answerCustody.refuseSteer(tx, { companyId, issueId }, runId, message.id, turnId));
+      const successor = await db.transaction(async tx => {
+        const store = createFreshIssueRunStore(tx, companyId);
+        const next = await store.insertQueuedRun({ agentId, issueId, scopeKind: "issue", invocationSource: "issue", triggerDetail: "comment",
+          responsibleUserId: userId, wakeupRequestId: wake.id, retryOfRunId: null, continuationAttempt: 0, sessionIdBefore: null,
+          contextSnapshot: { issueId, wakeCommentId: message.id } }, { userId, commentId: message.id });
+        await store.bindReceipts({ wakeId: wake.id, runId: next.id });
+        return next;
+      });
+      expect((await f.start(successor.id))?.split(word)).toHaveLength(2);
+      return;
+    }
+    await append("item.completed", "steering_acknowledgement", `${turnId}:steer:${message.id}`);
+    const accepted = await adapter.withLockedTarget(input, locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: [] }));
+    expect(accepted).not.toBeNull();
+    expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: runId, targetTurnId: turnId });
+    if (outcome === "returned") {
+      const [stoppedRun] = await db.update(runs).set({ resultJson: { personStop: { userId, requestedAt: new Date().toISOString() } } })
+        .where(eq(runs.id, runId)).returning();
+      await settleProviderReturnedStopInput(db, stoppedRun, [message.id]);
+      expect((await f.delivery()).status).toBe("held");
+      expect((await f.start((await f.send()).id))?.split(word)).toHaveLength(2);
+      return;
+    }
+    await append("item.started", "userMessage", `${turnId}:steered`);
+    expect(await f.delivery()).toMatchObject({ status: "delivered", targetRunId: runId, targetTurnId: turnId });
+    expect(await f.start((await f.send()).id)).toBeNull();
   });
 
   it("13: a fresh handoff does not disclose an unadopted answer", async () => {

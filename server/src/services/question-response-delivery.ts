@@ -1,3 +1,4 @@
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -474,6 +475,11 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
   const [task] = await tx.select({ agentId: issues.assigneeAgentId }).from(issues)
     .where(and(eq(issues.companyId, target.companyId), eq(issues.id, target.issueId)));
   if (!task) return;
+  // clear_queue names the carrier comment, not the answers appended to it.
+  if (returned?.length) await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
+    authorizingReceiptId: null, attemptCount: nextGeneration, updatedAt: new Date(), heldAt: at })
+    .where(and(scoped(target), owed, eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "steered"),
+      eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)));
   const rows = await tx.select({ row: delivery, author: issueThreadInteractions.resolvedByUserId })
     .from(delivery).innerJoin(issueThreadInteractions, cardScope).where(and(scoped(target), isNull(delivery.heldAt),
       eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"),
@@ -507,9 +513,10 @@ async function reproject(tx: Store, scope: Scope, agentId: string | null) {
   for (const row of rows) await project(tx, row, agentId);
 }
 
-async function savedAnswer(tx: Pick<Store, "select">, scope: Scope) {
+async function savedAnswer(tx: Pick<Store, "select">, scope: Scope, userId?: string) {
   const [row] = await tx.select({ id: delivery.id, interactionId: delivery.interactionId, userId: delivery.answeringUserId })
-    .from(delivery).where(and(scoped(scope), owed)).orderBy(asc(delivery.createdAt)).limit(1);
+    .from(delivery).where(and(scoped(scope), owed, userId ? eq(delivery.answeringUserId, userId) : undefined))
+    .orderBy(asc(delivery.createdAt)).limit(1);
   if (!row) return null;
   return { ...row, payload: { mutation: "interaction", interactionId: row.interactionId, interactionStatus: "answered",
     interactionKind: "ask_user_questions", issueId: scope.issueId, executionWait: savedAnswerWait } };
@@ -576,7 +583,7 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
   }
 }
 
-async function reserve(tx: Store, target: Target, userId: string, receiptId: string, commentId?: string) {
+async function reserve(tx: Store, target: Target, userId: string, receiptId: string, commentId?: string, steerTurnId?: string) {
   const [receipt] = await tx.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.id, receiptId), eq(agentWakeupRequests.companyId, target.companyId),
     eq(agentWakeupRequests.agentId, target.agentId), eq(agentWakeupRequests.requestedByActorType, "user"),
@@ -594,11 +601,16 @@ async function reserve(tx: Store, target: Target, userId: string, receiptId: str
     .where(and(scoped(target), owed, eq(delivery.status, "reserved"), eq(delivery.answeringUserId, userId),
       inArray(heartbeatRuns.status, ["failed", "cancelled", "timed_out", "interrupted", "succeeded"]))).for("update", { of: heartbeatRuns });
   for (const { run } of abandoned) await release(tx, run);
-  const rows = await tx.update(delivery).set({ status: "reserved", targetRunId: target.runId, targetTurnId: null,
-    authorizingReceiptId: receiptId, deliveryMode: "coalesced", attemptCount: nextGeneration, updatedAt: new Date() })
+  // A first turn is authorized by its wake. A live steer is authorized by
+  // one specific Send within a possibly batched wake: that comment is also
+  // the provider's correlation id, never the whole batch.
+  const rows = await tx.update(delivery).set({ status: "reserved", targetRunId: target.runId, targetTurnId: steerTurnId ?? null,
+    authorizingReceiptId: steerTurnId ? commentId : receiptId, deliveryMode: steerTurnId ? "steered" : "coalesced",
+    attemptCount: nextGeneration, updatedAt: new Date() })
     .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId),
       lte(delivery.heldAt, comment?.at ?? receipt.requestedAt), sql`exists (select 1 from ${issues} where ${issues.id} = ${target.issueId}
         and ${issues.companyId} = ${target.companyId} and ${issues.assigneeAgentId} = ${target.agentId})`)).returning();
+  if (steerTurnId) return rows.map(row => row.interactionId);
   return projectRun(tx, target, rows);
 }
 
@@ -615,11 +627,13 @@ async function inherit(tx: Store, target: Target, predecessorId: string) {
   return projectRun(tx, target, rows);
 }
 
-async function seal(tx: Store, target: Target): Promise<SealedAnswer[]> {
+async function seal(tx: Store, target: Target, steer?: { turnId: string; commentId: string }): Promise<SealedAnswer[]> {
   const rows = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
     .innerJoin(issueThreadInteractions, cardScope).innerJoin(issues, and(eq(issues.id, delivery.issueId), eq(issues.companyId, delivery.companyId)))
     .where(and(scoped(target), owed, eq(delivery.targetRunId, target.runId), eq(delivery.status, "reserved"),
-      eq(delivery.deliveryMode, "coalesced"), sql`${delivery.authorizingReceiptId} is not null`,
+      steer ? and(eq(delivery.deliveryMode, "steered"), eq(delivery.targetTurnId, steer.turnId),
+        eq(delivery.authorizingReceiptId, steer.commentId)) : eq(delivery.deliveryMode, "coalesced"),
+      sql`${delivery.authorizingReceiptId} is not null`,
       eq(issues.assigneeAgentId, target.agentId), eq(issues.executionRunId, target.runId)))
     .orderBy(asc(delivery.createdAt), asc(delivery.id)).for("update", { of: delivery });
   return rows.map(({ row, card }) => {
@@ -628,6 +642,29 @@ async function seal(tx: Store, target: Target): Promise<SealedAnswer[]> {
       throw new Error("question_response_revision_changed");
     return { interactionId: card.id, generation: row.attemptCount, text: formatQuestionResponseSteeringMessage(envelope) };
   });
+}
+
+/** Caller holds the issue, wake and active run under the existing steering
+ * attempt fence. Do not mutate the editable message or its revision digest. */
+async function steer(tx: Store, target: Target, wake: typeof agentWakeupRequests.$inferSelect, commentId: string,
+  turnId: string, message: string) {
+  if (wake.requestedByActorType !== "user" || !wake.requestedByActorId || wake.payload?.mutation === "interaction" ||
+      wake.companyId !== target.companyId || wake.agentId !== target.agentId || wake.payload?.issueId !== target.issueId) return message;
+  const ids = await reserve(tx, target, wake.requestedByActorId, wake.id, commentId, turnId);
+  if (!ids?.length) return message;
+  const sealed = await seal(tx, target, { turnId, commentId });
+  if (sealed.length !== ids.length) throw new Error("question_response_steer_binding_changed");
+  const safe = await createRunSecretRedactionRegistry(tx as Db).redactForIssue(target.companyId, target.issueId, sealed);
+  return [message, ...safe.map(answer => answer.text)].join("\n\n");
+}
+
+/** A proven refusal leaves this Send eligible to take its answers in the
+ * successor. Never use this for a timeout or an ambiguous transport error. */
+async function refuseSteer(tx: Store, scope: Scope, runId: string, commentId: string, turnId: string) {
+  await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null, authorizingReceiptId: null,
+    attemptCount: nextGeneration, updatedAt: new Date() }).where(and(scoped(scope), owed,
+    eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, runId),
+    eq(delivery.targetTurnId, turnId), eq(delivery.authorizingReceiptId, commentId)));
 }
 
 async function settle(tx: Store, run: { companyId: string; runId: string }, turnId: string, interactionId: string, generation: number) {
@@ -679,8 +716,9 @@ async function settleSteers(tx: Store, run: { companyId: string; runId: string }
       inArray(heartbeatRunEvents.eventType, ["turn.completed", "item.started", "item.completed"]))).orderBy(heartbeatRunEvents.seq);
   const unread = unreadSteeredMessageIds(events);
   for (const row of pending) {
-    if (!unread.includes(row.interactionId) && events.some(event => event.kind === "steering_acknowledgement" &&
-        event.itemId?.endsWith(`:steer:${row.interactionId}`))) await settle(tx, run, turnId, row.interactionId, row.attemptCount);
+    const carrier = row.authorizingReceiptId ?? row.interactionId;
+    if (!unread.includes(carrier) && events.some(event => event.kind === "steering_acknowledgement" &&
+        event.itemId?.endsWith(`:steer:${carrier}`))) await settle(tx, run, turnId, row.interactionId, row.attemptCount);
   }
 }
 
@@ -717,7 +755,7 @@ async function accept(tx: Store, event: Evidence) {
   } else await settleSteers(tx, event, turnId);
 }
 
-export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, detachAgent };
+export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, detachAgent, steer, refuseSteer };
 
 export function questionResponseDeliveryService(
   db: Db,
