@@ -20069,6 +20069,12 @@ async function createRunnerdBackendWithinSessionClaim(
         }
       : sourceRuntimeContext;
   let remotePrepared = false;
+  // Set by this run's own runnerd verification (fixed install or staged
+  // binary). The first host preparation after it does not repeat that exec.
+  let remoteRunnerJustVerified = false;
+  // A lease created for this run holds no runtime bundle until its first
+  // launch stages one, so that launch skips the on-box presence probe.
+  let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
   // Set when this invocation's authority rotation moved the live Runner state
@@ -20252,6 +20258,8 @@ async function createRunnerdBackendWithinSessionClaim(
       return;
     }
     await remoteNativeArtifacts?.prepare(requiredMode);
+    // prepare() ends in a --build-metadata check of remoteBinary for this mode.
+    remoteRunnerJustVerified = remoteNativeArtifacts !== null;
     if (artifactStorage && providerArtifacts) {
       providerPackVerified = true;
       remotePrepared = true;
@@ -20839,7 +20847,9 @@ async function createRunnerdBackendWithinSessionClaim(
           throw new Error("runner_remote_transport_mode_unresolved");
         }
         try {
-          await verifyRemoteRunner(selectedRemoteMode);
+          // Once only: a later preparation (relaunch, recovery) verifies again.
+          if (remoteRunnerJustVerified) remoteRunnerJustVerified = false;
+          else await verifyRemoteRunner(selectedRemoteMode);
           await verifyRemoteCodex();
           if (requiresRemoteProviderPack) {
             if (!activeRemoteProviderPackRoot) {
@@ -20852,6 +20862,7 @@ async function createRunnerdBackendWithinSessionClaim(
         } catch {
           remotePrepared = false;
           await prepareRemoteRunner(selectedRemoteMode);
+          remoteRunnerJustVerified = false;
         }
         if (!remoteHarnessStatePrepared) {
           await measureNativeRunnerSpan(input.trace, "stage.asset.home", () =>
@@ -21107,8 +21118,11 @@ async function createRunnerdBackendWithinSessionClaim(
         // still stage those fresh files even when history was already restored.
         // Launch material is never recovered from a failover backup.
         if (remoteTarget && remoteCommandRunner) {
+          const bundlesAbsent = runtimeBundlesProbeSkippable;
+          runtimeBundlesProbeSkippable = false;
           await stageRemoteLaunchAssets({
             scope: launchScope,
+            bundlesAbsent,
             root,
             transport: remoteTarget.transport,
             runner: remoteCommandRunner,
