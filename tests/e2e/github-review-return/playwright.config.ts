@@ -1,0 +1,32 @@
+import path from "node:path";
+import { defineConfig } from "@playwright/test";
+
+// Black-box specs for the review-writer return ledger. Each Playwright worker hosts one in-process
+// Paperclip stack (see harness.ts), so the worker is started with the GitHub fixture preloaded
+// before the server is imported, and with the server's TypeScript loader.
+// One command for every lane:
+//   npx playwright test --config tests/e2e/github-review-return/playwright.config.ts [spec]
+const repoRoot = path.resolve(import.meta.dirname, "../../..");
+const fixture = path.resolve(import.meta.dirname, "fixtures/github-fixture.mjs");
+const tsx = path.resolve(repoRoot, "cli/node_modules/tsx/dist/loader.mjs");
+
+// Workers inherit this environment when they are forked.
+process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ""} --import=${fixture} --import=${tsx}`.trim();
+process.env.GH_FIXTURE_CONTROL_PORT ??= "3499";
+process.env.GH_FIXTURE_EXPOSE_DATABASE_URL ??= "1";
+process.env.PAPERCLIP_MIGRATION_AUTO_APPLY ??= "true";
+process.env.PAPERCLIP_DB_BACKUP_ENABLED ??= "false";
+process.env.PAPERCLIP_ANNOUNCEMENTS_ENABLED ??= "false";
+process.env.PAPERCLIP_TELEMETRY_ENABLED ??= "false";
+
+export default defineConfig({
+  testDir: import.meta.dirname,
+  testMatch: "*.spec.ts",
+  timeout: 15 * 60_000,
+  expect: { timeout: 10_000 },
+  retries: 0,
+  workers: 1,
+  fullyParallel: false,
+  reporter: [["list"]],
+  outputDir: "./test-results",
+});

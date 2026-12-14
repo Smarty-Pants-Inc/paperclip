@@ -1,0 +1,4 @@
+round r6
+github-fixture.mjs sha256 47fd5d0c7e0f7094f635c526d9cfc022362f7b509c4d3d87ed5c5d185b457fa9
+harness.mjs sha256 a44a1bf08fd5bcd40ef62d9ac2e1d2051d15da84478cc5374aa79f22e4aa66fd
+Byte-for-byte copies of the shared fixture and stack harness; do not edit them here. Changes arrive as a new round.

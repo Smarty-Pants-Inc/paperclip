@@ -1,0 +1,291 @@
+// Playwright wrapper over the shared review-return stack (fixtures/harness.mjs) and the shared
+// GitHub fixture (fixtures/github-fixture.mjs).
+//
+// One in-process Paperclip stack per Playwright worker: real server, embedded Postgres, webhook
+// ingress, heartbeat queue, tool gateway, publication worker, the return ledger and its gates.
+// Simulated: only api.github.com (the fixture), and the writer's registered PR and busy run,
+// which the shared harness seeds by SQL. The config preloads the fixture into the worker
+// (NODE_OPTIONS) before the server is imported.
+//
+// Names: ledger kind `github_review_writer_return`, one row per processed assessment,
+// `payload.disposition` deliver|retire, mutable state in `result.state`, a final end state with
+// `result.final = true`.
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { test as base, expect } from "@playwright/test";
+
+export { expect };
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
+const FIXTURES = path.join(import.meta.dirname, "fixtures");
+const CONTROL = `http://127.0.0.1:${process.env.GH_FIXTURE_CONTROL_PORT ?? 3499}/__fixture`;
+
+export const RETURN_KIND = "github_review_writer_return";
+export const OPEN_STATES = ["received", "parked", "admitted", "sealed"];
+
+// ---------------------------------------------------------------- the shared stack (one per worker)
+// The shared modules are plain ESM without types; this is the slice used here.
+type Sql = ((strings: TemplateStringsArray, ...values: unknown[]) => Promise<any[]>) & { json(value: unknown): unknown };
+type Shared = {
+  sql: Sql; home: string; stop(): Promise<void>;
+  api(route: string, body?: unknown, method?: string): Promise<any>;
+  until<T>(label: string, read: () => Promise<T>, ms?: number, every?: number): Promise<NonNullable<T>>;
+};
+type Lib = {
+  fx: {
+    APP_ID: number; SLUG: string; REPO: { id: number; full_name: string };
+    checks: Map<number, any>; comments: Map<number, any>;
+    setPull(o: { number?: number; headSha?: string; state?: string; title?: string }): unknown;
+    head(n: number): string | undefined; prUrl(n: number): string; requestLog(): any[];
+  };
+  startStack(o: { home: string; serverDir: string }): Promise<Shared>;
+  seedCompanyAndAgents(s: Shared, o: Record<string, unknown>): Promise<{ companyId: string; reviewer: string; writer: string; planDir: string }>;
+  configureGitHubEndpoint(s: Shared, o: Record<string, unknown>): Promise<{ endpointId: string; publicId: string; webhookSecret: string }>;
+  seedWriterTask(s: Shared, o: Record<string, unknown>): Promise<{ tw: string; registeringRun: string; workProductId: string; prUrl: string; pr: number; registration: string }>;
+  holdWriterRun(s: Shared, o: Record<string, unknown>): Promise<{ runId: string; release(): Promise<void> }>;
+  submitFailingReview(s: Shared, o: Record<string, unknown>): Promise<{
+    assessmentActionId: string; reviewId: string; tr: string; headSha: string; conclusion: string }>;
+};
+let lib: Lib | undefined;
+let shared: Promise<Shared> | undefined;
+export async function ensureShared(): Promise<Shared> {
+  shared ??= (async () => {
+    lib = (await import(pathToFileURL(path.join(FIXTURES, "harness.mjs")).href)) as Lib;
+    return lib.startStack({ home: mkdtempSync(path.join(tmpdir(), "grr-home-")), serverDir: path.join(REPO_ROOT, "server") });
+  })();
+  return shared;
+}
+const fx = () => lib!.fx;
+
+/** Stops the worker's stack when the worker ends. */
+export const test = base.extend<object, { stackLifecycle: void }>({
+  stackLifecycle: [async ({}, use) => { await use(); if (shared) await (await shared).stop(); }, { scope: "worker", auto: true }],
+});
+
+export async function api<T = any>(route: string, body?: unknown, method?: string): Promise<T> {
+  return (await ensureShared()).api(route, body, method);
+}
+export async function until<T>(label: string, read: () => Promise<T | null | undefined | false>, ms = 120_000, every = 400): Promise<T> {
+  const end = Date.now() + ms;
+  do {
+    const value = await read();
+    if (value) return value;
+    await delay(every);
+  } while (Date.now() < end);
+  throw new Error(`Timed out: ${label}`);
+}
+
+/** Kept for specs that close their database handle; the worker's shared stack closes it when the worker ends. */
+export async function closeSql(): Promise<void> {}
+
+// ---------------------------------------------------------------- GitHub fixture
+/** The fixture's control endpoint (rules and holds; everything else is read in-process). */
+export async function fixture<T = any>(route: string, body?: unknown): Promise<T> {
+  const response = await fetch(CONTROL + route, {
+    method: body === undefined ? "GET" : "POST",
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`fixture ${route} -> ${response.status}`);
+  return (await response.json()) as T;
+}
+/** Hold GETs made with a read-only token (the return's own reads) until released. */
+export async function holdReadOnlyReads(match = "/pulls/[0-9]+$"): Promise<string> {
+  const { ids } = await fixture<{ ids: string[] }>("/script", { rules: [{ method: "GET", pathRegex: match, times: 1000, hold: true, tokenReadOnly: true }] });
+  return ids[0];
+}
+export async function heldReads(ruleId: string): Promise<number> { return (await fixture<any>("/state")).heldWaiting?.[ruleId] ?? 0; }
+export async function releaseReads(ruleId: string) { await fixture("/release", { id: ruleId }); }
+export async function githubLog(since = 0): Promise<any[]> { await ensureShared(); return fx().requestLog().filter((e) => e.seq > since); }
+export async function githubLogMark(): Promise<number> { await ensureShared(); return fx().requestLog().at(-1)?.seq ?? 0; }
+/** A request made with a token the fixture minted with no write or admin permission: the return's own reads. */
+export const isReadOnlyRequest = (entry: { readOnly?: boolean }) => entry.readOnly === true;
+/** The mint of the return's read-only token: the App's own request, asking for exactly the read permissions. */
+export const isReturnMint = (entry: { method?: string; path?: string; requestBody?: { permissions?: Record<string, string> } }) =>
+  entry.method === "POST" && /\/app\/installations\/\d+\/access_tokens$/.test(entry.path ?? "")
+  && JSON.stringify(Object.entries(entry.requestBody?.permissions ?? {}).sort())
+    === JSON.stringify(Object.entries({ metadata: "read", pull_requests: "read", checks: "read" }).sort());
+
+// ---------------------------------------------------------------- assessments
+export type Finding = { key: string; path: string; line: number; side: "LEFT" | "RIGHT"; severity: "info" | "warning" | "error"; category: string; body: string };
+export type Assessment = ReturnType<typeof assessment>;
+export function assessment(head: string, o: { score?: 0 | 1 | 2 | 3 | 4 | 5; complete?: boolean; findings?: Finding[] } = {}) {
+  return {
+    reviewedCommit: head,
+    score: o.score ?? 2,
+    complete: o.complete ?? true,
+    summary: "Fixture review of the added line.",
+    rationale: "Fixture rationale held constant so public bytes can be compared.",
+    coverage: { reviewedPaths: ["src/app.js"], omittedPaths: [], limitations: [] },
+    findings: o.findings ?? [],
+  };
+}
+export const finding = (key: string, o: Partial<Finding> = {}): Finding => ({
+  key, path: "src/app.js", line: 2, side: "RIGHT", severity: "error", category: "correctness",
+  body: `GRR-FINDING-${key}: \`a / 0\` always yields Infinity; guard the divisor.`, ...o,
+});
+
+// ---------------------------------------------------------------- one company, endpoint, reviewer and writer
+export type Stack = Awaited<ReturnType<typeof bootStack>>;
+export async function bootStack(label: string) {
+  const s = await ensureShared();
+  const seeded = await lib!.seedCompanyAndAgents(s, { reviewerMode: "scripted", name: `GRR ${label}`, planDir: `${s.home}/plans-${label}` });
+  const gh = await lib!.configureGitHubEndpoint(s, { companyId: seeded.companyId, reviewer: seeded.reviewer });
+  const [link] = await s.sql`select principal_id from chat_identity_links where endpoint_id=${gh.endpointId} limit 1`;
+  const stack = { shared: s, db: s.sql, k: { APP_ID: fx().APP_ID }, ...seeded, ...gh, principalId: link.principal_id as string, heldRuns: new Set<string>() };
+  await saveConfiguration(stack, { toolsEnabled: true });
+  return stack;
+}
+
+/** The bot's saved configuration, through the product's own route. `policy` patches `defaults`. */
+export async function saveConfiguration(stack: Pick<Stack, "endpointId">, o: { toolsEnabled?: boolean; policy?: Record<string, unknown> } = {}) {
+  const current = await api(`/chat-endpoints/${stack.endpointId}/github/configuration`);
+  return api(`/chat-endpoints/${stack.endpointId}/github/configuration`, {
+    expectedRevision: current.revision,
+    configuration: {
+      ...current.configuration,
+      ...(o.toolsEnabled === undefined ? {} : { toolsEnabled: o.toolsEnabled }),
+      defaults: { ...current.configuration.defaults, ...(o.policy ?? {}) },
+    },
+  }, "PUT");
+}
+
+/** Both switches: the instance switch, then the repository policy. */
+export async function setReturn(stack: Pick<Stack, "endpointId">, on: boolean, extraPolicy: Record<string, unknown> = {}) {
+  await api("/instance/settings/experimental", { enableGitHubReviewReturn: on }, "PATCH");
+  await saveConfiguration(stack, { policy: { returnFailuresToRegisteredTask: on, ...extraPolicy } });
+}
+
+// ---------------------------------------------------------------- one reviewed pull request
+export type Case = Awaited<ReturnType<typeof reviewCase>>;
+let nextPr = 100;
+/**
+ * A fresh PR with its writer task and registered pull request, then a reviewer run that submits
+ * `assess(head)` on the real tool gateway. Returns once the assessment's publication has processed
+ * and the settle fence holds.
+ */
+export async function reviewCase(stack: Stack, o: {
+  label: string;
+  assess: (head: string) => Assessment;
+  register?: boolean;
+  settle?: boolean;
+  /** Keep the writer mid-run (a running run on T_w) before the reviewer submits. */
+  busyWriter?: boolean;
+  /** Make the writer a native agent with a real model (needs HARNESS_GATEWAY_*). */
+  runnerWriter?: boolean;
+}) {
+  const { db, companyId } = stack;
+  const pr = nextPr++;
+  const head = createHash("sha1").update(`grr-head-${pr}`).digest("hex");
+  fx().setPull({ number: pr, headSha: head, state: "open", title: `Fixture change ${pr}` });
+  const url = fx().prUrl(pr);
+  let tw: string | null = null;
+  let busy: { runId: string; release(): Promise<void> } | null = null;
+  if (o.register !== false) {
+    const w = await lib!.seedWriterTask(stack.shared, { companyId, writer: stack.writer, pr, identifier: `GRR-${pr}`, status: "in_progress" });
+    tw = w.tw;
+    // The shared seed registers the PR through the real create route as the writer's own signed run.
+    if (o.busyWriter) { busy = await lib!.holdWriterRun(stack.shared, { companyId, writer: stack.writer, tw }); stack.heldRuns.add(busy.runId); }
+  }
+  if (o.runnerWriter) await useRunnerWriter(stack);
+  const baseline = new Date();
+  const requestMark = await githubLogMark();
+  const assessmentToSubmit = o.assess(head);
+  const published = await lib!.submitFailingReview(stack.shared, {
+    companyId, endpointId: stack.endpointId, publicId: stack.publicId, webhookSecret: stack.webhookSecret, planDir: stack.planDir, pr,
+    plan: assessmentToSubmit, timeoutMs: 240_000,
+  });
+  const c = { pr, url, head, tw, busy, tr: published.tr, reviewId: published.reviewId, assessmentActionId: published.assessmentActionId,
+    conclusion: published.conclusion, baseline, requestMark, assessment: assessmentToSubmit };
+  if (o.settle !== false) await settle(stack);
+  return c;
+}
+
+/** No run live except a seeded busy one, and no open action except return rows (those are what the specs read). */
+export async function settle(stack: Stack, ms = 120_000) {
+  const { db, companyId, endpointId } = stack;
+  await until("settled", async () => {
+    const live = (await db`select id from heartbeat_runs where company_id=${companyId} and status in ('queued','running')`)
+      .filter((r) => !stack.heldRuns.has(r.id));
+    const open = await db`select id from chat_actions where endpoint_id=${endpointId} and kind <> ${RETURN_KIND}
+      and (status in ('received','processing') or (status='failed' and result->>'retryable'='true'))`;
+    return live.length === 0 && open.length === 0;
+  }, ms, 500);
+}
+
+// ---------------------------------------------------------------- observations
+export async function returnRows(stack: Stack, reviewId: string) {
+  return stack.db`select id, status, provider_action_id, payload, result, created_at, updated_at from chat_actions
+    where endpoint_id=${stack.endpointId} and kind=${RETURN_KIND} and payload->>'reviewId'=${reviewId} order by created_at`;
+}
+export async function allReturnRows(stack: Stack) {
+  return stack.db`select id, status, payload, result from chat_actions where endpoint_id=${stack.endpointId} and kind=${RETURN_KIND}`;
+}
+/** Wakes and runs the writer task received since the case's baseline (the RED reading: a registered writer receives nothing). */
+export async function writerActivity(stack: Stack, c: { tw: string | null; baseline: Date }) {
+  const { db, companyId } = stack;
+  const wakes = await db`select id, reason, source, status from agent_wakeup_requests where company_id=${companyId}
+    and payload->>'issueId'=${c.tw} and created_at >= ${c.baseline}`;
+  const runs = await db`select r.id, r.status from heartbeat_runs r where r.company_id=${companyId} and r.created_at >= ${c.baseline}
+    and coalesce(r.issue_id, r.native_issue_id, case when r.context_snapshot->>'issueId' ~ '^[0-9a-fA-F-]{36}$' then (r.context_snapshot->>'issueId')::uuid end) = ${c.tw}`;
+  return { wakes, runs };
+}
+/** The Paperclip Review check as GitHub holds it for this head, and the bot's comments on this PR (the public bytes). */
+export async function publicBytes(c: { head: string; pr: number }) {
+  await ensureShared();
+  return {
+    checks: [...fx().checks.values()].filter((x) => x.head_sha === c.head).map(({ id, html_url, ...rest }) => rest),
+    comments: [...fx().comments.values()].filter((x) => x.pr === c.pr && x.user?.login?.endsWith("[bot]"))
+      .map(({ id, html_url, created_at, updated_at, issue_url, pull_request_url, node_id, ...rest }) => rest),
+  };
+}
+/** Public bytes with this case's ids replaced, so two runs of one assessment compare equal. */
+export async function publicFingerprint(c: { head: string; pr: number; tr: string; tw: string | null; reviewId: string }) {
+  const text = JSON.stringify(await publicBytes(c));
+  return text
+    .replaceAll(c.head, "<HEAD>")
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<UUID>")
+    .replace(/[0-9a-f]{40}/g, "<SHA>")
+    .replace(/\b[A-Z][A-Z0-9]*-\d+\b/g, "<IDENT>")
+    .replace(/pull\/\d+/g, "pull/<N>")
+    .replace(/(issues|pulls)\/\d+/g, "$1/<N>")
+    .replace(/(runs|issuecomment-|discussion_r)\d+/g, "$1<ID>")
+    .replace(/"(external_id|details_url)":"[^"]*"/g, '"$1":"<ID>"')
+    .replace(/<!-- paperclip-[a-z]+:[0-9a-f]+ -->/g, "<!-- marker -->");
+}
+/**
+ * The instance's own idle report, read through its route. `chatActions` is the state of the check that
+ * covers every chat_actions row (return rows included): `none` means no row holds the instance awake,
+ * `present` means one does.
+ */
+export async function idleReport(): Promise<{ chatActions: string | undefined; backgroundWork: string; checks: { reason: string; state: string }[] }> {
+  const report = await api("/instance/task-drain?idleSleepSafety=1&idleSleepDiagnostics=1");
+  const checks: { reason: string; state: string }[] = report.idleSleepSafety?.diagnostics?.checks ?? [];
+  return { chatActions: checks.find((x) => x.reason === "chat_actions")?.state, backgroundWork: report.idleSleepSafety?.backgroundWork, checks };
+}
+
+// ---------------------------------------------------------------- a native writer with a real model
+/** Needs a host where the native Runner already works, and an OpenAI-compatible gateway (the shared harness's runner env). */
+export const runnerWriterEnv = ["HARNESS_GATEWAY_BASE_URL", "HARNESS_GATEWAY_KEY_FILE", "HARNESS_MODEL_ID"] as const;
+export const runnerWriterConfigured = () => runnerWriterEnv.every((name) => Boolean(process.env[name]));
+const runnerReady = new Set<string>();
+/** The writer that registered the PR becomes a `paperclip_runner` agent afterwards. */
+export async function useRunnerWriter(stack: Stack) {
+  const model = process.env.HARNESS_MODEL_ID!;
+  if (!runnerReady.has(stack.companyId)) {
+    const apiKey = readFileSync(process.env.HARNESS_GATEWAY_KEY_FILE!, "utf8").trim();
+    await api("/instance/settings/experimental", { enableNativeRunner: true }, "PATCH");
+    await api(`/companies/${stack.companyId}/ai-connections`, { provider: "openai", method: "api_key", name: "Existing gateway",
+      ownership: "shared", allAgents: true, apiKey, routing: { kind: "gateway", protocol: process.env.HARNESS_GATEWAY_PROTOCOL ?? "chat",
+        baseUrl: process.env.HARNESS_GATEWAY_BASE_URL, auth: "bearer", models: [{ id: model }] } });
+    runnerReady.add(stack.companyId);
+  }
+  const config = process.env.HARNESS_WRITER_ADAPTER_CONFIG
+    ? JSON.parse(process.env.HARNESS_WRITER_ADAPTER_CONFIG)
+    : { provider: "pi_rpc", model: `openai/${model}`, piRpcThinkingLevel: process.env.HARNESS_THINKING ?? "high" };
+  await stack.db`update agents set adapter_type='paperclip_runner', adapter_config=${stack.db.json(config)},
+    runtime_config=${stack.db.json({ heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } })} where id=${stack.writer}`;
+}
