@@ -253,6 +253,11 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import {
+  REVIEW_RETURN_TASK_STATUSES, REVIEW_RETURN_WAKE_REASON, readReviewReturnRunRef, reviewReturnAdmissionTerminal,
+  reviewReturnAdmissionWait, reviewReturnOwnsRun, reviewReturnWakeKey, settleReviewReturn, throwReviewReturnDecision,
+} from "../chat-channels/github/review-writer-return.js";
+import { revalidateReturn } from "../chat-channels/github/review-writer-return-revalidate.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -2081,13 +2086,42 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           return tx.transaction(async (claimTx) => {
             const issueClaim = await lockIssueExecutionClaim(claimTx as unknown as Db);
             if (issueClaim.blocked) return null;
-            if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            const [lockedWake] = run.wakeupRequestId ? await claimTx.select({ id: agentWakeupRequests.id,
+              idempotencyKey: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-            )).for("update");
+            )).for("update") : [];
             const [lockedRun] = await claimTx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
+            // The review-writer return's claim gate, in the claim's own
+            // transaction (task, wake, run held), before the running transition.
+            const reviewReturnRef = !lockedRun.startedAt ? reviewReturnOwnsRun(lockedRun, lockedWake?.idempotencyKey) : null;
+            if (reviewReturnRef) {
+              const decision = await revalidateReturn(claimTx as unknown as Db, {
+                companyId: run.companyId, returnId: reviewReturnRef.returnId, gate: "claim", attempt: reviewReturnRef.attempt });
+              if (decision.kind === "wait") {
+                logger.info({ runId: run.id, reason: decision.reason }, "claimQueuedRun: review return run kept queued");
+                return null;
+              }
+              if (decision.kind === "terminal") {
+                await settleReviewReturn(claimTx as unknown as Db, { id: reviewReturnRef.returnId, companyId: run.companyId },
+                  { state: decision.reason, reason: `claim:${String(decision.detail?.why ?? decision.reason)}`, runId: run.id });
+                await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
+                await notifyInstructionCollection(claimTx, { companyId: run.companyId, runId: run.id });
+                await notifyExternalAgentSettlement(claimTx, { companyId: run.companyId, runId: run.id });
+                await notifyCancelledWorkspacePreservation(claimTx, { companyId: run.companyId, runId: run.id });
+                await notifyExecutionRunWork(claimTx, { companyId: run.companyId, agentId: run.agentId, runId: run.id });
+                await notifyUnsafeWorkspaceExportRunChange(claimTx, run);
+                const [cancelledRun] = await claimTx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: claimedAt,
+                  errorCode: "review_return_withdrawn", error: "The review return no longer applies to this task.", updatedAt: claimedAt })
+                  .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"))).returning();
+                if (cancelledRun && run.wakeupRequestId)
+                  await claimTx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: claimedAt,
+                    error: "review_return_withdrawn", updatedAt: claimedAt }).where(eq(agentWakeupRequests.id, run.wakeupRequestId));
+                return null;
+              }
+            }
             await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
               await assertNoExternalOverlap(claimTx, run.companyId, run.agentId);
               await assertAgentRunSlotFree(claimTx, run);
@@ -3464,7 +3498,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (issueId) {
       const [pending] = await db.select().from(caseHandoffs).where(and(eq(caseHandoffs.companyId, agent.companyId), eq(caseHandoffs.issueId, issueId),
         inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]))).limit(1);
-      if (pending && opts.durableCaseHandoffRequest?.handoffId !== pending.id) return null;
+      if (pending && opts.durableCaseHandoffRequest?.handoffId !== pending.id) {
+        if (opts.durableReviewReturnRequest) reviewReturnAdmissionWait("case_handoff_pending", "A case handoff owns this task's next run");
+        return null;
+      }
     }
     // Mentions only annotate comments. Ignore legacy callers before creating
     // a run or deferred request; assignment and review have their own wakes.
@@ -3482,7 +3519,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         hasIndependentConversationWakeCause: hasIndependentConversationWakeCause(),
         annotationQuestionReaction: isHumanAnnotationQuestionWake(),
       });
-      if (preflight.kind === "skipped") return null;
+      if (preflight.kind === "skipped") {
+        if (opts.durableReviewReturnRequest) reviewReturnAdmissionWait("issue_wake_preflight", "The task does not accept a wake now");
+        return null;
+      }
       if (preflight.onboardingCompletion) enrichedContextSnapshot.onboardingCompletion = true;
     }
     if (agent.adapterType === "paperclip_runner") {
@@ -3540,6 +3580,31 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // than consume its one receipt ID in a generic skipped/deferred queue.
       throw conflict(message, { code: "case_handoff_admission_wait", reason });
     };
+    // The review-writer return ledger is the outbox for its request, as the
+    // case ledger is for a handoff: every temporary refusal rolls this attempt
+    // back to the ledger, and its one receipt id is inserted only together
+    // with the queued run.
+    const reviewReturnRequest = opts.durableReviewReturnRequest;
+    const ledgerOwned = Boolean(caseRequest || reviewReturnRequest);
+    const waitForLedgerAdmission = (reason: string, message: string, waitingOnRunId?: string | null): never => {
+      if (reviewReturnRequest) reviewReturnAdmissionWait(reason, message, waitingOnRunId);
+      return waitForCaseAdmission(reason, message);
+    };
+    let reviewReturnReceipt: { id: string; requestedAt: Date } | undefined;
+    if (reviewReturnRequest) {
+      if (caseRequest || opts.taskRetryRequestId || opts.durableChatRequest || opts.durableDotRequest || opts.durableMuseRequest ||
+          source !== "automation" || reason !== REVIEW_RETURN_WAKE_REASON || opts.requestedByActorType !== "system" ||
+          issueId !== reviewReturnRequest.issueId || agentId !== reviewReturnRequest.agentId ||
+          agent.companyId !== reviewReturnRequest.companyId ||
+          opts.idempotencyKey !== reviewReturnWakeKey(reviewReturnRequest.returnId, reviewReturnRequest.attempt))
+        reviewReturnAdmissionTerminal("delivery_failed", "Invalid review return wake authority");
+      if (agent.adapterType !== "paperclip_runner")
+        reviewReturnAdmissionTerminal("runtime_unsupported", "The registered writer is not on the native runtime");
+      reviewReturnReceipt = { id: reviewReturnRequest.wakeupRequestId, requestedAt: reviewReturnRequest.requestedAt };
+      opts = { ...opts, allowRunCoalescing: false,
+        issueStateGuard: { assigneeAgentId: agentId, statuses: REVIEW_RETURN_TASK_STATUSES,
+          statusVersion: reviewReturnRequest.expectedIssueStatusVersion } };
+    }
     let caseReceipt: { id: string; requestedAt: Date } | undefined;
     if (caseRequest) {
       if (opts.taskRetryRequestId || opts.durableChatRequest || opts.durableDotRequest || opts.durableMuseRequest || source !== "assignment" || reason !== "case_handoff")
@@ -3596,7 +3661,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         opts.idempotencyKey !== museRequest.idempotencyKey)) {
       throw conflict("Muse work request does not match its admission authority.");
     }
-    const receiptRequest = durableRequest ?? dotRequest ?? museRequest ?? caseReceipt;
+    const receiptRequest = durableRequest ?? dotRequest ?? museRequest ?? caseReceipt ?? reviewReturnReceipt;
     const durableReceiptFields = receiptRequest
       ? { id: receiptRequest.id, requestedAt: receiptRequest.requestedAt }
       : {};
@@ -3612,6 +3677,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (receipt && caseRequest && (receipt.companyId !== agent.companyId || receipt.agentId !== agentId ||
           receipt.payload?.issueId !== caseRequest.issueId || receipt.idempotencyKey !== `case-handoff:${caseRequest.handoffId}`))
         throw conflict("Case handoff wake receipt identity changed");
+      if (receipt && reviewReturnRequest && (receipt.companyId !== agent.companyId || receipt.agentId !== agentId ||
+          receipt.payload?.issueId !== reviewReturnRequest.issueId ||
+          receipt.idempotencyKey !== reviewReturnWakeKey(reviewReturnRequest.returnId, reviewReturnRequest.attempt)))
+        reviewReturnAdmissionTerminal("delivery_failed", "Review return wake receipt identity changed");
       if (receipt && dotRequest && (receipt.companyId !== dotRequest.companyId ||
           receipt.agentId !== dotRequest.agentId || receipt.source !== "assignment" ||
           receipt.requestedByActorType !== "agent" || receipt.requestedByActorId !== dotRequest.agentId ||
@@ -3681,6 +3750,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // A temporary refusal must leave the handoff retryable, without burning
       // its one durable receipt ID on a skipped wake.
       if (caseRequest) return { created: false };
+      if (reviewReturnRequest) reviewReturnAdmissionWait(skipReason, patch.error ?? `Review return is waiting: ${skipReason}`);
       opts.onSkip?.(skipReason);
       if (executionWaitRequestId) {
         const waitSaved = await writeDeferredExecutionWait(db, { companyId: agent.companyId, requestId: executionWaitRequestId }, {
@@ -3813,6 +3883,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .then((rows) => rows[0] ?? null);
 
     if (!company || company.status !== "active") {
+      if (reviewReturnRequest) waitForLedgerAdmission("company_inactive", "The company is not active");
       if (caseRequest) return null;
       const companyStatus = company?.status ?? "missing";
       if (companyStatus === "paused" && admission?.onCompanyPaused) {
@@ -4036,6 +4107,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Setup delays execution, but must not discard work accepted by a caller.
     const invokability = await getAgentInvokability(isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
     if (!invokability.invokable) {
+      if (reviewReturnRequest) waitForLedgerAdmission("agent.not_invokable", invokability.message);
       if (caseRequest) return null;
       if (invokability.reason === "paused" && admission?.onAgentPaused) { admission.onAgentPaused(); return null; }
       // Only a pause defers through the release drain (wake-queue policy); a
@@ -4368,6 +4440,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (!handoff || handoff.appliedIssueStatusVersion !== caseRequest.expectedIssueStatusVersion)
               throw conflict("Case handoff delivery was superseded");
           }
+          // The issue row is already locked (admission's first statement), so
+          // the return's gate keeps the common order: task, then return.
+          if (reviewReturnRequest) await reviewReturnRequest.authorize(tx as unknown as Db);
           const failedChatRetry = await authorizeFailedChatRunRetryWake(
             db,
             tx as unknown as Db,
@@ -4456,6 +4531,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const issue = durableRequest || !lockedIssue ? await lockIssue() : lockedIssue;
 
           if (!issue) {
+            if (reviewReturnRequest) reviewReturnAdmissionTerminal("owner_missing", "The registered writer's task no longer exists");
             if (caseRequest) throw conflict("Case handoff task no longer exists");
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields,
@@ -4530,6 +4606,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 issue.monitorWakeRequestedAt?.toISOString() !== issueStateGuard.monitorWakeRequestedAt
               )))
           ) {
+            if (reviewReturnRequest) waitForLedgerAdmission("task_changed", "The writer's task changed before admission");
             if (caseRequest) throw conflict("Case handoff task changed before admission");
             // A deferred monitor retains its schedule; do not create a receipt
             // that could suppress its next admission attempt.
@@ -4724,7 +4801,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
           ) => {
-            if (caseRequest) waitForCaseAdmission("execution_reconciliation_required", executionBlocker.nextAction);
+            if (ledgerOwned) waitForLedgerAdmission("execution_reconciliation_required", executionBlocker.nextAction);
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
             const deferred = await recovery.defer({
               existingRequestId: executionWaitRequestId,
@@ -4778,6 +4855,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A recorded fresh continuation that has no run yet is this task's
           // next run: another system wake is coalesced into it, never a second run.
           if (systemWake && !executionBlocker && await hasPendingFreshContinuation(tx as unknown as Db, issue.companyId, issue.id)) {
+            // A ledger-owned request is never coalesced into a skipped receipt:
+            // it waits for the continuation's run to settle instead.
+            if (reviewReturnRequest) waitForLedgerAdmission("issue_continuation_pending", "A recorded continuation is this task's next run");
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail,
               reason: "issue_continuation_pending", payload, status: "skipped",
@@ -4804,6 +4884,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // execution-continuation worker until a run for it exists: a later
             // gate (daily limit, slots, pause, budget), a skip or a crash can
             // never consume it. This system wake is coalesced into it.
+            if (reviewReturnRequest) waitForLedgerAdmission("execution_recovery", continuationHold().nextAction, executionBlocker?.runId ?? null);
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
               companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") {
@@ -4832,7 +4913,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             worktreeExecutionCutoff &&
             issue.createdAt < worktreeExecutionCutoff
           ) {
-            if (caseRequest) waitForCaseAdmission("heartbeat.worktree_execution_cutoff", "Case handoff is waiting for workspace execution to be enabled");
+            if (ledgerOwned) waitForLedgerAdmission("heartbeat.worktree_execution_cutoff", "Case handoff is waiting for workspace execution to be enabled");
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields,
               companyId: agent.companyId,
@@ -5210,7 +5291,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !blockedInteractionWake &&
             !monitorWakeVerified
           ) {
-            if (caseRequest) waitForCaseAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
+            if (ledgerOwned) waitForLedgerAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,
@@ -5454,7 +5535,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   companyId: issue.companyId, issueId: issue.id, contextSnapshot: enrichedContextSnapshot }),
               })
             ) {
-              if (caseRequest) waitForCaseAdmission(WORKSPACE_WORKTREE_REQUIRES_PROJECT_CODE, WORKSPACE_WORKTREE_REQUIRES_PROJECT_MESSAGE);
+              if (ledgerOwned) waitForLedgerAdmission(WORKSPACE_WORKTREE_REQUIRES_PROJECT_CODE, WORKSPACE_WORKTREE_REQUIRES_PROJECT_MESSAGE);
               const now = new Date();
               const issueLabel = formatIssueIdentifierLink(
                 issue.identifier,
@@ -5560,6 +5641,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (activeExecutionRun) {
             // The case ledger owns retry. Do not place its exact receipt in a
             // generic deferred queue that cannot retain handoff authority.
+            if (reviewReturnRequest) waitForLedgerAdmission("issue_execution_active", "The writer's task has an active run", activeExecutionRun.id);
             if (caseRequest) return { kind: "deferred" as const };
             // The resolved action is already a durable retry outbox. Do not merge
             // its fresh-session contract into unrelated work or create a second
@@ -5700,7 +5782,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // this gate. A verified durable case receipt carries a new phase;
           // its agent-authored instruction comment is not an event-free wake.
           if (
-            !caseRequest &&
+            !ledgerOwned &&
             isThrottleCandidateIssueRewake({
               reason,
               wakeCommentId: wakeCommentId ?? null,
@@ -5836,7 +5918,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             tx,
           );
           if (dailyCapBlock) {
-            if (caseRequest) waitForCaseAdmission(dailyCapBlock.reason, "Case handoff is waiting for the agent's daily limit to clear");
+            if (ledgerOwned) waitForLedgerAdmission(dailyCapBlock.reason, "Case handoff is waiting for the agent's daily limit to clear");
             if (executionWaitRequestId && executionBlocker) {
               continuationWait = { reason: dailyCapBlock.reason,
                 message: "The agent has reached its daily limit. Your message is saved until work can resume." };
@@ -6087,6 +6169,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // doesn't start it). It will be stamped in claimQueuedRun() once the run
           // transitions to "running" — Fix A (lazy locking).
 
+          // The ledger settles `admitted` in this commit, only with a queued run
+          // that carries its receipt id.
+          if (reviewReturnRequest) {
+            if (newRun.wakeupRequestId !== reviewReturnRequest.wakeupRequestId)
+              waitForLedgerAdmission("admission_coalesced", "The return was not admitted as its own run");
+            await reviewReturnRequest.onAdmitted(tx as unknown as Db, { runId: newRun.id });
+          }
           return { kind: "queued" as const, run: newRun };
         },
         {

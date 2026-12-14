@@ -83,6 +83,9 @@ export function wakeMustNotJoinActiveRun(
 ): boolean {
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
+  // A review return runs on its own run boundary: no wake joins its run and
+  // it joins no other run, in either arrival order.
+  if (parseObject(parseObject(activeRunContext).reviewReturn).returnId || parseObject(wakeContext.reviewReturn).returnId) return true;
   return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||

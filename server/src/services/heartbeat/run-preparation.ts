@@ -779,9 +779,27 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 }
 
 
+/** One ledger attempt: its receipt id is pre-assigned and inserted only with the queued run. */
+export interface ReviewReturnWakeRequest {
+  readonly returnId: string;
+  readonly attempt: number;
+  readonly companyId: string;
+  readonly agentId: string;
+  readonly issueId: string;
+  readonly wakeupRequestId: string;
+  readonly requestedAt: Date;
+  readonly expectedIssueStatusVersion: number;
+  /** Runs the admission gate inside admission's transaction; throws to wait or end. */
+  readonly authorize: (tx: Db) => Promise<void>;
+  /** Settles `admitted` in admission's commit. */
+  readonly onAdmitted: (tx: Db, receipt: { runId: string }) => Promise<void>;
+}
+
 export interface WakeupOptions {
   /** Internal durable case assignment receipt. Never accepted from public wake payloads. */
   durableCaseHandoffRequest?: { handoffId: string; wakeupRequestId: string; issueId: string; expectedIssueStatusVersion: number };
+  /** Internal review-writer return attempt. Never accepted from public wake payloads. */
+  durableReviewReturnRequest?: ReviewReturnWakeRequest;
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */
