@@ -105,6 +105,64 @@ async function stopped(word: string, options: { chat?: boolean; unsteered?: bool
   return { ...scope, agentId, userId, interactionId, send, start, queue, delivery, worker, reassign, removeAgent };
 }
 
+/** A run that an answer's fallback wake queued and that has not started. */
+async function queuedByAnswer(word: string) {
+  const companyId = id(), issueId = id(), agentId = id(), userId = id();
+  const earlier = new Date(Date.now() - 30_000);
+  await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+  await db.insert(companies).values({ id: companyId, name: word, issuePrefix: word, defaultResponsibleUserId: userId });
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+  await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process" });
+  await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+  const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier }).returning();
+  const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId,
+    kind: "ask_user_questions", status: "answered", sourceRunId: asking.id, resolvedByUserId: userId, resolvedAt: earlier,
+    payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
+    result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: word }], summaryMarkdown: `Which word? ${word}` } }).returning();
+  await db.insert(deliveries).values({ ...questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction),
+    status: "fallback_queued", deliveryMode: "wake_fallback" });
+  const [wake] = await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented", status: "queued",
+    requestedByActorType: "user", requestedByActorId: userId, requestedAt: earlier, idempotencyKey: `question-response:${card.id}`,
+    payload: { issueId, interactionId: card.id, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered" } }).returning();
+  const [run] = await db.insert(runs).values({ companyId, agentId, issueId, status: "queued", wakeupRequestId: wake.id,
+    responsibleUserId: userId, contextSnapshot: { issueId, interactionId: card.id } }).returning();
+  await db.update(wakes).set({ runId: run.id }).where(eq(wakes.id, wake.id));
+  const hold = async () => {
+    const [row] = await db.select().from(wakes).where(eq(wakes.id, wake.id));
+    return { hold: row.status, reason: (row.payload?.executionWait as { reason?: string } | undefined)?.reason };
+  };
+  return { companyId, issueId, agentId, userId, wake, run, hold };
+}
+
+/** A run of the task (agentId's) is starting when the person writes again, so the message waits behind it. Reports
+ * what that run's first turn took, then the opening of the message's own run once the starting run has finished. */
+async function writeBehindStartingRun(f: { companyId: string; issueId: string; userId: string }, agentId: string, word: string,
+  startingId?: string) {
+  const { companyId, issueId, userId } = f;
+  const runId = startingId ?? (await db.insert(runs).values({ companyId, agentId, issueId, contextSnapshot: { issueId } }).returning())[0].id;
+  await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, responsibleUserId: userId }).where(eq(runs.id, runId));
+  await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+  const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+    body: "Now finish the draft" }).returning();
+  const [sent] = await db.insert(wakes).values({ companyId, agentId, status: "deferred_issue_execution", source: "issue",
+    reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: message.id,
+      _paperclipWakeContext: { issueId, wakeReason: "issue_commented", wakeCommentId: message.id, wakeCommentIds: [message.id] } } }).returning();
+  const opening = (await claimFirstTurnQueuedInput(db, { companyId, issueId, runId, agentId })) ?? "";
+  const took = { otherRunTookTheMessage: opening.includes(message.body), otherRunTookTheAnswer: opening.includes(word) };
+  await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, runId));
+  const own = await db.transaction(async tx => {
+    const store = createFreshIssueRunStore(tx, companyId);
+    const admitted = await store.insertQueuedRun({ agentId, scopeKind: "issue", issueId, invocationSource: "issue", triggerDetail: "comment",
+      responsibleUserId: userId, wakeupRequestId: sent.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+      contextSnapshot: { issueId, wakeCommentId: message.id } }, { userId, commentId: message.id });
+    await store.bindReceipts({ wakeId: sent.id, runId: admitted.id });
+    return admitted;
+  });
+  await db.update(issues).set({ executionRunId: own.id }).where(eq(issues.id, issueId));
+  await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId }).where(eq(runs.id, own.id));
+  return { took, ownOpening: await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: own.id, agentId }) };
+}
+
 describe("Stop-held question answers", () => {
   it.each([false, true])("5: bounded retry inherits only the unsealed Send (Stop retry: %s)", async stop => {
     const word = stop ? "SAGE" : "FIR";
@@ -464,58 +522,55 @@ describe("Stop-held question answers", () => {
   });
 
   it("cancelling the queued run an answer started keeps the answer's hold, so the author's message joins no other run without it", async () => {
-    const companyId = id(), issueId = id(), agentId = id(), userId = id(), runId = id();
-    const earlier = new Date(Date.now() - 30_000);
-    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
-    await db.insert(companies).values({ id: companyId, name: "Queued stop hold", issuePrefix: "QHOLD", defaultResponsibleUserId: userId });
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
-    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process" });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
-    const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier }).returning();
-    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId,
-      kind: "ask_user_questions", status: "answered", sourceRunId: asking.id, resolvedByUserId: userId, resolvedAt: earlier,
-      payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
-      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: "ACACIA" }], summaryMarkdown: "Which word? ACACIA" } }).returning();
-    await db.insert(deliveries).values({ ...questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction),
-      status: "fallback_queued", deliveryMode: "wake_fallback" });
-    // The answer's fallback wake queued this run; it has not started.
-    const [wake] = await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented", status: "queued",
-      requestedByActorType: "user", requestedByActorId: userId, requestedAt: earlier, idempotencyKey: `question-response:${card.id}`,
-      payload: { issueId, interactionId: card.id, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered" } }).returning();
-    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, status: "queued", wakeupRequestId: wake.id,
-      responsibleUserId: userId, contextSnapshot: { issueId, interactionId: card.id } }).returning();
-    await db.update(wakes).set({ runId }).where(eq(wakes.id, wake.id));
+    const f = await queuedByAnswer("ACACIA");
     // The person's Stop on that queued run, in the route's order: hold what woke it, then cancel the run.
-    await returnWakeComments(db, run, { pressedAt: new Date().toISOString(), userId });
-    await heartbeatService(db).cancelRun(runId, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
-    const [hold] = await db.select().from(wakes).where(eq(wakes.id, wake.id));
-    // Another run of the task is starting when the person writes again; their message waits behind it.
-    const otherId = id();
-    await db.insert(runs).values({ companyId, agentId, issueId, id: otherId, nativeIssueId: issueId, runtimeMode: "native",
-      status: "running", responsibleUserId: userId, contextSnapshot: { issueId } });
-    await db.update(issues).set({ executionRunId: otherId }).where(eq(issues.id, issueId));
-    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
-      body: "Now finish the draft" }).returning();
-    const [sent] = await db.insert(wakes).values({ companyId, agentId, status: "deferred_issue_execution", source: "issue",
-      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: message.id,
-        _paperclipWakeContext: { issueId, wakeReason: "issue_commented", wakeCommentId: message.id, wakeCommentIds: [message.id] } } }).returning();
-    const opening = await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: otherId, agentId });
-    expect({ hold: hold.status, reason: (hold.payload?.executionWait as { reason?: string } | undefined)?.reason,
-      otherRunTookTheMessage: (opening ?? "").includes(message.body), otherRunTookTheAnswer: (opening ?? "").includes("ACACIA") })
+    await returnWakeComments(db, f.run, { pressedAt: new Date().toISOString(), userId: f.userId });
+    await heartbeatService(db).cancelRun(f.run.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
+    const hold = await f.hold();
+    const after = await writeBehindStartingRun(f, f.agentId, "ACACIA");
+    expect({ ...hold, ...after.took })
       .toEqual({ hold: "deferred_issue_execution", reason: "person_stop_answer", otherRunTookTheMessage: false, otherRunTookTheAnswer: false });
-    // The message then starts its own run, which brings the answer once.
-    await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, otherId));
-    const own = await db.transaction(async tx => {
-      const store = createFreshIssueRunStore(tx, companyId);
-      const admitted = await store.insertQueuedRun({ agentId, scopeKind: "issue", issueId, invocationSource: "issue", triggerDetail: "comment",
-        responsibleUserId: userId, wakeupRequestId: sent.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
-        contextSnapshot: { issueId, wakeCommentId: message.id } }, { userId, commentId: message.id });
-      await store.bindReceipts({ wakeId: sent.id, runId: admitted.id });
-      return admitted;
+    // The message's own run brings the answer once.
+    expect(after.ownOpening?.split("ACACIA")).toHaveLength(2);
+  });
+
+  it("the reassigned task's release of that queued run keeps the hold its refused Stop reopened", async () => {
+    const f = await queuedByAnswer("CYPRESS");
+    const { companyId, issueId, userId } = f;
+    // The person's Stop holds the answer, then its cancellation finds the task busy and refuses ("Try Stop again").
+    await returnWakeComments(db, f.run, { pressedAt: new Date().toISOString(), userId });
+    let locked!: () => void, release!: () => void;
+    const isLocked = new Promise<void>(resolve => { locked = resolve; });
+    const busy = db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+      locked();
+      await new Promise<void>(resolve => { release = resolve; });
     });
-    await db.update(issues).set({ executionRunId: own.id }).where(eq(issues.id, issueId));
-    await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId }).where(eq(runs.id, own.id));
-    expect((await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: own.id, agentId }))?.split("ACACIA")).toHaveLength(2);
+    await isLocked;
+    await expect(heartbeatService(db).cancelRun(f.run.id, "Cancelled by a user", {
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } })).rejects.toThrow("The task is busy");
+    release();
+    await busy;
+    // The task goes to another agent. That agent's only run slot is busy, so its wake's run stays queued.
+    const next = id();
+    await db.insert(agents).values({ id: next, companyId, name: next, role: "engineer", status: "idle", adapterType: "process",
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+    await db.insert(runs).values({ companyId, agentId: next, invocationSource: "automation", triggerDetail: "system", status: "running",
+      startedAt: new Date(), contextSnapshot: { wakeReason: "test_busy_slot" } });
+    await issueService(db).update(issueId, { assigneeAgentId: next, assigneeUserId: null, actorUserId: userId });
+    // The new assignee's first wake finds the old agent's queued run still on the task, binds it as the task's run and
+    // waits behind it. The next wake releases that run (heartbeat/queue.ts, lock_released_on_reassignment).
+    const wake = () => heartbeatService(db).wakeup(next, { source: "automation", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" }, requestedByActorType: "system" });
+    expect(await wake()).toBeNull();
+    const assigned = await wake();
+    if (!assigned) throw new Error("the new assignee's wake made no run");
+    const [released] = await db.select({ errorCode: runs.errorCode }).from(runs).where(eq(runs.id, f.run.id));
+    const hold = await f.hold();
+    const after = await writeBehindStartingRun(f, next, "CYPRESS", assigned.id);
+    expect({ released: released.errorCode, ...hold, ...after.took }).toEqual({ released: "lock_released_on_reassignment",
+      hold: "deferred_issue_execution", reason: "person_stop_answer", otherRunTookTheMessage: false, otherRunTookTheAnswer: false });
+    expect(after.ownOpening?.split("CYPRESS")).toHaveLength(2);
   });
 
   it("a held answer reaches the next run with the person's exact text", async () => {
