@@ -114,6 +114,90 @@ describe("durable task Retry admission", () => {
     expect((await db.select().from(agents).where(eq(agents.id, source.agentId)))[0].adapterConfig)
       .toEqual({ provider: "pi_rpc", model: "paperclip/agent-default", piRpcThinkingLevel: "medium" });
   });
+  // #23884: a Pi chat turn the provider refused while opening its session, on a sandbox whose workspace was prepared.
+  // The real finalization runs (preserveNativeFailedWorkspace), then the workspace-recovery worker's adoption of any
+  // hold it left (adoptSystemRecovery, as workspace-recovery.ts does), then the page's presentation.
+  async function seedRefusedPiStartup(opts: { providerTurn: boolean }) {
+    const input = { ...await seed(), actorId: "local-board", actorSource: "local_implicit" };
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.observedRunId));
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "paperclip/agent-default", piRpcThinkingLevel: "medium" } })
+      .where(eq(agents.id, source.agentId));
+    const [issue] = await db.update(issues).set({ conversationAgentId: source.agentId, conversationUserId: input.actorId,
+      conversationState: "waiting", assigneeAdapterOverrides: { adapterConfig: { model: "paperclip/gpt-image-1.5" } } })
+      .where(eq(issues.id, input.issueId)).returning();
+    const [question] = await db.insert(issueComments).values({ companyId: input.companyId, issueId: input.issueId,
+      authorType: "user", authorUserId: input.actorId, body: "Synthetic retry check",
+      createdAt: new Date(source.createdAt.getTime() - 1000) }).returning();
+    const leaseId = randomUUID(), providerLeaseId = `fake-plugin://${randomUUID()}`, workspaceId = randomUUID();
+    const [run] = await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: input.issueId,
+      errorCode: "native_provider_model_rejected", processPid: 4242,
+      contextSnapshot: { issueId: input.issueId, wakeCommentId: question.id, conversationSessionGeneration: 0 },
+      resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "startup",
+        category: "model_unavailable", retryability: "requires_action", message: "pi_model_not_in_catalog" } },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc", model: "paperclip/gpt-image-1.5" } },
+        nativeWorkspaceSync: { schema: "paperclip.native-workspace-sync/v3", state: "prepared", descriptorSha256: "d".repeat(64),
+          baselineSha256: "b".repeat(64), finalHostSha256: null, workspaceId, leaseId, providerLeaseId, remoteCwd: "/work",
+          resourceDisposition: "destroy" } },
+    }).where(eq(heartbeatRuns.id, source.id)).returning();
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: input.companyId, issueId: input.issueId,
+      phase: "terminal_failure", failureCode: "native_provider_model_rejected" });
+    await db.insert(environmentLeases).values({ id: leaseId, companyId: input.companyId, issueId: input.issueId,
+      heartbeatRunId: run.id, provider: "fake-plugin", providerLeaseId, status: "active", leasePolicy: "ephemeral",
+      metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } });
+    // The run's own controller journal (a fresh Runner): run.prepare, then session.open. Refused: the session never
+    // opened and no turn command was journaled. Control: the session opened and a turn ran.
+    const identity = { runId: run.id, runnerInstanceId: "runner-1", environmentLeaseId: "environment-lease-1",
+      normalizedSessionId: "session-1", turnId: `turn-${run.id}`, itemId: `item-${run.id}` };
+    const commands = [["run.prepare", "completed"], ["session.open", opts.providerTurn ? "completed" : "failed"],
+      ...(opts.providerTurn ? [["turn.start", "completed"]] : []), ["runner.drain", "failed"], ["runner.suspend", "failed"]]
+      .map(([type, status], index) => ({ schema: "paperclip.prp.command.v1", commandId: `command_prp_${index + 1}`,
+        controllerSeq: index + 1, type, issuedAt: new Date().toISOString(), payload: {}, status, result: null }));
+    const state = { schema: "paperclip.runner.durable.control-plane-state.v2", identity, tickets: {}, leases: {},
+      connectionCount: 1, commandDeliveryCounts: {}, duplicateCommandResults: 0, freshBootstraps: 0, malformedFrames: 0,
+      lastLeaseId: null, lastLeaseExpiresAt: null, checkpointEventPolicy: "control-v1" };
+    const records = new Map<string, string>([
+      ["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", runnerVersion: "0.1.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`, state })],
+      ["cursor", JSON.stringify({ ackedSourceSeq: 0, replayDeliveries: 0, commandCount: commands.length, eventCount: 0 })],
+      ...commands.map(command => [`command:${command.controllerSeq}`, JSON.stringify(command)] as [string, string]),
+    ]);
+    const { decodeDurablePrpCheckpoint } = await import("../vendor/paperclip-runner/index.js");
+    const { insertMigratedNativeRunnerCheckpoint } = await import("./native-runtime/native-runner-checkpoint.js");
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId: input.companyId, issueId: input.issueId,
+      runId: run.id }, decodeDurablePrpCheckpoint(records)));
+    const { preserveNativeFailedWorkspace } = await import("./native-runtime/native-failed-workspace-recovery.js");
+    await preserveNativeFailedWorkspace(db, run);
+    const { adoptSystemRecovery } = await import("./system-recovery.js");
+    for (const hold of await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, input.issueId)))
+      if (hold.evidence.runId === run.id) await adoptSystemRecovery(db, { companyId: input.companyId, issueId: input.issueId,
+        runId: run.id, actionId: hold.id });
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    const holds = (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, input.issueId)))
+      .filter(action => action.evidence.runId === run.id);
+    return { issue, run: after, holds };
+  }
+  it("#23884: offers the model Retry after a Pi startup refusal of the task's model override that the Runner's journal proves ran no provider turn", async () => {
+    const { issue, run, holds } = await seedRefusedPiStartup({ providerTurn: false });
+    // The refused model is the task-level composer override, not the agent's saved model.
+    expect(issue.assigneeAdapterOverrides).toEqual({ adapterConfig: { model: "paperclip/gpt-image-1.5" } });
+    expect((await db.select().from(agents).where(eq(agents.id, run.agentId)))[0].adapterConfig)
+      .toMatchObject({ model: "paperclip/agent-default" });
+    expect(run.runnerProfileJson?.failedBeforeProviderTurn).toMatchObject({ technicalCause: "provider_session_open_refused",
+      proof: { source: "runner_ledger", noProviderTurn: true } });
+    expect(run.resultJson?.workspaceRestoreFailure).toBeUndefined();
+    expect(holds).toEqual([]);
+    await expect(taskInterruptionPresentation(db, issue)).resolves.toMatchObject({ canRetry: false,
+      canRetryWithModel: true, userAction: "choose_model", observedRunId: run.id });
+  });
+  it("#23884 control: a refused run that opened a provider session and ran a turn still keeps its files and gets no model Retry", async () => {
+    const { issue, run, holds } = await seedRefusedPiStartup({ providerTurn: true });
+    expect(run.resultJson?.workspaceRestoreFailure).toBe("restore_failed");
+    expect(run.runnerProfileJson?.failedBeforeProviderTurn).toBeUndefined();
+    expect(holds).toHaveLength(1);
+    expect(holds[0]).toMatchObject({ status: "resolved", outcome: "blocked", cause: "native_continuation_requires_reconciliation" });
+    expect(holds[0].evidence.systemRecovery).toBeTruthy();
+    await expect(taskInterruptionPresentation(db, issue)).resolves.not.toHaveProperty("canRetryWithModel");
+  });
   it.each(["valid", "wrong_run", "wrong_actor", "wrong_source", "wrong_generation", "unadmitted", "missing_authorization"])(
     "dispatches a preparation Retry with no recovery-action row only from its exact admitted receipt: %s", async state => {
       const input = await seed();
