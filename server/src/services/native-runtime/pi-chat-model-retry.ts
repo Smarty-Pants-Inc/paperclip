@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { agentWakeupRequests, type agents, type Db, type heartbeatRuns } from "@paperclipai/db";
+import { agentWakeupRequests, type agents, type Db, type heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { readProviderFailure, taskRetryModelCorrectionSchema, type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { normalizePiIssueModelSelection } from "../../adapters/pi-model-selection.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -19,13 +19,39 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCode" | "res
 
 type Agent = Pick<typeof agents.$inferSelect, "adapterType" | "adapterConfig">;
 
-export function isPiChatStartupModelRejection(run: Run, providerKind: string | null | undefined) {
+/** The run's native coordinator row: it records the terminal attempt's own failure. */
+export type PiChatTerminalAttempt = Pick<typeof nativeRunFinalizations.$inferSelect, "phase" | "failureCode" | "failureDetail">;
+
+/** The typed refusal of the run's terminal attempt. The run row keeps the first attempt's providerFailure; the
+ * coordinator keeps the terminal attempt's. A refusal met while a saved session resumed is recorded only as
+ * recoveryProviderFailure (native-session-runtime.ts), and counts only when this run recorded no provider work. */
+function terminalAttemptRefusal(run: Run, terminal: PiChatTerminalAttempt | null | undefined) {
+  const detail = terminal?.phase === "terminal_failure" && terminal.failureCode === run.errorCode
+    ? terminal.failureDetail : null;
+  const direct = readProviderFailure(detail?.providerFailure);
+  if (direct) return direct;
+  if (detail && Object.hasOwn(detail, "recoveryProviderFailure"))
+    return detail.providerEventsExist === false ? readProviderFailure(detail.recoveryProviderFailure) : null;
+  return readProviderFailure(run.resultJson?.providerFailure);
+}
+
+export function isPiChatStartupModelRejection(run: Run, providerKind: string | null | undefined,
+  terminal?: PiChatTerminalAttempt | null) {
   if (run.runtimeMode !== "native" || run.status !== "failed" || !run.finishedAt ||
       run.errorCode !== "native_provider_model_rejected" || providerKind !== "pi_rpc" ||
       recordedUserStop(run) || run.resultJson?.personStop || run.resultJson?.personStopHeld ||
       run.resultJson?.personStopped === true || run.resultJson?.cancelledByUserId) return false;
-  const failure = readProviderFailure(run.resultJson?.providerFailure);
+  const failure = terminalAttemptRefusal(run, terminal);
   return failure?.phase === "startup" && failure.category === "model_unavailable" && failure.retryability === "requires_action";
+}
+
+/** The coordinator row of a model-refused run, for isPiChatStartupModelRejection. */
+export async function readPiChatTerminalAttempt(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "errorCode">) {
+  if (run.errorCode !== "native_provider_model_rejected") return null;
+  const [terminal] = await db.select({ phase: nativeRunFinalizations.phase, failureCode: nativeRunFinalizations.failureCode,
+    failureDetail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)));
+  return terminal ?? null;
 }
 
 /** Merge only the picker's two Pi settings, preserving the task's other overrides. */

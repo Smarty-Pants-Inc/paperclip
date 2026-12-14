@@ -1,5 +1,5 @@
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
-import { isPiChatStartupModelRejection } from "./native-runtime/pi-chat-model-retry.js";
+import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
@@ -110,6 +110,8 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   /** The configured model id the provider rejected (native_provider_model_rejected only). */
   rejectedModel?: string | null;
   piChatModelRetrySource?: boolean;
+  /** The coordinator's record of this model-refused run's terminal attempt. */
+  piChatTerminalAttempt?: PiChatTerminalAttempt | null;
   /** A cleanup-gate refusal after this run's own provider turn completed; its work is saved. */
   completedTurnCleanup?: boolean;
 };
@@ -350,7 +352,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
   if (userAction === "choose_model" && run.rejectedModel) {
     const correctable = issue.conversationAgentId === run.agentId && run.agentId === issue.assigneeAgentId &&
-      run.nativeIssueId === issue.id && run.piChatModelRetrySource && isPiChatStartupModelRejection(run, "pi_rpc");
+      run.nativeIssueId === issue.id && run.piChatModelRetrySource && isPiChatStartupModelRejection(run, "pi_rpc", run.piChatTerminalAttempt);
     const owed = input.owedInput;
     const pending = correctable && retryWait?.sourceRunId === run.id && retryWait.executionWaitReason;
     if (pending) return { ...base, state: "working", retryWait: { reason: pending, message: taskRetryWaitMessage(pending) } };

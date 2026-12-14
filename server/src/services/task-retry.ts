@@ -27,7 +27,7 @@ import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
-import { isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, resolvePiChatModelCorrection,
+import { isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, readPiChatTerminalAttempt, resolvePiChatModelCorrection,
   type PiChatModelRetrySelection } from "./native-runtime/pi-chat-model-retry.js";
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { rearmExhaustedNativeFinalization } from "./native-runtime/exhausted-finalization-retry.js";
@@ -332,7 +332,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
     }
     const provider = parseObject(parseObject(latest.runnerProfileJson?.nativeExecutionInput).provider);
     const startupModelRefused = issue.conversationAgentId === latest.agentId && latest.nativeIssueId === issue.id &&
-      isPiChatStartupModelRejection(latest, typeof provider.kind === "string" ? provider.kind : null);
+      isPiChatStartupModelRejection(latest, typeof provider.kind === "string" ? provider.kind : null,
+        await readPiChatTerminalAttempt(tx as unknown as Db, latest));
     let modelCorrection: PiChatModelRetrySelection | undefined;
     if (input.modelCorrection) {
       if (!startupModelRefused || issue.conversationUserId !== input.actorId || input.initiatedBy || input.retryAction ||
