@@ -461,15 +461,13 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         if (bound?.id === fenced.workspaceId) {
           const readiness: ContinuationReadiness = { mode: "reuse_issue_workspace", retryIntentId: wake.id,
             sourceRunId: source.id, workspaceId: bound.id, cwd: bound.cwd };
-          await db.transaction(async tx => {
-            const changed = await tx.update(agentWakeupRequests).set({
-              payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
-            }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id),
-              sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' = 'evaluate'`)).returning({ id: agentWakeupRequests.id });
-            if (changed.length) await persistActivity(tx as unknown as Db, { companyId: run.companyId,
-              actorType: "system", actorId: "task-recovery", action: "issue.retry_workspace_reused",
-              entityType: "issue", entityId: issueId, runId: run.id, details: readiness });
-          });
+          const changed = await db.update(agentWakeupRequests).set({
+            payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
+          }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id),
+            sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' = 'evaluate'`)).returning({ id: agentWakeupRequests.id });
+          if (changed.length) await persistActivity(db, { companyId: run.companyId,
+            actorType: "system", actorId: "task-recovery", action: "issue.retry_workspace_reused",
+            entityType: "issue", entityId: issueId, runId: run.id, details: readiness });
           return readiness;
         }
       }

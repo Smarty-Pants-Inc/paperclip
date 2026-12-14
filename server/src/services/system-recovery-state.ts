@@ -279,13 +279,6 @@ export const CONTINUE_FROM_SAVED_STATE_TEXT = "Automatic recovery does not repea
   + "Retry, or your next message, tries the save once more; if it is refused again, the task continues from its last saved files. "
   + "The files that run did not save are kept aside for recovery, not applied, and the agent will not repeat its completed actions.";
 
-/** The task note posted when Retry or a message continued past a Git-state save refusal. */
-export function gitStateContinuationNotice(state: SystemRecoveryState) {
-  return `${gitStateSaveRestCauseText(state)} This task continued from its last saved files. `
-    + "The files that run did not save are kept aside for recovery, not applied. "
-    + "Its completed actions stay recorded and are not repeated.";
-}
-
 export function isDeterministicRecoveryRefusal(state: Pick<SystemRecoveryState, "state" | "failure"> | null | undefined) {
   return state?.state === "exhausted" && state.failure?.retryClass === "service_required";
 }

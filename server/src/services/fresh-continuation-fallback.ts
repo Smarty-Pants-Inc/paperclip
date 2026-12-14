@@ -32,7 +32,7 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
-import { readSystemRecovery } from "./system-recovery-state.js";
+import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
@@ -139,8 +139,6 @@ type Input = {
    */
   delivery?: "record" | "caller_owns";
   assignedWorkClaim?: true;
-  /** A person's authorized Retry asks for this continuation now (explicit-native-continuation). */
-  personRequested?: true;
 };
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -453,6 +451,24 @@ export async function ensureFreshContinuation(db: Db, input: Input): Promise<Fre
  * (task, coordinator, run, recovery actions, workspace); rows the caller
  * already locked are locked again harmlessly.
  */
+/** R53: an authorized person's Retry of this run whose own save was refused by the workspace's Git
+ * state: its recovery generation (or one that started after it was asked for) failed that way, with
+ * at least one attempt. Only then does a Git-state rest continue from the last saved files. */
+async function gitStateRetryReceipt(tx: Db, input: { companyId: string; issueId: string; runId: string;
+  holds: Array<typeof issueRecoveryActions.$inferSelect> }) {
+  const rests = input.holds.map(hold => readSystemRecovery(hold.evidence))
+    .filter(state => state !== null && gitStateSaveRest(state) && state.sourceRunId === input.runId && state.attempts >= 1);
+  if (!rests.length) return false;
+  const retries = await tx.select({ id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
+    payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.reason, "task_retry"),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "user"),
+    isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${input.runId}`)).limit(5);
+  return retries.some(retry => rests.some(state => state!.intentId === retry.id
+    || (state!.intentId === null && state!.firstFailureAt !== null && state!.firstFailureAt > retry.requestedAt.getTime())));
+}
+
 export async function continueFreshInTransaction(tx: Db, input: Input): Promise<FreshContinuationResult> {
   const now = input.now && Number.isFinite(input.now.getTime()) ? input.now : new Date();
   const { companyId } = input;
@@ -494,14 +510,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`,
     eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.startedAt), eq(heartbeatRuns.errorCode, "execution_reconciliation_required")))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (refused && !holds.length) return { kind: "successor_exists" };
-  // A person's saved Retry or message asks for this continuation whatever the
-  // source run's age: it ends the bounded wait, and the backlog age window
-  // below never turns it back into a wait for another Retry.
-  const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });
-  const [eligibility] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
-  const personAsked = input.personRequested === true || eligibility?.person === true;
-  if (refused && !personAsked && eligibility?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
+  let personAsked = false;
+  // A person's authorized Retry whose own save of a Git-state rest was refused
+  // again (R53): the person asked, and the extra save already happened. It
+  // ends the bounded wait like an elapsed bound, at any age of the source.
+  const gitStateRetry = await gitStateRetryReceipt(tx, { companyId, issueId: issue.id, runId: run.id, holds });
+  if (refused) {
+    if (!holds.length) return { kind: "successor_exists" };
+    const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });
+    const [decision] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
+    personAsked = decision?.person === true;
+    if (!personAsked && !gitStateRetry && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
+  }
 
   // Every wait is bounded in time: about 10 minutes from the first pending
   // check, or 15 while the exact-recovery owner shows progress (a new run
@@ -520,10 +540,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const savedWorkSignature = savedWork.map(recovery => `${recovery!.generationId}:${recovery!.revision}:${recovery!.attempts}:${recovery!.state}`)
     .sort().join("|");
   const sourceAgeMs = now.getTime() - run.finishedAt.getTime();
-  // A person's request ends the wait only once nothing still owns the run:
-  // no live finalizer or controller lease, and no execution on this host.
-  const personEndsWait = personAsked && !coordinator?.leaseOwner && !adapterExecutionControls.has(run.id)
-    && !(run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > now);
   const waitedMs = pendingMarker ? now.getTime() - Number(pendingMarker.firstPendingAt)
     : sourceAgeMs <= BACKLOG_CONTINUATION_MAX_AGE_MS ? sourceAgeMs : 0;
   const progressing = Boolean(pendingMarker && ((typeof pendingMarker.progressAt === "number" && progressAt > pendingMarker.progressAt)
@@ -533,20 +549,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const savedWorkAdvancing = progressing && savedWork.some(recovery => recovery!.state === "running");
   const boundedAfter = (waited: number) => savedWorkAdvancing ? waited >= FRESH_CONTINUATION_SAVED_WORK_BOUND_MS
     : waited >= FRESH_CONTINUATION_PROGRESS_BOUND_MS || (waited >= FRESH_CONTINUATION_PENDING_BOUND_MS && !progressing)
-      || (Boolean(refused) && personAsked && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state)));
+      || ((personAsked || gitStateRetry) && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state)));
   const waitBounded = boundedAfter(waitedMs);
   const markerBounded = boundedAfter(pendingMarker ? waitedMs : 0);
   // Rechecks back off 1, 2, 3, 4 minutes, so the bound is reached on time.
   const step = Math.min(4, (typeof pendingMarker?.checks === "number" ? pendingMarker.checks : 0) + 1) * EXACT_RECOVERY_RECHECK_MS;
   let waitSkipped = false;
-  const pastBound = () => markerBounded || waitSkipped;
-  // A person's request skips the wait itself (never a local process still running); it does not count as
-  // an expired bound, so it never changes the isolation chosen below.
-  const personSkipsWait = personEndsWait && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state));
-  const pending = (reason: string, retryAt: Date): FreshContinuationResult | null =>
-    personSkipsWait && reason !== "previous_process_running" ? null
-    : waitBounded ? (waitSkipped = true, null)
-    : !pendingMarker && !personAsked && sourceAgeMs > BACKLOG_CONTINUATION_MAX_AGE_MS ? { kind: "person_owned", reason: "retry_needed" }
+  // A Git-state Retry receipt counts as an elapsed bound: every covered sibling hold is settled with the fence.
+  const pastBound = () => markerBounded || waitSkipped || gitStateRetry;
+  const pending = (reason: string, retryAt: Date): FreshContinuationResult | null => waitBounded ? (waitSkipped = true, null)
+    : !pendingMarker && sourceAgeMs > BACKLOG_CONTINUATION_MAX_AGE_MS ? { kind: "person_owned", reason: "retry_needed" }
     : { kind: "exact_recovery_pending", reason, progressAt, savedWorkSignature,
       retryAt: new Date(Math.min(retryAt.getTime(), now.getTime() + step)) };
 

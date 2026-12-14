@@ -560,9 +560,15 @@ function admitTaskRetry(input: TaskRetryRequest) {
       }
     }
     if (!busy) {
+      // One new generation per source run: sibling holds of the same run (the
+      // export hold and its restore hold) would each repeat the same physical save.
+      const renewedSources = new Set<string>();
       for (const action of records) {
         const previous = readSystemRecovery(action.evidence);
         if (!previous || previous.sourceRunId !== action.evidence.runId) continue;
+        if (previous.state === "exhausted" && renewedSources.has(previous.sourceRunId)
+          && !(previous.failure?.retryClass === "use_alternative_strategy" && !previous.freshAttemptRunId)
+          && !savedFilesUnrecoverable(previous)) continue;
         // A completed preservation still owns its snapshot evidence. Bind the
         // new intent so sibling holds can select that same continuation, without
         // repeating recovery or renewing its attempt budget.
@@ -582,6 +588,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
             // Retry may advance our backoff, never a provider's cooldown and
             // never an operation whose physical owner is still running.
             nextAttemptAt: Math.max(Date.now(), previous.providerCooldownAt ?? 0) };
+        if (previous.state === "exhausted") renewedSources.add(previous.sourceRunId);
         if (next.generationId !== previous.generationId) await persistActivity(db, {
           companyId: issue.companyId, actorType: "system", actorId: "task-retry", entityType: "issue", entityId: issue.id,
           action: "issue.recovery_generation_replaced", runId: latest.id,
