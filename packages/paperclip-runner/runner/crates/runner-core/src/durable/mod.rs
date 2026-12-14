@@ -53,6 +53,8 @@ pub const PROVIDER_ATTACH_REFUSED: &str = "provider_attach_refused";
 /// recorded result. Replacing the session could repeat or lose that action.
 pub const PROVIDER_SIDE_EFFECT_PENDING: &str = "provider_side_effect_pending";
 
+pub const DISPLAY_ACTIVITY_REFUSED: &str = "display_activity_refused";
+
 /// The runner closed this run's provider session after a turn start whose
 /// prompt may have reached the provider. No later `turn.start` of the same run
 /// can reopen it; only a new run's attachment can. Resending could duplicate

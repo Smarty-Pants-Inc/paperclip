@@ -26,7 +26,7 @@ import {
   scheduleIssueDetailPaintMeasure,
   recordIssueDetailReadiness,
 } from "@/lib/issue-detail-performance";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { hasWorkspaceRestoreFailure, isVisibleRunReplyComment } from "@paperclipai/shared";
 import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
@@ -164,7 +164,7 @@ import {
   TaskChatThreadView,
   taskChatContentKey,
 } from "@/components/task-chat/TaskChatThreadView";
-import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
+import { TaskChatComposer, type ChatModelRetryControl } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import {
   RunnerGoalWidget,
@@ -528,7 +528,9 @@ function unsavedNativeFinalIds(
       ? stoppedFinalReceipt.sourceEventId
       : boardResponseReply?.commentId === comment.id && typeof boardResponseReply.sourceEventId === "string"
       ? boardResponseReply.sourceEventId : undefined;
-    return sourceEventId || itemIds.length > 0 ? { sourceEventId, itemIds } : null;
+    // A Board reply made only from the summary carries no native message.
+    const summaryOnly = boardResponseReply?.commentId === comment.id && boardResponseReply.sourceEventId === null;
+    return sourceEventId || itemIds.length > 0 || summaryOnly ? { sourceEventId, itemIds } : null;
   });
   if (!sources.every(Boolean)) return [];
   // The recorded presentation source names its native message even before its comment loads.
@@ -729,6 +731,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onFailureNoticeChange?: (runId: string | null) => void;
   /** The page's own task Retry for the failed run it names. The thread may draw it beside that run's saved notice. */
   taskRetryControl?: { runId: string; enabled: boolean; pending: boolean; onRetry: () => void; onDrawn?: (runId: string) => void } | null;
+  modelRetryControl?: ChatModelRetryControl | null;
   /** Reported by the drawn control while it is on screen; the page then drops its own copy. */
   onRetryPlacementChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
@@ -1462,7 +1465,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const byRun = new Map<string, typeof projectedComments>();
     for (const comment of projectedComments) {
       const runId = replyRunId(comment);
-      if (!runId || comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") continue;
+      if (!runId || !isVisibleRunReplyComment(comment)) continue;
       const owned = byRun.get(runId) ?? [];
       owned.push(comment);
       byRun.set(runId, owned);
@@ -3343,7 +3346,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : code === "native_provider_model_rejected"
                 ? `${props.interruption?.observedRunId === source.id && props.interruption.rejectedModel
                     ? `The provider rejected the model "${props.interruption.rejectedModel}".`
-                    : meta?.error || "The provider rejected the selected model."} Choose a supported model or clear the task's model override, then retry.`
+                    : meta?.error || "The provider rejected the selected model."} ${props.modelRetryControl?.runId === source.id
+                  ? "Choose a different model below, then press Retry to send the original message again."
+                  : "Choose a supported model or clear the task's model override, then retry."}`
                 : code === "antigravity_swarm_unavailable" && source.status === "failed"
                   // The swarm route's own plain sentence; never the code.
                   ? meta?.error?.trim() || "Swarm did not start, and nothing was changed. Send /swarm again to try once more."
@@ -4215,6 +4220,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     taskHandoffs.handoffs,
     liveHandoffIds,
     props.interruption,
+    props.modelRetryControl?.runId,
     statusRelevance,
     canRetryFailedRun,
     retryRefusedRunIds,
@@ -4759,8 +4765,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
       execution: liveExecution,
+      // A steered message is already in this reply; the agent reads it after its current step.
       activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
-        statusLineInputAt > toMs(statusLineRun.createdAt) ? "Message on its way" : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
+        statusLineInputAt > toMs(statusLineRun.createdAt)
+        ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply" : "Message on its way"
+        : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
         ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
       stopping: stoppingReply,
@@ -6160,6 +6169,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         <TaskChatComposer
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}
+                          modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
                             ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}

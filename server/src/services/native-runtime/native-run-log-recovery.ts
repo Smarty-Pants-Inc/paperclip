@@ -13,6 +13,7 @@ import { beginIdleTrackedWork } from "../task-admission.js";
 import { agentIdentityService } from "../agent-identity.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { logger } from "../../middleware/logger.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor, nativeRunLogSourceWhere } from "./native-run-log-export.js";
 
@@ -129,6 +130,7 @@ export async function recoverSettledNativeRunLog(
     for (const value of secrets)
       identityRedactor.values.push(...createAgentIdentityRedactor(value).values);
     identityRedactor.values.sort((left, right) => right.length - left.length);
+    attachRunOutputRedactor(runId, identityRedactor);
     const handle = await store.begin({
       companyId,
       agentId: binding[2]!,

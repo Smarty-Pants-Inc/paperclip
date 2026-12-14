@@ -89,7 +89,8 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import type { IssueAttachment, IssueComment, IssueWorkMode } from "@paperclipai/shared";
 import type { RunnerGoalCapability } from "@paperclipai/shared";
-import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
+import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS, taskRetryModelCorrectionSchema, type TaskRetryModelCorrection } from "@paperclipai/shared";
+import { useRetryDrawn } from "@/hooks/useVerifiedTaskRetry";
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
 import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
@@ -127,8 +128,18 @@ export interface TaskChatComposerTakeover {
   hideSkip?: boolean;
 }
 
+export interface ChatModelRetryControl {
+  runId: string;
+  rejectedModel: string;
+  enabled: boolean;
+  pending: boolean;
+  onDrawn: (runId: string) => void;
+  onRetry: (choice: TaskRetryModelCorrection) => void;
+}
+
 interface TaskChatComposerProps {
   composerRef?: Ref<IssueChatComposerHandle>;
+  modelRetryControl?: ChatModelRetryControl | null;
   onAdd?: (
     body: string,
     reopen?: boolean,
@@ -361,6 +372,7 @@ function escapeMarkdownLabel(name: string): string {
 export function TaskChatComposer({
   composerRef,
   onAdd,
+  modelRetryControl,
   creation,
   confirmedSubmissionIds,
   onRetainedSubmissionChange,
@@ -963,6 +975,16 @@ export function TaskChatComposer({
   const hasDraftContent = body.trim().length > 0 || draftAttachments.length > 0;
   const showStop = canShowStop && !submitting && !hasDraftContent;
   const showSecondaryStop = canShowStop && !showStop;
+  const modelRetry = showConversationModel && !creation && !queuedEdit && !pause && !takeover && !canShowStop
+    ? modelRetryControl : null;
+  useRetryDrawn(modelRetry?.runId, modelRetry?.onDrawn);
+  const agentModel = modelRetry ? modelAgents?.get(assigneeValue.slice(6))?.adapterConfig?.model : undefined;
+  const retryChoice = modelRetry && localRunSettings && taskRetryModelCorrectionSchema.safeParse({
+    model: localRunSettings.model ?? agentModel, effort: localRunSettings.effort,
+  }).data;
+  const namespace = typeof agentModel === "string" && agentModel.includes("/") ? agentModel.split("/")[0] : null;
+  const selectedModel = retryChoice && namespace && !retryChoice.model.includes("/") ? `${namespace}/${retryChoice.model}` : retryChoice?.model;
+  const changedModel = Boolean(selectedModel && selectedModel !== modelRetry?.rejectedModel);
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
@@ -973,6 +995,42 @@ export function TaskChatComposer({
   useLayoutEffect(() => {
     if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
   }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);
+  // Phone row: the text keeps a readable minimum width (index.css). When the
+  // controls beside it leave less, the text takes its own line above them.
+  const [phoneRowElement, setPhoneRowElement] = useState<HTMLDivElement | null>(null);
+  const phoneRowFit = useRef("");
+  const fitPhoneRow = useCallback((force = false) => {
+    const row = phoneRowElement;
+    if (!row) return;
+    // The fit depends on the row width and the controls beside the text, not on the text.
+    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
+    const key = [row.clientWidth, ...controls.map(group => `${group.querySelectorAll("*").length}:${group.textContent}`)].join("|");
+    if (!force && key === phoneRowFit.current) return;
+    phoneRowFit.current = key;
+    // The one-line trial must not shorten the row even for this measure: a
+    // shorter composer moves the thread a reader is following.
+    const own = row.getAttribute("data-input-line") === "own";
+    const minHeight = row.style.minHeight;
+    if (own) row.style.minHeight = `${row.offsetHeight}px`;
+    row.removeAttribute("data-input-line");
+    if (row.scrollWidth > row.clientWidth) row.setAttribute("data-input-line", "own");
+    if (own) row.style.minHeight = minHeight;
+  }, [phoneRowElement]);
+  // A render can add or remove a control (Stop, delivery menu, mode chip).
+  useLayoutEffect(() => fitPhoneRow());
+  useLayoutEffect(() => {
+    const row = phoneRowElement;
+    if (!row) return;
+    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
+    // A control's own subtree can change without a render here (the model label).
+    const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => fitPhoneRow());
+    for (const group of controls) mutations?.observe(group, { childList: true, characterData: true, subtree: true });
+    // The row width, and a control group's size (label fonts), can change without a mutation.
+    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => fitPhoneRow(entries.some(entry => entry.target !== row)));
+    sizes?.observe(row);
+    for (const group of controls) sizes?.observe(group);
+    return () => { mutations?.disconnect(); sizes?.disconnect(); };
+  }, [phoneRowElement, fitPhoneRow]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
   useEffect(() => {
     if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {
@@ -1862,8 +1920,9 @@ export function TaskChatComposer({
             className={phoneRow ? undefined : cn("mt-2 flex items-center gap-x-2 gap-y-3", mobile && !queuedEdit ? "flex-nowrap" : "flex-wrap")}
             data-testid="task-chat-composer-actions"
           >
-            <div className={phoneRow ? "task-chat-composer-row" : "contents"} data-testid={phoneRow ? "task-chat-composer-row" : undefined}>
-            <div className="flex min-w-0 max-w-full items-center gap-2">
+            <div className={phoneRow ? "task-chat-composer-row" : "contents"} data-testid={phoneRow ? "task-chat-composer-row" : undefined}
+              ref={phoneRow ? setPhoneRowElement : undefined}>
+            <div className={cn("flex min-w-0 max-w-full items-center gap-2", phoneRow && "task-chat-phone-add-group")}>
             {canAcceptFiles ? (
               <input ref={fileInputRef} type="file" className="hidden" multiple onChange={handleFileInputChange} />
             ) : null}
@@ -1985,6 +2044,15 @@ export function TaskChatComposer({
               >
                 Cancel
               </button>
+            ) : null}
+            {modelRetry ? (
+              <Button type="button" variant="outline" size="sm" className={cn("shrink-0", mobile && "min-h-11")}
+                data-testid="task-chat-model-retry" aria-busy={modelRetry.pending}
+                title={changedModel ? "Retry the original message with this model" : "Choose a different model to retry the original message"}
+                disabled={disabled || !modelRetry.enabled || !changedModel || submitting || Boolean(uncertainSubmission)}
+                onClick={() => { if (retryChoice) modelRetry.onRetry(retryChoice); }}>
+                {modelRetry.pending ? "Retrying…" : "Retry"}
+              </Button>
             ) : null}
             {showSecondaryStop ? (
               <ComposerStopButton

@@ -213,8 +213,9 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   </TaskChatAnswerIdentity>;
 }
 
-function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer, hideBubble }: {
+function TaskChatRunnerReply({ item, anchorId, commentAnchorId, streaming, before, footer, hideBubble }: {
   item: TaskChatMessageItem;
+  anchorId: string;
   commentAnchorId?: string;
   streaming: boolean;
   before: ReactNode;
@@ -244,7 +245,9 @@ function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer,
   }, [streaming, item.text]);
   if (hideBubble) return <>{before}</>;
   return (
-    <div className="w-full" data-testid="task-chat-final-response">
+    // The answer's own anchor keeps the reader's line when work is drawn above
+    // it or the reply moves into another segment of the same turn.
+    <div className="w-full" data-testid="task-chat-final-response" data-thread-anchor={anchorId} data-thread-anchor-moves="">
       {before}
       <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined}>
         <MarkdownWordStreaming.Provider value={streaming}>
@@ -620,6 +623,7 @@ function RunnerTurnContent({
       part.authoredAtMs !== undefined && part.authoredAtMs > finalAuthoredAt);
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: "response-shell", answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <TaskChatRunnerReply
       item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent }}
+      anchorId={response.id}
       commentAnchorId={finalId === finalCommentAnchorId ? finalCommentAnchorId : undefined}
       streaming={!terminal && Boolean(response.streaming)} footer={answerFooter}
       hideBubble={nativeMarkerResponse || (savedMarkerResponse && replacesSavedStopMarker)}

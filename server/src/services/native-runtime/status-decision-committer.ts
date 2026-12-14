@@ -2505,13 +2505,12 @@ export async function commitNativeStatusDecision(input: {
       );
       // Record which native message this reply carries, with the reply, so
       // the page never has to infer it from the text.
-      if (boardResponseWait.replySourceEventId) {
-        await tx.update(heartbeatRuns).set({
-          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-            boardResponseReply: { commentId: reply.id, sourceEventId: boardResponseWait.replySourceEventId },
-          })}::jsonb`,
-        }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-      }
+      // A reply made only from the summary records no native message.
+      await tx.update(heartbeatRuns).set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+          boardResponseReply: { commentId: reply.id, sourceEventId: boardResponseWait.replySourceEventId ?? null },
+        })}::jsonb`,
+      }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     }
 
     if (input.decision.statusAction === "done" && issue.status !== "done" &&

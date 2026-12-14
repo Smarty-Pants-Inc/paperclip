@@ -27,7 +27,7 @@ import {
   issueWorkProducts,
   workspaceOperations,
 } from "@paperclipai/db";
-import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
+import { RUN_REPLY_HIDDEN_PRESENTATION_KINDS, hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -273,8 +273,9 @@ export function activityService(db: Db) {
         'boardResponseReply', case
           when jsonb_typeof(${heartbeatRuns.resultJson} #> '{boardResponseReply,commentId}') = 'string'
             and ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}' ~ '[^[:space:]]'
-            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventId}') = 'string'
-            and ${heartbeatRuns.resultJson} #>> '{boardResponseReply,sourceEventId}' ~ '[^[:space:]]'
+            -- A reply made only from the summary records no native message.
+            and (jsonb_typeof(${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventId}') = 'null'
+              or ${heartbeatRuns.resultJson} #>> '{boardResponseReply,sourceEventId}' ~ '[^[:space:]]')
             -- The saved reply is a comment this run wrote on the requested issue.
             and exists (
               select 1 from ${issueComments} reply
@@ -307,6 +308,20 @@ export function activityService(db: Db) {
             -- A comment recorded as an answer (the presentation or the Board reply) is never progress.
             and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}'
             and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}'
+            -- A note is progress only when the run wrote a later visible reply on
+            -- this issue. The run's last reply is its answer, as it was before.
+            and exists (
+              select 1 from ${issueComments} later
+              where later.issue_id = ${issueId}
+                and later.company_id = ${heartbeatRuns.companyId}
+                and coalesce(later.created_by_run_id, later.derived_created_by_run_id) = ${heartbeatRuns.id}
+                -- The thread's own reply predicate (isVisibleRunReplyComment).
+                and later.deleted_at is null
+                and later.author_type = 'agent'
+                and coalesce(later.presentation ->> 'kind', '') not in (${sql.join(RUN_REPLY_HIDDEN_PRESENTATION_KINDS.map(kind => sql`${kind}`), sql`, `)})
+                -- Database time and then id: one total order for this issue's comments.
+                and (later.created_at, later.id) > (progress.created_at, progress.id)
+            )
         ) end,
         'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'operator'
