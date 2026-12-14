@@ -133,6 +133,25 @@ async function createRemoteMcpToolFixture(db: ReturnType<typeof createDb>, compa
     }
   });
 
+  it("keeps guidance through a transient health dip while discovery still hides the connection", async () => {
+    // The snapshot is a session-compatibility input: if a dip drops it, every
+    // conversation that runs in the dip starts fresh, and again when health returns.
+    const f = await fixture();
+    const healthy = await f.resolve();
+    expect(healthy?.text).toContain(paragraph);
+    const session = await f.gateway.createSession(f.binding);
+    const listed = async () => (await f.gateway.listToolsForSession(session.token)).some((tool) => tool.connectionId === f.connection.id);
+    expect(await listed()).toBe(true);
+    const setHealth = (healthStatus: string) => db.update(toolConnections).set({ healthStatus }).where(eq(toolConnections.id, f.connection.id));
+    // One failed upstream response marks the shared health indicator as error.
+    await setHealth("error");
+    expect(await f.resolve()).toEqual(healthy);
+    expect(await listed()).toBe(false);
+    await setHealth("ok");
+    expect(await f.resolve()).toEqual(healthy);
+    expect(await listed()).toBe(true);
+  });
+
   it("preserves tool-name approval and block policies for UUID prefix collisions", async () => {
     const f = await fixture("00000000-1000-4000-8000-000000000001");
     const peer = await createRemoteMcpToolFixture(db, f.company.id, "00000000-ffff-4fff-bfff-ffffffffffff");
