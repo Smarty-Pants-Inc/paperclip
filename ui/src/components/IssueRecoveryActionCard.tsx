@@ -953,6 +953,14 @@ function AttemptMeter({ lineage }: { lineage: RecoveryRetryLineage }) {
   );
 }
 
+/** A review stage blocked because its low-trust reviewer has no boundary. A
+ * task Retry would ask the same refused reviewer without restoring the stage,
+ * so the fix is the boundary, then Send for review. */
+export function isReviewerBoundaryRecovery(action: Pick<IssueRecoveryAction, "cause" | "fingerprint">): boolean {
+  return action.cause === "execution_review_participant_recovery"
+    && (action.fingerprint ?? "").endsWith(":missing_low_trust_boundary");
+}
+
 const RESOLVE_OPTIONS: Array<{
   outcome: RecoveryResolveOutcome;
   label: string;
@@ -1022,7 +1030,7 @@ export function IssueRecoveryActionCard({
       return `Recovery resolved as ${OUTCOME_LABEL[action.outcome] ?? action.outcome}.`;
     }
     // A stalled review stage's saved next step names its own fix.
-    if (action.cause === "execution_review_participant_recovery" && action.nextAction?.trim()) return action.nextAction;
+    if (isReviewerBoundaryRecovery(action) && action.nextAction?.trim()) return action.nextAction;
     if (
       (cardState === "needed" || cardState === "escalated") &&
       action.kind === "active_run_watchdog" &&
@@ -1032,7 +1040,7 @@ export function IssueRecoveryActionCard({
     }
     if (lineage) return lineageHeadline(lineage);
     return KIND_HEADLINE[action.kind] ?? KIND_HEADLINE.missing_disposition;
-  }, [action.cause, action.kind, action.nextAction, action.outcome, action.ownerType, cardState, lineage]);
+  }, [action.cause, action.fingerprint, action.kind, action.nextAction, action.outcome, action.ownerType, cardState, lineage]);
 
   // A lane with no path left must not keep advertising a retry that will never run — whether
   // the budget ran out or the scheduled attempt simply never fired.
@@ -1077,7 +1085,7 @@ export function IssueRecoveryActionCard({
   } satisfies Record<RecoveryCardCardState, string>)[cardState];
 
   const visibleResolveOptions = RESOLVE_OPTIONS.filter((option) => {
-    if (action.cause === "execution_review_participant_recovery") return option.outcome === "in_review";
+    if (isReviewerBoundaryRecovery(action)) return option.outcome === "in_review";
     if (action.cause === "native_workspace_finalization_owner_unverified") return false;
     if (isNativeWorkspaceExportRepairCause(action.cause) && ["todo", "done", "in_review"].includes(option.outcome)) return false;
     if (option.outcome === "todo" && requiresExecutionReconciliation(action.cause)) return false;

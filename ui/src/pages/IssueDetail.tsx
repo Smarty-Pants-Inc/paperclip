@@ -2,7 +2,7 @@ import { createUuid } from "@/lib/uuid";
 import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
+import { IssueRecoveryActionCard, NativeControllerContainmentRecovery, isReviewerBoundaryRecovery } from "../components/IssueRecoveryActionCard";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hooks/useConversationHistoryPages";
@@ -9014,10 +9014,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ) : null;
 
   const activeRecoveryAction = issue.activeRecoveryAction;
-  // A stalled review stage returns through Send for review: a task Retry
-  // does not restore the stage, so it cannot finish the review.
+  // A review stage blocked because its low-trust reviewer has no boundary
+  // returns through Send for review once the boundary is set; a task Retry
+  // would not restore the stage. Other review stalls keep the usual controls.
   const reviewStageRecovery = !issue.conversationAgentId && issue.status === "blocked"
-    && activeRecoveryAction?.cause === "execution_review_participant_recovery" && activeRecoveryAction.ownerType === "board"
+    && activeRecoveryAction && isReviewerBoundaryRecovery(activeRecoveryAction) && activeRecoveryAction.ownerType === "board"
     && (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") ? activeRecoveryAction : null;
   const reviewStageRecoveryCard = reviewStageRecovery ? (
     <IssueRecoveryActionCard key={reviewStageRecovery.id} variant="compact" action={reviewStageRecovery} agentMap={agentMap}
