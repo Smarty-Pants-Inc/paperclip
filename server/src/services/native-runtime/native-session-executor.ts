@@ -328,7 +328,7 @@ import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKe
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { dispatchToolCallback, recoverToolCallback, type SemanticInputAdmission } from "../../vendor/paperclip-runner/index.js";
-import { createAssignedMcpTools, getAssignedMcpGateway, listAssignedGatewayTools } from "./assigned-mcp-tools.js";
+import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
@@ -12281,7 +12281,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       let firstTurnAdmitted!: () => void;
       const afterFirstInput = new Promise<void>(resolve => { firstTurnAdmitted = resolve; });
       const pagesLine = input.restartRecovery ? Promise.resolve(null) : Promise.resolve().then(() => prepareHindsightPagesTurnInput({
-        db: input.db, gateway: () => { const gateway = getAssignedMcpGateway(input.db); return { executeTool: input => gateway.executeTool(input), listToolsForNamedGateway: binding => listAssignedGatewayTools(gateway, binding) }; }, providerKind: input.execution.provider.kind,
+        db: input.db, gateway: () => getAssignedMcpGateway(input.db), providerKind: input.execution.provider.kind,
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },

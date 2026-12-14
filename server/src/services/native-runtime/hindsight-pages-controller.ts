@@ -503,16 +503,18 @@ export async function prepareHindsightPagesTurnInput(input: {
   const binding = { gatewayPublicId, bearerToken: input.assignedMcp.token };
   const gateway = input.gateway(), runner = target.runner, agentId = input.binding.agentId;
   const tools = await hindsightPagesTools(gateway, binding).catch(() => null);
-  if (tools && tools.toolSets.length === 0) return skip("no_page_tool_pair", { pageTools: tools.pageLike });
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
-  // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped first.
-  const boxKey = `${environmentId}:${box}`, guardStarted = Date.now();
-  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(() => !tools ? "gateway_unavailable" : typeof program === "string" ? program
-    : guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope: tools.scope })).catch(error => `guard:${reason(error)}`);
+  // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped
+  // first. With no page tools left (or an unreadable listing), a box that still holds pages is wiped, and nothing published.
+  const boxKey = `${environmentId}:${box}`, guardStarted = Date.now(), scope = !tools ? "unknown" : tools.toolSets.length ? tools.scope : "none";
+  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(async () => typeof program === "string" ? program
+    : scope !== tools?.scope && !(await store.load()).record ? null
+    : guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope })).catch(error => `guard:${reason(error)}`);
   pagesGuardsByBox.set(boxKey, guarded);
   void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
-  const refused = await guarded, guardMs = Date.now() - guardStarted;
+  if (tools && tools.toolSets.length === 0) return (await guarded, skip("no_page_tool_pair", { pageTools: tools.pageLike }));
+  const refused = !tools ? (await guarded, "gateway_unavailable") : await guarded, guardMs = Date.now() - guardStarted;
   // Publication: one per box at a time, held until its staging settles, so a recover never prunes a stage in flight.
   const previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve();
   const published = previous.then(() => refused || !tools || typeof program === "string" ? unavailableStart(box, refused ?? "unavailable")
