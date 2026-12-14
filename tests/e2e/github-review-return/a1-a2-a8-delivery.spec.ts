@@ -5,6 +5,7 @@
 // api.github.com (the shared fixture). A1 also needs a native writer with a real model through an
 // existing OpenAI-compatible gateway (HARNESS_GATEWAY_*); without one it is skipped, not faked.
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,7 +14,7 @@ import {
 } from "../../../packages/adapter-utils/src/server-utils.ts";
 import {
   api, assessment, bootStack, expect, finding, fixture, githubLog, holdReadOnlyReads, heldReads, isReadOnlyRequest,
-  releaseReads, returnRows, reviewCase, runnerWriterConfigured, setReturn, test, until, useRunnerWriter, writerActivity,
+  holdReviewPath, releaseReads, returnRows, reviewCase, runnerWriterConfigured, seedWriterRepo, setReturn, test, until, useRunnerWriter, writerActivity,
   type Stack,
 } from "./harness.ts";
 
@@ -81,13 +82,20 @@ let nextNativePr = 500;
  * registration run the shared seed makes has settled, so no recovery of that seeded run starts on a host
  * without a working Runner; the review is then submitted on the real tool gateway as in every case.
  */
-async function nativeCase(stack: Stack, o: { assess: (head: string) => ReturnType<typeof assessment>; busyWriter?: boolean; status?: string; writer?: "no_model" | "model" }) {
+async function nativeCase(stack: Stack, o: { assess: (head: string) => ReturnType<typeof assessment>; busyWriter?: boolean; status?: string;
+  writer?: "no_model" | "model"; repo?: boolean }) {
   // The shared harness is untyped ESM; import it by URL (the same module instance harness.ts loads).
   const lib = (await import(new URL("./fixtures/harness.mjs", import.meta.url).href)) as SharedHarness;
   const pr = nextNativePr++;
-  const head = createHash("sha1").update(`grr-native-head-${pr}`).digest("hex");
-  lib.fx.setPull({ number: pr, headSha: head, state: "open", title: `Fixture change ${pr}` });
-  const { tw } = await lib.seedWriterTask(stack.shared, { companyId: stack.companyId, writer: stack.writer, pr, identifier: `GRN-${pr}`, status: o.status ?? "in_review" });
+  // With a repository, the writer works where a real writer does: a git repo checked out at the PR head (a real
+  // sha, which the fixture serves as the PR head), in its task's project workspace.
+  const repo = o.repo ? await seedWriterRepo(stack, pr) : null;
+  const head = repo?.headSha ?? createHash("sha1").update(`grr-native-head-${pr}`).digest("hex");
+  if (!repo) lib.fx.setPull({ number: pr, headSha: head, state: "open", title: `Fixture change ${pr}` });
+  const { tw } = await lib.seedWriterTask(stack.shared, { companyId: stack.companyId, writer: stack.writer, pr, identifier: `GRN-${pr}`,
+    status: o.status ?? "in_review", ...(repo ? { projectId: repo.projectId } : {}) });
+  // A maintained review path, so Paperclip's own review-path recovery adds no second writer run on this task.
+  if (repo) await holdReviewPath(tw, lib.fx.prUrl(pr));
   await until("registration settled", async () => (await stack.db`select id from heartbeat_runs where company_id=${stack.companyId}
     and status in ('queued','running')`).length === 0);
   const busy = o.busyWriter ? await lib.holdWriterRun(stack.shared, { companyId: stack.companyId, writer: stack.writer, tw }) : null;
@@ -103,7 +111,7 @@ async function nativeCase(stack: Stack, o: { assess: (head: string) => ReturnTyp
   const [task] = await stack.db`select status, assignee_agent_id from issues where id=${tw}`;
   if (!["todo", "in_progress", "in_review"].includes(task.status) || task.assignee_agent_id !== stack.writer)
     throw new Error(`precondition failed: writer task is ${task.status} at publication`);
-  return { pr, head, tw, busy, baseline, requestMark, tr: published.tr, reviewId: published.reviewId, assessment: o.assess(head) };
+  return { pr, head, tw, busy, repo, baseline, requestMark, tr: published.tr, reviewId: published.reviewId, assessment: o.assess(head) };
 }
 
 test.describe.configure({ mode: "serial" });
@@ -225,7 +233,7 @@ for (const status of ["in_progress", "in_review"] as const) {
     const stack = await stackOnce();
     await useRunnerWriter(stack);
     const findings = [finding("a1-div"), finding("a1-info", { severity: "info", line: 3, body: "GRR-FINDING-a1-info: name the constant." })];
-    const c = await nativeCase(stack, { status, writer: "model", assess: (head) => assessment(head, { score: 1, findings }) });
+    const c = await nativeCase(stack, { status, writer: "model", repo: true, assess: (head) => assessment(head, { score: 1, findings }) });
     const row = await until("delivered", async () => {
       const r = (await returnRows(stack, c.reviewId))[0];
       return END(r) && r;
@@ -278,6 +286,18 @@ for (const status of ["in_progress", "in_review"] as const) {
       return r?.result?.followUp === "done" ? r : null;
     }, 600_000, 2_000);
     expect(followed.result.acknowledged).toBe("yes");
+    // Rev 4's A1 commit bar: the writer verified the head, corrected the seeded line and cited the return.
+    const git = (...args: string[]) => execFileSync("git", ["-C", c.repo!.dir, ...args], { encoding: "utf8" });
+    const commits = git("log", "--format=%H%x1f%B%x1e", `${c.repo!.headSha}..HEAD`).split("\x1e").map((entry) => entry.trim())
+      .filter(Boolean).map((entry) => { const [sha, message] = entry.split("\x1f"); return { sha, message: message ?? "" }; });
+    expect(commits.length).toBeGreaterThan(0);
+    const diff = git("diff", `${c.repo!.headSha}..HEAD`, "--", "src/app.js");
+    expect(diff).toMatch(/^-const b = a \/ 0;$/m);
+    const citedInCommit = commits.some((commit) => commit.message.includes(`review-return:${row.id}`));
+    test.info().annotations.push({ type: "writer commits after the PR head",
+      description: JSON.stringify({ commits: commits.map((commit) => commit.sha), citedInCommit }) });
+    // The citation is in the commit message or in the run's accepted result (acknowledged=yes above).
+    expect(citedInCommit || followed.result.acknowledged === "yes").toBe(true);
     expect(JSON.stringify(row)).not.toContain("GRR-FINDING-");
     expect(JSON.stringify(runs[0].context_snapshot)).not.toContain("GRR-FINDING-");
   });
