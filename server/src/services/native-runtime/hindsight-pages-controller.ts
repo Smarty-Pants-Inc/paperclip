@@ -426,8 +426,8 @@ export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatew
   // and can carry a suffix (duplicate or over-long names), so it never ends in the upstream name.
   const byConnection = new Map<string, { tree?: string; page?: string }>(), pageLike: string[] = [];
   for (const tool of await gateway.listToolsForNamedGateway(binding)) {
-    const upstream = (tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1)).replace(/-/g, "_");
-    if (/page/i.test(upstream)) pageLike.push(tool.name);
+    const upstream = tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1).replace(/-/g, "_"); // exact when known
+    if (/page|base_tree/i.test(upstream)) pageLike.push(tool.name);
     const kind = (TREE_TOOLS as readonly string[]).includes(upstream) ? "tree" : (PAGE_TOOLS as readonly string[]).includes(upstream) ? "page" : null;
     const key = tool.connectionId ?? tool.name.slice(0, Math.max(0, tool.name.lastIndexOf(":")));
     if (kind && !byConnection.get(key)?.[kind]) byConnection.set(key, { ...byConnection.get(key), [kind]: tool.name });
