@@ -1,43 +1,14 @@
-#!/usr/bin/env node
-/**
- * fix-line-upstream-inputs.mjs
- *
- * One-time input extraction for the fix-line lockfile refresh of one reviewed upstream cutoff.
- * It reads Git objects from the upstream cutoff as data only.
- * It never checks out or runs upstream code. It writes exactly these nine files:
- * - the seven nested manifests: fix-line's bytes with upstream's dependencies/devDependencies;
- * - root package.json: fix-line's bytes with pnpm.overrides set to upstream's (scripts and
- *   patchedDependencies stay fix-line's);
- * - pnpm-workspace.yaml: the clean three-way merge of merge base, fix-line and upstream.
- * Every result must equal its independently reviewed blob, or nothing is written.
- *
- * Keep this file free of imports outside node:*.
- *
- * Usage: node .github/scripts/fix-line-upstream-inputs.mjs --base <fix-line sha> --upstream <sha>
- *          --merge-base <sha> --write
- *        node .github/scripts/fix-line-upstream-inputs.mjs --check
- * --check needs no upstream objects: each of the nine files must be a regular file with its reviewed blob.
- */
+// Library for the one-time fix-line lockfile refresh. The workflow's CLI step documents and drives it.
+// Keep this file free of imports outside node:*.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
 
 export const UPSTREAM_CUTOFF = '04fbf451366dd7558edfd3a478d1218ec2d328da';
 export const UPSTREAM_MERGE_BASE = 'cab3913ebb12620ea2bda4615e604c095d59a779';
 export const DEPENDENCY_FIELDS = ['dependencies', 'devDependencies'];
-export const NESTED_MANIFESTS = [
-  'packages/adapters/cursor-cloud/package.json',
-  'packages/adapters/openclaw-gateway/package.json',
-  'packages/google-sheets-mcp-server/package.json',
-  'packages/kv-demo-mcp-server/package.json',
-  'packages/mcp-server/package.json',
-  'server/package.json',
-  'ui/package.json',
-];
 export const ROOT_MANIFEST = 'package.json';
 export const WORKSPACE = 'pnpm-workspace.yaml';
 // Reviewed result blobs: an independently produced table of the expected file contents.
@@ -53,9 +24,10 @@ export const REVIEWED_BLOBS = Object.freeze({
   'pnpm-workspace.yaml': '8afcb6315e0fbc7244edb0d26a4992f80f4abc65',
 });
 export const INPUT_FILES = Object.keys(REVIEWED_BLOBS);
+export const NESTED_MANIFESTS = INPUT_FILES.filter((file) => file.endsWith('/package.json'));
 
 export const gitBlob = (bytes) => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-const refuse = (reason) => { throw new Error(`Upstream input extraction refused: ${reason}`); };
+export const refuse = (reason) => { throw new Error(`Upstream input extraction refused: ${reason}`); };
 const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const json = (text, file) => {
   const value = JSON.parse(text);
@@ -96,12 +68,10 @@ export function mergeRootManifest({ fixLine, upstream }) {
 export function mergeWorkspace({ base, fixLine, upstream }) {
   const root = mkdtempSync(path.join(tmpdir(), 'fix-line-workspace-'));
   try {
-    const names = { base: 'base.yaml', fixLine: 'fix-line.yaml', upstream: 'upstream.yaml' };
-    writeFileSync(path.join(root, names.base), base);
-    writeFileSync(path.join(root, names.fixLine), fixLine);
-    writeFileSync(path.join(root, names.upstream), upstream);
+    const names = ['base.yaml', 'fix-line.yaml', 'upstream.yaml'];
+    [base, fixLine, upstream].forEach((content, i) => writeFileSync(path.join(root, names[i]), content));
     try {
-      return execFileSync('git', ['merge-file', '-p', names.fixLine, names.base, names.upstream], { cwd: root, encoding: 'utf8' });
+      return execFileSync('git', ['merge-file', '-p', names[1], names[0], names[2]], { cwd: root, encoding: 'utf8' });
     } catch {
       return refuse(`${WORKSPACE} does not merge cleanly`);
     }
@@ -121,29 +91,4 @@ export function extractInputs({ read, base, upstream, mergeBase }) {
   const mismatched = INPUT_FILES.filter((file) => gitBlob(Buffer.from(out[file])) !== REVIEWED_BLOBS[file]);
   if (mismatched.length > 0) refuse(`result differs from the reviewed blob for ${mismatched.join(', ')}`);
   return out;
-}
-
-if (process.argv[1] && realpathSync(path.resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) {
-  const { values } = parseArgs({ options: {
-    base: { type: 'string' }, upstream: { type: 'string' }, 'merge-base': { type: 'string' },
-    check: { type: 'boolean', default: false }, write: { type: 'boolean', default: false },
-  } });
-  const sha = (value) => /^[a-f0-9]{40}$/.test(value ?? '');
-  const writeUsage = values.write && !values.check && sha(values.base) && values.upstream === UPSTREAM_CUTOFF
-    && values['merge-base'] === UPSTREAM_MERGE_BASE;
-  const checkUsage = values.check && !values.write && !values.base && !values.upstream && !values['merge-base'];
-  if (!writeUsage && !checkUsage) {
-    throw new Error('Usage: fix-line-upstream-inputs.mjs --base <sha> --upstream <cutoff> --merge-base <sha> --write | --check');
-  }
-  const root = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
-  const read = (revision, file) => execFileSync('git', ['show', `${revision}:${file}`], { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  const inputs = values.write ? extractInputs({ read, base: values.base, upstream: values.upstream, mergeBase: values['merge-base'] }) : {};
-  for (const file of INPUT_FILES) {
-    const target = path.join(root, file);
-    const stat = lstatSync(target);
-    if (!stat.isFile() || stat.isSymbolicLink()) refuse(`${file} is not a regular file`);
-    if (values.write) writeFileSync(target, inputs[file]);
-    else if (gitBlob(readFileSync(target)) !== REVIEWED_BLOBS[file]) refuse(`${file} differs from the reviewed blob`);
-    console.log(`${REVIEWED_BLOBS[file]} ${file}`);
-  }
 }

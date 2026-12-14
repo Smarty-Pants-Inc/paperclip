@@ -10,6 +10,16 @@ name: Refresh Lockfile (fix-line, one upstream update)
 # pnpm resolves the root lock starting from upstream's own pnpm-lock.yaml at the cutoff (a reviewed
 # blob read as data), so it keeps the versions upstream locked wherever they satisfy the ranges. pnpm
 # writes the lock; the seed is never committed as is.
+# The input extraction reads Git objects from the upstream cutoff as data only. It never checks out or runs
+# upstream code. It writes exactly these nine files, and every result must equal its independently reviewed
+# blob (kept in .github/scripts/fix-line-upstream-inputs.mjs) or nothing is written:
+# - the seven nested manifests: fix-line's bytes with upstream's dependencies/devDependencies;
+# - root package.json: fix-line's bytes with pnpm.overrides set to upstream's (scripts and
+#   patchedDependencies stay fix-line's);
+# - pnpm-workspace.yaml: the clean three-way merge of merge base, fix-line and upstream.
+# The CLI below (FIX_LINE_INPUTS_CLI) has two modes. --write needs --base <fix-line sha>, --upstream and
+# --merge-base equal to the pinned cutoff and merge base. --check needs no upstream objects: each of the
+# nine files must be a regular file with its reviewed blob.
 # A reviewed cleanup PR deletes this file and its script.
 #
 # GITHUB_TOKEN events do not start other workflows, so opening the PR does not run
@@ -30,6 +40,37 @@ env:
   # The protected fix-line commit this file must land on, and the only paths that landing may change.
   TRANSITION_BEFORE: e34eadad6032585d8e82fb76f874a20d8ce7b796
   TRANSITION_PATHS: .github/scripts/fix-line-upstream-inputs.mjs .github/workflows/refresh-lockfile-fix-line.yml
+  # The command line for .github/scripts/fix-line-upstream-inputs.mjs, run as: node --input-type=module -e "$FIX_LINE_INPUTS_CLI" -- <args>
+  FIX_LINE_INPUTS_CLI: |
+    import { execFileSync } from 'node:child_process';
+    import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
+    import path from 'node:path';
+    import { parseArgs } from 'node:util';
+    import {
+      INPUT_FILES, REVIEWED_BLOBS, UPSTREAM_CUTOFF, UPSTREAM_MERGE_BASE, extractInputs, gitBlob, refuse,
+    } from './.github/scripts/fix-line-upstream-inputs.mjs';
+    const { values } = parseArgs({ options: {
+      base: { type: 'string' }, upstream: { type: 'string' }, 'merge-base': { type: 'string' },
+      check: { type: 'boolean', default: false }, write: { type: 'boolean', default: false },
+    } });
+    const sha = (value) => /^[a-f0-9]{40}$/.test(value ?? '');
+    const writeUsage = values.write && !values.check && sha(values.base) && values.upstream === UPSTREAM_CUTOFF
+      && values['merge-base'] === UPSTREAM_MERGE_BASE;
+    const checkUsage = values.check && !values.write && !values.base && !values.upstream && !values['merge-base'];
+    if (!writeUsage && !checkUsage) {
+      throw new Error('Usage: fix-line-upstream-inputs.mjs --base <sha> --upstream <cutoff> --merge-base <sha> --write | --check');
+    }
+    const root = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+    const read = (revision, file) => execFileSync('git', ['show', `${revision}:${file}`], { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    const inputs = values.write ? extractInputs({ read, base: values.base, upstream: values.upstream, mergeBase: values['merge-base'] }) : {};
+    for (const file of INPUT_FILES) {
+      const target = path.join(root, file);
+      const stat = lstatSync(target);
+      if (!stat.isFile() || stat.isSymbolicLink()) refuse(`${file} is not a regular file`);
+      if (values.write) writeFileSync(target, inputs[file]);
+      else if (gitBlob(readFileSync(target)) !== REVIEWED_BLOBS[file]) refuse(`${file} differs from the reviewed blob`);
+      console.log(`${REVIEWED_BLOBS[file]} ${file}`);
+    }
   UPSTREAM_REPOSITORY: https://github.com/paperclipai/paperclip.git
   UPSTREAM_CUTOFF: 04fbf451366dd7558edfd3a478d1218ec2d328da
   UPSTREAM_MERGE_BASE: cab3913ebb12620ea2bda4615e604c095d59a779
@@ -130,7 +171,7 @@ jobs:
         run: |
           # Upstream objects are read as data only. Nothing from upstream is checked out or run.
           git fetch --no-tags --depth=1 "$UPSTREAM_REPOSITORY" "$UPSTREAM_CUTOFF" "$UPSTREAM_MERGE_BASE"
-          node .github/scripts/fix-line-upstream-inputs.mjs --base "$GITHUB_SHA" \
+          node --input-type=module -e "$FIX_LINE_INPUTS_CLI" -- --base "$GITHUB_SHA" \
             --upstream "$UPSTREAM_CUTOFF" --merge-base "$UPSTREAM_MERGE_BASE" --write
 
       - name: Seed resolution with upstream's lockfile
@@ -170,7 +211,7 @@ jobs:
           # The lock must be pnpm's output, not the seed.
           [ "$(git hash-object pnpm-lock.yaml)" != "$UPSTREAM_LOCK_BLOB" ] || fail "pnpm-lock.yaml is still upstream's seed"
           # Exact reviewed bytes and regular-file modes, after resolution as well as before.
-          node .github/scripts/fix-line-upstream-inputs.mjs --check
+          node --input-type=module -e "$FIX_LINE_INPUTS_CLI" -- --check
           git ls-files -s -- $changed | awk '$1 != "100644" { bad = 1; print } END { exit bad }' || fail "non-regular file mode"
 
       - name: Commit candidate and resync SDK lock pins
@@ -191,7 +232,7 @@ jobs:
             case " $LOCKFILES $PROOF_FILES $INPUT_FILES $SDK_PINS " in *" $file "*) ;; *) fail "unexpected file in candidate: $file" ;; esac
           done
           git ls-tree -r HEAD -- $(git diff --name-only "$GITHUB_SHA" HEAD) | awk '$1 != "100644" { bad = 1; print } END { exit bad }' || fail "non-regular file mode"
-          node .github/scripts/fix-line-upstream-inputs.mjs --check
+          node --input-type=module -e "$FIX_LINE_INPUTS_CLI" -- --check
           [ "$(git rev-parse HEAD^)" = "$GITHUB_SHA" ] || fail "candidate parent is not $GITHUB_SHA"
           echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
