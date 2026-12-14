@@ -23,7 +23,9 @@ export async function freshContinuationTimes(db: Db, companyId: string, issueId:
   const rows = await db.select({ recordedAt: sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`,
     trigger: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,trigger}'` }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}' > ${since.toISOString()}`)).limit(64);
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}' > ${since.toISOString()}`,
+    // A continuation a person's own message or Retry started is not an automatic attempt.
+    sql`coalesce(${issueRecoveryActions.evidence}#>>'{freshContinuation,personInput}', '') <> 'true'`)).limit(64);
   return rows.map(row => ({ at: new Date(row.recordedAt), trigger: row.trigger }))
     .filter(record => Number.isFinite(record.at.getTime()) && record.at.getTime() > since.getTime());
 }
