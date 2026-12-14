@@ -307,8 +307,11 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   // Existing generation: fast local checks only, never a source fetch on the start path.
   if (rec.accepted || rec.pending) {
     const keep = [rec.pending?.gen, rec.previous].filter((g): g is string => typeof g === "string" && GEN.test(g) && g !== rec.accepted?.gen);
-    const token = first.readback?.selector_token ?? "-";
-    const recovered = await guest.call("recover", [E, token, rec.accepted?.gen ?? "-", ...keep.slice(0, 3)]);
+    // A readback that already equals the record, with no generation outside current, previous and pending, needs no
+    // recover (one Boat command fewer); anything else, including a stale staged generation, is recovered and cleaned.
+    const extra = Object.keys(first.readback?.tree ?? {}).some(key => !key.includes("/") && ![".epoch", ".lock", "current", rec.accepted?.gen, ...keep].includes(key));
+    const exact = !rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen && !extra && !treeMismatch(first.readback, rec, rec.accepted, "selected");
+    const recovered = exact ? first : await guest.call("recover", [E, first.readback?.selector_token ?? "-", rec.accepted?.gen ?? "-", ...keep.slice(0, 3)]);
     if (!recovered.ok) {
       background = rebuildLater(true);
       return finish(null, `recover:${recovered.error}`, rec);
