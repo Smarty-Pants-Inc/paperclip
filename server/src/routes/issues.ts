@@ -18040,7 +18040,7 @@ export function issueRoutes(
       });
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
-      void (async () => {
+      const updateWakes = (async () => {
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -18438,7 +18438,7 @@ export function issueRoutes(
           }
         }
 
-        for (const { agentId, wakeup } of wakeups.values()) {
+        await Promise.all([...wakeups.values()].map(({ agentId, wakeup }) =>
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
@@ -18480,9 +18480,10 @@ export function issueRoutes(
                 { err, issueId: issue.id, agentId },
                 "failed to wake agent on issue update",
               ),
-            );
-        }
+            )));
       })();
+      // A saved comment answers only once its wakes are recorded, so a cancel sent after the answer finds its queue.
+      if (comment) await updateWakes.catch((err) => logger.warn({ err, issueId: issue.id }, "failed to wake agents on issue update"));
 
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
@@ -22003,7 +22004,7 @@ export function issueRoutes(
       });
 
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
-      void (async () => {
+      const commentWakes = (async () => {
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -22277,7 +22278,7 @@ export function issueRoutes(
           }
         }
 
-        for (const { agentId, wakeup } of wakeups.values()) {
+        await Promise.all([...wakeups.values()].map(({ agentId, wakeup }) =>
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
@@ -22319,10 +22320,10 @@ export function issueRoutes(
                 { err, issueId: currentIssue.id, agentId },
                 "failed to wake agent on issue comment",
               ),
-            );
-        }
+            )));
       })();
-
+      // A saved comment answers only once its wakes are recorded, so a cancel sent after the answer finds its queue.
+      await commentWakes.catch((err) => logger.warn({ err, issueId: currentIssue.id }, "failed to wake agents on issue comment"));
 
       await queueTaskWatchdogEvaluation(currentIssue, actor.runId);
       // The swarm marker comes from the request record committed with the comment.
