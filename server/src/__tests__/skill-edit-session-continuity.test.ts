@@ -10,7 +10,7 @@ import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { secretService } from "../services/secrets.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
-import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
+import { prepareHeartbeatSession, type HeartbeatSessionPreparationInput } from "../services/heartbeat/session-preparation.js";
 import { getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -90,10 +90,11 @@ describePostgres("company skill edit and a saved task session", () => {
       workspace: { requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
         projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
         requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null },
-      environment: { environmentResolution: { source: "instance_default" }, selectedEnvironmentId: environment.id,
+      environment: { environmentResolution: { environmentId: null, source: "default" }, selectedEnvironmentId: environment.id,
         selectedEnvironmentForConfig: environment },
-      getLatestAgentConfigRevision: async () => null,
-    } as Parameters<typeof prepareHeartbeatSession>[1]);
+      // No saved agent config revision; the session preparation treats a missing row as none.
+      getLatestAgentConfigRevision: (async () => null) as unknown as HeartbeatSessionPreparationInput["getLatestAgentConfigRevision"],
+    } as HeartbeatSessionPreparationInput);
     // Settle the run as the run writer does: the task session keeps this run's fingerprint.
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
     const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId: "pi-session-1" },
