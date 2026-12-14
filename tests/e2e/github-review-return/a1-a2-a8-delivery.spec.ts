@@ -230,14 +230,15 @@ for (const status of ["in_progress", "in_review"] as const) {
     const [accepted] = await stack.db`select created_at from heartbeat_run_events where run_id=${runs[0].id}
       and event_type in ('turn.accepted','turn.started') order by created_at limit 1`;
     expect(new Date(accepted.created_at).getTime()).toBeGreaterThanOrEqual(new Date(receipt.sealedAt).getTime() - 1000);
-    // The model answered: the return run's turn completed (not failed) and the provider reported output tokens.
-    // A turn.started alone is not model output; a provider error after it would otherwise pass.
-    const completed = await until("return turn completed", async () => {
-      const [event] = await stack.db`select payload from heartbeat_run_events where run_id=${runs[0].id}
-        and event_type in ('turn.completed','turn.failed') order by created_at limit 1`;
-      return event ?? null;
+    // The model answered: the return run ended succeeded, no turn of it failed, and the provider reported
+    // output tokens. A turn.started alone is not model output; a provider error after it would otherwise pass.
+    // (The native runtime closes a turn with run.terminal / turn.interrupted, not a turn.completed event.)
+    const ended = await until("return run ended", async () => {
+      const [r] = await stack.db`select status from heartbeat_runs where id=${runs[0].id}
+        and status in ('succeeded','failed','cancelled','timed_out','interrupted')`;
+      return r ?? null;
     }, 600_000, 2_000);
-    expect(completed.payload?.status ?? "completed").toBe("completed");
+    expect(ended.status).toBe("succeeded");
     const [failedTurn] = await stack.db`select id from heartbeat_run_events where run_id=${runs[0].id} and event_type = 'turn.failed' limit 1`;
     expect(failedTurn).toBeUndefined();
     const outputTokens = await until("model output tokens", async () => {
