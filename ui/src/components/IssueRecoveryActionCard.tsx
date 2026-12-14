@@ -1350,7 +1350,12 @@ export function IssueRecoveryActionCard({
       {divergence ? <DivergenceDiagnosis divergence={divergence} dividerClass={tone.divider} /> : null}
       {showFooter ? (
         <div className={cn("flex flex-wrap items-center gap-2 border-t px-3 py-2.5 sm:px-4", tone.divider)}>
-          {showResolveActions ? (
+          {showResolveActions && visibleResolveOptions.length === 1 ? (
+            <Button type="button" size="sm" variant="default" data-testid="recovery-action-resolve-only"
+              title={visibleResolveOptions[0]!.description} onClick={() => onResolve?.(visibleResolveOptions[0]!.outcome)}>
+              {visibleResolveOptions[0]!.label}
+            </Button>
+          ) : showResolveActions ? (
             <Popover>
               <PopoverTrigger asChild>
                 <Button

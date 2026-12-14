@@ -9014,6 +9014,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ) : null;
 
   const activeRecoveryAction = issue.activeRecoveryAction;
+  // A stalled review stage returns through Send for review: a task Retry
+  // does not restore the stage, so it cannot finish the review.
+  const reviewStageRecovery = !issue.conversationAgentId && issue.status === "blocked"
+    && activeRecoveryAction?.cause === "execution_review_participant_recovery" && activeRecoveryAction.ownerType === "board"
+    && (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") ? activeRecoveryAction : null;
+  const reviewStageRecoveryCard = reviewStageRecovery ? (
+    <IssueRecoveryActionCard key={reviewStageRecovery.id} variant="compact" action={reviewStageRecovery} agentMap={agentMap}
+      onResolve={canResolveBoardRecoveryAction ? handleResolveRecoveryAction : undefined} />
+  ) : null;
   // The task's own title and description stay at the top of the chat-style
   // thread; an agent conversation has no task header to keep there.
   const taskChatPinnedHeader = taskChatShellEnabled && issueHeaderBlock ? (
@@ -9045,11 +9054,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       {taskChatPinnedHeader ? null : createdFromNote}
       {/* The non-streamlined subtask list stays in the thread, outside the pinned brief. */}
       {showCompactBrief && taskChatPinnedHeader ? subTasksTree : null}
-      {/* A stalled review stage returns through Send for review: a task Retry
-          does not restore the stage, so it cannot finish the review. */}
-      {!issue.conversationAgentId && issue.status === "blocked" &&
-        (boardDecisionAfterSuccess && activeRecoveryAction?.cause === "stranded_assigned_issue"
-          || activeRecoveryAction?.cause === "execution_review_participant_recovery" && activeRecoveryAction.ownerType === "board") &&
+      {reviewStageRecoveryCard}
+      {!issue.conversationAgentId && issue.status === "blocked" && boardDecisionAfterSuccess &&
+        activeRecoveryAction?.cause === "stranded_assigned_issue" &&
         (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") && (
           <IssueRecoveryActionCard
             key={activeRecoveryAction.id}
@@ -9116,7 +9123,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
-              canRetry={pageCanRetry && chatViewer === "owner" && verifiedRetry.state !== "removed"}
+              canRetry={pageCanRetry && chatViewer === "owner" && verifiedRetry.state !== "removed" && !reviewStageRecovery}
               onRetry={verifiedRetry.runId ? () => taskRetry.retryRun(verifiedRetry.runId!) : taskRetry.retry} retryWaiting={verifiedRetry.state === "waiting"}
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} /></TaskStatusBoundary>
           )}
@@ -9163,6 +9170,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               </p>
             )}
 
+          {taskChatShellEnabled ? null : reviewStageRecoveryCard && <div className={shellSectionClass}>{reviewStageRecoveryCard}</div>}
           {taskChatShellEnabled ? null : issueHeaderBlock}
           {taskChatShellEnabled ? null : <TaskDecisionRecord companyId={issue.companyId} issueId={issue.id} viewerId={currentUserId} agentMap={agentMap} />}
 

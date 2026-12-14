@@ -2846,11 +2846,16 @@ export function recoveryService(
         ].join(":");
       }
     }
+    // A reviewer refused for want of a low-trust boundary needs a different
+    // fix than a reviewer that did not finish, so each keeps its own notice.
+    const reviewerNeedsBoundary = input.recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON
+      && input.latestRun !== null && isMissingLowTrustBoundaryFailure(input.latestRun);
     return [
       "source_scoped_recovery",
       input.issue.companyId,
       input.issue.id,
       input.recoveryCause,
+      ...(reviewerNeedsBoundary ? ["missing_low_trust_boundary"] : []),
     ].join(":");
   }
 
@@ -2908,6 +2913,15 @@ export function recoveryService(
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
+    const fingerprint = strandedRecoveryActionFingerprint({
+      issue: input.issue,
+      recoveryCause,
+      latestRun: input.latestRun,
+    });
+    // A stalled review stage's notice follows its latest refusal: a reviewer
+    // that needs a boundary and one that did not finish get separate notices.
+    const priorReviewAction = recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON
+      ? await actions.getActiveForIssue(input.issue.companyId, input.issue.id, database) : null;
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
@@ -2915,7 +2929,8 @@ export function recoveryService(
       // (for example the unresolved workspace base ref). A different ref is a
       // distinct blocker, so it must get a new recovery action and notify the
       // operator, not overwrite the active action of the prior ref.
-      supersedeOnIdentityChange: recoveryCause === "configuration_incomplete",
+      supersedeOnIdentityChange: recoveryCause === "configuration_incomplete"
+        || (priorReviewAction?.cause === recoveryCause && priorReviewAction.fingerprint !== fingerprint),
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
       ownerType: isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
@@ -2924,11 +2939,7 @@ export function recoveryService(
       previousOwnerAgentId: input.issue.assigneeAgentId,
       returnOwnerAgentId: routing.returnOwnerAgentId,
       cause: recoveryCause,
-      fingerprint: strandedRecoveryActionFingerprint({
-        issue: input.issue,
-        recoveryCause,
-        latestRun: input.latestRun,
-      }),
+      fingerprint,
       evidence: {
         ...buildStrandedRecoveryActionEvidence({
           issue: input.issue,
