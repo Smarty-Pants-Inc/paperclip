@@ -380,6 +380,27 @@ function readAcceptedSemanticSummary(resultJson: Record<string, unknown>) {
   return null;
 }
 
+/** Comment ids an accepted run result cites as its evidence or its completion claim's evidence. */
+function acceptedResultEvidenceCommentIds(resultJson: Record<string, unknown> | null | undefined): Set<string> {
+  const ids = new Set<string>();
+  for (const candidate of semanticResultCandidates(record(resultJson))) {
+    if (candidate.schema !== "paperclip.run_result.v1" || candidate.reportedWorkDisposition === "yielded") continue;
+    const criteria = record(candidate.completionClaim).criteria;
+    const refs = [
+      ...(Array.isArray(candidate.evidence) ? candidate.evidence.map(item => record(item).ref) : []),
+      ...(Array.isArray(criteria) ? criteria.flatMap(item => {
+        const evidenceRefs = record(item).evidenceRefs;
+        return Array.isArray(evidenceRefs) ? evidenceRefs : [];
+      }) : []),
+    ];
+    for (const ref of refs) {
+      const id = typeof ref === "string" ? ref.replace(/^comment:/, "") : null;
+      if (id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) ids.add(id);
+    }
+  }
+  return ids;
+}
+
 export function isCommittedToolReceiptResult(result: unknown): boolean {
   const disposition = record(result).disposition;
   return disposition === "applied" || disposition === "duplicate";
@@ -801,6 +822,9 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     return completionComments[0] ?? null;
   }
 
+  // A progress note is not the answer, unless the accepted result cites it as
+  // the evidence that the run's objective is met: then the agent says it is.
+  const citedCommentIds = acceptedResultEvidenceCommentIds(resultJson);
   const generatedCommentIds = new Set<string>();
   for (const receipt of Object.values(receipts)) {
     if (!receipt || typeof receipt !== "object" || Array.isArray(receipt))
@@ -812,7 +836,7 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     const receiptResult = result as Record<string, unknown>;
     if (receiptRecord.operationId === "report_progress") {
       const commentId = receiptResult.commentId;
-      if (typeof commentId === "string" && commentId.length > 0) {
+      if (typeof commentId === "string" && commentId.length > 0 && !citedCommentIds.has(commentId)) {
         generatedCommentIds.add(commentId);
       }
     } else if (
