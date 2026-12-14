@@ -914,7 +914,8 @@ type WarmNativeSession = {
 };
 
 /** The live-branch fields a run's registration writes on its warm entry. Never clears `stale`. The stamp
- * starts empty: only this run's own configuration fence (resolveConfigurationStamp) may set it. */
+ * starts empty: only this run's own configuration fence (resolveConfigurationStamp, at its successful
+ * warm release) may set it. */
 function liveWarmEntryFields(target: AdapterExecutionTarget | null | undefined):
   Pick<WarmNativeSession, "configurationStamp" | "leaseId" | "remoteCwd"> {
   const remote = target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask ? target : null;
@@ -922,7 +923,8 @@ function liveWarmEntryFields(target: AdapterExecutionTarget | null | undefined):
 }
 
 /** Set the entry's stamp once this run's configuration fence resolves, only while the entry is still
- * this registration's generation. Off the turn's path; a failure or a null fence leaves no stamp. */
+ * this registration's generation. Started at the successful warm release, after the turn published its
+ * task session; off the turn's path. A failure or a null fence leaves no stamp. */
 function stampWarmEntryAfterFence(sessionId: string, entry: WarmNativeSession, resolve: (() => Promise<string | null>) | undefined) {
   if (!resolve) return;
   const ownerToken = entry.ownerToken, runId = entry.runId;
@@ -1241,13 +1243,16 @@ function liveWarmEntryIdle(sessionId: string, entry: WarmNativeSession): boolean
 }
 
 /** Re-proof at the live lease handoff (and before each resume retry): this process's warm entry that the
- * prior run registered on this box is still idle and its transport has not closed itself. Synchronous;
- * false sends acquisition to the ordinary resume. */
+ * prior run registered on this box is still idle, and its transport positively reports one authenticated
+ * Runner connection with nothing closing (S1-2). Synchronous; false, or a session that cannot report,
+ * sends acquisition to the ordinary resume. */
 export function liveWarmNativeSessionOnLease(input: { environmentId: string; providerLeaseId: string; priorRunId: string }): boolean {
   for (const [sessionId, entry] of warmNativeSessions) {
     if (entry.runId !== input.priorRunId || entry.providerLeaseId !== input.providerLeaseId
       || entry.environmentId !== input.environmentId) continue;
-    return liveWarmEntryIdle(sessionId, entry) && nativeSessionDiagnostics(entry.session)?.transportClosedItself() !== true;
+    const connected = (entry.session as { warmRunnerConnected?: () => boolean }).warmRunnerConnected;
+    return liveWarmEntryIdle(sessionId, entry) && nativeSessionDiagnostics(entry.session)?.transportClosedItself() !== true
+      && typeof connected === "function" && connected.call(entry.session) === true;
   }
   return false;
 }
@@ -12137,9 +12142,10 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   runnerInstanceId: string;
   /** Trusted task identity from the heartbeat orchestration. */
   conversationMode?: boolean;
-  /** This run's configuration fence (warm-configuration-stamp.ts): the stamp read again after preparation,
-   * non-null only when it equals the admission read and the values preparation resolved. Started when the
-   * run registers its warm entry; the entry keeps the stamp only if it is still this registration's. */
+  /** This run's configuration fence (warm-configuration-stamp.ts): the stamp read again after the turn,
+   * non-null only when it matches the admission read (apart from this run's own task-session publication)
+   * and the values preparation resolved. Started at the successful warm release; the entry keeps the stamp
+   * only if it is still this registration's. */
   resolveConfigurationStamp?: () => Promise<string | null>;
   /** Configured total turn bound; zero/unset is unlimited. */
   turnTimeoutMs?: number;
@@ -15134,10 +15140,7 @@ async function executePaperclipNativeSessionAttempt(
                     lastActivityAt: new Date().toISOString(),
                   });
                 const owner = warmNativeSessions.get(warmSessionId);
-                if (owner) {
-                  Object.assign(owner, liveWarmEntryFields(input.runnerExecutionTarget));
-                  stampWarmEntryAfterFence(warmSessionId, owner, input.resolveConfigurationStamp);
-                }
+                if (owner) Object.assign(owner, liveWarmEntryFields(input.runnerExecutionTarget));
                 if (owner && input.instructionWorkingCopy?.runId && input.instructionWorkingCopy.checkpointWarm) owner.instructionCopy = {
                   runId: input.instructionWorkingCopy.runId, root: input.instructionWorkingCopy.root, targetIdentity: instructionTargetIdentity(input.runnerExecutionTarget),
                   collectStopped: input.instructionWorkingCopy.collectStopped,
@@ -16535,9 +16538,17 @@ async function executePaperclipNativeSessionAttempt(
             }
           }
         };
-      } else await timeController("warm_release", () => releaseWarmNativeSession(
-        warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, !retainSession,
-      ));
+      } else {
+        // The live-reply fence runs once the turn has settled and published its task session (LR-WIRE-2),
+        // so a first reply after a new chat or /new can match; it stamps only this registration's entry.
+        const releasedEntry = retainSession ? warmNativeSessions.get(warmSessionId) : undefined;
+        await timeController("warm_release", () => releaseWarmNativeSession(
+          warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, !retainSession,
+        ));
+        if (releasedEntry?.ownerToken === warmSessionOwnerToken && warmNativeSessions.get(warmSessionId) === releasedEntry) {
+          stampWarmEntryAfterFence(warmSessionId, releasedEntry, input.resolveConfigurationStamp);
+        }
+      }
       if (collectInstructions && !collectedByOwner) {
         await timeController("instruction_collection", collectStoppedWhileOwner(instructionCopy!.collectStopped));
       }

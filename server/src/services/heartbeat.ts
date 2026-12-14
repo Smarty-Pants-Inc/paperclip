@@ -433,7 +433,7 @@ import {
 } from "./native-runtime/index.js";
 
 import { nativeChatWorkspaceCwd } from "./native-runtime/native-chat-workspace.js";
-import { liveWarmNativeSessionCandidate } from "./native-runtime/native-session-executor.js";
+import { liveWarmNativeSessionCandidate, liveWarmNativeSessionOnLease } from "./native-runtime/native-session-executor.js";
 import {
   changedNativeConfigurationStampParts,
   readNativeConfigurationStamp,
@@ -3226,6 +3226,10 @@ export function heartbeatService(
         ...(liveWarm?.leaseId && liveWarm.providerLeaseId && liveWarm.environmentId ? { liveWarmLease: {
           leaseId: liveWarm.leaseId, providerLeaseId: liveWarm.providerLeaseId, environmentId: liveWarm.environmentId,
           remoteCwd: liveWarm.remoteCwd, priorRunId: liveWarm.priorRunId,
+          // Re-proved at the handoff and before each resume retry (S1-2), never admission's answer alone.
+          isLive: ((environmentId: string, providerLeaseId: string, priorRunId: string) =>
+            () => liveWarmNativeSessionOnLease({ environmentId, providerLeaseId, priorRunId }))(
+            liveWarm.environmentId, liveWarm.providerLeaseId, liveWarm.priorRunId),
         } } : {}),
         task: {
           issueRef,
@@ -4047,14 +4051,16 @@ export function heartbeatService(
           if (!(await pending.probed)) await timePreparation("github_launchers", pending.restage);
           githubLaunchersPending = undefined;
         }
-        // STAMP-2 fence: re-read after preparation, kept only when it equals the admission read AND the
-        // issue values this preparation resolved; the executor records it on the warm entry it registers.
+        // STAMP-2 fence, run by the executor at this run's successful warm release: kept only when the issue
+        // values this preparation resolved still hold, the saved task session names this run (its own
+        // publication, LR-WIRE-2), and every other part equals the admission read.
         const fencedIssueId = liveIssueId, fenceAdmission = admissionStamp, fencePrepared = preparedIssue;
         const liveReply = fencedIssueId && fenceAdmission !== null && fencePrepared ? {
           resolveConfigurationStamp: async () => {
             const fence = await readNativeConfigurationStamp(db, { companyId: run.companyId, agentId: run.agentId,
-              issueId: fencedIssueId, preparedIssue: fencePrepared });
-            return fence !== null && fence === fenceAdmission ? fence : null;
+              issueId: fencedIssueId, preparedIssue: fencePrepared, priorRunId: run.id });
+            return fence !== null && changedNativeConfigurationStampParts(fenceAdmission, fence)
+              .every(part => part === "taskSession") ? fence : null;
           },
         } : undefined;
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {
