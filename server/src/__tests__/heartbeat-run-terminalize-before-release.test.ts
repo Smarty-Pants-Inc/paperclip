@@ -340,6 +340,26 @@ describeEmbeddedPostgres("heartbeat teardown terminalizes the run before releasi
     },
   );
 
+  it.each([
+    ["a run its agent's pause stopped", { pauseStop: { holds: ["manual"], companyPauseReason: null } }, "stop_and_retain"],
+    ["a run no pause touched", {}, "keep_running"],
+  ] as const)("%s keeps its sandbox warm only without a pause", async (_label, resultJson, disposition) => {
+    const { companyId, agentId, issueId, runId } = await seed({ issueStatus: "done", runStatus: "succeeded" });
+    // The pause let the interrupted turn finish normally, so the run succeeded.
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, nativePhase: "committed",
+      finishedAt: new Date(), resultJson }).where(eq(heartbeatRuns.id, runId));
+    const releaseRunLeases = vi.fn(async () => []);
+    const heartbeat = heartbeatService(db, {
+      environmentRuntime: { releaseRunLeases } as unknown as HeartbeatEnvironmentRuntime,
+    });
+
+    await heartbeat.releaseEnvironmentLeasesForRun({ runId, companyId, agentId, status: "succeeded",
+      providerResourceDisposition: "keep_running" });
+
+    expect(releaseRunLeases).toHaveBeenCalledWith(runId, leaseReleaseStatusForRunStatus("succeeded"),
+      expect.any(Function), disposition);
+  });
+
   it.each(["daytona", "local"])("destroy after failed checkpoint requires a terminal remote owner: %s", async provider => {
     const { companyId, agentId, runId } = await seed({ issueStatus: "blocked", runStatus: "running" });
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));

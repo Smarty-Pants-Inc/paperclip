@@ -1204,6 +1204,7 @@ export function createHeartbeatRunState(db: Db) {
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode, nativePhase: heartbeatRuns.nativePhase,
+      pauseStopped: sql<boolean>`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pauseStop'`,
     }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0] ?? null);
   }
 
