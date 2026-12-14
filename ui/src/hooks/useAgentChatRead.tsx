@@ -4,14 +4,12 @@ import { isUuidLike } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
-import { setOpenChat, setOpenChatAtLatest } from "@/lib/open-chat-reading";
+import { chatReadReceiptDue, watchOpenChat } from "@/lib/open-chat-reading";
 
 type Seen = { id: string; at: number };
 const READ_RETRY_DELAYS = [500, 1_500];
 const ChatReadContext = createContext<((message: Seen) => void) | null>(null);
 const ChatViewportContext = createContext<((viewport: HTMLElement) => void) | null>(null);
-// The thread follows the latest message within this distance of the bottom.
-const LATEST_MESSAGE_GAP_PX = 48;
 
 export function AgentChatReadProvider({ issueId, companyId, userId, children }: {
   issueId?: string; companyId: string; userId: string | null; children: ReactNode;
@@ -89,27 +87,11 @@ export function AgentChatReadProvider({ issueId, companyId, userId, children }: 
     if (scope.exhausted) { scope.exhausted = false; scope.failures = 0; setError(false); }
     if (!scope.busy && scope.retryTimer === null) queueMicrotask(() => { void flush(); });
   }, [issueId, scope, flush]);
-  // Unread counts leave this chat out while the person reads it at its latest message.
+  // Unread counts leave this chat out exactly while its read receipt is due.
   const [viewport, setViewport] = useState<HTMLElement | null>(null);
   useEffect(() => {
-    if (!issueId) return;
-    setOpenChat(issueId);
-    return () => setOpenChat(null);
-  }, [issueId]);
-  useEffect(() => {
     if (!issueId || !viewport) return;
-    const update = () => setOpenChatAtLatest(issueId,
-      viewport.isConnected && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= LATEST_MESSAGE_GAP_PX);
-    update();
-    viewport.addEventListener("scroll", update, { passive: true });
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
-    observer?.observe(viewport);
-    for (const child of viewport.children) observer?.observe(child);
-    return () => {
-      viewport.removeEventListener("scroll", update);
-      observer?.disconnect();
-      setOpenChatAtLatest(issueId, false);
-    };
+    return watchOpenChat(issueId, viewport);
   }, [issueId, viewport]);
   return <ChatReadContext.Provider value={issueId ? seen : null}>
     <ChatViewportContext.Provider value={issueId ? setViewport : null}>
@@ -134,8 +116,7 @@ export function useAgentChatRead(id: string, createdAt: string | undefined, enab
     if (!Number.isFinite(at)) return;
     const viewport = element.closest<HTMLElement>(".task-chat-scroll-viewport");
     const check = () => {
-      if (document.visibilityState !== "visible" || !document.hasFocus() || !viewport) return;
-      if (viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 1) return;
+      if (!viewport || !chatReadReceiptDue(viewport)) return;
       const message = element.getBoundingClientRect(), bounds = viewport.getBoundingClientRect();
       if (message.height > 0 && message.bottom <= bounds.bottom + 1 && message.bottom > bounds.top) seen({ id, at });
     };
