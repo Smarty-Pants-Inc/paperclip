@@ -20,6 +20,7 @@ export const responseRunColumns = {
   nativeIssueId: heartbeatRuns.nativeIssueId,
   issueId: heartbeatRuns.issueId,
   status: heartbeatRuns.status,
+  createdAt: heartbeatRuns.createdAt,
   updatedAt: heartbeatRuns.updatedAt,
   continuesAutomatically: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
   // Terminal execution can precede native presentation commit. Until its

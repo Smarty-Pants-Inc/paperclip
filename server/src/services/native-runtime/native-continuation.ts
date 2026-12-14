@@ -1,4 +1,4 @@
-import { isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE } from "@paperclipai/adapter-utils/server-utils";
+import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import type { CaseExecutionContext, projectCaseContinuation } from "../case-context.js";
 import { caseInstructionAlreadyRepresented } from "../case-context.js";
 
@@ -71,7 +71,11 @@ export function buildNativeContinuationPrompt(input: {
   const humanResponses = (continuation?.humanResponses ?? []).filter((answer) => answer.id === wake.interactionId);
   // Do not substitute an unverified interaction outcome for an authorized answer.
   if (wake.interactionId && humanResponses.length === 0) return null;
+  // Compact resumes bypass the full wake renderer. The native wake carries
+  // only this turn's connection notices, never the standing instructions.
+  const connectionNotices = asString(parseObject(rawWake.connectionInstructions).text, "").trim();
   const events = {
+    ...(connectionNotices ? { connectionNotices } : {}),
     ...(wake.githubReviewConfigurations.some((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key))
       ? { reviewConfigurations: wake.githubReviewConfigurations.filter((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key)) }
       : {}),

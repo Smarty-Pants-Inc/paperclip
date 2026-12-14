@@ -321,13 +321,35 @@ export function violationBehindPause(facts: AssignedWorkFacts, verdict: Assigned
  * `violationBehindPause`), whatever its kind; null when no pause explains the
  * wait. Read-only. */
 export function verdictWithPauseLifted(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, now: Date = new Date(),
-  unpausedInterruption?: AssignedWorkFacts["interruption"]): { pause: PauseWait; verdict: AssignedWorkVerdict } | null {
+  unpausedInterruption?: AssignedWorkFacts["interruption"]):
+  { pause: PauseWait; verdict: AssignedWorkVerdict; facts: AssignedWorkFacts } | null {
   const pause = liftablePause(facts, verdict);
   if (!pause) return null;
   const agent = facts.agent && agentHeldByPause(facts.agent)
     ? { ...facts.agent, invokable: facts.agent.invokableUnpaused ?? true } : facts.agent;
   const interruption = unpausedInterruption === undefined ? facts.interruption : unpausedInterruption;
-  return { pause, verdict: evaluateAssignedWork({ ...facts, companyPaused: false, pauseHold: false, agent, interruption }, now) };
+  const lifted = { ...facts, companyPaused: false, pauseHold: false, agent, interruption };
+  return { pause, verdict: evaluateAssignedWork(lifted, now), facts: lifted };
+}
+
+/**
+ * A blocked task that began as a chat message reads as `conversation`, the
+ * person's next message, before its block is read: a block whose unblock
+ * owner is the board, or a failed last run whose Retry only the system acts
+ * on, is never seen. For a blocked conversation wait, the verdict with the
+ * conversation lifted, whatever its kind; null for any other verdict. Only
+ * the report reads it: the sweep never acts on it.
+ */
+export function verdictWithConversationLifted(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict,
+  now: Date = new Date()): AssignedWorkVerdict | null {
+  if (verdict.kind !== "ok" || verdict.clause !== "waiting" || verdict.reason !== "conversation") return null;
+  if (facts.issue.status !== "blocked") return null;
+  return evaluateAssignedWork({ ...facts, issue: { ...facts.issue, isConversation: false } }, now);
+}
+
+/** The task's interruption is a system failure that offers a Retry only the system acts on. */
+export function failedBySystem(facts: AssignedWorkFacts): boolean {
+  return facts.interruption?.responsibility === "system" && facts.interruption.state === "failed" && facts.interruption.canRetry;
 }
 
 /** Waits whose next move is the board's. */

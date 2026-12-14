@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ENVIRONMENT_LEASE_POLICIES, WORKSPACE_SOURCE_VERIFICATION_REASONS, UNRECOVERED_FILES_NOTICE_PREFIX,
   type WorkspaceSourceVerificationFailure } from "@paperclipai/shared";
-import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "./remote-workspace-snapshot-archive.js";
+import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION, remoteWorkspaceCaptureFailureMessage } from "./remote-workspace-snapshot-archive.js";
 
 export const SYSTEM_RECOVERY_POLICY_VERSION = 1;
 export const SYSTEM_RECOVERY_MAX_RETRIES = 5;
@@ -45,6 +45,13 @@ export const recoveryFailureCauseSchema = z.object({
 });
 export type RecoveryFailureCause = z.infer<typeof recoveryFailureCauseSchema>;
 
+/** A save's own refusal of a Git setting, kept word for word so the board sees
+ * which repository and which setting. Only the archive's closed grammar fits:
+ * a path inside the workspace and a setting's key or Git file, never a value. */
+export const recoveryRefusalSchema = z.string().max(1024).refine(value =>
+  value.startsWith("remote_workspace_archive_unsupported_git_setting")
+  && remoteWorkspaceCaptureFailureMessage({ message: value }) === value);
+
 export const systemRecoverySchema = z.object({
   schema: z.literal("paperclip.system-recovery.v1"),
   policyVersion: z.literal(SYSTEM_RECOVERY_POLICY_VERSION),
@@ -67,6 +74,7 @@ export const systemRecoverySchema = z.object({
     evidenceFingerprint: z.string(),
     sourceVerification: workspaceSourceVerificationFailureSchema.optional(),
     cause: recoveryFailureCauseSchema.optional(),
+    refusal: recoveryRefusalSchema.optional().catch(undefined),
   }).nullable(),
   preservationOperationIds: z.array(z.string().uuid()),
   freshAttemptRunId: z.string().uuid().nullable(),
@@ -109,7 +117,7 @@ export function reserveSystemRecoveryAttempt(state: SystemRecoveryState, now = D
 /** The caller persists this timestamp. A restart must not recalculate jitter. */
 export function failSystemRecovery(
   state: SystemRecoveryState, failure: SystemRecoveryFailure,
-  options: { now?: number; retryAfterAt?: number; immediate?: boolean; evidenceFingerprint?: string; cause?: RecoveryFailureCause } = {},
+  options: { now?: number; retryAfterAt?: number; immediate?: boolean; evidenceFingerprint?: string; cause?: RecoveryFailureCause; refusal?: string } = {},
 ): SystemRecoveryState {
   const now = options.now ?? Date.now();
   const firstFailureAt = state.firstFailureAt ?? now;
@@ -122,6 +130,7 @@ export function failSystemRecovery(
   const retry = retryable && retryNumber <= SYSTEM_RECOVERY_MAX_RETRIES && nextAttemptAt < deadlineAt;
   const sourceVerification = workspaceSourceVerificationFailureSchema.safeParse(failure.sourceVerification);
   const cause = recoveryFailureCauseSchema.safeParse(options.cause);
+  const refusal = recoveryRefusalSchema.safeParse(options.refusal);
   return { ...state, revision: state.revision + 1, firstFailureAt, deadlineAt,
     providerCooldownAt: options.retryAfterAt ?? null,
     state: retry ? failure.retryClass === "recheck_evidence" ? "awaiting_evidence" : "scheduled" : "exhausted",
@@ -129,6 +138,7 @@ export function failSystemRecovery(
     failure: { code: failure.code, retryClass: failure.retryClass,
       ...(sourceVerification.success ? { sourceVerification: sourceVerification.data } : {}),
       ...(cause.success ? { cause: cause.data } : {}),
+      ...(refusal.success ? { refusal: refusal.data } : {}),
       evidenceFingerprint: options.evidenceFingerprint ?? createHash("sha256").update(`${state.sourceRunId}:${failure.code}`).digest("hex") },
   };
 }
@@ -202,6 +212,12 @@ export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, eviden
     return "Saving the agent's files stopped because a Git operation (such as a merge or rebase) is still in progress in the workspace. "
       + "Automatic recovery does not repeat a save that fails the same way. "
       + "Finish or abort the Git operation, then use Retry to save the files again. The agent's result is kept, and the agent will not repeat its work.";
+  if (state.failure?.cause?.label === "unsupported_git_setting")
+    return "Saving the agent's files stopped because a Git repository in the workspace has a setting or file that the save does not carry"
+      + (state.failure.refusal ? `: ${state.failure.refusal}. ` : ". ")
+      + "Automatic recovery does not repeat a save that fails the same way. "
+      + "Correct or remove that setting, or remove the repository if it is not needed, then use Retry to save the files again. "
+      + "The agent's result is kept, and the agent will not repeat its work.";
   const lostFiles = unrecoverableSavedFilesFailure(state);
   if (lostFiles)
     return `Paperclip cannot recover the unsaved files from the previous run: ${unrecoverableSavedFilesReason(lostFiles)}. `

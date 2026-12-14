@@ -207,6 +207,7 @@ import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { localAutoSteerChoices } from "@/lib/local-comment-send";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
+import { CaseHandoffNotesProvider } from "@/components/task-chat/case-handoff-notes";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
@@ -689,6 +690,9 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   chatSteeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
   hiddenThreadCommentIds?: ReadonlySet<string>;
   hiddenQueuedCommentIds?: ReadonlySet<string>;
+  /** Local send identities of queue discards confirmed by the server. */
+  discardedQueuedRequestIds?: ReadonlySet<string>;
+  onStopDeferredRun?: (runId: string) => Promise<void>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
   conversationMode?: boolean;
@@ -1113,7 +1117,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : effectiveComposerAssignee.startsWith("agent:")
       ? effectiveComposerAssignee.slice("agent:".length) || null
       : null;
-  const runnerGoal = useRunnerGoalControl(issueId, effectiveGoalAgentId);
+  const runnerGoal = useRunnerGoalControl(issueId, effectiveGoalAgentId, companyId);
 
   useEffect(() => {
     setPendingComposerAssignee(null);
@@ -1980,7 +1984,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // invalidated by this event can show their relationship; the socket can't.
     if (status === "failed" || status === "timed_out") return;
     if (event.companyId === companyId && event.type === "heartbeat.run.status" &&
-      typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId))
+      typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) &&
+      (runs.some((run) => run.id === runId) || queuedMessageQueue?.targetRunId === runId || statusSend?.deferredRunId === runId))
       setTerminalStatuses((current) => new Map(current).set(runId, status));
   });
   // Recovery owns status, never a predecessor's saved activity or reply.
@@ -4473,6 +4478,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     runId: liveRun?.id ?? null,
     linkedRuns,
     interruption: props.interruption,
+    discardedQueuedRequestIds: props.discardedQueuedRequestIds,
     onRefresh: props.onRefreshLatestComments,
   });
   const visibleTailOwner = tailRunId ? tailOwner : null;
@@ -4594,6 +4600,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [statusSend, setStatusSend] = useState<{
     scope: typeof historyKey; clientRequestId: string; atMs: number; agentId: string | null;
     runIds: Set<string>;
+    deferredRunId?: string;
   } | null>(null);
   // Status is readable even when this viewer cannot Stop. Execution authority
   // and the existing Stop/Send controls remain unchanged; an ended attempt or
@@ -5049,6 +5056,29 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !startupBlocked &&
     !tailRunId &&
     (props.retryPreparing || runnerPreparing || pendingWorkMessage);
+  // A deferred receipt can name the earlier turn before the live-run read.
+  // Discard ends the send, not that turn. Keep only its exact Stop target
+  // until normal live controls take over or we learn that it ended.
+  // A comment can arrive before the run metadata that marks it as progress.
+  const deferredRunId = statusSend?.deferredRunId;
+  const deferredRun = deferredRunId ? linkedRunMetaById.get(deferredRunId) : undefined;
+  const retireDeferredStop = !!deferredRunId && (!!liveRun || liveSeenRef.current.has(deferredRunId) ||
+    isTerminalIssueStatus(issueStatus) || isUserStop(deferredRunId) || stopMarkerRunIds.has(deferredRunId) ||
+    isTerminalRunStatus(terminalStatuses.get(deferredRunId) ?? deferredRun?.status) ||
+    (observedRunId === deferredRunId && (observedRunEnded || isTerminalRunStatus(props.interruption?.observedRunStatus))) ||
+    deferredRun?.execution?.phase === "finishing");
+  useLayoutEffect(() => {
+    if (retireDeferredStop) setStatusSend(current => current && current === statusSend
+      ? { ...current, deferredRunId: undefined } : current);
+  }, [retireDeferredStop, statusSend]);
+  const stopDeferredRun = props.onStopDeferredRun;
+  const stopEarlierTurn = deferredRunId && !retireDeferredStop && !startupBlocked && stopDeferredRun &&
+    statusSend.scope === historyKey && props.discardedQueuedRequestIds?.has(statusSend.clientRequestId)
+    ? async () => {
+        await stopDeferredRun(deferredRunId);
+        setStatusSend(current => current === statusSend ? null : current);
+      }
+    : undefined;
   const handleCancelRun = useMemo(() => {
     if (!onCancelRun || (liveRun ? tailEnded || tailHasFinalResponse : !optimisticRunnerStartup)) return undefined;
     return async () => {
@@ -5105,7 +5135,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // The newest unresolved input owns the gap, not the predecessor's live
   // record. Saving it, ending that predecessor, or admitting its successor is
   // not an answer receipt. Keep the existing run/answer end guard above.
-  const localStatusSend = statusSend?.scope === historyKey ? statusSend : null;
+  const localStatusSend = statusSend && statusSend.scope === historyKey &&
+    !props.discardedQueuedRequestIds?.has(statusSend.clientRequestId) ? statusSend : null;
   const statusComment = localStatusSend && latestUserComment?.clientRequestId !== localStatusSend.clientRequestId &&
     toMs(latestUserComment?.createdAt) < localStatusSend.atMs ? null : latestUserComment;
   const statusInput = localStatusSend && (!statusComment || statusComment.clientRequestId === localStatusSend.clientRequestId)
@@ -6049,6 +6080,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             }
                             if (!onDiscardQueuedComment)
                               throw new Error("Discard is unavailable.");
+                            const target = queuedMessageQueue?.state === "deferred" && queuedMessageQueue.queueId
+                              ? queuedMessageQueue.targetRunId : null;
+                            const requestId = queuedMessageQueue?.entries.find(entry => entry.comment.id === commentId)?.comment.clientRequestId;
+                            if (target && requestId && !liveRun) {
+                              setStatusSend(current => current?.clientRequestId === requestId
+                                ? { ...current, deferredRunId: target } : current);
+                            }
                             await onDiscardQueuedComment(commentId, revision);
                             if (queuedEdit?.commentId === commentId)
                               setQueuedEdit(null);
@@ -6069,7 +6107,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !comment.id.startsWith("optimistic-")
                           ).map((comment) => comment.clientRequestId!))}
-                          onStop={handleCancelRun}
+                          onStop={stopEarlierTurn ?? handleCancelRun}
                           confirmedStoppedRunIds={confirmedStoppedRunIds}
                           stopPending={stoppingReply}
                           stopScope={stopScope}
@@ -6137,6 +6175,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatAnswerPlacementProvider>
   );
   const scoped = <ReasoningDisplayAgentContext.Provider value={issueAssigneeAgentId}>
-    <TaskRetryRevealContext.Provider value={historyRevealed}>{thread}</TaskRetryRevealContext.Provider></ReasoningDisplayAgentContext.Provider>;
+    <TaskRetryRevealContext.Provider value={historyRevealed}>
+      <CaseHandoffNotesProvider issueId={issueId}>{thread}</CaseHandoffNotesProvider>
+    </TaskRetryRevealContext.Provider></ReasoningDisplayAgentContext.Provider>;
   return toolDisplay ? <ToolDisplayContext.Provider value={toolDisplay}>{scoped}</ToolDisplayContext.Provider> : scoped;
 }

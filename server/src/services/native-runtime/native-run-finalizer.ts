@@ -3,7 +3,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isWorkspaceGitOperationInProgress, workspaceSaveRestCause } from "./native-workspace-failure.js";
+import { isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
@@ -331,11 +331,14 @@ async function claimCoordinator(input: {
 /**
  * A workspace copy-back cause is server-built text in a fixed grammar (see
  * remoteWorkspaceFailureCause and the native post-result diagnostic). Re-check the shape before it reaches the run:
- * no paths, no line breaks, bounded length.
+ * no paths, no line breaks, bounded length. The one exception is a refused Git
+ * setting, which names the repository's path inside the workspace in its own
+ * closed grammar.
  */
 export function readWorkspaceFailureCause(value: unknown): string | null {
   return typeof value === "string" && value.length <= 1024
-    && /^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value) ? value : null;
+    && (/^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value)
+      || workspaceGitSettingRefusal(value) === value) ? value : null;
 }
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
@@ -352,6 +355,11 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
     return "Saving the workspace stopped because a Git operation is still in progress in the workspace. "
       + "The agent's result is kept; finish or abort the Git operation before saving the workspace. "
       + `Last cause: ${failureCause}`;
+  }
+  if (saveRestCause === "unsupported_git_setting") {
+    return "Saving the workspace stopped because a Git repository in the workspace has a setting or file that the save does not carry. "
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; correct or remove that setting, "
+      + `or remove the repository if it is not needed, then follow the run's recovery action. Refused: ${failureCause}`;
   }
   if (failureCode === "native_workspace_sync_out_retry_exhausted") {
     // This code also covers local-directory and plugin workspaces, so the
@@ -874,6 +882,8 @@ export async function recordNativeFinalizationFailure(input: {
             ? "Restore the exact sandbox containing the unexported workspace changes, or resolve the task manually from durable evidence."
             : isWorkspaceGitOperationInProgress(readWorkspaceFailureCause(input.failureCause))
               ? "Finish or abort the in-progress Git operation in the workspace, then retry saving the workspace; do not submit another provider turn."
+            : workspaceGitSettingRefusal(readWorkspaceFailureCause(input.failureCause))
+              ? `Correct or remove the refused Git setting (${readWorkspaceFailureCause(input.failureCause)}), then retry saving the workspace; do not submit another provider turn.`
               : "Retry workspace export and merge from the retained sandbox; do not submit another provider turn."
         : "Repair the persisted native result or contract discriminator, then resume finalization from the coordinator.",
     projectRunStatus: input.projectRunStatus,

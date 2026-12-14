@@ -923,9 +923,10 @@ export async function saveRemoteWorkspace(input: {
     const storageTiming = timing.storage ??= newWorkspaceSnapshotStorageTiming();
     // An archive identical to the committed parent is not saved again. Decide that from the
     // sandbox's capture receipt, before the archive is downloaded; the same check runs either way.
-    let unchanged: Awaited<ReturnType<typeof findUnchangedWorkspaceSnapshot>> = null, unchangedChecked = false;
+    // The decision belongs to the receipt it was made for: a capture that returns a different archive is checked again.
+    let unchanged: Awaited<ReturnType<typeof findUnchangedWorkspaceSnapshot>> = null, unchangedFor: string | null = null;
     const findUnchanged = async (receipt: { manifestDigest: string; sha256: string; byteSize: number }) => {
-      unchangedChecked = true;
+      unchangedFor = `${receipt.manifestDigest}:${receipt.sha256}:${receipt.byteSize}`;
       return unchanged = await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: receipt.manifestDigest,
         archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
     };
@@ -936,7 +937,7 @@ export async function saveRemoteWorkspace(input: {
       operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();
-    if (captured && reusable && !unchangedChecked) await findUnchanged(captured);
+    if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
     if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
     const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
       companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",

@@ -1942,12 +1942,15 @@ export function createToolGatewayService(
     return [...BUILTIN_TOOLS, ...plugin.filter((tool) => allowed.has(legacyToolPluginKey(tool) ?? ""))];
   }
 
-  function connectedMcpConnectionFilter(companyId: string) {
+  function connectedMcpConnectionFilter(companyId: string, options?: { includeUnhealthy?: boolean }) {
     return and(
       eq(toolConnections.companyId, companyId),
       inArray(toolConnections.transport, ["mcp_remote", "local_stdio", "rest_api", "plugin"]),
       eq(toolConnections.status, "active"),
       eq(toolConnections.enabled, true),
+      // Connection guidance is session-compatibility state: a transient health dip must not
+      // drop it and restart every conversation that runs in the dip (tracker #25157).
+      options?.includeUnhealthy ? undefined :
       // A personal connection has no company-level credential to probe. A
       // credential-less health sweep can therefore mark it as errored even
       // while the responsible user's grant is valid. Keep its cached active
@@ -1985,7 +1988,7 @@ export function createToolGatewayService(
 
   async function connectedMcpToolsForCompany(
     companyId: string,
-    scope?: { connectionIds: ReadonlySet<string>; preserveToolNames?: true },
+    scope?: { connectionIds: ReadonlySet<string>; preserveToolNames?: true; includeUnhealthy?: true },
     exact?: ReturnType<typeof exactConnectedToolScope>,
   ): Promise<ToolGatewayDescriptor[]> {
     if (scope?.connectionIds.size === 0) return [];
@@ -2034,7 +2037,7 @@ export function createToolGatewayService(
               eq(toolCatalogEntries.entryKind, "tool"),
               eq(toolCatalogEntries.status, "active"),
               isNull(toolCatalogEntries.quarantinedAt),
-              connectedMcpConnectionFilter(companyId),
+              connectedMcpConnectionFilter(companyId, { includeUnhealthy: scope?.includeUnhealthy }),
               connectionScope,
             ),
           )
@@ -2059,7 +2062,7 @@ export function createToolGatewayService(
           .where(
             and(
               inArray(toolConnections.id, connectionIds),
-              connectedMcpConnectionFilter(companyId),
+              connectedMcpConnectionFilter(companyId, { includeUnhealthy: scope?.includeUnhealthy }),
             ),
           ));
         return { connectionRows, catalogRows };
@@ -3861,11 +3864,12 @@ export function createToolGatewayService(
   async function connectionToolsForContext(
     session: ToolGatewaySession,
     candidateConnectionIds?: ReadonlySet<string>,
+    options?: { includeUnhealthy?: true },
   ): Promise<ToolGatewayDescriptor[]> {
     const guestBotConnection = await measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session));
     let connectedTools = (await measureRunPhase("connectors.discovery.connections", () => connectedMcpToolsForCompany(
       session.companyId,
-      candidateConnectionIds && { connectionIds: candidateConnectionIds, preserveToolNames: true },
+      candidateConnectionIds && { connectionIds: candidateConnectionIds, preserveToolNames: true, ...options },
     )))
       .filter(isModelVisibleTool)
       .filter(tool => !guestBotConnection || !tool.connectionId || (tool.connectionId === guestBotConnection && tool.providerType === "paperclip_github_chat"));
@@ -11830,8 +11834,12 @@ export function createToolGatewayService(
       agentId: string;
       runId: string;
       permittedNotInstalledConnections: Array<{ id: string; name: string }>;
+      /** Permitted and installed, but left out of this run for their health. */
+      permittedNeedAttentionConnections?: Array<{ id: string; name: string; healthStatus: string; healthMessage: string | null }>;
+      deliveredServerCount?: number;
     }) {
-      if (input.permittedNotInstalledConnections.length === 0) return;
+      const needAttention = input.permittedNeedAttentionConnections ?? [];
+      if (input.permittedNotInstalledConnections.length === 0 && needAttention.length === 0) return;
       const [run] = await db
         .select({
           issueId: sql<
@@ -11847,22 +11855,41 @@ export function createToolGatewayService(
           ),
         )
         .limit(1);
-      await writeAudit({
-        companyId: input.companyId,
-        agentId: input.agentId,
-        runId: input.runId,
-        issueId: run?.issueId ?? null,
-        action: "tool_gateway.runtime_mcp_delivery",
-        details: {
-          decision: "diagnostic",
-          reasonCode: "permitted_connections_not_installed",
-          deliveredServerCount: 0,
-          permittedNotInstalledCount:
-            input.permittedNotInstalledConnections.length,
-          permittedNotInstalledConnections:
-            input.permittedNotInstalledConnections,
-        },
-      });
+      if (input.permittedNotInstalledConnections.length) {
+        await writeAudit({
+          companyId: input.companyId,
+          agentId: input.agentId,
+          runId: input.runId,
+          issueId: run?.issueId ?? null,
+          action: "tool_gateway.runtime_mcp_delivery",
+          details: {
+            decision: "diagnostic",
+            reasonCode: "permitted_connections_not_installed",
+            deliveredServerCount: 0,
+            permittedNotInstalledCount:
+              input.permittedNotInstalledConnections.length,
+            permittedNotInstalledConnections:
+              input.permittedNotInstalledConnections,
+          },
+        });
+      }
+      // A diagnostic of a run: the handoff of a run with no row (a probe or a stale id) writes none.
+      if (needAttention.length && run) {
+        await writeAudit({
+          companyId: input.companyId,
+          agentId: input.agentId,
+          runId: input.runId,
+          issueId: run?.issueId ?? null,
+          action: "tool_gateway.runtime_mcp_delivery",
+          details: {
+            decision: "diagnostic",
+            reasonCode: "permitted_connections_need_attention",
+            deliveredServerCount: input.deliveredServerCount ?? 0,
+            permittedNeedAttentionCount: needAttention.length,
+            permittedNeedAttentionConnections: needAttention,
+          },
+        }).catch(() => logger.warn({ runId: input.runId }, "Could not record the connection health diagnostic; continuing tool delivery"));
+      }
     },
 
     async listNamedGateways(
@@ -12445,7 +12472,9 @@ export function createToolGatewayService(
       // Prompt assembly needs authorization, not a full discovery listing. Share
       // descriptors and policy decisions, but only authorize candidate sources;
       // discovery admission pressure must not remove guidance or reset sessions.
-      const tools = (await connectionToolsForContext(session, candidateIds))
+      // Guidance follows persisted settings, grants and the cached catalog, not the shared health
+      // indicator: a transient upstream failure keeps the snapshot (tracker #25157).
+      const tools = (await connectionToolsForContext(session, candidateIds, { includeUnhealthy: true }))
         .filter((tool) => tool.connectionId && candidateIds.has(tool.connectionId));
       const decisions = await decideToolsForListing(tools, (tool) => policyInputForTool({ session, tool }));
       const visible = new Set(decisions.flatMap(({ tool, decision }) =>

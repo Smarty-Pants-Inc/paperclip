@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { githubLauncherSource } from "./github-launcher.js";
+import { NO_ENV_DUMP_GUARD, NO_ENV_DUMP_GUARD_FILE } from "./no-env-dump-guard.js";
 import { ACP_PROCESS_TERMINAL_SIGNALS, type ACP_PROCESS_TERMINAL_SOURCES } from "./acpx-engine/constants.js";
 import type { SshRemoteExecutionSpec } from "./ssh.js";
 import {
@@ -2001,7 +2002,7 @@ const install = (files) => {
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(input.runId) || !path.posix.isAbsolute(input.remoteCwd) ||
       input.runDirectory !== path.posix.join(input.remoteCwd, '.paperclip-runtime', 'paperclip-runner', 'github', input.runId) ||
       input.configDirectory !== path.posix.join(input.runDirectory, 'gh-config')) fail();
-  const expectedDynamic = ['.zshenv', '.zprofile', '.zshrc', '.bash_profile', '.bashrc', '.profile', ...(input.brokerFile ? ['broker.json'] : [])].sort();
+  const expectedDynamic = ['.zshenv', '.zprofile', '.zshrc', '.bash_profile', '.bashrc', '.profile', 'env-guard.bash', ...(input.brokerFile ? ['broker.json'] : [])].sort();
   const actualDynamic = input.dynamicFiles.map(file => file.name).sort();
   if (actualDynamic.join('\0') !== expectedDynamic.join('\0') || new Set(actualDynamic).size !== actualDynamic.length) fail();
   const dynamic = new Map();
@@ -2213,12 +2214,18 @@ export async function prepareGitHubOperationLaunchers(input: {
     .map((key) => `if [ -z "\${${key}-}" ]; then unset ${key}; fi\n`)
     .join("");
   const profile = `export PATH=${shellQuote(managedPath)}\n${clearEmptyGitIdentity}`;
+  // Bash, and only bash, also loads the guard against whole-environment prints (env, printenv, set,
+  // export -p, declare -p). BASH_ENV is this .bashrc, so every non-interactive bash of the run reads it; the other
+  // start-up files keep the profile unchanged. A missing or unreadable guard file leaves the shell as before.
+  const envGuard = `${directory}/${NO_ENV_DUMP_GUARD_FILE}`;
+  const bashProfile = `${profile}if [ -n "\${BASH_VERSION-}" ] && [ -r ${shellQuote(envGuard)} ]; then . ${shellQuote(envGuard)}; fi\n`;
   const files: Record<string, string> = Object.fromEntries([
     // Remote launchers live beneath the checkout. Pin their own package scope
     // so an enclosing project's "type": "module" cannot reinterpret require().
     ["package.json", '{"type":"commonjs"}\n'],
     ...["git", "gh"].map((name) => [name, githubLauncherSource({ brokerFile: input.broker !== undefined, anonymous: input.anonymous })] as const),
-    ...[".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"].map((name) => [name, profile] as const),
+    ...[".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"].map((name) => [name, name === ".bashrc" ? bashProfile : profile] as const),
+    [NO_ENV_DUMP_GUARD_FILE, NO_ENV_DUMP_GUARD],
     ...(input.broker ? [["broker.json", `${JSON.stringify({ url: input.broker.url, token: input.broker.token })}\n`] as const] : []),
   ]);
   if (remote) {

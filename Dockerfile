@@ -190,7 +190,11 @@ FROM runner-artifacts-toolchain AS runner-artifacts-runnerd
 WORKDIR /workspace/packages/paperclip-runner
 COPY --from=runner-artifacts-context /packages/paperclip-runner/rust-toolchain.toml ./
 COPY --from=runner-artifacts-context /packages/paperclip-runner/runner ./runner
-COPY --from=runner-artifacts-context /packages/paperclip-runner/protocol ./protocol
+# Keep the crate's include_str! paths, not the protocol manifest or evals.
+# The stamped Runner build below still receives the complete protocol tree.
+COPY --from=runner-artifacts-context /packages/paperclip-runner/protocol/schemas ./protocol/schemas
+COPY --from=runner-artifacts-context /packages/paperclip-runner/protocol/fixtures/replay ./protocol/fixtures/replay
+COPY --from=runner-artifacts-context /packages/paperclip-runner/protocol/fixtures/conformance-minimal-run.json /packages/paperclip-runner/protocol/fixtures/conformance-expected-output.json ./protocol/fixtures/
 COPY --from=runner-artifacts-context /packages/paperclip-runner/acpx-profiles.json /packages/paperclip-runner/antigravity-distributions.json ./
 # Cargo fingerprints source mtimes. Normalize them here and in the build
 # below so a fresh checkout cannot invalidate unchanged inputs.
