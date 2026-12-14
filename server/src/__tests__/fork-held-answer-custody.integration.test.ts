@@ -342,6 +342,21 @@ describe("Stop-held question answers", () => {
     // Old held answer is retired and no longer shown as a saved hold in the new conversation.
     expect(await f.delivery()).toMatchObject({ status: "failed", lastErrorCode: "conversation_session_reset", targetRunId: null });
     expect((await f.queue()).executionWait).toBeUndefined();
+    const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
+    // Hydrate with a real option so listForIssue validates the schema end to end, and verify the card carries a plain notice.
+    await db.update(issueThreadInteractions).set({
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single",
+        options: [{ id: "word", label: "Write a word", freeText: true }] }] },
+    }).where(eq(issueThreadInteractions.id, f.interactionId));
+    const cardsAfterReset = await issueThreadInteractionService(db).listForIssue(f.issueId);
+    const retiredCard = cardsAfterReset.find(card => card.id === f.interactionId);
+    expect(retiredCard).toMatchObject({
+      status: "answered",
+      result: expect.objectContaining({
+        reason: "Not sent: the conversation was restarted with /new.",
+      }),
+    });
+    expect(JSON.stringify(retiredCard?.result)).toContain("CHESTNUT");
     // A plain Send in the new generation never replays the old session's held answer.
     const sendInCurrentGeneration = async (body: string) => db.transaction(async tx => {
       const [issue] = await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");

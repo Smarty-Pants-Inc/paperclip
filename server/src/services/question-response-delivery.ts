@@ -606,8 +606,11 @@ async function savedAnswer(tx: Pick<Store, "select">, scope: Scope, userId?: str
     interactionKind: "ask_user_questions", issueId: scope.issueId, executionWait: savedAnswerWait } };
 }
 
+export const CONVERSATION_RESET_ANSWER_NOTICE = "Not sent: the conversation was restarted with /new.";
+
 /** A /new conversation session cuts off prior session history and held answers: retire every owed answer
- * from the ended session so the fresh conversation never replays it as input or shows a stale saved banner. */
+ * from the ended session so the fresh conversation never replays it as input or shows a stale saved banner,
+ * and record a plain notice on the old card so the person knows it will not arrive. */
 async function resetConversation(tx: Store, scope: Scope) {
   const now = new Date();
   const retired = await tx.update(delivery).set({
@@ -616,6 +619,15 @@ async function resetConversation(tx: Store, scope: Scope) {
     attemptCount: nextGeneration, updatedAt: now,
   }).where(and(scoped(scope), owed)).returning();
   for (const row of retired) {
+    await tx.update(issueThreadInteractions).set({
+      result: sql`coalesce(${issueThreadInteractions.result}, '{}'::jsonb) || jsonb_build_object('reason', ${CONVERSATION_RESET_ANSWER_NOTICE}::text)`,
+      updatedAt: now,
+    }).where(and(
+      eq(issueThreadInteractions.companyId, row.companyId),
+      eq(issueThreadInteractions.issueId, row.issueId),
+      eq(issueThreadInteractions.id, row.interactionId),
+      eq(issueThreadInteractions.status, "answered"),
+    ));
     await tx.update(agentWakeupRequests).set({
       status: "cancelled", finishedAt: now, updatedAt: now, error: "Superseded by /new conversation session",
     }).where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"),
