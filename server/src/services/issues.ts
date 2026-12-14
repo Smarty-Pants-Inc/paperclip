@@ -13421,26 +13421,23 @@ export function issueService(db: Db) {
       if (!latest) throw notFound("Issue not found");
       const resolvedLatest = await resolveOwnership(latest);
       if (resolvedLatest.ownership) return resolvedLatest.ownership;
-      if (resolvedLatest.latest) {
-        throw conflict("Issue run ownership conflict", {
-          issueId: resolvedLatest.latest.id,
-          status: resolvedLatest.latest.status,
-          assigneeAgentId: resolvedLatest.latest.assigneeAgentId,
-          checkoutRunId: resolvedLatest.latest.checkoutRunId,
-          executionRunId: resolvedLatest.latest.executionRunId,
-          actorAgentId,
-          actorRunId,
-        });
-      }
-
+      const refused = resolvedLatest.latest ?? latest;
+      // The owning run may still take this same action, so a refused caller
+      // must not report the action as not done.
+      const ownerRunId = [refused.executionRunId, refused.checkoutRunId]
+        .find((runId) => runId && runId !== actorRunId) ?? null;
       throw conflict("Issue run ownership conflict", {
-        issueId: latest.id,
-        status: latest.status,
-        assigneeAgentId: latest.assigneeAgentId,
-        checkoutRunId: latest.checkoutRunId,
-        executionRunId: latest.executionRunId,
+        issueId: refused.id,
+        status: refused.status,
+        assigneeAgentId: refused.assigneeAgentId,
+        checkoutRunId: refused.checkoutRunId,
+        executionRunId: refused.executionRunId,
         actorAgentId,
         actorRunId,
+        ...(ownerRunId ? {
+          remediation: `Run ${ownerRunId} owns this task and may complete this action itself. `
+            + "Do not report the action as not done: say that run is handling it, or read the task again before you reply.",
+        } : {}),
       });
     },
 
