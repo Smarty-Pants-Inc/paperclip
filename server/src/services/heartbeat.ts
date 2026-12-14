@@ -350,7 +350,8 @@ import {
   settleInterruptedNativeBootstrap,
   settleCancelledLegacyPreparation,
 } from "./legacy-execution-recovery.js";
-import { resumePauseInterruptedWork } from "./issue-tree-resume.js";
+import { resumePauseInterruptedWork, resumeTurnStoppedRun } from "./issue-tree-resume.js";
+import { resumeAgentPauseTurnStops } from "./agent-pause-resume.js";
 import {
   adapterExecutionControls,
   createAdapterExecutionControl,
@@ -1152,6 +1153,8 @@ export function heartbeatService(
     registerNativeEnvironmentSettlementWork,
   } = createHeartbeatRecovery(db, {
     pluginWorkerManager: options.pluginWorkerManager,
+    resumeTurnStoppedRun: (runId) => resumeTurnStoppedRun(db, runId, enqueueWakeup),
+    resumeAgentPauseTurnStop: (run) => resumeAgentPauseTurnStops(db, run, enqueueWakeup),
     enterShutdown: () => {
       shutdownInProgress = true;
       if (crossProcessWorkEnabled()) heartbeatQueue.stopPluginWorkerRedispatch();
@@ -4724,6 +4727,18 @@ export function heartbeatService(
             }).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after a released pause"));
           }
         }
+        // A task Pause that stopped only the live turn: its pause may already have been
+        // released while the run finished through its result. Resume found no finished
+        // run then, so restart the interrupted work now; the resume claim keeps it to one.
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && latestRun.resultJson?.treeHoldTurnStop) {
+          await resumeTurnStoppedRun(db, latestRun.id, enqueueWakeup)
+            .catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after a released pause"));
+        }
+        // The same for an agent Pause: a Resume that came while this run finished restarts its work now.
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && latestRun.resultJson?.pauseTurnStop) {
+          await resumeAgentPauseTurnStops(db, { companyId: latestRun.companyId, agentId: latestRun.agentId, runId: latestRun.id },
+            enqueueWakeup).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after an agent Resume"));
+        }
         if (latestRun?.status === "cancelled" && !nativeDispatchStarted && !nativeOwnershipHeld &&
             (latestRun.runtimeMode === "native" ||
               parseObject(latestRun.resultJson?.startupCancellation).beforeNativeSelection === true)) {
@@ -5242,6 +5257,10 @@ export function heartbeatService(
     resumeQueuedRunsAfterDrain,
 
     resumeFreshQueuedRunsAtStartup,
+
+    /** After an agent's Resume: restart the work its Pause stopped mid-turn (agent-pause-resume.ts). */
+    resumeAgentPauseTurnStops: (companyId: string, agentId: string) =>
+      resumeAgentPauseTurnStops(db, { companyId, agentId }, enqueueWakeup),
 
     resumeQueuedRunsForAgent: async (companyId: string, agentId: string) => {
       const agent = await getAgent(agentId);

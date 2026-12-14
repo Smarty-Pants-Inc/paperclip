@@ -6,6 +6,7 @@ import {
 } from "@paperclipai/db";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { stopTaskPauseTurn } from "../services/pause-turn-before-cancel.js";
 import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
 import { conflict } from "../errors.js";
@@ -97,8 +98,8 @@ export function issueTreeControlRoutes(
     root: { id: string; companyId: string },
     holdId: string,
     actor: ReturnType<typeof getActorInfo>,
-    /** Snapshot members already received an explicit wake. */
-    options: { skipMembers?: boolean } = {},
+    /** Snapshot members already received an explicit wake, except `owedMembers`, left to this pass. */
+    options: { skipMembers?: boolean; owedMembers?: readonly string[] } = {},
   ) {
     // A pause Stop is an operator hold. Re-dispatch the work it interrupted
     // once, under current admission gates; never replay uncertain actions.
@@ -113,7 +114,8 @@ export function issueTreeControlRoutes(
         ...currentTree.map((issue) => issue.id)],
       // Gates also refused work for this hold on tasks moved out of the tree since.
       suppressedByHoldId: hold.id,
-      excludeIssueIds: options.skipMembers ? (hold.members ?? []).map((member) => member.issueId) : [],
+      excludeIssueIds: options.skipMembers ? (hold.members ?? []).map((member) => member.issueId)
+        .filter((issueId) => !options.owedMembers?.includes(issueId)) : [],
       rootIssueId: root.id,
       actor,
       wakeup: (agentId, opts) => heartbeat.wakeup(agentId, opts),
@@ -194,7 +196,11 @@ export function issueTreeControlRoutes(
             // This board-only operation is an intentional interruption, just
             // like composer Stop. Preserve its actor so verified native stops
             // do not manufacture recovery incidents while the hold is active.
-            await heartbeat.cancelRun(
+            // A Pause of a live Pi turn ends only that turn, as Stop does, so
+            // the run keeps its session; the hold stops further work.
+            const turnStopped = result.hold.mode === "pause"
+              && await stopTaskPauseTurn(db, heartbeatRunId, req.actor.userId ?? null, result.hold.id).catch(() => false);
+            if (!turnStopped) await heartbeat.cancelRun(
               heartbeatRunId,
               `Cancelled by a user's subtree ${result.hold.mode}`,
               {
@@ -218,6 +224,7 @@ export function issueTreeControlRoutes(
                 holdId: result.hold.id,
                 rootIssueId: root.id,
                 reason: result.hold.mode === "pause" ? "active_subtree_pause_hold" : "subtree_cancel_operation",
+                ...(turnStopped ? { turnStopped: true } : {}),
               },
             });
           } catch (error) {
@@ -521,6 +528,9 @@ export function issueTreeControlRoutes(
       });
 
       const wakeFailures: Array<{ issueId: string; message: string }> = [];
+      // A task whose live turn this pause stopped is restarted by the resume pass below, once, with the
+      // messages its turn stop held; a plain wake here would start it without them.
+      const turnStopMembers: string[] = [];
       if (hold.mode === "pause" && req.body.metadata?.wakeAgents === true) {
         for (const member of hold.members ?? []) {
           try {
@@ -535,6 +545,10 @@ export function issueTreeControlRoutes(
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
+            if ((await treeControlSvc.findOwedPauseResume(root.companyId, issue.id))?.turnStopped) {
+              turnStopMembers.push(issue.id);
+              continue;
+            }
             await heartbeat.wakeup(issue.assigneeAgentId, {
               source: "assignment",
               triggerDetail: "system",
@@ -584,7 +598,7 @@ export function issueTreeControlRoutes(
       // tasks outside the snapshot whose work a gate refused for this hold.
       if (hold.mode === "pause") {
         wakeFailures.push(...await resumePauseInterruptedWork(root, hold.id, actor,
-          { skipMembers: req.body.metadata?.wakeAgents === true }));
+          { skipMembers: req.body.metadata?.wakeAgents === true, owedMembers: turnStopMembers }));
       }
 
       res.json({ ...hold, ...(wakeFailures.length ? { wakeFailures } : {}) });

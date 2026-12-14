@@ -7612,10 +7612,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
     this.#core = core;
     this.#followCommittedEvents(core);
-    if (this.options.adoptExistingRunner) {
+    if (this.options.adoptExistingRunner || this.options.withdrawOwedRunnerClose) {
       const withdrawn = core.withdrawUndeliveredTerminalCommands();
       if (withdrawn.length > 0) {
-        this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before reattaching the live runner`);
+        this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before ${this.options.adoptExistingRunner
+          ? "reattaching the live runner" : "relaunching the gone runner"}`);
       }
     }
     this.#carriedCommandCount = Math.max(

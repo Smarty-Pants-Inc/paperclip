@@ -3,6 +3,7 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE } from "./workspace-provider-failure.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -48,7 +49,20 @@ export const PERMANENT_FAILURE_CODES = [
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
   "binding_not_allowed",
   WORKSPACE_PROVIDER_FAILED_CODE,
+  // Ours (T11c): a fresh continuation would replace a Pi conversation whose checkpoint is stale or missing.
+  NATIVE_CHECKPOINT_RESUME_REFUSED,
   ...TRUST_PRESET_DENY_REASONS,
+] as const;
+
+/**
+ * Ours (T11c). A stale failover backup is recorded as `native_event_replay_conflict`, and earlier
+ * releases recorded the Pi refusals under other codes, sometimes inside a wrapper's message. Their
+ * own words name them; the stable start of each, as `nativeCheckpointRefusalInText` matches it
+ * (here as POSIX regular expressions).
+ */
+const CHECKPOINT_REFUSAL_TEXT_SQL = [
+  "native_event_replay_conflict: failover backup is behind the controller cursor",
+  "pi_history_checkpoint_(stale|missing): session ",
 ] as const;
 
 export const RESTART_CLASS_FAILURE_CODES = [
@@ -103,6 +117,7 @@ export function isSystemOwnedFailureCode(code: string | null | undefined): boole
 
 export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson">): boolean {
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
+  if (nativeCheckpointRefusalInText(run.error)) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
   if (run.errorCode !== REUSABLE_SANDBOX_RESUME_FAILED) return true;
@@ -156,6 +171,7 @@ export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const code = column("error_code");
   return sql`(${column("status")} in (${list(UNFINISHED_RUN_STATUSES)}) and ${code} is not null and ${code} <> ''
     and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES])})
+    and coalesce(${column("error")}, '') !~ ${CHECKPOINT_REFUSAL_TEXT_SQL.join("|")}
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
       or substring(coalesce(${column("error")}, '') from '\\(cause=([a-z_]+)') in (${list(TRANSIENT_SANDBOX_CAUSES)})))`;

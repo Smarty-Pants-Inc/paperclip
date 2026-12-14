@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
@@ -8,6 +8,8 @@ import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
+import { admitPersonStop, answerPersonStop } from "./native-runtime/native-person-stop-delivery.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { processMayOwnRuns } from "./server-process-role.js";
 
 // The lifecycle worker revisits a nonterminal run. End this grace period before
@@ -20,15 +22,73 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
   const [row] = await db.select({ run: heartbeatRuns, agent: agents }).from(heartbeatRuns)
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
     .where(eq(heartbeatRuns.id, runId));
-  if (!row || row.run.status !== "running" || row.run.runtimeMode !== "native" ||
-      parseObject(parseObject(row.run.runnerProfileJson?.nativeExecutionInput).provider).kind !== "pi_rpc" ||
-      row.agent.lifecycleState !== "pausing") return false;
+  if (!row || !isLivePiRun(row.run) || row.agent.lifecycleState !== "pausing") return false;
   // pauseCause survives Resume removing the holds while the pause is stopping.
   // Current holds also fence a budget/company hold added after that snapshot.
   const cause = row.agent.lifecycleOperation?.pauseCause;
   if (cause?.holds.length !== 1 || cause.holds[0] !== "manual" || cause.companyPauseReason !== null ||
       row.agent.lifecycleHolds.some(hold => hold !== "manual")) return false;
-  const scope = and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, row.run.companyId));
+  return stopPauseTurn(db, row.run);
+}
+
+function isLivePiRun(run: typeof heartbeatRuns.$inferSelect) {
+  return run.status === "running" && run.runtimeMode === "native" &&
+    parseObject(parseObject(run.runnerProfileJson?.nativeExecutionInput).provider).kind === "pi_rpc";
+}
+
+/**
+ * A person's task Pause of a live Pi turn ends that turn the way their Stop does: the run finishes
+ * through its result and keeps its session, and the pause hold stops more work. The board route calls
+ * this once, and no worker revisits the run, so on a process that cannot own runs the owning
+ * controller takes the interrupt through the person-Stop delivery (and cancels the run itself if it
+ * cannot confirm it). Both paths write the personStop mark, so Pi's handed-back messages are settled as
+ * at a Stop. True means the turn stop was taken: the caller must not cancel the run.
+ */
+export async function stopTaskPauseTurn(db: Db, runId: string, userId: string | null, holdId: string): Promise<boolean> {
+  const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  if (!run || !isLivePiRun(run) || !await readActiveNativeTurn(db, run.companyId, run.id)) return false;
+  // Resume restarts the work this pause interrupted (issue-tree-resume.ts). The run ends through its
+  // result, not cancelled, so it names the hold that stopped its turn. A cancelled run ignores the mark.
+  // The first pause to stop the turn owns its resume; an overlapping one keeps that hold.
+  await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+    ${JSON.stringify({ treeHoldTurnStop: { holdId, stoppedAt: new Date().toISOString() } })}::jsonb` })
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running"),
+      sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'treeHoldTurnStop')`));
+  if (!crossProcessWorkEnabled()) return stopTurnAsPersonStop(db, run, userId);
+  const admitted = await admitPersonStop(db, run, { pressedAt: new Date().toISOString(), userId, requestId: null });
+  if (admitted.kind !== "turn") return false;
+  const answer = await answerPersonStop(db, run.companyId, run.id, admitted);
+  return answer === "pending" || (typeof answer === "object" && answer !== null);
+}
+
+/**
+ * One process: the person's Stop mark, then Stop's interrupt. Pi hands back the steered messages it had
+ * not used, and only a personStop mark settles that hand-back (person-stop-before-turn.ts), as it does
+ * for the routed Stop above. An interrupt that does not land removes the mark; the caller cancels the run.
+ */
+async function stopTurnAsPersonStop(db: Db, run: typeof heartbeatRuns.$inferSelect, userId: string | null): Promise<boolean> {
+  const scope = and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId));
+  const mark = JSON.stringify({ requestedAt: new Date().toISOString(), userId });
+  const [claimed] = await db.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop', ${mark}::jsonb)`,
+  }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson}->'personStop' is null`))
+    .returning({ id: heartbeatRuns.id });
+  if (!claimed) {
+    // A Stop (or an overlapping Pause) is already ending this turn: let it, rather than cancel the run.
+    const [current] = await db.select({ stopping: sql<boolean>`${heartbeatRuns.resultJson}->'personStop' is not null` })
+      .from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "running")));
+    return current?.stopping === true;
+  }
+  const outcome = await interruptNativeTurn({ runId: run.id, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
+  if (outcome && outcome !== "no_turn") return true;
+  await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'personStop'` })
+    .where(and(scope, sql`${heartbeatRuns.resultJson}->'personStop' = ${mark}::jsonb`));
+  return false;
+}
+
+async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const runId = run.id;
+  const scope = and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run.companyId));
   // Let a result accepted under 30 s ago finish, using its recorded acceptance time.
   const accepted = sql`coalesce(${nativeRunResults.createdAt}, (select min(${heartbeatRunEvents.createdAt})
     from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
@@ -51,9 +111,9 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
     ? sql`now() - (${mark}->>'requestedAt')::timestamptz >= ${`${PAUSE_TURN_INTERRUPT_MS} milliseconds`}::interval` : undefined))
     .returning({ id: heartbeatRuns.id });
   if (await finishing()) return true;
-  const saved = row.run.resultJson?.pauseTurnStop;
+  const saved = run.resultJson?.pauseTurnStop;
   if (saved) return (await clearMark(saved, true)).length === 0;
-  if (!processMayOwnRuns()) return Boolean(await readActiveNativeTurn(db, row.run.companyId, runId));
+  if (!processMayOwnRuns()) return Boolean(await readActiveNativeTurn(db, run.companyId, runId));
   const [claimed] = await db.update(heartbeatRuns).set({
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       jsonb_build_object('pauseTurnStop', jsonb_build_object('requestedAt', now()))`,
@@ -74,14 +134,24 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
 /**
  * The wake's agent is stopping for an ordinary company pause: the cause saved when the pause
  * started is the company hold alone, with no budget reason, and no other hold has been added
- * since (a resume that already lifted it leaves none). A budget, manual or archive pause, a
- * termination and a person's Stop keep upstream's cancellation.
+ * since (a resume that already lifted it leaves none). A budget or archive pause, a termination and
+ * a person's Stop keep upstream's cancellation; a manual Pause saves messages under its own condition.
  */
 const ordinaryCompanyPauseSql = sql`exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId}
   and ${agents.companyId} = ${agentWakeupRequests.companyId} and ${agents.lifecycleState} = 'pausing'
   and ${agents.lifecycleOperation}->'pauseCause'->'holds' = '["company_paused"]'::jsonb
   and ${agents.lifecycleOperation}->'pauseCause'->>'companyPauseReason' is null
   and coalesce(${agents.lifecycleHolds}, '[]'::jsonb) <@ '["company_paused"]'::jsonb)`;
+
+/**
+ * The wake's agent is stopping for a person's manual Pause alone, the same pause
+ * `deferManualPauseForAcceptedResult` and `isManualOnlyPauseStop` (governance-pause-stop.ts) name.
+ */
+const manualOnlyPauseSql = sql`exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId}
+  and ${agents.companyId} = ${agentWakeupRequests.companyId} and ${agents.lifecycleState} = 'pausing'
+  and ${agents.lifecycleOperation}->'pauseCause'->'holds' = '["manual"]'::jsonb
+  and ${agents.lifecycleOperation}->'pauseCause'->>'companyPauseReason' is null
+  and coalesce(${agents.lifecycleHolds}, '[]'::jsonb) <@ '["manual"]'::jsonb)`;
 
 /** A person's own comment, saved without a run, that names its comment and the context its admission replays. */
 const personSavedCommentSql = and(
@@ -97,35 +167,45 @@ const personSavedCommentSql = and(
 )!;
 
 /**
- * An ordinary company pause is temporary, and an accepted message is not a terminal outcome
- * (work-intent-outbox.ts). A person's comment saved behind the run this pause stops, or behind a
- * hold of its own, can lose its release to the pause: the release drain never promotes work behind
- * an acknowledged pause stop, and a hold's one release that fires while the company is paused is
- * refused without a receipt. In the stop's transaction the comment gets the receipt a message
- * refused by the paused company gets, in place: same wake, actor and comments, with the wait it
- * had kept as `heldWait`. The stop keeps it, and the lifted pause admits it once through normal
- * admission, which applies any hold still in force.
+ * An ordinary company pause and a person's manual Pause are temporary, and an accepted message is
+ * not a terminal outcome (work-intent-outbox.ts). A person's comment saved behind the run this pause
+ * stops, or behind a hold of its own, can lose its release to the pause: the release drain never
+ * promotes work behind an acknowledged pause stop, and a hold's one release that fires while the
+ * agent is paused is refused without a receipt. A manual Pause pressed as the message is sent, before
+ * the run's first turn, otherwise cancels it here: the message never reached the run, so the run's
+ * own input save does not carry it. In the stop's transaction the comment gets the receipt a message
+ * refused by the paused company (or paused agent) gets, in place: same wake, actor and comments, with
+ * the wait it had kept as `heldWait`. The stop keeps it, and the lifted pause admits it once through
+ * normal admission (heartbeat/queue.ts, the pause-lifted pass), which applies any hold still in force.
  */
-export async function saveCompanyPauseMessages(tx: Db, agentIds: string[]) {
+export async function savePauseMessages(tx: Db, agentIds: string[]) {
   if (agentIds.length === 0) return 0;
-  const owed = and(inArray(agentWakeupRequests.agentId, agentIds), personSavedCommentSql, ordinaryCompanyPauseSql,
+  const owedBy = (pause: SQL) => and(inArray(agentWakeupRequests.agentId, agentIds), personSavedCommentSql, pause,
     sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') <> 'pause_lifted'`,
     // The lifted pause sends only the task assignee's saved messages.
     sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
       and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
       and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
   const rows = await tx.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
-    .from(agentWakeupRequests).where(owed).orderBy(asc(agentWakeupRequests.id)).for("update");
+    .from(agentWakeupRequests).where(or(owedBy(ordinaryCompanyPauseSql), owedBy(manualOnlyPauseSql)))
+    .orderBy(asc(agentWakeupRequests.id)).for("update");
   if (rows.length === 0) return 0;
   for (const companyId of new Set(rows.map(row => row.companyId))) await notifyDeferredExecutionWork(tx, { companyId });
-  const executionWait = deferredWorkIntentWait("company.inactive", "Company is not active. Your message is saved.",
-    { status: "paused", savedAtPauseStop: true });
-  const saved = await tx.update(agentWakeupRequests).set({
-    payload: sql`${agentWakeupRequests.payload} || jsonb_build_object('executionWait', ${JSON.stringify(executionWait)}::jsonb
-      || case when ${agentWakeupRequests.payload} ? 'executionWait'
-        then jsonb_build_object('heldWait', ${agentWakeupRequests.payload}->'executionWait') else '{}'::jsonb end)`, updatedAt: new Date(),
-  }).where(and(inArray(agentWakeupRequests.id, rows.map(row => row.id)), owed)).returning({ id: agentWakeupRequests.id });
-  return saved.length;
+  const waits = [
+    { pause: ordinaryCompanyPauseSql, wait: deferredWorkIntentWait("company.inactive", "Company is not active. Your message is saved.",
+      { status: "paused", savedAtPauseStop: true }) },
+    { pause: manualOnlyPauseSql, wait: deferredWorkIntentWait("agent.not_invokable",
+      "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) },
+  ];
+  let saved = 0;
+  for (const { pause, wait } of waits) {
+    saved += (await tx.update(agentWakeupRequests).set({
+      payload: sql`${agentWakeupRequests.payload} || jsonb_build_object('executionWait', ${JSON.stringify(wait)}::jsonb
+        || case when ${agentWakeupRequests.payload} ? 'executionWait'
+          then jsonb_build_object('heldWait', ${agentWakeupRequests.payload}->'executionWait') else '{}'::jsonb end)`, updatedAt: new Date(),
+    }).where(and(inArray(agentWakeupRequests.id, rows.map(row => row.id)), owedBy(pause))).returning({ id: agentWakeupRequests.id })).length;
+  }
+  return saved;
 }
 
 type PausingAgent = Pick<typeof agents.$inferSelect, "lifecycleState" | "lifecycleHolds" | "lifecycleOperation">;

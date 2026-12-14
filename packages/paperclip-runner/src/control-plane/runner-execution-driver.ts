@@ -96,6 +96,12 @@ export interface RunnerExecutionDriver {
    * the durable authority and waits for this exact process to reconnect; it
    * never calls the process launcher while the process remains alive.
    */
+  /**
+   * The Runner this journal was written for is proven gone, and this launch only restores it to be
+   * suspended and saved. A terminal command it never received (an owed suspend) is withdrawn before
+   * launch, as for adoption, so it cannot reach the new process ahead of its recovery barrier.
+   */
+  withdrawOwedRunnerClose?: boolean;
   adoptExistingRunner?: {
     pid: number | null;
     processGroupId: number | null;

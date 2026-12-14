@@ -1,5 +1,7 @@
 import { trace, SpanStatusCode, type Context, type Span } from "@opentelemetry/api";
 import { getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
+import { nativeRunnerRegistrationTrace } from "./native-runner-execution-driver.js";
+import type { NativeRunTrace } from "./native-run-trace.js";
 
 const phases = new Set(["runner.transport.cold_start", "runner.transport.resume", "runner.transport.attach", "runner.transport.prepare",
   "runner.transport.turn_start", "runner.transport.started_event", "runner.transport.command_ack", "runner.transport.registration", "runner.transport.provider_identity"]);
@@ -22,6 +24,25 @@ export function measureRunnerOperation<T>(phase: string, work: () => Promise<T>,
       try{currentSpan.setStatus({code:SpanStatusCode.ERROR});currentSpan.end();}catch{} throw error;
     });
   } catch { try { span?.end(); } catch {} return once(); }
+}
+
+// A held Runner attaches each later run without a startup step of its own. These
+// rows name that work in the calling run's log. They are deferred, so the write
+// never sits on the path it measures, and capped per run.
+const callingRunPhases = new Set(["runner.transport.attach", "runner.transport.command_ack", "runner.transport.registration"]);
+const callingRunRows = new WeakMap<NativeRunTrace, number>();
+export function measureCallingRunOperation<T>(name: string, work: () => Promise<T>): Promise<T> {
+  const active = nativeRunnerRegistrationTrace.getStore();
+  const rows = active ? callingRunRows.get(active.trace) ?? 0 : 0;
+  if (!active || rows >= 12) return work();
+  callingRunRows.set(active.trace, rows + 1);
+  return active.trace.measure(name, work, { parentName: "runner.session.startup", deferRunLog: true });
+}
+
+/** The transport's measurer: OpenTelemetry when configured, plus the calling run's log for attach work. */
+export function measureRunnerOperationForRun<T>(phase: string, work: () => Promise<T>, attributes?: Record<string, number | boolean>): Promise<T> {
+  const measured = () => measureRunnerOperation(phase, work, attributes);
+  return callingRunPhases.has(phase) ? measureCallingRunOperation(phase, measured) : measured();
 }
 
 /** Numeric same-process durations, causally anchored at receipt. Remainders are unattributed. */
