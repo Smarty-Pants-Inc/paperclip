@@ -12611,21 +12611,43 @@ async function executePaperclipNativeSessionAttempt(
   // Detach it locally, as a restart would, so the warm recovery below proves the Runner (alive and
   // adopted, or gone) and completes the owed close before the conversation resumes. Never suspend here.
   const owingOwner = warmNativeSessions.get(restartedOwnerScope);
+  const owingOwnerDiagnostics = owingOwner ? nativeSessionDiagnostics(owingOwner.session) : undefined;
   if (canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
-    && input.execution.session.lifecyclePolicy.mode === "warm"
-    && owingOwner && !owingOwner.released && !owingOwner.busy && !owingOwner.preparingRunId
-    && !owingOwner.instructionPreparationRunId && !owingOwner.closeOnReleaseReason
+    && input.execution.session.lifecyclePolicy.mode === "warm" && owingOwner
     && owingOwner.runId !== input.execution.binding.runId
-    && owingOwner.companyId === input.execution.binding.companyId
-    && owingOwner.environmentId === restartedTarget.environmentId
-    && owingOwner.providerLeaseId === restartedTarget.sandboxLeaseAcquisition?.providerLeaseId
-    && nativeSessionDiagnostics(owingOwner.session)?.transportClosedItself() === true) {
-    if (owingOwner.idleTimer !== null) clearTimeout(owingOwner.idleTimer);
-    await closingWarmNativeSessions.get(restartedOwnerScope);
-    await input.onLog?.("stdout", "[paperclip-runner] This conversation's sandbox stopped while its warm Runner was idle, "
-      + "before the Runner received its close. Verifying that Runner before the conversation resumes.\n");
-    try { await detachReleasedWarmNativeSession(owingOwner); }
-    finally { forgetWarmNativeSession(restartedOwnerScope, owingOwner); }
+    && restartedTarget.sandboxLeaseAcquisition?.outcome === "resumed" && owingOwnerDiagnostics?.transportClosedItself() !== true) {
+    // The ordinary warm return: the owner's transport is still its own. Recorded so a missed stop is visible.
+    logger.info({ runId: input.execution.binding.runId, ownerRunId: owingOwner.runId, released: owingOwner.released === true,
+      diagnosticsBound: owingOwnerDiagnostics !== undefined }, "warm owner kept on a resumed sandbox");
+  }
+  if (canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
+    && input.execution.session.lifecyclePolicy.mode === "warm" && owingOwner
+    && owingOwner.runId !== input.execution.binding.runId
+    && owingOwnerDiagnostics?.transportClosedItself() === true) {
+    // A resumed acquisition can omit the provider lease id; the environment then names the sandbox.
+    const targetProviderLeaseId = restartedTarget.sandboxLeaseAcquisition?.providerLeaseId ?? undefined;
+    const ownInstructionPreparation = owingOwner.instructionPreparationRunId === input.execution.binding.runId
+      && input.instructionWorkingCopy?.runId === input.execution.binding.runId;
+    // A released owner (its Runner kept between turns) is detached the same way: its controller side is stale.
+    const skipped = owingOwner.busy && !ownInstructionPreparation ? "busy"
+      : owingOwner.preparingRunId && owingOwner.preparingRunId !== input.execution.binding.runId ? "preparing_other_run"
+      : owingOwner.instructionPreparationRunId && !ownInstructionPreparation ? "instruction_preparation_other_run"
+      : owingOwner.closeOnReleaseReason ? "close_pending"
+      : owingOwner.companyId !== input.execution.binding.companyId ? "company"
+      : owingOwner.environmentId !== restartedTarget.environmentId ? "environment"
+      : owingOwner.providerLeaseId && targetProviderLeaseId && owingOwner.providerLeaseId !== targetProviderLeaseId ? "sandbox"
+      : null;
+    if (skipped) {
+      logger.warn({ runId: input.execution.binding.runId, ownerRunId: owingOwner.runId, released: owingOwner.released === true, skipped },
+        "warm owner whose transport closed itself was kept");
+    } else {
+      if (owingOwner.idleTimer !== null) clearTimeout(owingOwner.idleTimer);
+      await closingWarmNativeSessions.get(restartedOwnerScope);
+      await input.onLog?.("stdout", "[paperclip-runner] This conversation's sandbox stopped while its warm Runner was idle, "
+        + "before the Runner received its close. Verifying that Runner before the conversation resumes.\n");
+      try { await detachReleasedWarmNativeSession(owingOwner); }
+      finally { forgetWarmNativeSession(restartedOwnerScope, owingOwner); }
+    }
   }
   let otherSandboxPredecessorEnded = false;
   if (canRecoverWarmOwner && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote"
