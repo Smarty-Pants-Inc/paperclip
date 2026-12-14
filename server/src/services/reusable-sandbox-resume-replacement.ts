@@ -100,8 +100,9 @@ export function resumeFailureTimedOut(error: unknown): boolean {
  * the provider's configured start deadline. When it ran out that deadline, the
  * failure is final. Otherwise `budgetMs`, counted from the first failure, bounds
  * every later wait and call. A refusal that names when the provider starts
- * sandboxes again is not repeated before that time; when that time is past the
- * budget it is final at once and keeps the time for the caller.
+ * sandboxes again is final at once and keeps its time: the caller can hold the
+ * workspace source lock, so that wait belongs to the caller's provider-wait
+ * retry, outside the lock.
  */
 export async function retryTransientResumeCall<T>(input: {
   budgetMs: number;
@@ -118,8 +119,8 @@ export async function retryTransientResumeCall<T>(input: {
     } catch (error) {
       if (!transientSandboxResumeFailure(error, input.scope) || (deadline === null && isPluginRpcDeadline(error))) throw error;
       deadline ??= Date.now() + input.budgetMs;
-      const named = readProviderUnavailableWindow(error);
-      const waitMs = Math.max(jitteredResumeRetryDelayMs(baseDelayMs), named ? Date.parse(named.unavailableUntil) - Date.now() : 0);
+      if (readProviderUnavailableWindow(error)) throw error;
+      const waitMs = jitteredResumeRetryDelayMs(baseDelayMs);
       if (Date.now() + waitMs >= deadline) throw error;
       await sleep(waitMs);
       baseDelayMs = nextResumeRetryBaseDelayMs(baseDelayMs);

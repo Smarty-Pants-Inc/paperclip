@@ -26,7 +26,7 @@ import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
   type RemoteRecoveryLeaseMismatchField, type TerminatedRemoteAllocation } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
-import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
+import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError, readProviderUnavailableWindow, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
@@ -637,6 +637,12 @@ export function environmentRunOrchestrator(
           // Confirmed provider absence is a named lease mismatch; other
           // failures (for example a transient refusal) keep their own error.
           if (error instanceof RetainedSandboxAbsentError) throw await absent();
+          // The provider named when it starts sandboxes again: the run waits
+          // in the provider wait lane, after this preparation and its lock end,
+          // and then resumes this same lease.
+          const unavailable = readProviderUnavailableWindow(error);
+          if (unavailable) throw new EnvironmentProviderUnavailableError({ environmentId: environment.id,
+            environmentName: environment.name, driver: environment.driver, evidence: unavailable, cause: error });
           throw error;
         });
         if (!resumed) throw remoteRecoveryLeaseMismatch("environment_resume", "lease");

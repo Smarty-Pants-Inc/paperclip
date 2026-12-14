@@ -1,4 +1,5 @@
 import { RetainedSandboxAbsentError } from "../services/retained-sandbox-absent-error.js";
+import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError } from "../services/environment-provider-unavailable-error.js";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, environmentResumeErrorData } from "@paperclipai/plugin-sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
@@ -1270,34 +1271,28 @@ describe("live remote runner lease reattachment", () => {
     message: "start not sent: the provider holds its starts until a named time",
     data: environmentResumeErrorData(Object.assign(new Error("held"), { code: "start_held",
       unavailableUntil: new Date(untilMs).toISOString() })) });
-  it("waits for a provider-named start time during reattachment and resumes the original allocation", async () => {
-    const savedLease = originalLease();
-    mockGetLease.mockResolvedValue(savedLease);
-    const until = Date.now() + 400;
-    const calledAt: number[] = [];
-    const resumeRunLease = vi.fn(async () => {
-      calledAt.push(Date.now());
-      if (calledAt.length === 1) throw heldStart(until);
-      return { providerLeaseId: "original-sandbox", metadata: { remoteCwd: "/remote/workspace" } };
-    });
-    const runtime = makeMockRuntime({ resumeRunLease });
-    const result = await environmentRunOrchestrator({} as never, { environmentRuntime: runtime }).acquireForRun(input);
-    expect(resumeRunLease).toHaveBeenCalledTimes(2);
-    // Not repeated before the named time.
-    expect(calledAt[1]).toBeGreaterThanOrEqual(until);
-    expect(result.lease).toMatchObject({ id: savedLease.id, providerLeaseId: "original-sandbox" });
-    expect(result.sandboxLeaseAcquisition).toEqual({ outcome: "resumed", providerLeaseId: "original-sandbox" });
-    expect(runtime.acquireRunLease).not.toHaveBeenCalled();
-  });
-  it("ends a reattachment at once, with the refusal and its time, when the named start time is past the budget", async () => {
-    const refusal = heldStart(Date.now() + 46_000);
+  // The reattachment can run under the workspace source lock: a named start
+  // time is never waited out here. The run goes to the provider wait lane,
+  // which resumes this same lease at that time, after the lock is released.
+  it.each([
+    ["a start held back without sending", {}],
+    ["the provider's own 429", { statusCode: 429 }],
+  ])("ends a reattachment at once on %s that names a start time, for the provider wait lane", async (_label, fields) => {
+    mockGetLease.mockResolvedValue(originalLease());
+    const until = new Date(Date.now() + 400).toISOString();
+    const refusal = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "held",
+      data: environmentResumeErrorData(Object.assign(new Error("held"), { code: "start_held", unavailableUntil: until }, fields)) });
     const resumeRunLease = vi.fn(async () => { throw refusal; });
     const runtime = makeMockRuntime({ resumeRunLease });
     const startedAt = Date.now();
-    await expect(environmentRunOrchestrator({} as never, { environmentRuntime: runtime, reattachResumeRetryBudgetMs: 44_000 })
-      .acquireForRun(input)).rejects.toBe(refusal);
+    const error = await environmentRunOrchestrator({} as never, { environmentRuntime: runtime, reattachResumeRetryBudgetMs: 90_000 })
+      .acquireForRun(input).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(EnvironmentProviderUnavailableError);
+    expect(error).toMatchObject({ code: "environment_provider_unavailable", unavailableUntil: until, cause: refusal });
+    expect(findEnvironmentProviderUnavailableError(error)).toBe(error);
     expect(resumeRunLease).toHaveBeenCalledOnce();
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    // No wait: well inside the named 400 ms.
+    expect(Date.now() - startedAt).toBeLessThan(300);
     expect(runtime.acquireRunLease).not.toHaveBeenCalled();
   });
   it("stops retrying a gateway refusal once the reattachment budget is spent", async () => {

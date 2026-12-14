@@ -92,34 +92,20 @@ describe("retryTransientResumeCall", () => {
     expect(call).toHaveBeenCalledOnce();
   });
 
-  it("does not repeat a refusal before the time it names, and repeats it then", async () => {
-    let now = 1_000_000;
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-    try {
-      const held = pluginRefusal(withFields("held [start_held]", { unavailableUntil: new Date(now + 46_000).toISOString() }));
-      const sleeps: number[] = [];
-      const call = vi.fn(async () => { if (call.mock.calls.length === 1) throw held; return "resumed"; });
-      await expect(retryTransientResumeCall({ budgetMs: 90_000, scope: "known_host", call, sleep: async ms => { sleeps.push(ms); now += ms; } }))
-        .resolves.toBe("resumed");
-      expect(sleeps).toEqual([46_000]);
-      expect(call).toHaveBeenCalledTimes(2);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
   it.each([
     ["a start held back without sending", {}],
     ["the provider's own 429", { statusCode: 429 }],
-  ])("ends at once, keeping the refusal, when the time named by %s is past the budget", async (_name, fields) => {
+  ])("ends at once, keeping the refusal, never waiting under the caller's lock, on a time named by %s", async (_name, fields) => {
     let now = 1_000_000;
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
     try {
       const held = pluginRefusal(withFields("held", { ...fields, unavailableUntil: new Date(now + 46_000).toISOString() }));
       const call = vi.fn(async () => { throw held; });
       const sleep = vi.fn(async (ms: number) => { now += ms; });
+      // Within the budget (90 s) as well as past it (44 s).
+      await expect(retryTransientResumeCall({ budgetMs: 90_000, scope: "known_host", call, sleep })).rejects.toBe(held);
       await expect(retryTransientResumeCall({ budgetMs: 44_000, scope: "known_host", call, sleep })).rejects.toBe(held);
-      expect(call).toHaveBeenCalledOnce();
+      expect(call).toHaveBeenCalledTimes(2);
       expect(sleep).not.toHaveBeenCalled();
     } finally {
       clock.mockRestore();
