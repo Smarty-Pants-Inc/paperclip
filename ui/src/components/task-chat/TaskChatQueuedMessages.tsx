@@ -324,6 +324,7 @@ function SortableQueuedMessage({
           replayContent="work"
           className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
           linkIssueReferences={false}
+          referenceDefinitions={false}
           mediaMode="omit"
         >{label}</MarkdownBody> : null}
         {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">

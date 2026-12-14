@@ -149,6 +149,12 @@ interface MarkdownBodyProps {
   className?: string;
   style?: React.CSSProperties;
   softBreaks?: boolean;
+  /**
+   * Read `[label]: destination` lines as link reference definitions (on by
+   * default). Off for a person's own message, which is shown as written: a
+   * pasted `[Math]::Pow(2,8)` stays visible text.
+   */
+  referenceDefinitions?: boolean;
   linkIssueReferences?: boolean;
   /**
    * Linkify bare case identifiers (`PAP-C7`) to the case detail page. Off by
@@ -434,6 +440,12 @@ function isEscapedHtmlCommentPlaceholder(node: MarkdownAstNode) {
   if (node.type !== "text" || typeof node.value !== "string") return false;
   const value = node.value.trim();
   return /^\\?<!--(?:\s*-{0,2}>?)?$/.test(value) || /^&lt;!--(?:\s*-{0,2}(?:&gt;)?)?$/.test(value);
+}
+
+/** Turns off micromark's link reference definitions, so such a line is a paragraph. */
+function remarkNoReferenceDefinitions(this: { data: () => { micromarkExtensions?: unknown[] } }) {
+  const data = this.data();
+  (data.micromarkExtensions ??= []).push({ disable: { null: ["definition"] } });
 }
 
 function remarkDropHtmlComments() {
@@ -875,6 +887,7 @@ function MarkdownBodyImpl({
   className,
   style,
   softBreaks = true,
+  referenceDefinitions = true,
   linkIssueReferences = true,
   linkCaseReferences = false,
   enableWikiLinks = false,
@@ -948,8 +961,11 @@ function MarkdownBodyImpl({
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
+    if (!referenceDefinitions) {
+      plugins.push(remarkNoReferenceDefinitions);
+    }
     return plugins;
-  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, linkCaseReferences, knownPrefixes, softBreaks]);
+  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, linkCaseReferences, knownPrefixes, softBreaks, referenceDefinitions]);
   const components = useMemo<Components>(() => {
     const map: Components = {
     p: ({ node: _node, style: paragraphStyle, children: paragraphChildren, ...paragraphProps }) => (
