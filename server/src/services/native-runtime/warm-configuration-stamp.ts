@@ -17,7 +17,9 @@ import type { Db } from "@paperclipai/db";
  * and keep the prepared run's value on the warm entry. A later message may take
  * the live path only when its own admission stamp equals the entry's. A change
  * committed during preparation therefore sends the next message to the full
- * path, which re-checks everything and stamps again.
+ * path, which re-checks everything and stamps again. The same read also applies
+ * cheap gates (chat still open with this agent, agent invokable, the reused
+ * lease still active): a failed gate makes the stamp null, which never matches.
  *
  * Each part names what it covers. Timestamps and per-run columns are left out on
  * purpose: they move on every message (a comment bumps issues.updated_at, a run
@@ -25,18 +27,36 @@ import type { Db } from "@paperclipai/db";
  */
 const STAMP_SCHEMA = "native-configuration-stamp.v1";
 
-export type NativeConfigurationStampScope = { companyId: string; agentId: string; issueId: string };
+export type NativeConfigurationStampScope = {
+  companyId: string;
+  agentId: string;
+  issueId: string;
+  /** The environment lease a live reply would reuse; when given, it must still be active and unexpired. */
+  leaseId?: string;
+};
 
 export const NATIVE_CONFIGURATION_STAMP_PARTS = [
   "agentRuntime", "issue", "project", "routine", "environments", "instanceSettings", "secrets",
-  "aiConnections", "observability", "instructions", "contentDeletions", "taskSession", "externalSecrets",
+  "aiConnections", "observability", "instructions", "contentDeletions", "taskSession", "attachments", "externalSecrets",
 ] as const;
 export type NativeConfigurationStampPart = typeof NATIVE_CONFIGURATION_STAMP_PARTS[number];
 
+/** Gates that, when false, refuse a live reply outright (the stamp is null). */
+export const NATIVE_CONFIGURATION_STAMP_GATES = ["conversationOpen", "agentInvokable", "leaseLive"] as const;
+export type NativeConfigurationStampGate = typeof NATIVE_CONFIGURATION_STAMP_GATES[number];
+
 export type NativeConfigurationStamp = {
-  stamp: string;
+  /** Null when a gate failed: take the full path. */
+  stamp: string | null;
   parts: Record<NativeConfigurationStampPart, string>;
+  failedGates: NativeConfigurationStampGate[];
 };
+
+// Same set as INVOKABLE_AGENT_STATUSES (packages/shared/src/agent-eligibility.ts:70).
+// Invokability's org-chain walk, pauses and the daily limit are checked where the
+// run is created and claimed (agent-conversations.ts:734-748, heartbeat/queue.ts:2911),
+// which a live reply still passes through; this is only the cheap re-read.
+const INVOKABLE_STATUSES = ["active", "idle", "running", "error"];
 
 function partsQuery(scope: NativeConfigurationStampScope) {
   const { companyId, agentId, issueId } = scope;
@@ -122,12 +142,23 @@ function partsQuery(scope: NativeConfigurationStampScope) {
       coalesce((select string_agg(t.id::text || ':' || t.adapter_type, ',' order by t.id) from agent_task_sessions t
         where t.company_id = ${companyId} and t.agent_id = ${agentId} and t.task_key = ${issueId}), 'none') as "taskSession",
       -- An externally managed secret value can change upstream with no write here.
+      -- A new attachment must be staged into the workspace by the full path.
+      (select count(*)::text || ':' || coalesce(max(a.created_at)::text, '') from issue_attachments a
+        where a.company_id = ${companyId} and a.issue_id = ${issueId}) as "attachments",
       exists(select 1 from company_secrets s where s.company_id = ${companyId} and s.deleted_at is null
-        and s.managed_mode <> 'paperclip_managed') as "externalSecrets"
+        and s.managed_mode <> 'paperclip_managed') as "externalSecrets",
+      -- Gates. The chat is still open with this agent (not closed or handed over).
+      exists(select 1 from issue i where i.assignee_agent_id = ${agentId} and i.conversation_agent_id = ${agentId}
+        and i.conversation_state in ('active', 'waiting') and i.status not in ('done', 'cancelled')) as "conversationOpen",
+      exists(select 1 from agents a where a.id = ${agentId} and a.company_id = ${companyId}
+        and a.status in (${sql.join(INVOKABLE_STATUSES.map(status => sql`${status}`), sql`, `)})) as "agentInvokable",
+      ${scope.leaseId === undefined ? sql`true` : sql`exists(select 1 from environment_leases l
+        where l.id = ${scope.leaseId} and l.company_id = ${companyId} and l.status = 'active' and l.released_at is null
+          and (l.expires_at is null or l.expires_at > now()))`} as "leaseLive"
   `;
 }
 
-/** Durable per-message freshness parts, for comparison and for naming what changed. */
+/** Durable per-message freshness parts and gates, for comparison and for naming what changed. */
 export async function readNativeConfigurationStampParts(db: Db, scope: NativeConfigurationStampScope): Promise<NativeConfigurationStamp> {
   const rows = await db.execute(partsQuery(scope)) as unknown as Array<Record<string, unknown>>;
   const row = rows[0] ?? {};
@@ -137,12 +168,13 @@ export async function readNativeConfigurationStampParts(db: Db, scope: NativeCon
   // live outside Paperclip never matches: every message takes the full path,
   // which resolves its secrets fresh, as it does today.
   if (row.externalSecrets === true) parts.externalSecrets = `unverifiable:${randomUUID()}`;
-  const stamp = `${STAMP_SCHEMA}:${NATIVE_CONFIGURATION_STAMP_PARTS.map(part => parts[part]).join("|")}`;
-  return { stamp, parts };
+  const failedGates = NATIVE_CONFIGURATION_STAMP_GATES.filter(gate => row[gate] !== true);
+  const stamp = failedGates.length ? null : `${STAMP_SCHEMA}:${NATIVE_CONFIGURATION_STAMP_PARTS.map(part => parts[part]).join("|")}`;
+  return { stamp, parts, failedGates };
 }
 
-/** The value a warm entry keeps and a live reply compares. */
-export async function readNativeConfigurationStamp(db: Db, scope: NativeConfigurationStampScope): Promise<string> {
+/** The value a warm entry keeps and a live reply compares. Null: a gate failed, never live. */
+export async function readNativeConfigurationStamp(db: Db, scope: NativeConfigurationStampScope): Promise<string | null> {
   return (await readNativeConfigurationStampParts(db, scope)).stamp;
 }
 

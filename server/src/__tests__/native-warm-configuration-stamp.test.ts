@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import {
-  agentTaskSessions, agents, closeFileStorageDb, companies, companySecretBindings, companySecrets, companySkills, createDb, environments,
+  agentTaskSessions, agents, assets, closeFileStorageDb, companies, environmentLeases, issueAttachments, companySecretBindings, companySecrets, companySkills, createDb, environments,
   heartbeatRuns, instanceSettings, issueConnectionContentDeletions, issues, projects, type Db,
 } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -123,6 +123,11 @@ describeDatabase("warm conversation configuration stamp", () => {
         .where(eq(issueConnectionContentDeletions.id, request.id));
       expect(await stamp()).not.toBe(requested);
     }],
+    ["attachment added to the conversation", "attachments", async () => {
+      const [asset] = await db.insert(assets).values({ companyId: f.companyId, provider: "local", objectKey: `stamp/${randomUUID()}`,
+        contentType: "text/plain", byteSize: 4, sha256: "0".repeat(64) }).returning();
+      await db.insert(issueAttachments).values({ companyId: f.companyId, issueId: f.issue.id, assetId: asset.id });
+    }],
     ["saved task session reset", "taskSession",
       () => db.delete(agentTaskSessions).where(eq(agentTaskSessions.taskKey, f.issue.id))],
   ];
@@ -133,7 +138,8 @@ describeDatabase("warm conversation configuration stamp", () => {
     await change();
     const after = await stamp();
     expect(after).not.toBe(before);
-    expect(changedNativeConfigurationStampParts(before, after)).toContain(part);
+    expect(before).toEqual(expect.any(String));
+    expect(changedNativeConfigurationStampParts(before!, after!)).toContain(part);
     expect(await stamp()).toBe(after);
   });
 
@@ -154,6 +160,32 @@ describeDatabase("warm conversation configuration stamp", () => {
     expect(await stamp()).toBe(before);
   });
 
+  it("gates: a closed chat, a paused agent or an expired lease refuse a live reply", async () => {
+    expect(await stamp()).toEqual(expect.any(String));
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+    expect(await readNativeConfigurationStampParts(db, f.scope)).toMatchObject({ stamp: null, failedGates: ["agentInvokable"] });
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    await db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null })
+      .where(eq(issues.id, f.issue.id));
+    expect(await readNativeConfigurationStampParts(db, f.scope)).toMatchObject({ stamp: null, failedGates: ["conversationOpen"] });
+  });
+
+  it("gates: the reused lease must be active and unexpired", async () => {
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, environmentId: f.environment.id,
+      issueId: f.issue.id, status: "active", expiresAt: new Date(Date.now() + 600_000) }).returning();
+    const withLease = { ...f.scope, leaseId: lease.id };
+    const live = await readNativeConfigurationStamp(db, withLease);
+    expect(live).toEqual(expect.any(String));
+    // The lease gates; it is not part of the stamp, so the stored entry stamp still matches.
+    expect(live).toBe(await stamp());
+    await db.update(environmentLeases).set({ expiresAt: new Date(Date.now() - 1_000) }).where(eq(environmentLeases.id, lease.id));
+    expect(await readNativeConfigurationStampParts(db, withLease)).toMatchObject({ stamp: null, failedGates: ["leaseLive"] });
+    await db.update(environmentLeases).set({ expiresAt: new Date(Date.now() + 600_000), status: "released", releasedAt: new Date() })
+      .where(eq(environmentLeases.id, lease.id));
+    expect(await readNativeConfigurationStamp(db, withLease)).toBeNull();
+    expect(await readNativeConfigurationStamp(db, { ...f.scope, leaseId: randomUUID() })).toBeNull();
+  });
+
   it("a company whose secret values live outside Paperclip never matches", async () => {
     await db.update(companySecrets).set({ managedMode: "external_reference" }).where(eq(companySecrets.id, f.secret.id));
     const first = await readNativeConfigurationStampParts(db, f.scope);
@@ -169,7 +201,7 @@ describeDatabase("warm conversation configuration stamp", () => {
     await agentService(db).update(other.agentId, { adapterConfig: { ...other.config, model: "other" } });
     // The fixture's new environment is instance-wide, so it does move this stamp; compare after it exists.
     const settled = await stamp();
-    expect(changedNativeConfigurationStampParts(before, settled)).toEqual(["environments"]);
+    expect(changedNativeConfigurationStampParts(before!, settled!)).toEqual(["environments"]);
     await db.update(projects).set({ env: { STAGE: "other" } }).where(eq(projects.id, other.project.id));
     expect(await stamp()).toBe(settled);
   });
