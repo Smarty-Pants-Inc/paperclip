@@ -197,7 +197,7 @@ export interface CommandRoundTripTiming {
 }
 
 /** Rows for a completed attachment's run.attach round trip, under runner.transport.attach. */
-export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number) {
+export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number, runner?: Record<string, unknown>) {
   const spans: Array<{ name: string; parentName: string; startedAtMs: number; endedAtMs: number }> = [];
   const add = (name: string, startedAtMs?: number, endedAtMs?: number) => {
     if (startedAtMs !== undefined && endedAtMs !== undefined && endedAtMs >= startedAtMs)
@@ -205,6 +205,13 @@ export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt
   };
   add("send", timing.queuedAt, timing.sentAt);
   add("runner_reply", timing.sentAt, timing.firstFrameAt);
+  // The Runner's own phases (durations only), placed inside its reply with the network time split evenly.
+  const phases = ["save", "ackSave", "restore", "attach", "open"].map(key => [key, runner?.[`${key}Ms`]] as const)
+    .filter((phase): phase is readonly [string, number] => typeof phase[1] === "number" && Number.isFinite(phase[1]) && phase[1] >= 0);
+  if (phases.length && timing.sentAt !== undefined && timing.firstFrameAt !== undefined) {
+    let at = timing.sentAt + Math.max(0, timing.firstFrameAt - timing.sentAt - phases.reduce((sum, [, ms]) => sum + ms, 0)) / 2;
+    for (const [key, ms] of phases) add(`runner_${key.replace("ackSave", "ack_save")}`, at, (at += ms));
+  }
   for (const flush of timing.flushes) add("checkpoint_flush", flush.startedAt, flush.endedAt);
   add("result", timing.firstFrameAt, timing.resultAt);
   add("observe", timing.resultAt, completedAt);

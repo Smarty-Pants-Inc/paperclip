@@ -6427,15 +6427,28 @@ impl CommandExecutor for CodexCommandExecutor {
         } else {
             None
         };
+        // A run.attach that asks for performance reports where its Runner time went.
+        let mut attach_timing = (command.command_type == "run.attach"
+            && command.payload.pointer("/paperclipNextAuthority/performance").and_then(Value::as_bool) == Some(true))
+        .then(|| (std::time::Instant::now(), serde_json::Map::new()));
+        let mut lap = |name: &str| {
+            if let Some((at, timing)) = attach_timing.as_mut() {
+                timing.insert(name.to_owned(), json!(at.elapsed().as_secs_f64() * 1000.0));
+                *at = std::time::Instant::now();
+            }
+        };
         let outcome = (|| {
             self.save_before_provider_writes(false)?;
+            lap("saveMs");
             if command.command_type != "semantic_tool.result" {
                 // A tool result saves the state itself before its reply, and
                 // that save carries the trimmed queue. Every other command
                 // starts from a saved queue with no acknowledged event in it.
                 self.save_acknowledged_events()?;
             }
+            lap("ackSaveMs");
             self.restore()?;
+            lap("restoreMs");
             if self.awaiting_new_run_attach
                 && !matches!(
                     command.command_type.as_str(),
@@ -6486,7 +6499,9 @@ impl CommandExecutor for CodexCommandExecutor {
                         } else {
                             self.attach_run(&command.payload)?
                         };
+                    lap("attachMs");
                     let mut execution = self.open_session()?;
+                    lap("openMs");
                     if !expired.is_empty() {
                         execution.events.push((
                             "harness.diagnostic".to_owned(),
@@ -6539,6 +6554,12 @@ impl CommandExecutor for CodexCommandExecutor {
                 }))),
             }
         })();
+        let outcome = outcome.map(|mut execution| {
+            if let (Some((_, timing)), Some(result)) = (attach_timing.take(), execution.result.as_object_mut()) {
+                result.insert("timing".to_owned(), Value::Object(timing));
+            }
+            execution
+        });
         self.startup_command = None;
         self.startup_terminal_result_ids = None;
         outcome

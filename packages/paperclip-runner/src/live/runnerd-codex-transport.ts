@@ -5575,6 +5575,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         paperclipNextAuthority: { identity: desired, connection,
           ...(this.options.acpxCandidateAdmission?.agent === "kimi"
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
+          // Ask the Runner for its phase timings. It rides the authority boundary, outside the run's template.
+          ...(this.options.recordAttachTiming ? { performance: true } : {}),
         },
       };
       if (this.options.recordAttachTiming) core.timeCommand(commandId);
@@ -5595,7 +5597,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         throw new Error("native_runner_prp_run_rotation_failed");
       }
       const roundTrip = this.options.recordAttachTiming ? core.commandTiming(commandId) : null;
-      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now())); } catch { /* Diagnostics only. */ }
+      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now(), record(record(attached.result).result).timing as Record<string, unknown> | undefined)); } catch { /* Diagnostics only. */ }
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
