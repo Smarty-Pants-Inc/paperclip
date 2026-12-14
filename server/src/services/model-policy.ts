@@ -17,8 +17,8 @@ import { HttpError, unprocessable } from "../errors.js";
  * point, and an agent listed on more than one row is refused. Otherwise by the agent's server-bound role: the
  * row whose `v2_roles` include it and whose `v2_points` include the point. An agent and role on no row are
  * refused, never defaulted. A pick is admitted when the row allows it and it meets the floors, or when an
- * unexpired recorded exception for that agent (at import, its exact package key), role or the row's class names
- * exactly that model and level, links its approval (an http or https URL) and meets the floors. Both values must
+ * unexpired recorded exception for that agent (at import, `import:` and its package key), role or the row's
+ * class names exactly that model and level, links its approval (an http or https URL) and meets the floors. Both values must
  * be named; nothing is inherited.
  */
 export type ModelPolicyPoint = "hire" | "task_create" | "task_reassign";
@@ -176,14 +176,15 @@ function matchingException(policy: ModelPolicy, row: Row, subjects: string[], mo
 export function assertModelPolicy(policy: ModelPolicy, request: {
   point: ModelPolicyPoint; role: string | null | undefined; agentId?: string | null; model: unknown; thinking: unknown; now?: Date;
   adapterModelId?: boolean; thinkingField?: string;
-  /** An import hire's package agent key (the agent has no id yet). It matches an exception for that exact key
-   * only: a key that names any row's class or role is not an agent's own key and is ignored. */
+  /** An import hire's package agent key (the agent has no id yet). It adds the one subject `import:KEY`, which
+   * matches an exception for that exact subject only; a subject that names any row's class or role is ignored. */
   packageKey?: string | null;
 }): void {
   const role = named(request.role) ? request.role.trim() : "";
   const agentId = named(request.agentId) ? request.agentId.trim() : "";
-  const packageKey = named(request.packageKey) && !policy.rows.some(entry =>
-    [entry.class, ...entry.v1_roles, ...entry.v2_roles].includes(request.packageKey!)) ? request.packageKey : "";
+  const importSubject = named(request.packageKey) ? `import:${request.packageKey}` : "";
+  const packageKey = importSubject && !policy.rows.some(entry =>
+    [entry.class, ...entry.v1_roles, ...entry.v2_roles].includes(importSubject)) ? importSubject : "";
   // The agent first (an existing agent named in v2_agents), then its role at this point.
   const agentRows = agentId ? policy.rows.filter(entry => entry.v2_agents.includes(agentId)) : [];
   const row = agentRows.length === 1 ? agentRows[0]
