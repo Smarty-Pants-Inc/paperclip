@@ -12479,10 +12479,14 @@ async function completeRetiredRemoteRunnerStop(input: Parameters<typeof executeP
   const target = input.runnerExecutionTarget;
   const sandbox = target?.kind === "remote" && target.transport === "sandbox" ? target : null;
   const runner = sandbox && !sandbox.runnerTask ? sandbox.runner : undefined;
-  const incarnation = retired.incarnation
-    ?? (runner && sandbox ? await retiredRunnerIncarnationFromMarker(runner, sandbox.remoteCwd, input.execution, retired) : null);
-  const evidence = await stopRetiredRemoteRunner({ runner, retired: incarnation === retired.incarnation ? retired : { ...retired, incarnation },
-    sandboxRestartKey: sandboxProcessRestartKey(target), sandboxLeaseAcquisition: sandbox?.sandboxLeaseAcquisition });
+  const stopInput = { runner, sandboxRestartKey: sandboxProcessRestartKey(target), sandboxLeaseAcquisition: sandbox?.sandboxLeaseAcquisition };
+  // The sandbox restart and replacement proofs come first; only a retirement with
+  // no incarnation that they cannot settle reads the sandbox's identity marker.
+  let evidence = await stopRetiredRemoteRunner({ ...stopInput, retired });
+  if (!evidence && !retired.incarnation && runner && sandbox) {
+    const incarnation = await retiredRunnerIncarnationFromMarker(runner, sandbox.remoteCwd, input.execution, retired);
+    if (incarnation) evidence = await stopRetiredRemoteRunner({ ...stopInput, retired: { ...retired, incarnation } });
+  }
   if (!evidence) {
     await input.onLog?.("stderr", "[paperclip-runner] retired runner stop is not proven; recovery waits\n").catch(() => undefined);
     throw new NativeRetiredRunnerStopPendingError(new Date(Date.now() + REMOTE_CONTROLLER_LEASE_MS));
