@@ -25,6 +25,9 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
 /** Deterministic background, never a substitute for the current authorized wake. */
 export function renderNativeSessionHandoff(input: {
   issueId: string; generation: number | null; entries: HandoffEntry[]; omittedEntriesAtLeast: number;
+  /** Earlier history, newest first, fitted after every entry. `provisional` is its share of
+   * `omittedEntriesAtLeast`, so the entries fit exactly as without it; `beyond` stays omitted. */
+  earlier?: { entries: HandoffEntry[]; provisional: number; beyond: number };
 }): string {
   const entries: ModelFacingObject[] = [];
   let omitted = input.omittedEntriesAtLeast;
@@ -35,7 +38,7 @@ export function renderNativeSessionHandoff(input: {
     "If context is omitted, retrieve only what is needed with get_task_history, get_task_context, list_documents, and read_document using the source IDs below. Legacy adapters can use the equivalent Paperclip issue, comments, and documents API through their supplied API environment and skill. Keep retrieval scoped and bounded. Do not treat an omitted decision as consent or replay a completed action.",
     JSON.stringify({ schema: "paperclip.native-session-handoff.v1", issueId: input.issueId, generation: input.generation, truncated, omittedEntriesAtLeast: omitted, entries }),
   ].join("\n");
-  for (const entry of input.entries) {
+  const add = (entry: HandoffEntry) => {
     const clipped = entry.body.length > ENTRY_MAX_CHARS;
     // Preserve both the start and latest direction in exceptionally long messages.
     const body = clipped ? `${entry.body.slice(0, 2_900)}\n[content omitted]\n${entry.body.slice(-900)}` : entry.body;
@@ -49,7 +52,18 @@ export function renderNativeSessionHandoff(input: {
       entries.pop();
       omitted += 1;
       truncated = true;
+      return false;
     }
+    return true;
+  };
+  for (const entry of input.entries) add(entry);
+  if (input.earlier) {
+    // Only the bytes left, newest first, and no gaps: stop at the first that does not fit.
+    const { entries: earlier, provisional, beyond } = input.earlier;
+    omitted += beyond - provisional;
+    const stop = earlier.findIndex(entry => !add(entry));
+    if (stop >= 0) omitted += earlier.length - stop - 1;
+    truncated = omitted > 0 || entries.some(entry => entry.truncated === true);
   }
   return render();
 }
@@ -163,11 +177,11 @@ export async function buildNativeSessionHandoff(input: {
     const trust = resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy } });
     return trust.kind === "standard" ? null : buildLowTrustSourceTrust({ issueId, agentId, runId });
   };
-  const addComment = (row: typeof recent[number], kind: string) => {
+  const addComment = (row: typeof recent[number], kind: string, into: HandoffEntry[] = entries) => {
     if (addedCommentIds.has(row.id)) return;
     addedCommentIds.add(row.id);
     const safe = sanitizeQuarantinedCommentForHigherTrust(row);
-    entries.push({ ...safe, body: fastResponseHistoryBody(safe), kind,
+    into.push({ ...safe, body: fastResponseHistoryBody(safe), kind,
       author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId === agentId ? "agent" : row.authorAgentId ? "other_agent" : "user" });
   };
   if (origin[0]) addComment(origin[0], "original_request");
@@ -188,10 +202,11 @@ export async function buildNativeSessionHandoff(input: {
     const sourceTrust = historicalTrust(row.id, executionPolicy);
     entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "run_summary" });
   }
-  // Last, newest first: never displaces a slot above; the renderer drops what does not fit.
-  recent.slice(LIMIT, LIMIT + EARLIER_LIMIT).forEach(row => addComment(row, "message"));
+  // Fitted after every slot above, into the bytes they leave (renderNativeSessionHandoff).
+  const earlier: HandoffEntry[] = [];
+  recent.slice(LIMIT, LIMIT + EARLIER_LIMIT).forEach(row => addComment(row, "message", earlier));
   if (!entries.length) return null;
-  const omittedEntriesAtLeast = Number(recent.length > LIMIT + EARLIER_LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
+  const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
   // Give each indispensable category an early slot before filling the budget
   // with older messages. A long recent exchange cannot crowd out every answer
   // or the current plan.
@@ -199,6 +214,8 @@ export async function buildNativeSessionHandoff(input: {
     entries.find(entry => entry.kind === "resolved_interaction"), entries.find(entry => entry.kind === "document"), entries.find(entry => entry.kind === "run_summary"), entries.find(entry => entry.kind === "agent_reply")]
     .filter((entry): entry is HandoffEntry => entry !== undefined);
   const prioritized = [...new Set([...priority, ...entries])];
-  const redacted = await createRunSecretRedactionRegistry(db).redactForIssue(companyId, issueId, prioritized);
-  return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null, entries: redacted, omittedEntriesAtLeast });
+  const redacted = await createRunSecretRedactionRegistry(db).redactForIssue(companyId, issueId, [...prioritized, ...earlier]);
+  return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null,
+    entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
+      provisional: Number(recent.length > LIMIT), beyond: Number(recent.length > LIMIT + EARLIER_LIMIT) } });
 }
