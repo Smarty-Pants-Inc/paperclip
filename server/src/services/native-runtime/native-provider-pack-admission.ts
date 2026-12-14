@@ -208,6 +208,11 @@ export const nativeProviderPackAdmissionFailureCode = postgresErrorCode;
  * retried; a stale claim still returns false and other errors still throw.
  */
 export async function recordNativeProviderPackAdmission(db: Db, input: AdmissionInput): Promise<boolean> {
+  // Pi has no OpenCode artifact capture to request a fenced wait. Its own
+  // checkpoint can still hold the coordinator when session admission arrives.
+  if (!input.waitForClaim && admitted.get(input.session)?.proxy.schema === piSchema) {
+    input = { ...input, waitForClaim: true };
+  }
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await recordNativeProviderPackAdmissionOnce(db, input);
