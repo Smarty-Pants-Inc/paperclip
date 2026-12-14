@@ -7,6 +7,7 @@ import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notif
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
+import { notifyIssueRecovery } from "../issue-recovery-notifications.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
@@ -197,8 +198,12 @@ async function withBudgetStopDelivery<T>(db: Db, work: () => Promise<T>): Promis
 }
 
 /** `preservePauseDeferred`: the stop comes from a pause, which keeps the
- * messages it deferred for delivery once the pause lifts. */
-export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string };
+ * messages it deferred for delivery once the pause lifts.
+ * `releaseChatMessagesFor`: agents whose reporting chain this stop breaks
+ * (reports under a terminated agent). A person's chat message to one of them
+ * is owed again, not consumed: the chat outbox holds it with its reason and
+ * sends it once the chain is repaired. */
+export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string; releaseChatMessagesFor?: string[] };
 
 /** Cancellation shares executor ownership and delegates lifecycle and admission effects. */
 
@@ -2031,6 +2036,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId),
       )).returning({ id: agentWakeupRequests.id });
+      const releaseFor = options.releaseChatMessagesFor?.filter(id => uniqueAgentIds.includes(id)) ?? [];
+      if (releaseFor.length && cancelled.length) {
+        // As for a daily limit (queue.ts releaseConversationCommentsForDailyCap):
+        // the message keeps no receipt, so the chat outbox owes it again.
+        const released = await tx.update(agentWakeupRequests).set({
+          idempotencyKey: null,
+          payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb)
+            || jsonb_build_object('releasedConversationCommentKey', ${agentWakeupRequests.idempotencyKey})`,
+        }).where(and(
+          inArray(agentWakeupRequests.id, cancelled.map(row => row.id)),
+          inArray(agentWakeupRequests.agentId, releaseFor),
+          sql`${agentWakeupRequests.idempotencyKey} like 'conversation-comment:%'`,
+        )).returning({ companyId: agentWakeupRequests.companyId });
+        for (const companyId of new Set(released.map(row => row.companyId))) {
+          await notifyIssueRecovery(tx, { companyId });
+        }
+      }
       return cancelled.length;
     });
   }

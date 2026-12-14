@@ -6571,6 +6571,8 @@ export function agentRoutes(
       cancellation = await heartbeat.cancelInvocationsForAgents(
         [id, ...invalidOrgChainDescendantIds],
         AGENT_TERMINATED_STOP_REASON,
+        // The reports' chain can be repaired; their chat messages stay owed.
+        { releaseChatMessagesFor: invalidOrgChainDescendantIds },
       );
     } catch (error) {
       // The retirement stands; the manager's record says why the stop did not complete.

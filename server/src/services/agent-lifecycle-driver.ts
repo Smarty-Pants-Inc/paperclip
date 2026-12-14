@@ -95,6 +95,8 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
         }
         const blocker = await heartbeat.agentInvocationStopBlocker(ids, reason,
           { preservePauseDeferred: agent.lifecycleState === "pausing",
+            // The reports' chain can be repaired; their chat messages stay owed.
+            ...(agent.lifecycleState !== "pausing" && reason === AGENT_LIFECYCLE_STOP_REASON ? { releaseChatMessagesFor: ids.slice(1) } : {}),
             ...(agent.lifecycleOperation?.id ? { trigger: `lifecycle:${agent.lifecycleOperation.id}` } : {}) });
         if (blocker) return { pending: blocker };
       }

@@ -5338,8 +5338,8 @@ export function heartbeatService(
     cancelActiveForAgent: (agentId: string, reason?: string) =>
       cancelActiveForAgentInternal(agentId, reason, "agent_paused"),
 
-    cancelInvocationsForAgents: (agentIds: string[], reason: string) =>
-      cancelInvocationsForAgentsInternal(agentIds, reason),
+    cancelInvocationsForAgents: (agentIds: string[], reason: string, options?: StopInvocationOptions) =>
+      cancelInvocationsForAgentsInternal(agentIds, reason, options),
 
     cancelBudgetScopeWork,
 

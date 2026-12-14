@@ -110,6 +110,11 @@ if (command.action === "hold") {
   await comment("Turn started before feature disable.");
   await new Promise((resolve) => setTimeout(resolve, 3000));
   await comment("Active turn settled after feature disable.");
+} else if (command.action === "slow") {
+  // A turn that runs long enough to be paused or cut, then ends by itself.
+  await comment("Slow turn started.");
+  await new Promise((resolve) => setTimeout(resolve, command.ms ?? 20000));
+  await comment("Slow turn finished.");
 } else if (command.action === "project" || command.action === "handoff") {
   try {
     const args = {
