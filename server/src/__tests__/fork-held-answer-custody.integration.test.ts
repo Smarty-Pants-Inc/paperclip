@@ -8,7 +8,8 @@ import {
   agents, agentWakeupRequests as wakes, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs,
   issueComments, issueQuestionResponseDeliveries as deliveries, issues, issueThreadInteractions, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
-import type { AskUserQuestionsInteraction } from "@paperclipai/shared";
+import { questionSetToAskUserQuestionsPayload, type AskUserQuestionsInteraction } from "@paperclipai/shared";
+import type { PaperclipQuestionResponse, PaperclipQuestionSet } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createFreshIssueRunStore } from "../modules/wake-queue/adapters/postgres.js";
 import { createQueuedCommentSteeringAdapter, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
@@ -586,23 +587,39 @@ describe("Stop-held question answers", () => {
 
 describe("an answer to the live source run's own question", () => {
   it("stays reserved while its native input request is only queued, never delivered and never a wake", async () => {
-    const companyId = id(), issueId = id(), agentId = id(), userId = id(), interactionId = id(), runId = id();
+    const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
+    const { parseSavedQuestionInteractionAnswers } = await import("../services/question-interaction-answers.js");
+    const companyId = id(), issueId = id(), agentId = id(), userId = id(), runId = id();
     await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "QUEUED", issuePrefix: "QUEUED", defaultResponsibleUserId: userId });
     await db.insert(agents).values({ id: agentId, companyId, name: "Runner", role: "engineer", status: "running", adapterType: "paperclip_runner" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId });
     await db.insert(runs).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
       driverKind: "codex", status: "running", startedAt: new Date(), contextSnapshot: { issueId } });
-    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, id: interactionId, createdByAgentId: agentId,
-      kind: "ask_user_questions", status: "answered", sourceRunId: runId, resolvedByUserId: userId, resolvedAt: new Date(),
-      payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
-      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: "QUINCE" }], summaryMarkdown: "Which word? QUINCE" } }).returning();
-    await db.insert(deliveries).values(questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction));
-    // The Runner took the answer into its pending input request but has not yet reported the provider reading it.
-    const outcome = await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db),
-      resolveNativeQuestion: async () => "queued" as const }).deliver(interactionId);
+    // The live run's own input request, in the Runner's question-set contract, saved as the task's card.
+    const questionSet: PaperclipQuestionSet = { schema: "paperclip.question_set.v1",
+      questions: [{ id: "word", prompt: "Which word?", required: true, answerMode: "text" }] };
+    const cards = issueThreadInteractionService(db);
+    const card = await cards.create({ id: issueId, companyId }, { kind: "ask_user_questions", continuationPolicy: "wake_assignee",
+      sourceRunId: runId, payload: { ...questionSetToAskUserQuestionsPayload(questionSet), questionSet, runtimeRequestId: id() } },
+    { agentId, runId });
+    const answered = await cards.answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id,
+      { answers: [{ questionId: "word", optionIds: [], otherText: "QUINCE" }] }, { userId });
+    expect(answered.kind).toBe("ask_user_questions");
+    // The only stand-in: the live run's Runner command target. Like the real resolver it answers the Runner's input
+    // request with the response the question-set contract defines, and reports that the command was queued.
+    const resolved: PaperclipQuestionResponse[] = [];
+    const resolveNativeQuestion = async (interaction: AskUserQuestionsInteraction):
+      ReturnType<typeof deliverNativeQuestionResponse> => {
+      resolved.push(parseSavedQuestionInteractionAnswers(interaction.payload.questionSet!, interaction.result!.answers,
+        interaction.payload.questions));
+      return "queued";
+    };
+    const outcome = await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db), resolveNativeQuestion })
+      .deliver(card.id);
+    expect(JSON.stringify(resolved)).toContain("QUINCE");
     expect(outcome).toMatchObject({ status: "reserved", mode: "steered", targetRunId: runId });
-    expect((await db.select().from(deliveries).where(eq(deliveries.interactionId, interactionId)))[0])
+    expect((await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id)))[0])
       .toMatchObject({ status: "reserved", deliveryMode: "steered", targetRunId: runId });
     expect(await db.select().from(wakes).where(eq(wakes.companyId, companyId))).toEqual([]);
   });
