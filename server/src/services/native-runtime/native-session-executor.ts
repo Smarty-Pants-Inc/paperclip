@@ -12610,7 +12610,9 @@ async function executePaperclipNativeSessionAttempt(
     replayPortablePreparation
       ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
       : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
-  const identityRedactor = createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY);
+  // Snapshots and warm checkpoints use the identity redactor; it masks protected text too.
+  const identityRedactor = attachRunOutputRedactor(input.execution.binding.runId,
+    createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY));
   const outputRedactor = attachRunOutputRedactor(input.execution.binding.runId,
     createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY, input.outputSecrets));
   const redactIdentityText = (text: string) => redactSensitiveText(

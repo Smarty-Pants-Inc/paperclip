@@ -12,15 +12,16 @@ import { parseObject } from "../adapters/utils.js";
  * The registry holds the text in memory only. It is keyed by run id. Every
  * output redactor that a run creates attaches here, and any text registered for
  * that run, before or after the redactor attaches, joins that redactor's
- * values. After a restart, the caller registers the text again from its
- * receipt.
+ * in-memory identity values: masked in every field (refs included), never
+ * added to the secret sources that run preparation persists. After a restart,
+ * the caller registers the text again from its receipt.
  *
  * Masking is by exact value. Forms shorter than the redactor's 8-character
  * floor are not masked. A short key or path that the run echoes counts as
  * the run's own output (A12 reports it).
  */
 
-export type ProtectedTextSink = { addSecretValues(values: readonly string[]): void };
+export type ProtectedTextSink = { addProtectedValues(texts: readonly string[]): void };
 
 const MAX_ESCAPE_DEPTH = 3;
 const forms = new Map<string, string[]>();
@@ -53,7 +54,7 @@ export function registerRunProtectedText(runId: string, texts: readonly string[]
   const added = protectedTextForms(texts.filter((text) => typeof text === "string" && text.length > 0));
   if (added.length === 0) return;
   forms.set(runId, [...new Set([...(forms.get(runId) ?? []), ...added])]);
-  for (const ref of sinks.get(runId) ?? []) ref.deref()?.addSecretValues(added);
+  for (const ref of sinks.get(runId) ?? []) ref.deref()?.addProtectedValues(added);
 }
 
 /** Attach one of the run's output redactors. Safe to call for every run: nothing is held once the redactor is gone. */
@@ -64,7 +65,7 @@ export function attachRunOutputRedactor<T extends ProtectedTextSink>(runId: stri
   sinks.set(runId, set);
   collected.register(redactor, { runId, ref });
   const existing = forms.get(runId);
-  if (existing?.length) redactor.addSecretValues(existing);
+  if (existing?.length) redactor.addProtectedValues(existing);
   return redactor;
 }
 

@@ -75,6 +75,17 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       secretSources.splice(0, secretSources.length, ...new Set([...secretSources, ...secrets.filter(Boolean)]));
       secretValues.splice(0, secretValues.length, ...secretOutputForms(secretSources));
     },
+    /**
+     * Text the run received that readers of its task must not see. It joins the in-memory
+     * `values`, never `secretSources` (which run preparation persists), and like the identity
+     * material it is masked in every field, protocol fields such as `ref` included.
+     */
+    addProtectedValues(texts: readonly string[]) {
+      const added = secretOutputForms(texts).filter((form) => !values.includes(form));
+      if (added.length === 0) return;
+      values.push(...added);
+      values.sort((a, b) => b.length - a.length);
+    },
     redact<T>(value: T, key?: string): T {
       return redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key);
     },
