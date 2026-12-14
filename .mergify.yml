@@ -1,8 +1,8 @@
 # Merge queue for the fix-line branch only. Its checks are commit statuses posted for each PR head.
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 #
-# Every rule, the revert one too, requires a passing review on the PR's head before it lands: `review`,
-# or the Paperclip Review check on a PR labelled v2-review. A pending or missing review holds the PR.
+# Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
+# labelled v2-review also needs the Paperclip Review check to pass. A pending or missing review holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 queue_rules:
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
@@ -21,14 +21,11 @@ queue_rules:
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
-      # A revert lands on the review gate's verdict too (Paperclip Review's, when labelled v2-review).
+      # A revert lands on the review gate's verdict too (and Paperclip Review's, when labelled v2-review).
+      - check-success = review
       - or:
-          - and:
-              - -label = v2-review
-              - check-success = review
-          - and:
-              - label = v2-review
-              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+          - -label = v2-review
+          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
   - name: fix-line-solo
     max_checks_retries: 1
@@ -47,14 +44,11 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # A PR labelled v2-review is decided by the Paperclip Review check instead of `review`.
+      # A PR labelled v2-review also needs the Paperclip Review check, in addition to `review`.
+      - check-success = review
       - or:
-          - and:
-              - -label = v2-review
-              - check-success = review
-          - and:
-              - label = v2-review
-              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+          - -label = v2-review
+          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
   - name: fix-line-full
     max_checks_retries: 1
@@ -76,14 +70,11 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # A PR labelled v2-review is decided by the Paperclip Review check instead of `review`.
+      # A PR labelled v2-review also needs the Paperclip Review check, in addition to `review`.
+      - check-success = review
       - or:
-          - and:
-              - -label = v2-review
-              - check-success = review
-          - and:
-              - label = v2-review
-              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+          - -label = v2-review
+          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
     # build it again; the after-landing line-check covers the merged line.
     merge_conditions: []
@@ -104,15 +95,12 @@ queue_rules:
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
       # Every landing needs the review gate's final verdict on its exact head, not just no failure:
-      # one PR merged 6 minutes before its verdict. A PR labelled v2-review is decided by the
-      # Paperclip Review check instead, which must pass on the PR's head as well.
+      # one PR merged 6 minutes before its verdict. A PR labelled v2-review also needs the
+      # Paperclip Review check to pass on its head.
+      - check-success = review
       - or:
-          - and:
-              - -label = v2-review
-              - check-success = review
-          - and:
-              - label = v2-review
-              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+          - -label = v2-review
+          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
 priority_rules:
   - name: revert
