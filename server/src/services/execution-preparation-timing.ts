@@ -192,7 +192,8 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  */
 export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
-const MIN_RECORDED_PHASE_MS = 50;
+// MEASUREMENT BUILD ONLY (speed-livereply-1 L0b, #22134): record every preparation step, not only those over 50 ms.
+const MIN_RECORDED_PHASE_MS = 0;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
 const MAX_RECORDED_RUNS = 256;
 /**
