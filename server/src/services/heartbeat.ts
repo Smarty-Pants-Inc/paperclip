@@ -1,4 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
+import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
@@ -351,6 +352,7 @@ import {
   settleCancelledLegacyPreparation,
 } from "./legacy-execution-recovery.js";
 import { resumePauseInterruptedWork, resumeTurnStoppedRun } from "./issue-tree-resume.js";
+import { resumeAgentPauseTurnStops } from "./agent-pause-resume.js";
 import {
   adapterExecutionControls,
   createAdapterExecutionControl,
@@ -1153,6 +1155,7 @@ export function heartbeatService(
   } = createHeartbeatRecovery(db, {
     pluginWorkerManager: options.pluginWorkerManager,
     resumeTurnStoppedRun: (runId) => resumeTurnStoppedRun(db, runId, enqueueWakeup),
+    resumeAgentPauseTurnStop: (run) => resumeAgentPauseTurnStops(db, run, enqueueWakeup),
     enterShutdown: () => {
       shutdownInProgress = true;
       if (crossProcessWorkEnabled()) heartbeatQueue.stopPluginWorkerRedispatch();
@@ -2656,11 +2659,20 @@ export function heartbeatService(
         context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
       }
       const wakeCommentId = deriveCommentId(context, null);
+      const modelCorrection = issueId && context.wakeReason === "task_retry"
+        ? await timePreparation("issue_context", () => readRunPiChatModelCorrection(db, { run, issueId }))
+        : null;
+      if (modelCorrection && (!issueContext || issueContext.conversationUserId !== modelCorrection.actorId ||
+          issueContext.conversationAgentId !== agent.id || issueContext.assigneeAgentId !== agent.id ||
+          issueContext.conversationSessionGeneration !== modelCorrection.sessionGeneration ||
+          agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc")) {
+        throw conflict("The chat or its provider changed before Retry could start.");
+      }
       let issueAssigneeOverrides =
         issueContext && issueContext.assigneeAgentId === agent.id
-          ? parseIssueAssigneeAdapterOverrides(
-              normalizePiIssueModelSelection(agent, issueContext.assigneeAdapterOverrides),
-            )
+          ? parseIssueAssigneeAdapterOverrides(normalizePiIssueModelSelection(agent, modelCorrection
+              ? applyPiChatModelCorrection(issueContext.assigneeAdapterOverrides, modelCorrection.resolvedModel, modelCorrection.effort)
+              : issueContext.assigneeAdapterOverrides))
           : null;
       validatePiRunSelection(agent, issueAssigneeOverrides);
       const experimentalInstanceSettings =
@@ -3115,7 +3127,7 @@ export function heartbeatService(
           explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
         environment: workspaceSelection,
         services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral },
-        onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values]; },
+        onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values, ...identityRedactor.protectedValues]; },
         onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
         onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
         onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
@@ -3131,6 +3143,7 @@ export function heartbeatService(
       readFailureReportSecrets = () => [
         ...resolvedFailureSecrets,
         ...identityRedactor.values,
+        ...identityRedactor.protectedValues,
         ...collectRunFailureSecretValues(runtimeConfig.env, secretKeys),
       ];
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
@@ -4186,6 +4199,10 @@ export function heartbeatService(
               ? err.original.message
               : String(err.original ?? "");
           const waitingForRetainedOwner = retryMessage === NATIVE_RETAINED_OWNER_WAIT;
+          // The same wait code also carries a retired Runner whose exit is not yet
+          // proven; say which, so the run log does not blame a controller lease.
+          const waitingForRetiredRunnerStop = waitingForRetainedOwner && err.original instanceof Error
+            && err.original.name === "NativeRetiredRunnerStopPendingError";
           const retryReasonCode = waitingForRetainedOwner ? NATIVE_RETAINED_OWNER_WAIT : /native_finalization_missing/i.test(
             retryMessage,
           )
@@ -4206,7 +4223,8 @@ export function heartbeatService(
             stream: "system",
             level: "warn",
             message:
-              waitingForRetainedOwner ? "native continuation waiting for the retained controller lease"
+              waitingForRetiredRunnerStop ? "native continuation waiting to confirm the previous runner process stopped"
+                : waitingForRetainedOwner ? "native continuation waiting for the retained controller lease"
                 : retryReasonCode === "semantic_result_missing"
                 ? "provider turn completed without a semantic result; same-run disposition recovery persisted"
                 : "native session transport interrupted; same-run resume persisted",
@@ -4732,6 +4750,11 @@ export function heartbeatService(
           await resumeTurnStoppedRun(db, latestRun.id, enqueueWakeup)
             .catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after a released pause"));
         }
+        // The same for an agent Pause: a Resume that came while this run finished restarts its work now.
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && latestRun.resultJson?.pauseTurnStop) {
+          await resumeAgentPauseTurnStops(db, { companyId: latestRun.companyId, agentId: latestRun.agentId, runId: latestRun.id },
+            enqueueWakeup).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after an agent Resume"));
+        }
         if (latestRun?.status === "cancelled" && !nativeDispatchStarted && !nativeOwnershipHeld &&
             (latestRun.runtimeMode === "native" ||
               parseObject(latestRun.resultJson?.startupCancellation).beforeNativeSelection === true)) {
@@ -5074,7 +5097,12 @@ export function heartbeatService(
       }),
     registerNativeResultCommitWork: (
       coordinator: Parameters<ReturnType<typeof nativeResultCommitWork>["register"]>[0], canRun: () => boolean,
-    ) => nativeResultCommitWork(db).register(coordinator,
+    ) => nativeResultCommitWork(db, undefined, async run => {
+      await finalizeAgentStatus(run.agentId, run.status as "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted")
+        .catch(err => logger.warn({ err, runId: run.id }, "agent status settlement after a result commit deferred"));
+      await releaseIssueExecutionAndPromote(run)
+        .catch(err => logger.warn({ err, runId: run.id }, "queued messages after a result commit deferred to the stranded sweep"));
+    }).register(coordinator,
       () => canRun() && readTaskDrain(new Date()) === null,
       async () => {
         const state = await getSchedulingSuppression(true);
@@ -5250,6 +5278,10 @@ export function heartbeatService(
     resumeQueuedRunsAfterDrain,
 
     resumeFreshQueuedRunsAtStartup,
+
+    /** After an agent's Resume: restart the work its Pause stopped mid-turn (agent-pause-resume.ts). */
+    resumeAgentPauseTurnStops: (companyId: string, agentId: string) =>
+      resumeAgentPauseTurnStops(db, { companyId, agentId }, enqueueWakeup),
 
     resumeQueuedRunsForAgent: async (companyId: string, agentId: string) => {
       const agent = await getAgent(agentId);

@@ -222,6 +222,19 @@ function previousInterruptionStartedAt(recoveryHistory: ReadonlyArray<RecoveryCl
   return null;
 }
 
+/** When the first reattach claim that waited on this retirement was made, if any. The
+ * history keeps 20 entries (appendBoundedRecoveryHistory), about 20 min at the 60 s claim
+ * lease, so the oldest kept waiting claim still reaches the 15 min interruption deadline. */
+function firstRetiredRunnerWaitAt(recoveryHistory: ReadonlyArray<unknown>, commandId: string): number | null {
+  for (const value of recoveryHistory) {
+    const entry = value && typeof value === "object" ? value as Record<string, unknown> : null;
+    if (entry?.disposition !== "reattach_remote_runner" || entry.retiredRunnerCommandId !== commandId) continue;
+    const at = typeof entry.at === "string" ? Date.parse(entry.at) : NaN;
+    if (Number.isFinite(at)) return at;
+  }
+  return null;
+}
+
 function previousNoProgressRestarts(recoveryHistory: ReadonlyArray<RecoveryClaimProgressEntry>): number {
   for (let index = recoveryHistory.length - 1; index >= 0; index -= 1) {
     const entry = recoveryHistory[index];
@@ -1989,13 +2002,24 @@ export async function claimNativeRestartRecoveries(input: {
       // proven, waits until a controller stops that Runner. Such a claim is not a restart without
       // progress: it keeps its attempt and restarts the interruption clock instead of running it
       // down, so the run stays recoverable rather than failing with the Runner left alive.
+      // That wait is bounded, for reattach claims only: it is timed from the first claim that
+      // already waited on this retirement (so every retirement gets at least one stop proof
+      // first), and once that wait reaches the interruption deadline the clock runs from it and
+      // the deadline ends the run, so a retirement nothing can prove never loops forever.
+      const retiredRunnerWaitStartedAt = runnerRetirement !== null && !runnerRetirement.stopEvidence
+        && classification.claimKind === "reattach_remote_runner"
+        ? firstRetiredRunnerWaitAt(row.coordinator.recoveryHistory, runnerRetirement.commandId) : null;
+      const retiredRunnerWaitExpired = retiredRunnerWaitStartedAt !== null
+        && now.getTime() - retiredRunnerWaitStartedAt >= NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS;
       const retiredRunnerWait = runnerRetirement !== null && !runnerRetirement.stopEvidence
-        && classification.claimKind === "reattach_remote_runner";
+        && classification.claimKind === "reattach_remote_runner" && !retiredRunnerWaitExpired;
       const restartCredit = retiredRunnerWait
         ? { keepsAttempt: true, noProgressRestarts: previousNoProgressRestarts(row.coordinator.recoveryHistory) }
         : progressRestartCredit;
       const resumeKeepsAttempt = restartCredit.keepsAttempt;
-      const interruptionStartedAt = retiredRunnerWait ? now.getTime() : progressInterruptionStartedAt;
+      const interruptionStartedAt = retiredRunnerWait ? now.getTime()
+        : retiredRunnerWaitExpired ? Math.min(retiredRunnerWaitStartedAt!, progressInterruptionStartedAt)
+          : progressInterruptionStartedAt;
       const interruptionExpired = now.getTime() - interruptionStartedAt >= NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS;
       if (stopCleanup && classification.claimKind !== "reattach_remote_runner") {
         return { kind: "blocked", runId: row.run.id, reason: "native_stop_requires_existing_remote_session" } as const;

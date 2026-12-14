@@ -1,8 +1,8 @@
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
-import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
+import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type ActivityEvent, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
-import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
+import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
@@ -2031,7 +2031,19 @@ function invalidateActivityQueries(
           return !!context?.issueRefs.has(entityId) &&
             (context.conversation ? action === "issue.updated" : nativeStatusDecision);
         })();
+      // A steer's receipt carries its own row ids: the queued message moves into the reply on arrival.
+      const steeredActivityId = action === "issue.queued_comment_steered" ? readString(payload.steeredActivityId) : null;
+      const steeredAt = readString(payload.steeredAt);
+      const steeredCommentId = readString(payload.commentInputId) ?? readString(details?.commentId);
+      const steeredTargetRunId = readString(payload.steeredTargetRunId);
       for (const ref of issueRefs) {
+        if (steeredActivityId && steeredAt && steeredCommentId && steeredTargetRunId) {
+          mergeLiveIssueActivity(queryClient, ref, {
+            id: steeredActivityId, companyId, actorType: (actorType ?? "system") as ActivityEvent["actorType"],
+            actorId: actorId ?? "", action: "issue.queued_comment_steered", entityType: "issue", entityId, agentId: null, runId: null,
+            details: { commentId: steeredCommentId, targetRunId: steeredTargetRunId }, createdAt: steeredAt as unknown as Date,
+          });
+        }
         const invalidationOptions =
           selfCommentActivity ||
           visibleIssueAgentActivity ||

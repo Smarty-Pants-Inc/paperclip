@@ -26,6 +26,11 @@ import {
   type GitHubReviewCheckRun,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
+import {
+  GitHubReleaseHeadOwned,
+  githubReleaseHeadGuard,
+  githubReleasePcrEdges,
+} from "./chat-channels/github/release-ledger.js";
 
 export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
@@ -112,6 +117,20 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           .where(eq(chatActions.id, id));
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
+        // A head claimed by another open PR refuses this PR's check writes.
+        const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
+          repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha });
+        if (!guard.allowed) {
+          await lease.commit(async tx => {
+            await tx.update(chatActions).set({ status: "processed",
+              result: { code: "head_owned_by_other_pr", owner: guard.owner }, updatedAt: new Date() })
+              .where(eq(chatActions.id, id));
+          });
+          return;
+        }
+        const releaseEdges = githubReleasePcrEdges(db, { companyId: action.companyId, endpointId: action.endpointId,
+          repositoryId: event.repositoryId, repository: event.repository, pullNumber: event.pullNumber },
+          event.headSha, `check:${id}:${fresh.updatedAt.getTime()}`);
         try {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
@@ -213,6 +232,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             const updateCheck =
               check &&
               !(check.status === "completed" && status !== "completed");
+            await releaseEdges.intent(lease.commit);
             const posted = await request<{ id: number; html_url: string }>(
               updateCheck ? `/check-runs/${check.id}` : "/check-runs",
               {
@@ -233,6 +253,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
               },
             );
+            await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
             if (review)
               await lease.commit(async (tx) => {
                 await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
@@ -277,7 +298,17 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               .where(eq(chatActions.id, id));
           });
         } catch (error) {
+          // A check write that may have landed leaves its intent unresolved.
+          await releaseEdges.unknown(lease.commit, error).catch(() => {});
           if (error instanceof GitHubPublicationLeaseLost || !canContinue()) return;
+          if (error instanceof GitHubReleaseHeadOwned) {
+            await lease.commit(async tx => {
+              await tx.update(chatActions).set({ status: "processed",
+                result: { code: "head_owned_by_other_pr", owner: error.owner }, updatedAt: new Date() })
+                .where(eq(chatActions.id, id));
+            });
+            return;
+          }
           attempts++;
           await lease.commit(async (tx) => {
             await tx

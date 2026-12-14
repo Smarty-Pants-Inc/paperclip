@@ -1,5 +1,5 @@
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
-import { type ThreadScrollAnchor, threadScrollAnchorDelta } from "./scroll-anchor";
+import { type ThreadScrollAnchor, findThreadScrollAnchorDelta } from "./scroll-anchor";
 import { createContext, useContext } from "react";
 
 export const TaskChatScrollNavigation = createContext<{ key: string; restore: boolean; hash: string } | null>(null);
@@ -53,10 +53,8 @@ export function useTaskChatScrollNavigation() {
         // A saved pixel offset goes stale when rotation changes text wrapping.
         // Bottom-follow needs no row measurements, even across navigation.
         if (saved.followBottom) return Math.max(0, root.scrollHeight - root.clientHeight);
-        if (saved.anchor && [...root.querySelectorAll<HTMLElement>("[data-thread-anchor]")].some((row) => row.dataset.threadAnchor === saved.anchor?.id)) {
-          return scrollTop + threadScrollAnchorDelta(root, saved.anchor, viewportTop);
-        }
-        return saved.top;
+        const delta = findThreadScrollAnchorDelta(root, saved.anchor, viewportTop);
+        return delta === null ? saved.top : scrollTop + delta;
       }
       if (navigation.hash) {
         const id = taskChatHashAnchor(navigation.hash);
