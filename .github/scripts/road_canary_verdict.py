@@ -22,6 +22,11 @@ _PASS_DESCRIPTION = re.compile(
 )
 _NAMED_FAILURE_REASON = re.compile(r"[a-z0-9-]{1,48}")
 _QUARANTINE_NOTICES = re.compile(r"(?:; [a-z0-9-]+: quarantined \(#[1-9][0-9]*\), not run)+\Z")
+# The gate's contract: a take it could not verify is a harness error, never a verdict
+# (journey-gate.sh never retries a take). A held REFUSE head can therefore end in this
+# report-only success when the live TEST pilot mistypes the nonce or runs late.
+_HARNESS_ERROR = "report-only: harness error (not a journey verdict)"
+INCONCLUSIVE = "named journey take was a harness error (inconclusive, not a verdict)"
 _NO_JOURNEY_ADVISORY = "report-only: no journey named (not a journey verdict)"
 _RETIRED_ADVISORY = "report-only: no journey named (counted)"
 _PAGE_SIZE = 100
@@ -118,6 +123,8 @@ def _poll(api, role, number, sha, started_at, deadline, *, refuse_journey):
     description = _QUARANTINE_NOTICES.sub("", description)
     policy = None
     if role == "refuse":
+        if state == "success" and description.startswith(_HARNESS_ERROR):
+            raise RuntimeError(INCONCLUSIVE)
         marker = f"Named journey {refuse_journey} failed on head: "
         if (state != "failure" or not description.startswith(marker)
                 or not _NAMED_FAILURE_REASON.fullmatch(description[len(marker):])):
@@ -141,7 +148,7 @@ def _poll(api, role, number, sha, started_at, deadline, *, refuse_journey):
     return status_id, policy
 
 
-def verify(api, refreshed, started_at, *, refuse_journey):
+def verify(api, refreshed, started_at, *, refuse_journey, roles=tuple(_ROLE_BRANCHES)):
     """Return ({role: status ID}, {role: safe failure}, advisory policy or None).
 
     All three roles share a 95-minute budget from refresh start. The verifier
@@ -151,7 +158,7 @@ def verify(api, refreshed, started_at, *, refuse_journey):
     deadline = time.monotonic() + _TIMEOUT_SECONDS - elapsed
     verdicts, failures, waiting = {}, {}, {}
     policy = None
-    for role in _ROLE_BRANCHES:
+    for role in roles:
         if role == "refuse" and (
             not isinstance(refuse_journey, str) or not refuse_journey.strip()
         ):
@@ -195,8 +202,8 @@ def verify(api, refreshed, started_at, *, refuse_journey):
                 time.sleep(delay)
     # A fixture may move, lose its hold, or get a new status while the other
     # fixtures are still running. Recheck the newest immutable status IDs last.
-    if verdicts.keys() == _ROLE_BRANCHES.keys():
-        for role in _ROLE_BRANCHES:
+    if verdicts.keys() == set(roles):
+        for role in roles:
             number, sha = refreshed[role]
             try:
                 _check_pr(api, role, number, sha, deadline)
@@ -214,6 +221,6 @@ def verify(api, refreshed, started_at, *, refuse_journey):
                 del verdicts[role]
     if "advisory" not in verdicts:
         policy = None
-    verdicts = {role: verdicts[role] for role in _ROLE_BRANCHES if role in verdicts}
-    failures = {role: failures[role] for role in _ROLE_BRANCHES if role in failures}
+    verdicts = {role: verdicts[role] for role in roles if role in verdicts}
+    failures = {role: failures[role] for role in roles if role in failures}
     return verdicts, failures, policy

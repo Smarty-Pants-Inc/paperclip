@@ -41,13 +41,62 @@ jobs:
       contents: read
       pull-requests: read
       statuses: read
+    outputs:
+      retry: ${{ steps.verify.outputs.retry }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - name: Require the expected verdict on each new head
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
           REFRESH_RECEIPT: ${{ needs.refresh.outputs.receipt }}
+          CANARY_RETRY_INCONCLUSIVE: "true"
+        run: python3 -B .github/scripts/road_canary.py verify
+
+  # The gate never retries a take, so a lone REFUSE harness error is inconclusive.
+  # Re-run only that fixture once, on a new head; a second one fails the canary.
+  refresh-retry:
+    needs: verify
+    if: ${{ !cancelled() && needs.verify.outputs.retry == 'refuse' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      receipt: ${{ steps.refresh.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Advance the held REFUSE fixture again
+        id: refresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANARY_ROLES: refuse
+        run: python3 -B .github/scripts/road_canary.py refresh
+
+  verify-retry:
+    needs: refresh-retry
+    if: ${{ !cancelled() && needs.refresh-retry.outputs.receipt != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Require the named refusal on the fresh REFUSE head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REFRESH_RECEIPT: ${{ needs.refresh-retry.outputs.receipt }}
+          CANARY_ROLES: refuse
         run: python3 -B .github/scripts/road_canary.py verify

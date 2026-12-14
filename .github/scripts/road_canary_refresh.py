@@ -101,7 +101,7 @@ def _refresh_one(api, number, branch, tip, message):
     return number, new_sha
 
 
-def refresh(api, run_key, fixtures):
+def refresh(api, run_key, fixtures, roles=tuple(_BRANCHES)):
     """Return (pinned tip or None, refreshed roles, failed roles).
 
     api takes repository-relative paths. The caller supplies run_key as
@@ -109,17 +109,18 @@ def refresh(api, run_key, fixtures):
     fixtures as a trusted allowlist of role to (PR number, exact branch).
     """
     if not isinstance(run_key, str) or not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run_key):
-        return None, {}, dict.fromkeys(_BRANCHES, "invalid GitHub run key")
+        return None, {}, dict.fromkeys(roles, "invalid GitHub run key")
     try:
         tip = _read_ref(api, _BASE)
     except RuntimeError as exc:
-        return None, {}, dict.fromkeys(_BRANCHES, str(exc))
+        return None, {}, dict.fromkeys(roles, str(exc))
     except (KeyError, TypeError):
-        return None, {}, dict.fromkeys(_BRANCHES, "invalid fix-line ref response")
+        return None, {}, dict.fromkeys(roles, "invalid fix-line ref response")
 
     run_id, attempt = run_key.split("-")
     refreshed, failures = {}, {}
-    for role, branch in _BRANCHES.items():
+    for role in roles:
+        branch = _BRANCHES[role]
         target = fixtures.get(role)
         if target is None:
             failures[role] = "fixture not configured"
