@@ -50,9 +50,19 @@ export function nativeImmediateObjectiveSource(input: {
 }
 
 /** The same source operation produces both the requirement and its provenance. */
+/**
+ * An agent chat message is the agent's request as sent. A one-line message is
+ * trimmed; a message of several lines keeps its first line's indentation (a
+ * pasted indented block), and only blank edge lines and trailing whitespace go.
+ */
+export function trimChatRequest(request: string): string {
+  const lines = request.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
+  return lines.includes("\n") ? lines : lines.trim();
+}
+
 export function nativeCompletionRequestsWithSources(
   comments: readonly CompletionComment[],
-  options: { requiredFullWakeCommentCount?: number } = {},
+  options: { requiredFullWakeCommentCount?: number; chat?: boolean } = {},
 ): { requests: string[]; sources: Array<NativeCompletionSource | null> } {
   if (Number.isSafeInteger(options.requiredFullWakeCommentCount) && (options.requiredFullWakeCommentCount ?? 0) > 0) {
     return { requests: [
@@ -60,7 +70,7 @@ export function nativeCompletionRequestsWithSources(
     ], sources: [null] };
   }
   const entries = comments.flatMap((comment, index) => {
-    const body = comment.body.trim();
+    const body = options.chat ? trimChatRequest(comment.body) : comment.body.trim();
     if (body) return [{ request: body, source: comment.id ? nativeCompletionSource("comment", comment.id, body) : null }];
     // A file-only message has an independent inspection requirement.
     return comment.attachments?.length
@@ -97,15 +107,15 @@ export function buildNativeCompletionContract(
     readonly humanResponseId?: string | null;
   } = {},
 ): StrictCompletionContractInput {
+  const conversation = isConversation(issue);
   const immediateRequests = (
     options.immediateRequests ??
     (options.immediateRequest == null ? [] : [options.immediateRequest])
   )
-    .map((request) => request.trim())
+    .map((request) => conversation ? trimChatRequest(request) : request.trim())
     .filter((request) => request.length > 0);
   const humanResponseId = options.humanResponseId?.trim();
   const hasFollowUp = immediateRequests.length > 0 || Boolean(humanResponseId);
-  const conversation = isConversation(issue);
   const requirement = (request: string) => conversation
     ? `Address this request in the current authorized conversation response: ${request}`
     : request;

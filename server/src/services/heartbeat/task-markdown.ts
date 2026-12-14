@@ -11,6 +11,18 @@ import { GOALS_INTERVIEW_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDIN
 export const NATIVE_PLAN_REVIEW_DIRECTIVE =
   "Paperclip asks the user to approve the plan once it is saved as this task's Plan document (key \"plan\"), so do not open your own approval or confirmation card for it.";
 
+/**
+ * An agent chat message is the agent's prompt, shown as sent. A one-line
+ * message is trimmed; a message of several lines keeps its first line's own
+ * indentation (a pasted indented block), and only blank leading lines and
+ * trailing whitespace go. Other comments keep `trim()`.
+ */
+function trimWakeCommentBody(body: string, chat: boolean): string {
+  if (!chat) return body.trim();
+  const lines = body.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
+  return lines.includes("\n") ? lines : lines.trim();
+}
+
 export function buildPaperclipTaskMarkdown(input: {
   companyPrefix?: string | null;
   onboardingChat?: boolean;
@@ -134,11 +146,11 @@ export function buildPaperclipTaskMarkdown(input: {
       (comment) =>
         comment.body.trim().length > 0 || Boolean(comment.attachments?.length),
     )
-    .map((comment) => ({ ...comment, body: comment.body.trim() }));
+    .map((comment) => ({ ...comment, body: trimWakeCommentBody(comment.body, Boolean(input.issue?.conversationAgentId)) }));
   const wakeComment =
     wakeComments.at(-1) ??
     (input.wakeComment?.body.trim()
-      ? { ...input.wakeComment, body: input.wakeComment.body.trim() }
+      ? { ...input.wakeComment, body: trimWakeCommentBody(input.wakeComment.body, Boolean(input.issue?.conversationAgentId)) }
       : null);
   const effectiveWakeComments =
     wakeComments.length > 0 ? wakeComments : wakeComment ? [wakeComment] : [];

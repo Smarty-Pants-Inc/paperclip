@@ -62,6 +62,7 @@ import {
   nativeImmediateObjectiveSource,
   nativeToolContractFingerprintForTarget,
   prepareNativeSessionBootstrapPersistence,
+  trimChatRequest,
   prepareNativeWorkspaceSync,
   type NativeRestartRecoveryClaim,
   rebindNativeSessionCheckpoint,
@@ -416,6 +417,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             ? [safeWakeCommentContext]
             : [],
         {
+          chat: isConversation(issueRef),
           requiredFullWakeCommentCount:
             paperclipWakePayload?.fallbackFetchNeeded === true &&
             CHAT_PROVIDERS.some(
@@ -449,14 +451,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           .map((comment) => comment.id)
           .filter((id): id is string => typeof id === "string" && id.length > 0),
       );
+      const latestRequestText = latestRequest && (isConversation(issueRef) ? trimChatRequest(latestRequest) : latestRequest.trim());
       if (
         latestRequest &&
+        latestRequestText &&
         !wakeCommentIds.has(latestComment!.id) &&
         !requests.some(
-          (request) => request === latestRequest.trim(),
+          (request) => request === latestRequestText,
         )
       ) {
-        requests.push(latestRequest.trim());
+        requests.push(latestRequestText);
         sources.push(nativeCompletionSource("comment", latestComment!.id, latestRequest));
       }
       return { requests: requests.length > 0 ? requests : undefined, sources };

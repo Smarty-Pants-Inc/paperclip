@@ -39,11 +39,8 @@ export const PLAIN_TEXT_LOAD_TAG = "paperclip-plain-text-load";
 
 const NODE_SYNTAX = /(!?)\[([^\]\n]*)\]\(([^()\s]+)(?: "([^"\n]*)")?\)/g;
 
-/**
- * Inline nodes for `text`: text, a line break per newline, a chip for internal
- * mention syntax and, when `images` is set, an image node for image syntax.
- */
-function $plainTextNodes(text: string, images: boolean): LexicalNode[] {
+/** Inline nodes for `text`: text, a line break per newline, a chip for internal mention syntax, an image for image syntax. */
+function $plainTextNodes(text: string): LexicalNode[] {
   const nodes: LexicalNode[] = [];
   for (const [index, line] of text.split("\n").entries()) {
     if (index > 0) nodes.push($createLineBreakNode());
@@ -51,7 +48,7 @@ function $plainTextNodes(text: string, images: boolean): LexicalNode[] {
     for (const match of line.matchAll(NODE_SYNTAX)) {
       const [whole, bang, label, href, title] = match;
       const image = bang === "!";
-      if (image ? !images : !label || title !== undefined || !parseMentionChipHref(href)) continue;
+      if (!image && (!label || title !== undefined || !parseMentionChipHref(href))) continue;
       const start = match.index ?? 0;
       if (start > last) nodes.push($createTextNode(line.slice(last, start)));
       nodes.push(image
@@ -68,13 +65,13 @@ function $plainTextNodes(text: string, images: boolean): LexicalNode[] {
 export function $loadPlainText(text: string) {
   const root = $getRoot();
   root.clear();
-  root.append($createParagraphNode().append(...$plainTextNodes(text, true)));
+  root.append($createParagraphNode().append(...$plainTextNodes(text)));
 }
 
-/** Insert `text` at the selection as typed; internal mention syntax becomes a chip. */
+/** Insert `text` at the selection as typed; internal mention syntax becomes a chip and image syntax an image. */
 function $insertPlainText(selection: RangeSelection, text: string) {
-  const nodes = $plainTextNodes(text, false);
-  if (nodes.some((node) => $isLinkNode(node))) selection.insertNodes(nodes);
+  const nodes = $plainTextNodes(text);
+  if (nodes.some((node) => $isLinkNode(node) || $isImageNode(node))) selection.insertNodes(nodes);
   else selection.insertRawText(text);
 }
 
@@ -170,13 +167,20 @@ export const plainTextEditorPlugin = realmPlugin<PlainTextEditorParams>({
         params?.onEditor(editor);
         const unregister = mergeRegister(
           // Formatting has no plain-text form: Ctrl+B and Ctrl+I type the Markdown
-          // markers around the selection (or a pair with the caret inside); the
-          // other formats do nothing.
+          // markers around the selection, or both markers with the caret between
+          // them; pressed again just before the closing marker, the caret steps
+          // past it. The other formats do nothing.
           editor.registerCommand(FORMAT_TEXT_COMMAND, (format) => {
             const marker = FORMAT_MARKERS[format];
             const selection = $visibleSelection(editor);
             if (!marker || !selection) return true;
             if (selection.isCollapsed()) {
+              // Pressed again just before the closing marker: step past it.
+              const at = selection.anchor;
+              if (at.type === "text" && at.getNode().getTextContent().startsWith(marker, at.offset)) {
+                at.getNode().select(at.offset + marker.length, at.offset + marker.length);
+                return true;
+              }
               selection.insertText(marker + marker);
               const caret = selection.anchor;
               if (caret.type === "text") caret.getNode().select(caret.offset - marker.length, caret.offset - marker.length);
@@ -186,7 +190,7 @@ export const plainTextEditorPlugin = realmPlugin<PlainTextEditorParams>({
             return true;
           }, COMMAND_PRIORITY_CRITICAL),
           // Paste inserts the plain-text flavour as it is (line endings made
-          // `\n`); internal mention syntax becomes a chip. Files go elsewhere.
+          // `\n`); chip and image syntax become a chip or an image. Files go elsewhere.
           editor.registerCommand(PASTE_COMMAND, (event) => {
             const data = event instanceof ClipboardEvent ? event.clipboardData : null;
             if (!data || Array.from(data.types).includes("Files")) return false;
@@ -196,7 +200,7 @@ export const plainTextEditorPlugin = realmPlugin<PlainTextEditorParams>({
             event.preventDefault();
             return true;
           }, COMMAND_PRIORITY_CRITICAL),
-          // Copy and cut carry the chips' stored syntax, so a moved chip stays a chip.
+          // Copy and cut carry the stored syntax of chips and images, so a moved one stays one.
           editor.registerCommand(COPY_COMMAND, (event) => copySelection(editor, event, false), COMMAND_PRIORITY_CRITICAL),
           editor.registerCommand(CUT_COMMAND, (event) => copySelection(editor, event, true), COMMAND_PRIORITY_CRITICAL),
           // A new line is a line break, as in the stored text, not a paragraph.
