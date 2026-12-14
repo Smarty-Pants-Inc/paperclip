@@ -226,4 +226,89 @@ describeEmbeddedPostgres("chat channels: github review-return read", () => {
       where company_id = ${x.ids.companyId} and consumer_type = 'tool_connection'`) as unknown as Array<{ config_path: string }>;
     expect(audited.map((row) => row.config_path)).toEqual(expect.arrayContaining(["credentials.appId", "credentials.privateKey", "credentials.installationId"]));
   });
+
+  it("tags each of its transactions and sends only allowlisted statements bound to this read's own ids", async () => {
+    // Request-correlated trace at the driver: every statement the read sends, with its connection and bound
+    // values, split into transactions per connection. Each transaction must open with this read's tag, and
+    // each statement after it must be an allowlisted shape for that phase carrying only permitted values.
+    const x = await readFixture();
+    const returnId = randomUUID();
+    const [connection] = await db.execute(sql`select credential_secret_refs from tool_connections
+      where id = ${x.bound.connectionId}`) as unknown as Array<{ credential_secret_refs: Array<{ configPath: string; secretId: string }> }>;
+    const mintPaths = ["credentials.appId", "credentials.privateKey", "credentials.installationId"];
+    const mintSecretIds = connection!.credential_secret_refs.filter((ref) => mintPaths.includes(ref.configPath)).map((ref) => ref.secretId);
+    expect(mintSecretIds).toHaveLength(3);
+    const client = (db as unknown as { $client: { options: { debug?: unknown } } }).$client;
+    const statements: Array<{ connection: number; query: string; params: unknown[] }> = [];
+    const previous = client.options.debug;
+    client.options.debug = (id: number, query: string, params: unknown[]) => { statements.push({ connection: id, query, params: [...(params ?? [])] }); };
+    try {
+      expect((await githubReviewReturnRead(db, x.input({ returnId }), x.f.providerFetch)).outcome).toBe("ok");
+    } finally {
+      client.options.debug = previous;
+    }
+
+    type Transaction = { connection: number; statements: Array<{ query: string; params: unknown[] }> };
+    const open = new Map<number, Transaction>();
+    const transactions: Transaction[] = [];
+    const outside: string[] = [];
+    for (const statement of statements) {
+      const verb = statement.query.trim().toLowerCase();
+      if (verb === "begin") { open.set(statement.connection, { connection: statement.connection, statements: [] }); continue; }
+      const current = open.get(statement.connection);
+      if (verb === "commit" || verb === "rollback") {
+        if (current) transactions.push(current);
+        open.delete(statement.connection);
+        continue;
+      }
+      if (current) current.statements.push(statement);
+      else outside.push(statement.query);
+    }
+    expect(outside, "statements sent outside a transaction").toEqual([]);
+    expect(open.size, "transactions left open").toBe(0);
+
+    // Phases, in order: resolve the mint secrets, re-read before the POST, then one fence per GET.
+    const tags = transactions.map((t) => t.statements[0]);
+    for (const tag of tags) expect(tag?.query).toBe("select set_config($1, $2, true)");
+    expect(tags.map((tag) => tag?.params)).toEqual([
+      ["paperclip.review_return", `${returnId}/mint`],
+      ["paperclip.review_return", `${returnId}/mint`],
+      ["paperclip.review_return", `${returnId}/freshness`],
+      ["paperclip.review_return", `${returnId}/freshness`],
+    ]);
+
+    const shape = (query: string) => {
+      const insert = /^insert into "([a-z_]+)"/i.exec(query.trim());
+      if (insert) return `insert ${insert[1]}`;
+      const from = /^select\b[\s\S]*?\bfrom "([a-z_]+)"/i.exec(query.trim());
+      return from ? `select ${from[1]}` : query.trim().slice(0, 40);
+    };
+    const authority = ["select chat_endpoints", "select company_secrets", "select chat_endpoint_resources", "select chat_github_configurations"];
+    const secretResolution = ["select company_secrets", "select company_secret_bindings", "select company_secret_versions", "insert secret_access_events"];
+    const allowed = [[...authority, ...secretResolution], authority, authority, authority];
+    transactions.forEach((transaction, index) => {
+      const shapes = transaction.statements.slice(1).map((s) => shape(s.query));
+      expect(shapes.filter((s) => !allowed[index]!.includes(s)), `phase ${index}: statements outside the allowlist`).toEqual([]);
+      expect(shapes.slice(0, authority.length), `phase ${index}: the bound authority is read first`).toEqual(authority);
+    });
+    // The secret resolution happens once, for exactly the three mint secrets, each audited once.
+    const audits = transactions.flatMap((t) => t.statements).filter((s) => shape(s.query) === "insert secret_access_events");
+    expect(audits).toHaveLength(3);
+    expect(transactions[0]!.statements.filter((s) => shape(s.query) === "select company_secret_versions")).toHaveLength(3);
+
+    // Bound values: only this read's ids, the three mint secrets, and fixed literals. No token, key or other id.
+    const ids = new Set([x.ids.companyId, x.ids.endpointId, x.ids.resourceId, x.bound.connectionId, ...mintSecretIds]);
+    const literals = new Set(["paperclip.review_return", `${returnId}/mint`, `${returnId}/freshness`, "github", "repository",
+      "tool_connection", "company", "local_encrypted", "system", "success", ...mintPaths]);
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const stray = transactions.flatMap((t) => t.statements).flatMap((s) => s.params.map((value) => ({ value, query: shape(s.query) })))
+      .filter(({ value }) => {
+        if (value === null || value === undefined) return false;
+        const text = String(value);
+        if (uuid.test(text)) return !ids.has(text);
+        if (/^[0-9]+$/.test(text)) return false;
+        return !literals.has(text);
+      });
+    expect(stray, "bound values outside this read's own ids and literals").toEqual([]);
+  });
 });
