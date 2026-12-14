@@ -65,6 +65,11 @@ export class PaperclipRunnerTransportError extends Error {
   }
 }
 
+/** The listener a sandbox Runner opens for this run's provider ingress. It needs no provider call. */
+export function runnerIngressListenRoute(runId: string) {
+  return { listenAddress: "0.0.0.0" as const, listenPort: PAPERCLIP_RUNNER_INGRESS_PORT, listenPath: connectPath(runId) };
+}
+
 function connectPath(runId: string): string {
   if (!runId || runId.includes("/") || runId.includes("?") || runId.includes("#")) {
     throw new PaperclipRunnerTransportError(
@@ -152,19 +157,13 @@ export async function resolvePaperclipRunnerTransport(input: {
         "The sandbox runner ingress provider is unavailable for this lease.",
       );
     }
-    const path = connectPath(input.runId);
+    const route = runnerIngressListenRoute(input.runId);
     const ingress = await getRunnerIngressEndpoint({
       leaseId: input.target.leaseId,
-      port: PAPERCLIP_RUNNER_INGRESS_PORT,
-      path,
+      port: route.listenPort,
+      path: route.listenPath,
     });
-    return {
-      mode: "provider_ingress",
-      listenAddress: "0.0.0.0",
-      listenPort: PAPERCLIP_RUNNER_INGRESS_PORT,
-      listenPath: path,
-      ingress,
-    };
+    return { mode: "provider_ingress", ...route, ingress };
   }
 
   if (input.runnerPublicUrl) {
