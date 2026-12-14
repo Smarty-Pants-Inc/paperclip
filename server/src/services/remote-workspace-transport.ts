@@ -958,7 +958,7 @@ async function captureSandboxWorkspaceArchive(input: {
     const mountOf=async()=>{const real=await fs.realpath(root);let found;for(const line of (await fs.readFile('/proc/self/mountinfo','utf8')).split('\n')){
      const f=line.split(' '),sep=f.indexOf('-'),point=(f[4]??'').replace(/\\([0-7]{3})/g,(_,o)=>String.fromCharCode(parseInt(o,8)));
      if(sep>4&&(real===point||real.startsWith(point==='/'?'/':point+'/'))&&(!found||point.length>=found.point.length))found={point,type:f[sep+1]};}return found;};
-    const fuse=mount=>/^fuse(?:\.|$)/.test(mount?.type??''),mounted=await mountOf().catch(()=>null);
+    const fuse=mount=>/^fuse(?:blk|\.|$)/.test(mount?.type??''),mounted=await mountOf().catch(()=>null);
     try{captured=await run();}catch(error){
      if(!fuse(mounted)||!/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw error;
      const started=Date.now();
