@@ -920,6 +920,46 @@ export function resolveHeartbeatSchedulingSuppression(
   return { suppressed: false, reason: null };
 }
 
+/** The issue values a live-reply fence expects after this run (#22134, LR-WIRE-2): what preparation
+ * read, except the columns this run itself wrote, verified against what it wrote. Null when any column moved
+ * for another reason: the entry then keeps no stamp and the next message takes the full path. */
+async function expectedIssueAfterOwnWrites(db: Db, input: {
+  companyId: string; issueId: string; prepared: Partial<Record<PreparedIssueKey, unknown>>;
+  ownWorkspaceId: string | null; ownResponsibleUserId: string | null;
+}): Promise<{ values: Partial<Record<PreparedIssueKey, unknown>>; ownWrites: boolean } | null> {
+  const [after] = await db.select({
+    assigneeAdapterOverrides: issues.assigneeAdapterOverrides, executionWorkspaceSettings: issues.executionWorkspaceSettings,
+    executionPolicy: issues.executionPolicy, workspaceSelection: issues.workspaceSelection,
+    executionWorkspacePreference: issues.executionWorkspacePreference, executionWorkspaceId: issues.executionWorkspaceId,
+    projectId: issues.projectId, projectWorkspaceId: issues.projectWorkspaceId, assigneeAgentId: issues.assigneeAgentId,
+    conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+    conversationSessionGeneration: issues.conversationSessionGeneration, responsibleUserId: issues.responsibleUserId,
+    workMode: issues.workMode, originKind: issues.originKind, originId: issues.originId, originRunId: issues.originRunId,
+  }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
+  if (!after) return null;
+  const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const prepared = input.prepared;
+  // This run's first workspace binding writes the id, and with it the preference and the settings' mode only.
+  const ownBinding = (prepared.executionWorkspaceId ?? null) === null && input.ownWorkspaceId !== null
+    && after.executionWorkspaceId === input.ownWorkspaceId;
+  const values: Partial<Record<PreparedIssueKey, unknown>> = { ...prepared };
+  let ownWrites = false;
+  for (const key of Object.keys(after) as Array<keyof typeof after>) {
+    if (!Object.hasOwn(prepared, key) || same(prepared[key], after[key])) continue;
+    const settingsModeOnly = key === "executionWorkspaceSettings" && same(
+      { ...parseObject(prepared[key]), mode: null }, { ...parseObject(after[key]), mode: null });
+    const own = ownBinding && (key === "executionWorkspaceId" || key === "executionWorkspacePreference" || settingsModeOnly)
+      || (key === "responsibleUserId" && (prepared[key] ?? null) === null && input.ownResponsibleUserId !== null
+        && after[key] === input.ownResponsibleUserId);
+    if (!own) return null;
+    values[key] = after[key];
+    ownWrites = true;
+  }
+  // The issue part may differ from admission only when every column it covers is compared here.
+  if (ownWrites && (Object.keys(after) as Array<keyof typeof after>).some(key => !Object.hasOwn(values, key))) return null;
+  return { values, ownWrites };
+}
+
 export function heartbeatService(
   db: Db,
   options: HeartbeatServiceOptions = {},
@@ -4051,16 +4091,23 @@ export function heartbeatService(
           if (!(await pending.probed)) await timePreparation("github_launchers", pending.restage);
           githubLaunchersPending = undefined;
         }
-        // STAMP-2 fence, run by the executor at this run's successful warm release: kept only when the issue
-        // values this preparation resolved still hold, the saved task session names this run (its own
-        // publication, LR-WIRE-2), and every other part equals the admission read.
+        // STAMP-2 fence, run by the executor at this run's successful warm release (LR-WIRE-2). The expected
+        // issue values are the ones preparation read, plus only this run's verified own writes: its first
+        // workspace binding and its responsible-person initialization. The stamp is kept only when every
+        // issue column still holds those values, the saved task session names this run (its own publication),
+        // and every other part equals the admission read.
         const fencedIssueId = liveIssueId, fenceAdmission = admissionStamp, fencePrepared = preparedIssue;
+        const ownWorkspaceId = persistedExecutionWorkspace?.id ?? null, ownResponsibleUserId = responsibleUserId;
         const liveReply = fencedIssueId && fenceAdmission !== null && fencePrepared ? {
           resolveConfigurationStamp: async () => {
+            const expected = await expectedIssueAfterOwnWrites(db, { companyId: run.companyId, issueId: fencedIssueId,
+              prepared: fencePrepared, ownWorkspaceId, ownResponsibleUserId });
+            if (!expected) return null;
             const fence = await readNativeConfigurationStamp(db, { companyId: run.companyId, agentId: run.agentId,
-              issueId: fencedIssueId, preparedIssue: fencePrepared, priorRunId: run.id });
+              issueId: fencedIssueId, preparedIssue: expected.values, priorRunId: run.id });
+            const allowed = expected.ownWrites ? ["taskSession", "issue"] : ["taskSession"];
             return fence !== null && changedNativeConfigurationStampParts(fenceAdmission, fence)
-              .every(part => part === "taskSession") ? fence : null;
+              .every(part => allowed.includes(part)) ? fence : null;
           },
         } : undefined;
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {
