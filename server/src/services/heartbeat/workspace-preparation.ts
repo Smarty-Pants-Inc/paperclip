@@ -1,4 +1,5 @@
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch, remoteRecoveryAllocationTerminated } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import { shouldResetTaskSessionForWake } from "./run-state.js";
 import { recordRetiredRunnerSandboxTerminated } from "../native-runtime/native-runner-retirement.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
@@ -176,7 +177,7 @@ export interface HeartbeatWorkspacePreparationInput {
   services: {
     workspaceWorkers?: WorkspaceWorkers;
     envOrchestrator: Pick<ReturnType<typeof environmentRunOrchestrator>, "resolveEnvironment" | "acquireForRun" | "confirmWorkspaceTaskPlacement" | "realizeForRun" | "releaseForRun"
-      | "planPredecessorStop" | "arbitratePredecessorStop">;
+      | "planPredecessorStop" | "arbitratePredecessorStop" | "fencedWarmOwnerBeforeFreshSession">;
     executionWorkspacesSvc: Pick<ReturnType<typeof executionWorkspaceService>, "create" | "update" | "getStoredById" | "bindTaskWorkspace" | "prepareTaskRepositoriesForAdmission" | "assertTaskRepositoryPublicationAllowed" | "prepareConfiguredRepositoryCopy" | "assertTaskRepositoryRecoveryBinding">;
     workspaceOperationsSvc: Pick<ReturnType<typeof workspaceOperationService>, "createRecorder">;
     resolveWorkspaceForRun: WorkspaceResolver["resolveWorkspaceForRun"];
@@ -1751,6 +1752,11 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       // An ordinary acquisition whose newest predecessor stop is still pending
       // chooses its box only after the wrapper arbitrates that stop outside this
       // fence, then resumes here in a fresh one (#22515).
+      if (!workspaceAcquisition && !retainedSandbox && !("reattachRemoteLease" in acquisitionRequest)
+        && shouldResetTaskSessionForWake(run.contextSnapshot)) {
+        const fencedOwnerHold = await envOrchestrator.fencedWarmOwnerBeforeFreshSession?.(acquisitionRequest);
+        if (fencedOwnerHold) throw fencedOwnerHold;
+      }
       const sourceScope = !predecessorStopArbitration && !workspaceAcquisition && !retainedSandbox
         && !("reattachRemoteLease" in acquisitionRequest) ? currentWorkspaceSourceScope() : null;
       const predecessorStop = sourceScope ? await envOrchestrator.planPredecessorStop?.(acquisitionRequest) ?? null : null;

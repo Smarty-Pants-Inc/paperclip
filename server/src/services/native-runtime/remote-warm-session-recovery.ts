@@ -9,6 +9,8 @@ import { readyPortableTaskSource } from "../plugin-task-ownership.js";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { currentProcessProbe, proveOwnerGone } from "../owner-proof.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { warmSessionClosed } from "./foreign-warm-owner.js";
 
 export const WARM_OWNER_RECHECK_MS = 5_000;
 const WARM_OWNER_CLOSE_MARGIN_MS = 2 * 60_000;
@@ -51,6 +53,7 @@ export async function waitForLiveWarmSessionOwner(input: {
     eq(heartbeatRuns.id, input.priorRunId), eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.agentId, binding.agentId))).limit(1);
   const finishedAt = prior?.finishedAt ?? null;
+  if (crossProcessWorkEnabled() && await warmSessionClosed(input.db, binding.companyId, input.priorRunId)) return;
   const retryAt = await liveWarmSessionOwnerRetryAt({ owner, finishedAt,
     idleTimeoutMs: input.execution.session.lifecyclePolicy.idleTimeoutMs ?? null });
   if (!retryAt || !owner.controllerBootId) return;
@@ -231,7 +234,8 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
   if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
-  const liveOwnerRetryAt = await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
+  const liveOwnerRetryAt = crossProcessWorkEnabled() && await warmSessionClosed(input.db, binding.companyId, identity.runId)
+    ? null : await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
     idleTimeoutMs: previous.session?.lifecyclePolicy?.idleTimeoutMs ?? null });
   if (liveOwnerRetryAt) {
     throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });

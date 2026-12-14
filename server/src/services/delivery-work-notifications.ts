@@ -6,6 +6,7 @@ export const DELIVERY_QUEUES = {
   mcpIngressHandoffs: "mcp-ingress-handoffs",
   mcpRevocationIndex: "mcp-revocation-index",
   nativeRuntimeResponses: "native-runtime-responses",
+  nativeWarmOwnerRelease: "native-warm-owner-release",
   nativeCancellation: "native-cancellation",
   nativeSteering: "native-steering",
   nativeAutomaticSteering: "native-automatic-steering",
