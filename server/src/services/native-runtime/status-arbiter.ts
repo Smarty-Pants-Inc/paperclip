@@ -241,6 +241,7 @@ export function arbitrateNativeStatus(input: {
   /** A Plan-mode run settled with no unanswered plan revision to review. */
   planNotProduced?: boolean;
   monitorWaitAuthorized?: boolean;
+  monitorWaitCleared?: boolean;
   caseHandoffAuthorized?: boolean;
   /** The saved timer already admitted another run and this run no longer owns checkout. */
   monitorWaitDispatched?: boolean;
@@ -524,7 +525,8 @@ export function arbitrateNativeStatus(input: {
     input.assessment.continuation?.kind === "response_wake" &&
     input.assessment.hasBlockingRemainingWork;
   const authorizedMonitorWait = input.assessment.reportedDisposition === "yielded" && input.assessment.continuation?.kind === "monitor" &&
-    Boolean(input.monitorWaitAuthorized || input.monitorWaitDispatched || input.monitorWaitSuperseded || input.monitorWaitPreserved);
+    Boolean(input.monitorWaitAuthorized || input.monitorWaitDispatched || input.monitorWaitSuperseded || input.monitorWaitPreserved ||
+      (input.monitorWaitCleared && !input.hasActivePauseHold));
   if (
     input.hasUnresolvedIssueBlockers === true &&
     (["done", "blocked"].includes(input.assessment.reportedDisposition) || unfinishedResponseWait || (input.assessment.continuation?.kind === "monitor" && !authorizedMonitorWait))
@@ -797,6 +799,14 @@ export function arbitrateNativeStatus(input: {
         toStatus: input.publishedExternalReview ? "in_review" : input.priorIssueStatus,
         reasonCode: "scheduled_monitor_waiting", unblockDescriptor: null,
         // The persisted timer owns delivery, never enqueue an immediate wake.
+        effects: [{ kind: "release_checkout" }],
+      };
+    }
+    if (input.monitorWaitCleared && !input.hasActivePauseHold) {
+      return {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        reasonCode: "scheduled_monitor_cleared", unblockDescriptor: null,
         effects: [{ kind: "release_checkout" }],
       };
     }
