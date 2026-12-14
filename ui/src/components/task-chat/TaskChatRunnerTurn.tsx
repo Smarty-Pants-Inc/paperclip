@@ -246,7 +246,7 @@ function TaskChatRunnerReply({ item, anchorId, commentAnchorId, streaming, befor
   return (
     // The answer's own anchor keeps the reader's line when work is drawn above
     // it or the reply moves into another segment of the same turn.
-    <div className="w-full" data-testid="task-chat-final-response" data-thread-anchor={anchorId}>
+    <div className="w-full" data-testid="task-chat-final-response" data-thread-anchor={anchorId} data-thread-anchor-moves="">
       {before}
       <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined}>
         <MarkdownWordStreaming.Provider value={streaming}>

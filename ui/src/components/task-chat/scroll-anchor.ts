@@ -12,10 +12,19 @@ function rowsWithId(scope: Element, id: string) {
     .filter((candidate) => candidate.dataset.threadAnchor === id);
 }
 
+/** A row with this attribute keeps its identity when it moves to another turn. */
+const THREAD_ANCHOR_MOVES_ATTRIBUTE = "data-thread-anchor-moves";
+
+function drawn(row: HTMLElement) {
+  return row.getBoundingClientRect().height > 0;
+}
+
 /**
- * Finds each held row inside the row found for the one that contains it, so
- * two rows that share an ID in different turns are not confused. A row found
- * only elsewhere in the thread is used only when its ID is unique there.
+ * Finds each held row inside the row found for the one that contains it. Work
+ * rows (changed files, tools, timeline rows) are found only there: when one
+ * leaves its container, the container holds instead, as on a full reload.
+ * Only a row marked as moving (an answer) is followed to another container,
+ * and only when exactly one drawn row has its ID.
  */
 function resolveHeldRows(root: Element, anchor: ThreadScrollAnchor | null) {
   const chain: ThreadScrollAnchor[] = [];
@@ -25,10 +34,11 @@ function resolveHeldRows(root: Element, anchor: ThreadScrollAnchor | null) {
   for (const held of chain) {
     let row: HTMLElement | undefined = scope ? rowsWithId(scope, held.id)[0] : undefined;
     if (!row && scope !== root) {
-      const elsewhere = rowsWithId(root, held.id);
-      if (elsewhere.length === 1) row = elsewhere[0];
+      const moved: HTMLElement[] = rowsWithId(root, held.id).filter(drawn);
+      if (moved.length === 1 && moved[0]!.hasAttribute(THREAD_ANCHOR_MOVES_ATTRIBUTE)) row = moved[0];
     }
-    if (row) found.set(held, row);
+    // An answer drawn elsewhere can leave an empty shell: hold its container.
+    if (row && drawn(row)) found.set(held, row);
     scope = row ?? null;
   }
   return found;
