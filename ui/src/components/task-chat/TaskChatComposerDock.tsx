@@ -56,7 +56,6 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     ref={dockRef}
     data-testid={placeholder ? "task-chat-loading-composer" : "task-chat-composer-dock"}
     data-conversation-typography=""
-    data-thread-overlay=""
     inert={concealed || placeholder}
     aria-hidden={concealed || placeholder || undefined}
     className={cn(
