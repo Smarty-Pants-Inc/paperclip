@@ -1,4 +1,5 @@
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -623,6 +624,14 @@ async function reserve(tx: Store, target: Target, userId: string, receiptId: str
     .where(and(scoped(target), owed, eq(delivery.status, "reserved"), eq(delivery.answeringUserId, userId),
       inArray(heartbeatRuns.status, ["failed", "cancelled", "timed_out", "interrupted", "succeeded"]))).for("update", { of: heartbeatRuns });
   for (const { run } of abandoned) await release(tx, run);
+  // An answer a successful turn of this task already read, and replied to, is delivered: never send it again.
+  const read = await tx.update(delivery).set({ status: "delivered", acknowledgedAt: new Date(), updatedAt: new Date() })
+    .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId), sql`exists (select 1
+      from ${issueThreadInteractions} where ${cardScope} and ${consumedInteractionResponseExists(target.companyId, target.issueId)})`))
+    .returning();
+  for (const row of read) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(),
+    error: "The agent already read this answer" }).where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${PERSON_STOP_ANSWER_HOLD}`));
   // A first turn is authorized by its wake. A live steer is authorized by
   // one specific Send within a possibly batched wake: that comment is also
   // the provider's correlation id, never the whole batch.

@@ -24,6 +24,7 @@ import { invalidateNativeReplacementDiscovery, NATIVE_PRE_CLAIM_FAILURE_CODE, re
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
 import { returnQueuedStopInput, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
 import { answerCustody, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
+import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
 
 let database: EmbeddedPostgresTestDatabase;
 let db: Db;
@@ -402,6 +403,21 @@ describe("Stop-held question answers", () => {
     const text = "Use TAMARACK:\n\n    const kept = 1;\n  two  spaces stay\n";
     const f = await stopped("TAMARACK", { text });
     expect(await f.start((await f.send()).id)).toContain(text.trimEnd());
+  });
+
+  it("a held answer that another run of the task already read and replied to is not sent again", async () => {
+    const f = await stopped("PECAN");
+    const readerId = id();
+    await db.insert(runs).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, id: readerId, status: "running",
+      startedAt: new Date(Date.now() - 1_000), contextSnapshot: { issueId: f.issueId } });
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    await recordInteractionResponseRead(db, { companyId: f.companyId, agentId: f.agentId, runId: readerId,
+      issue: { id: f.issueId, companyId: f.companyId, assigneeAgentId: f.agentId }, interactions: [card] });
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId,
+      createdByRunId: readerId, body: "Using PECAN." });
+    await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, readerId));
+    expect(await f.start((await f.send()).id) ?? "").not.toContain("PECAN");
+    expect((await f.delivery()).status).toBe("delivered");
   });
 
   it("13: a fresh handoff does not disclose an unadopted answer", async () => {
