@@ -1297,9 +1297,13 @@ console.log(JSON.stringify(m.method === 'thread/start' ? {{id:m.id,error:{error}
 }
 
 #[test]
+#[cfg(unix)]
 fn pi_rpc_open_and_attach_skip_goal_probe_and_return_post_open_snapshot_fields() {
     let directory = temporary_directory("pi-rpc-skip-goal-and-attach-snapshot");
-    let node = std::process::Command::new("which").arg("node").output().unwrap();
+    let node = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
     assert!(node.status.success());
     let source = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
     let node = directory.join("node");

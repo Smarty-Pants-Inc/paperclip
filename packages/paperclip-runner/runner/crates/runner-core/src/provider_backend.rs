@@ -7999,14 +7999,15 @@ done
     }
 
     #[test]
+    #[cfg(unix)]
     fn cold_pi_rpc_run_attach_persists_only_the_four_startup_fences() {
         let directory = std::env::temp_dir().join(format!(
             "paperclip-pi-attach-saves-{}",
             uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&directory).unwrap();
-        let node = std::process::Command::new("which")
-            .arg("node")
+        let node = std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
             .output()
             .unwrap();
         assert!(node.status.success());
@@ -8094,10 +8095,9 @@ rl.on('line', line => {{
         assert_eq!(attached.result["status"], "resumed");
         assert_eq!(attached.result["driverSessionId"], "pi-thread-saves");
         assert_eq!(attached.result["activeProviderTurnId"], Value::Null);
-        let reloaded: CodexProviderState = serde_json::from_slice(
-            &fs::read(directory.join(CODEX_PROVIDER_STATE_FILE)).unwrap(),
-        )
-        .unwrap();
+        let reloaded: CodexProviderState =
+            serde_json::from_slice(&fs::read(directory.join(CODEX_PROVIDER_STATE_FILE)).unwrap())
+                .unwrap();
         assert_eq!(reloaded.lifecycle, "session_open");
         assert!(reloaded.startup_attempt.is_none());
         assert_eq!(
