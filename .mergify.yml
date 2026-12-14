@@ -99,9 +99,11 @@ queue_rules:
       # Every landing here needs the review gate's final verdict on its exact head, not just no failure
       # (one PR merged 6 minutes before its verdict), plus the Paperclip Review check when labelled
       # v2-review. The one exception: a labelled PR whose every file is a Markdown page under docs/
-      # may land on the Paperclip Review check while `review` has not failed. Pages that code, tests,
-      # tools or agent skills read or follow are excluded (docs/api, docs/deploy, docs/companies,
-      # docs/guides/agent-developer, docs/cloud-harness-*). Solo and revert PRs never take that path.
+      # may land on the Paperclip Review check while `review` has not failed. Excluded: pages that runtime
+      # code, tools or agent skills load or follow as instructions (docs/api, docs/deploy, docs/companies,
+      # docs/guides/agent-developer, docs/cloud-harness-*) and any AGENTS.md, SKILL.md or CLAUDE.md. CI
+      # still reads eligible pages (CLI-guidance tests, map links, the docs site), and its checks still
+      # apply. Solo and revert PRs never take that path.
       # The allowlist grows only by reviewed evidence; a list of sensitive paths would keep missing new ones.
       - or:
           - and:
@@ -115,7 +117,8 @@ queue_rules:
               - label = v2-review
               - -label = solo
               - -label = revert
-              - '-files ~= ^(?!docs/(?!(api|deploy|companies|guides/agent-developer)/|cloud-harness-).*\.md$)'
+              - '#files >= 1'
+              - '-files ~= ^(?!docs/(?!(api|deploy|companies|guides/agent-developer)/|cloud-harness-)(?!(.*/)?(AGENTS|SKILL|CLAUDE)\.md$).*\.md$)'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     merge_conditions: []
