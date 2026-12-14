@@ -1677,7 +1677,8 @@ export function questionResponseDeliveryService(
       return recordTerminal({
         delivery: claimed,
         interaction,
-        status: coalesced ? "delivered" : "fallback_queued",
+        // Bound to that queued run, but owed until its provider accepts the turn (answerCustody.accept).
+        status: "fallback_queued",
         mode: coalesced ? "coalesced" : "wake_fallback",
         targetRunId: targetRun?.id ?? null,
         adapter: targetRun?.driverKind ?? adapter,
@@ -1709,7 +1710,8 @@ export function questionResponseDeliveryService(
           return recordTerminal({
             delivery: claimed,
             interaction,
-            status: coalesced ? "delivered" : "fallback_queued",
+            // Bound to that queued run, but owed until its provider accepts the turn (answerCustody.accept).
+            status: "fallback_queued",
             mode: coalesced ? "coalesced" : "wake_fallback",
             targetRunId: targetRun?.id ?? null,
             adapter: targetRun?.driverKind ?? adapter,

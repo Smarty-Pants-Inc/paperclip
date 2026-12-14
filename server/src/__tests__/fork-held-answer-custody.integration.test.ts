@@ -643,6 +643,52 @@ describe("Stop-held question answers", () => {
     expect((await delivery()).status).toBe("held");
   });
 
+  it.each([
+    { word: "JOJOBA", next: "stop" }, { word: "MANZANITA", next: "accept" },
+  ])("an answer coalesced into a queued run is owed until that run's provider accepts it ($next)", async ({ word, next }) => {
+    const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
+    const companyId = id(), issueId = id(), agentId = id(), userId = id(), queuedRunId = id();
+    const earlier = new Date(Date.now() - 30_000);
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+    await db.insert(companies).values({ id: companyId, name: word, issuePrefix: word, defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+    const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier,
+      contextSnapshot: { issueId } }).returning();
+    const cards = issueThreadInteractionService(db);
+    const card = await cards.create({ id: issueId, companyId }, { kind: "ask_user_questions", continuationPolicy: "wake_assignee",
+      sourceRunId: asking.id, payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", required: true,
+        options: [{ id: "custom", label: "Write an answer", freeText: true }] }] } } as never, { agentId, runId: asking.id });
+    await cards.answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id,
+      { answers: [{ questionId: "q", optionIds: [], otherText: word }] } as never, { userId });
+    // An earlier delivery attempt admitted the answer's wake into its own queued run, then stopped before recording it.
+    const [answerWake] = await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: userId, idempotencyKey: `question-response:${card.id}`,
+      payload: { issueId, interactionId: card.id, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered" } }).returning();
+    const [queued] = await db.insert(runs).values({ companyId, agentId, issueId, id: queuedRunId, status: "queued", wakeupRequestId: answerWake.id,
+      responsibleUserId: userId, contextSnapshot: { issueId, interactionId: card.id } }).returning();
+    await db.update(wakes).set({ runId: queuedRunId }).where(eq(wakes.id, answerWake.id));
+    // The retried delivery finds that queued run and coalesces the answer into it.
+    const outcome = await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(card.id);
+    expect(outcome).toMatchObject({ mode: "coalesced", targetRunId: queuedRunId });
+    // No extra wake: the answer still has exactly its one wake.
+    expect(await db.select().from(wakes).where(eq(wakes.idempotencyKey, `question-response:${card.id}`))).toHaveLength(1);
+    const delivery = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id)))[0];
+    // Bound to that run, but owed until its provider accepts it.
+    expect(await delivery()).toMatchObject({ status: "fallback_queued", targetRunId: queuedRunId });
+    if (next === "stop") {
+      await returnWakeComments(db, queued, { pressedAt: new Date().toISOString(), userId });
+      await heartbeatService(db).cancelRun(queuedRunId, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
+      expect((await delivery()).status).toBe("held");
+    } else {
+      const prpEvent = { turnId: id(), payload: {} };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId: queuedRunId, eventType: "turn.accepted", payload: { prpEvent },
+        nativeSource: { sourceInstanceId: id(), sourceEventId: id(), sourceSeq: 1, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+      expect(await delivery()).toMatchObject({ status: "delivered", targetRunId: queuedRunId });
+    }
+  });
+
   it("13: a fresh handoff does not disclose an unadopted answer", async () => {
     const f = await stopped("MAPLE");
     const packet = await buildNativeSessionHandoff({ db, ...f, before: new Date(Date.now() + 1_000) });
