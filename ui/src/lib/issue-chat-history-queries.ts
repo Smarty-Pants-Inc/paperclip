@@ -24,6 +24,14 @@ export function recentIssueActivityQueryKey(issueRef: string) {
   return [...queryKeys.issues.activity(issueRef), "recent"] as const;
 }
 
+/** Adds a live activity row to the open task's cached activity reads (by id), before their re-read. */
+export function mergeLiveIssueActivity(client: QueryClient, issueRef: string, event: ActivityEvent) {
+  for (const key of [recentIssueActivityQueryKey(issueRef), queryKeys.issues.activity(issueRef)]) {
+    client.setQueryData<ActivityEvent[]>(key, (cached) =>
+      cached && !cached.some((row) => row.id === event.id) ? [...cached, event] : cached);
+  }
+}
+
 export function recentIssueRunWindowQueryKey(issueRef: string) {
   return [...queryKeys.issues.runs(issueRef), "recent-window"] as const;
 }
