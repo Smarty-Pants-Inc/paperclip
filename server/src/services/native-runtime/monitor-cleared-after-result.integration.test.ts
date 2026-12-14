@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
+import { agents, companies, completionContracts, createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { buildIssueMonitorClearedPatch, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
-import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
+import { nativeSha256 } from "./canonical.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -50,9 +51,13 @@ suite("a timed check a person clears after the run's result is saved", () => {
       terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" },
     };
     const acceptedAt = new Date(Date.now() - 5_000);
-    await db.update(heartbeatRuns).set({ status: "succeeded", completionContractId: contractId }).where(eq(heartbeatRuns.id, runId));
+    await db.update(heartbeatRuns).set({ status: "succeeded", completionContractId: contractId, finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, runId));
+    // The accepted result carries its real digests, as the control plane writes them.
+    const canonicalSha256 = `sha256:${nativeSha256({ result: resultJson.result, terminal: resultJson.terminal, turnId: null })}`;
+    const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: null, canonicalSha256 })}`;
     await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
-      serverFingerprint: randomUUID(), canonicalSha256: randomUUID(), schemaStatus: "accepted", resultJson, createdAt: acceptedAt });
+      serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson, createdAt: acceptedAt });
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", resultId });
     // The person's Clear in the task's properties: a manual clear of the saved check.
     const [scheduled] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -63,7 +68,7 @@ suite("a timed check a person clears after the run's result is saved", () => {
     const [finalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-    return { finalization: finalization!, reasons: decisions.map(decision => decision.reasonCode), task: task!, runId };
+    return { finalization: finalization!, reasons: decisions.map(decision => decision.reasonCode), task: task!, runId, companyId, issueId };
   }
 
   it("settles the run once with its result committed and the task still in progress", async () => {
@@ -71,6 +76,15 @@ suite("a timed check a person clears after the run's result is saved", () => {
     expect(settled.finalization, JSON.stringify(settled.finalization)).toMatchObject({ phase: "committed", failureCode: null });
     expect(settled.reasons).toEqual(["scheduled_monitor_cleared"]);
     expect(settled.task).toMatchObject({ status: "in_progress", checkoutRunId: null, monitorNextCheckAt: null });
+  }, 60_000);
+
+  it("publishes the agent's final reply for the settled turn", async () => {
+    const settled = await savedMonitorWait(560);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, settled.issueId))).toEqual([]);
+    await recoverCommittedNativeChatResponse(db, { companyId: settled.companyId, issueId: settled.issueId, runId: settled.runId });
+    const replies = await db.select().from(issueComments).where(eq(issueComments.issueId, settled.issueId));
+    expect(replies.map(reply => ({ body: reply.body, runId: reply.createdByRunId })))
+      .toEqual([{ body: "Saved the bookmark; checking again later.", runId: settled.runId }]);
   }, 60_000);
 
   it("still refuses a clear made before the result was saved", async () => {
