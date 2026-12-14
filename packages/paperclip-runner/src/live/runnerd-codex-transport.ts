@@ -126,6 +126,7 @@ import {
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
 import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY, RUNNERD_SYNTHESIZED_FALLBACK } from "../drivers/codex/codex-driver-values.js";
 import { crashPoint } from "../crash-point.js";
+import { safeProcessGroupTarget } from "../process-group-signal.js";
 import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } from "./terminal-call-freshness.js";
 
 // URL directory conversion preserves a trailing separator while path-derived
@@ -2161,7 +2162,8 @@ export function resolveRunnerdSessionIdentity(input: unknown): {
       ? undefined
       : started.providerSessionId);
   return {
-    processId: typeof processId === "number" ? processId : null,
+    // A provider pid is a real child process: never 0 or 1, never a fraction.
+    processId: typeof processId === "number" && Number.isSafeInteger(processId) && processId > 1 ? processId : null,
     threadId:
       typeof threadId === "string" && threadId.length > 0 ? threadId : null,
     sessionId:
@@ -3560,7 +3562,8 @@ async function settleRetainedRunnerdSessionOwned(
           .map(([pid]) => pid);
         for (const signal of ["SIGTERM", "SIGKILL"] as const) {
           for (const pid of owned) {
-            if (!maintenanceProcessAbsent(pid)) {
+            if (!maintenanceProcessAbsent(pid)
+              && safeProcessGroupTarget(pid, "runnerd-codex-transport:settleRetainedRunnerdSession")) {
               try {
                 process.kill(-pid, signal);
               } catch {
