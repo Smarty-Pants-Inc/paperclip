@@ -31,8 +31,8 @@ env:
   UPSTREAM_CUTOFF: 04fbf451366dd7558edfd3a478d1218ec2d328da
   UPSTREAM_MERGE_BASE: cab3913ebb12620ea2bda4615e604c095d59a779
   # The run window. master's daily refresh (cron 06:23Z) also uses REFRESH_BRANCH, so the window ends before it.
-  NOT_BEFORE: "2026-12-14T16:45:00Z"
-  EXPIRES_AT: "2026-12-15T05:30:00Z"
+  NOT_BEFORE: "2026-12-16T18:15:00Z"
+  EXPIRES_AT: "2026-12-17T05:30:00Z"
   REFRESH_BRANCH: chore/refresh-lockfile
   LOCKFILES: pnpm-lock.yaml scripts/typecheck-sandbox-providers/pnpm-lock.yaml packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml
   INPUT_FILES: packages/adapters/cursor-cloud/package.json packages/adapters/openclaw-gateway/package.json packages/google-sheets-mcp-server/package.json packages/kv-demo-mcp-server/package.json packages/mcp-server/package.json server/package.json ui/package.json package.json pnpm-workspace.yaml

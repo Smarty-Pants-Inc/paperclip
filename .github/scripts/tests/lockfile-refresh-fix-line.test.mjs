@@ -48,11 +48,11 @@ test("runs only on the reviewed fix-line landing, first attempt, before it expir
   assert.equal(condition, "github.event_name == 'push' && github.ref == 'refs/heads/fix-line' && "
     + `github.run_attempt == 1 && github.event.before == '${workflowEnv.TRANSITION_BEFORE}' && !github.event.forced`);
   assert.match(workflowEnv.TRANSITION_BEFORE, /^[a-f0-9]{40}$/);
-  assert.equal(workflowEnv.NOT_BEFORE, "2026-12-14T16:45:00Z");
-  assert.equal(workflowEnv.EXPIRES_AT, "2026-12-15T05:30:00Z");
+  assert.equal(workflowEnv.NOT_BEFORE, "2026-12-16T18:15:00Z");
+  assert.equal(workflowEnv.EXPIRES_AT, "2026-12-17T05:30:00Z");
   assert.ok(Date.parse(workflowEnv.NOT_BEFORE) < Date.parse(workflowEnv.EXPIRES_AT));
   // master's own refresh also writes the shared branch from 06:23Z; the window must end before it.
-  assert.ok(Date.parse(workflowEnv.EXPIRES_AT) < Date.parse("2026-12-15T06:23:00Z"));
+  assert.ok(Date.parse(workflowEnv.EXPIRES_AT) < Date.parse("2026-12-17T06:23:00Z"));
   assert.equal(workflowEnv.MASTER_PIN, undefined, "master's tip at run time is unknown, so it is recorded at run time, not pinned");
   assert.deepEqual(workflowEnv.TRANSITION_PATHS.split(" ").sort(),
     [scriptPath, ".github/scripts/tests/lockfile-refresh-fix-line.test.mjs", workflowPath].sort());
@@ -122,14 +122,14 @@ function guardRun(name, { now, master = "recorded", seen, env = {}, before } = {
 test("refuses before NOT_BEFORE and at or after EXPIRES_AT, in every guard step", () => {
   const steps = ["Require the one reviewed transition", "Require exclusive use of the refresh branch", "Recheck exclusive use before publishing"];
   for (const name of steps) {
-    const early = guardRun(name, { now: "2026-12-14T16:44:59Z" });
+    const early = guardRun(name, { now: "2026-12-16T18:14:59Z" });
     assert.equal(early.status, 1, `${name}: ${early.output}`);
-    assert.match(early.output, /too early: not before 2026-12-14T16:45:00Z/);
-    const late = guardRun(name, { now: "2026-12-15T05:30:00Z" });
+    assert.match(early.output, /too early: not before 2026-12-16T18:15:00Z/);
+    const late = guardRun(name, { now: "2026-12-17T05:30:00Z" });
     assert.equal(late.status, 1, `${name}: ${late.output}`);
-    assert.match(late.output, /expired at 2026-12-15T05:30:00Z/);
+    assert.match(late.output, /expired at 2026-12-17T05:30:00Z/);
     // Inside the window the time guards pass; any refusal now comes from a later guard.
-    for (const now of ["2026-12-14T16:45:00Z", "2026-12-15T05:29:59Z"]) {
+    for (const now of ["2026-12-16T18:15:00Z", "2026-12-17T05:29:59Z"]) {
       const inside = guardRun(name, { now });
       assert.doesNotMatch(inside.output, /too early|expired at/, `${name} at ${now}: ${inside.output}`);
     }
@@ -138,7 +138,7 @@ test("refuses before NOT_BEFORE and at or after EXPIRES_AT, in every guard step"
 
 test("master's tip is recorded at run time and only a change during the run refuses", () => {
   const exclusive = "Require exclusive use of the refresh branch";
-  const inside = "2026-12-14T16:45:00Z";
+  const inside = "2026-12-16T18:15:00Z";
   // Whatever master is when the run starts is accepted, so a master that moved after review does not refuse.
   const first = guardRun(exclusive, { now: inside });
   assert.equal(first.status, 0, first.output);
