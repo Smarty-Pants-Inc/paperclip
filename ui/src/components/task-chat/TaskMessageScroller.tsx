@@ -76,6 +76,13 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   const touchStartY = useRef<number | null>(null);
   const requestingHistory = useRef(false);
   const upwardIntent = useRef(false);
+  // Reader input (an upward wheel or key, touch with its momentum, a scrollbar
+  // or pointer drag) is the only thing that may move a pinned reader off the
+  // latest message. It holds until the reader's own scroll returns to the bottom:
+  // a smooth key or wheel scroll can start after a follow-up scroll of ours.
+  const readerScrolling = useRef(false);
+  const readerGesture = useRef(false);
+  const touchStartTop = useRef<number | null>(null);
   const requestEarlierHistory = useCallback(() => {
     upwardIntent.current = false;
     if (!initialPositionApplied.current || !navigation.ready || !scrollingHistory?.hasMore
@@ -222,6 +229,15 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       hidePill();
       return;
     }
+    // The browser also scrolls up when it clamps the offset because the thread
+    // was briefly shorter while layout was read. That is not the reader leaving
+    // the latest message: stay pinned and follow the bottom again.
+    if (scrollingUp && pinnedRef.current && !easingRef.current && !readerScrolling.current && !readerGesture.current) {
+      followViewportResize();
+      reconcileContent();
+      hidePill();
+      return;
+    }
     if ((scrollingUp || upwardIntent.current) && top <= 192 && !easingRef.current) requestEarlierHistory();
     showScrollbarWhileScrolling();
     // A growing composer shrinks this viewport. Some browsers dispatch the
@@ -247,6 +263,8 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     }
     pinnedRef.current = pinned;
     if (pinned) upwardIntent.current = false;
+    // Our own follow-up scrolls do not count as moved (reconcile records them).
+    if (pinned && moved && !scrollingUp && !readerGesture.current) readerScrolling.current = false;
     rememberAnchor(moved);
     if (pinned) hidePill();
     else showPill();
@@ -265,6 +283,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   const handleJumpToLatest = useCallback(() => {
     pendingHashTarget.current = null;
     upwardIntent.current = false;
+    readerScrolling.current = false;
     const el = ref.current;
     if (!el) return;
     if (isPinned(0)) {
@@ -365,15 +384,41 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       <div
         ref={ref}
         onScroll={handleScroll}
-        onPointerDown={() => { pendingHashTarget.current = null; }}
+        onPointerDown={event => {
+          pendingHashTarget.current = null;
+          // Touch has its own start and end below (panning cancels the pointer).
+          if (event.pointerType === "touch") return;
+          // A scrollbar drag can end outside this element. Its last scroll event
+          // can come after the pointer is up; a click that did not scroll clears.
+          readerScrolling.current = true;
+          readerGesture.current = true;
+          const startTop = ref.current?.scrollTop;
+          const end = () => {
+            readerGesture.current = false;
+            if (startTop === ref.current?.scrollTop) readerScrolling.current = false;
+            window.removeEventListener("pointerup", end);
+            window.removeEventListener("pointercancel", end);
+          };
+          window.addEventListener("pointerup", end);
+          window.addEventListener("pointercancel", end);
+        }}
         tabIndex={scrollingHistory ? 0 : undefined}
         role={scrollingHistory ? "region" : undefined}
         aria-label={scrollingHistory ? "Conversation messages" : undefined}
         onKeyDown={event => {
-          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(event.key)) pendingHashTarget.current = null;
+          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+            pendingHashTarget.current = null;
+            readerScrolling.current = ["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey);
+          }
           if (["ArrowUp", "PageUp", "Home"].includes(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
         }}
-        onTouchStart={event => { pendingHashTarget.current = null; touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null; }}
+        onTouchStart={event => {
+          pendingHashTarget.current = null;
+          readerScrolling.current = true;
+          readerGesture.current = true;
+          touchStartTop.current = ref.current?.scrollTop ?? null;
+          touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null;
+        }}
         onTouchMove={event => {
           const start = touchStartY.current;
           if (start !== null && event.touches.length === 1 && event.touches[0]!.clientY > start + 16
@@ -382,10 +427,18 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
             requestEarlierHistory();
           }
         }}
-        onTouchEnd={() => { touchStartY.current = null; }}
+        // Momentum after the finger lifts is still the reader's scroll.
+        // A tap that did not scroll leaves no momentum behind.
+        onTouchEnd={() => {
+          touchStartY.current = null;
+          readerGesture.current = false;
+          if (touchStartTop.current === ref.current?.scrollTop) readerScrolling.current = false;
+        }}
+        onTouchCancel={() => { readerGesture.current = false; }}
         onWheel={event => {
           pendingHashTarget.current = null;
           upwardIntent.current = event.deltaY < 0;
+          readerScrolling.current = event.deltaY < 0;
           if (event.deltaY < 0 && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
         }}
         // Keep the viewport tied to the flex-sized wrapper vertically —
