@@ -25,8 +25,9 @@ function isPastedLinkTarget(text: string): boolean {
  * markdown content before the editor processes it. Fixes issues with
  * extra leading spaces when pasting from terminals or consoles.
  */
-export const pasteNormalizationPlugin = realmPlugin({
-  init(realm) {
+export const pasteNormalizationPlugin = realmPlugin<{ plainTextLineBreaks?: boolean }>({
+  init(realm, params) {
+    const plainTextLineBreaks = params?.plainTextLineBreaks === true;
     realm.pub(createRootEditorSubscription$, [
       (editor) => {
         let skipNext = false;
@@ -62,6 +63,15 @@ export const pasteNormalizationPlugin = realmPlugin({
               // mistake the plain-text flavor of this payload for a link URL.
               if (html) $insertDataTransferForRichText(clipboardData, selection, editor);
               else selection.insertRawText(cleaned);
+              event.preventDefault();
+              return true;
+            }
+            // Where the stored text is an agent's prompt, a pasted multi-line
+            // command keeps its newlines as line breaks. The default plain-text
+            // import makes each line a paragraph, which is stored as a blank line.
+            if (plainTextLineBreaks && !html && cleaned.includes("\n") && $isRangeSelection(selection)) {
+              $addUpdateTag(PASTE_TAG);
+              selection.insertRawText(cleaned);
               event.preventDefault();
               return true;
             }

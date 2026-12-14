@@ -63,6 +63,7 @@ import {
 import { unescapeBlockquoteMarkers } from "../lib/blockquote-markdown";
 import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
+import { unescapeLiteralText } from "../lib/literal-text-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
 import { cn } from "../lib/utils";
@@ -112,6 +113,13 @@ interface MarkdownEditorProps {
   submitKey?: "enter" | "mod-enter";
   /** Render the rich editor without allowing edits. */
   readOnly?: boolean;
+  /**
+   * Store the characters the person typed or pasted as they are, without the
+   * exporter's escapes (`2**8`, not `2\*\*8`). For a field whose stored text
+   * is an agent's prompt; formatting the person chose is still stored as
+   * Markdown syntax.
+   */
+  literalText?: boolean;
 }
 
 export interface MarkdownEditorRef {
@@ -194,8 +202,11 @@ function prepareMarkdownForEditor(value: string): string {
  * stored value never carries the editor's transport escaping — these fields
  * feed agent prompts and must stay in the clean, human-authored form.
  */
-function toStoredMarkdown(markdown: string): string {
+function toStoredMarkdown(markdown: string, literalText = false): string {
   const withTrailingSpaces = restoreTrailingMarkdownSpaces(markdown);
+  // Every text escape at once, on the exporter's exact text. It covers the
+  // narrower steps below, which must not run after it on literal backslashes.
+  if (literalText) return unescapeLiteralText(withTrailingSpaces);
   // Unescape underscores and `=` first, on the exporter's exact text: removing `\<`
   // or `\>` can turn following lines into HTML or blockquotes and move code ranges.
   return unescapeAngleBracketEscapes(unescapeBlockquoteMarkers(unescapeEqualsSigns(unescapeIntrawordUnderscores(withTrailingSpaces))));
@@ -784,7 +795,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   onSubmit,
   submitKey = "mod-enter",
   readOnly = false,
+  literalText = false,
 }: MarkdownEditorProps, forwardedRef) {
+  const literalTextRef = useRef(literalText);
+  literalTextRef.current = literalText;
   const editorValue = useMemo(() => prepareMarkdownForEditor(value), [value]);
   const submitKeyRef = useRef(submitKey);
   submitKeyRef.current = submitKey;
@@ -1036,7 +1050,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
                 ref.current?.setMarkdown(updated);
                 // `updated` derives from `latestValueRef`, which is editor
                 // space; the parent only ever sees stored space.
-                onChange(toStoredMarkdown(updated));
+                onChange(toStoredMarkdown(updated, literalTextRef.current));
                 requestAnimationFrame(() => {
                   ref.current?.focus(undefined, { defaultSelection: "rootEnd" });
                 });
@@ -1059,7 +1073,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       linkDialogPlugin(),
       mentionDeletionPlugin(),
       listEditingPlugin({ submitKeyRef }),
-      pasteNormalizationPlugin(),
+      pasteNormalizationPlugin({ plainTextLineBreaks: literalText }),
       thematicBreakPlugin(),
       codeBlockPlugin({
         defaultCodeBlockLanguage: "txt",
@@ -1070,7 +1084,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     ];
     all.push(imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }));
     return all;
-  }, [hasImageUpload]);
+  }, [hasImageUpload, literalText]);
 
   // External transfers (Send/Stop) must reach the editor before the same paint
   // removes their source row or draws their thread echo.
@@ -1271,7 +1285,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         ref.current?.setMarkdown(next);
         // `next` derives from `latestValueRef`, which is editor space; the
         // parent only ever sees stored space.
-        onChange(toStoredMarkdown(next));
+        onChange(toStoredMarkdown(next, literalTextRef.current));
       }
 
       const restoreSelection = (attemptsRemaining: number) => {
@@ -1302,7 +1316,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       mentionStateRef.current = null;
       skillEnterArmedRef.current = false;
       setMentionState(null);
-      if (isExactActionCommand(option, toStoredMarkdown(next))) {
+      if (isExactActionCommand(option, toStoredMarkdown(next, literalTextRef.current))) {
         // Let the parent render the inserted command before submitting it.
         requestAnimationFrame(() => onSubmitRef.current?.());
       }
@@ -1664,7 +1678,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             // as `\>` (so a `>`-prefixed line the user typed survives even when
             // the WYSIWYG shortcut didn't fire), and the `\<` transport escaping
             // that keeps bare angle brackets off the HTML parser.
-            const next = toStoredMarkdown(rawNext);
+            const next = toStoredMarkdown(rawNext, literalTextRef.current);
             const echo = echoIgnoreMarkdownRef.current;
             if (echo !== null) {
               echoIgnoreMarkdownRef.current = null;
@@ -1672,7 +1686,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               // space while `next` is in stored space. Accept either form —
               // otherwise every prop sync of a value containing an escaped
               // bracket reads as a real edit and notifies the parent.
-              if (next === echo || next === toStoredMarkdown(echo)) {
+              if (next === echo || next === toStoredMarkdown(echo, literalTextRef.current)) {
                 latestValueRef.current = echo;
                 return;
               }

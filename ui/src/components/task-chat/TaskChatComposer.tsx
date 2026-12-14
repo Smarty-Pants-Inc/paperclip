@@ -1534,6 +1534,9 @@ export function TaskChatComposer({
       <MarkdownEditor
         ref={editorRef}
         value={body}
+        // A message is the agent's prompt: a pasted command must arrive as pasted.
+        // A new task's description keeps the description fields' stored form.
+        literalText={!creation}
         onChange={(value) => {
           if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
             discardStoppedCommentDrafts(draftKey);
