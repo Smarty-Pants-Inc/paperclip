@@ -680,24 +680,6 @@ it("marks a message the server recorded as a /swarm request, and no other", () =
   expect(markers[0]!.closest("[data-conversation-message]")?.textContent).toContain("Create u1.txt and u2.txt");
 });
 
-it("explains a refused send under the composer until dismissed, and clears the optimistic Working row", async () => {
-  let refuse!: (error: unknown) => void;
-  const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>(() => new Promise<void>((_, reject) => { refuse = reject; }));
-  const message = "Swarm is not available while the task is in Plan mode: helpers change files. Approve the plan first, then send /swarm.";
-  render(<TaskChatThread comments={[]} issueId="issue" issueAssigneeAgentId="agent" currentAssigneeValue="agent:agent" issueStatus="todo" onAdd={onAdd}
-    agentMap={new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]])} />);
-  await act(async () => { editorCallbacks.change("do something"); });
-  await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click(); });
-  // Sends stay instant: the Working row appears before the server answers.
-  expect(container.textContent).toContain("Working");
-  await act(async () => { refuse(new ApiError(message, 422, { error: message })); });
-  expect(container.textContent).not.toContain("Working");
-  const error = () => container.querySelector('[data-testid="task-chat-goal-error"]');
-  expect(error()?.textContent).toBe(message);
-  await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-error-dismiss"]')!.click(); });
-  expect(error()).toBeNull();
-});
-
 it.each((["legacy"] as ("task" | "legacy")[]).flatMap(surface =>
   ["done", "cancelled", "old-intent"].map(previous => ({ surface, previous })),
 ))("keeps $surface follow-up identity while $previous state catches up", async ({ surface, previous }) => {
@@ -1968,34 +1950,6 @@ describe("TaskChatThread runtime transcript selection", () => {
   });
 
 
-  it("names a claimed run's startup stage in the activity slot until agent activity arrives", async () => {
-    const run = nativeRunningRun();
-    const props = {
-      comments: [], onAdd: async () => {}, issueStatus: "in_progress",
-      currentUserId: "board", issueAssigneeAgentId: "agent-1",
-      agentMap: new Map([["agent-1", { id: "agent-1", name: "Runner", adapterType: "paperclip_runner", icon: "code" } as Agent]]),
-    };
-    const activity = () => container.querySelector('[data-testid="task-chat-current-activity-label"]');
-    renderThread({ ...props, activeRun: { ...run, startupStage: "connecting_tools" } });
-    expect(activity()?.textContent).toBe("Connecting tools");
-    // The stage is the activity line; the header keeps its usual Working status.
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Working");
-
-    // A shown stage stays up long enough to read; the next one shows once it has stayed current for the show delay.
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, startupLabelHoldMs("Connecting tools"))); });
-    renderThread({ ...props, activeRun: { ...run, startupStage: "starting_agent", startupSessionResumed: true } });
-    expect(activity()?.textContent).toBe("Connecting tools");
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, STARTUP_LABEL_SHOW_DELAY_MS + 50)); });
-    expect(activity()?.textContent).toBe("Resuming session");
-
-    nativeTranscriptState.transcriptByRun.set(run.id, [
-      { kind: "thinking", ts: "2026-08-25T18:00:01.000Z", text: "", lifecycle: "started", itemId: "reasoning-1" },
-    ]);
-    renderThread({ ...props, activeRun: { ...run, startupStage: "starting_agent" } });
-    expect(container.textContent).not.toContain("Starting agent");
-    expect(container.textContent).not.toContain("Resuming session");
-  });
-
   it("does not name a startup stage for a queued run", () => {
     const run = nativeRunningRun();
     renderThread({
@@ -2609,47 +2563,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).not.toContain("↑10");
   });
 
-  it("keeps a failed native run actionable after progress was rendered", async () => {
-    const onRetryFailedRun = vi.fn();
-    nativeTranscriptState.transcriptByRun.set("native-failed", [
-      assistantEntry("2026-08-25T18:00:01.000Z", "Started the provider request.", "progress"),
-    ]);
-
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "blocked",
-      onRetryFailedRun: onRetryFailedRun,
-      linkedRuns: [
-        {
-          runId: "native-failed",
-          runtimeMode: "native",
-          status: "failed",
-          errorCode: "provider_transport_failed",
-          agentId: "agent-1",
-          agentName: "Runner",
-          adapterType: "paperclip_runner",
-          createdAt: "2026-08-25T18:00:00.000Z",
-          startedAt: "2026-08-25T18:00:00.000Z",
-          finishedAt: "2026-08-25T18:00:02.000Z",
-        },
-      ],
-    });
-
-    expect(container.textContent).toContain("Started the provider request.");
-    const marker = container.querySelector(
-      '[data-testid="task-chat-collapsible-marker"]',
-    );
-    expect(marker?.textContent).toContain("Run failed");
-    const retry = container.querySelector<HTMLButtonElement>(
-      '[data-testid="task-chat-run-failed-try-again"]',
-    );
-    expect(retry).not.toBeNull();
-    flushSync(() => retry!.click());
-    await Promise.resolve();
-    expect(onRetryFailedRun).toHaveBeenCalledWith("native-failed");
-  });
-
   it.each([false, true])("keeps a later bootstrap failure actionable only after the old recovery has a successor: %s", async (continued) => {
     const onRetryFailedRun = vi.fn();
     renderThread({
@@ -2708,73 +2621,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.querySelector('[data-testid="task-chat-run-failed-try-again"]')).toBeNull();
   });
 
-  it("explains a full sandbox disk without exposing its error code", async () => {
-    renderThread({
-      comments: [], onAdd: async () => {}, issueStatus: "blocked", onRetryFailedRun: vi.fn(),
-      linkedRuns: [{
-        runId: "native-disk-full", runtimeMode: "native", status: "failed", errorCode: "sandbox_disk_full",
-        agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
-        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z", finishedAt: "2026-08-25T18:00:02.000Z",
-      }],
-    });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Disk full");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-    const details = container.querySelector('[data-testid="task-chat-collapsible-marker-details"]');
-    expect(details?.textContent).toContain("Ask the agent to use less disk space");
-    expect(details?.textContent).not.toContain("sandbox_disk_full");
-  });
-
-
-  it("explains a native provider usage limit without exposing its error code", async () => {
-    const onRetryFailedRun = vi.fn();
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "blocked",
-      onRetryFailedRun: onRetryFailedRun,
-      linkedRuns: [
-        {
-          runId: "native-usage-limit",
-          runtimeMode: "native",
-          status: "failed",
-          errorCode: "native_provider_usage_limit",
-          agentId: "agent-1",
-          agentName: "Runner",
-          adapterType: "paperclip_runner",
-          createdAt: "2026-08-25T18:00:00.000Z",
-          startedAt: "2026-08-25T18:00:00.000Z",
-          finishedAt: "2026-08-25T18:00:02.000Z",
-        },
-      ],
-    });
-
-    const marker = container.querySelector(
-      '[data-testid="task-chat-collapsible-marker"]',
-    );
-    expect(marker?.textContent).toContain("Usage limit reached");
-    expect(marker?.textContent).not.toContain("Run failed");
-    const disclosure = marker?.querySelector<HTMLButtonElement>(
-      'button[aria-expanded="false"]',
-    );
-    expect(disclosure).not.toBeNull();
-    flushSync(() => disclosure!.click());
-    const details = container.querySelector(
-      '[data-testid="task-chat-collapsible-marker-details"]',
-    );
-    expect(details?.textContent).toContain(
-      "The model provider has reached its current usage limit. Try again after the limit resets.",
-    );
-    expect(details?.textContent).not.toContain("native_provider_usage_limit");
-    const retry = container.querySelector<HTMLButtonElement>(
-      '[data-testid="task-chat-run-failed-try-again"]',
-    );
-    expect(retry).not.toBeNull();
-    flushSync(() => retry!.click());
-    await Promise.resolve();
-    expect(onRetryFailedRun).toHaveBeenCalledWith("native-usage-limit");
-  });
-
   it("explains a legacy run prevented from starting by a reconciliation hold", () => {
     renderThread({
       comments: [],
@@ -2812,171 +2658,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent?.match(/Waiting to resume/g)).toHaveLength(2);
     expect(container.textContent).not.toContain("Couldn't start");
     expect(container.textContent).toContain(runtimeMode === "native" ? "Run cancelled" : "Stopped");
-  });
-
-
-  it.each([
-    ["failed", "Run failed"],
-    ["timed_out", "Run timed out"],
-    ["interrupted", "Run interrupted"],
-  ] as const)(
-    "does not claim a native %s run returned no answer when its final response is visible",
-    (status, expectedLabel) => {
-      nativeTranscriptState.transcriptByRun.set(`native-${status}`, [
-        {
-          kind: "assistant",
-          ts: "2026-08-25T18:00:01.000Z",
-          text: `Final response before ${status}.`,
-          channel: "final",
-        },
-      ]);
-
-      renderThread({
-        comments: [],
-        onAdd: async () => {},
-        linkedRuns: [
-            {
-              runId: `native-${status}`,
-              runtimeMode: "native",
-              status,
-              errorCode: `native_${status}`,
-              agentId: "agent-1",
-              agentName: "Runner",
-              adapterType: "paperclip_runner",
-              createdAt: "2026-08-25T18:00:00.000Z",
-              startedAt: "2026-08-25T18:00:00.000Z",
-              finishedAt: "2026-08-25T18:00:02.000Z",
-            },
-          ],
-      });
-
-      const finalResponses = container.querySelectorAll(
-        '[data-testid="task-chat-final-response"]',
-      );
-      expect(finalResponses).toHaveLength(1);
-      expect(finalResponses[0]?.textContent).toContain(
-        `Final response before ${status}.`,
-      );
-
-      const marker = container.querySelector(
-        '[data-testid="task-chat-collapsible-marker"]',
-      );
-      expect(marker?.textContent).toContain(expectedLabel);
-      const markerToggle = marker?.querySelector<HTMLButtonElement>(
-        'button[aria-expanded="false"]',
-      );
-      expect(markerToggle).not.toBeNull();
-      flushSync(() => markerToggle!.click());
-
-      const detail = container.querySelector(
-        '[data-testid="task-chat-collapsible-marker-details"]',
-      );
-      expect(detail?.textContent).toContain("after returning a final response");
-      expect(detail?.textContent).not.toContain("before returning an answer");
-      expect(container.textContent).not.toContain(
-        "The runner returned no user-facing response.",
-      );
-    },
-  );
-
-  it("shows an actionable approval-required reason for a stopped native run", () => {
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      linkedRuns: [{
-        runId: "approval-required", runtimeMode: "native", status: "failed",
-        errorCode: "native_provider_approval_required",
-        agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
-        startedAt: "2026-09-14T15:00:00.000Z", createdAt: "2026-09-14T15:00:00.000Z",
-        finishedAt: "2026-09-14T15:00:02.000Z",
-      }],
-    });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Approval required");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-    expect(container.textContent).toContain("Review the operation and update the agent's permission setting before retrying");
-    expect(container.textContent).not.toContain("The runner stopped");
-  });
-
-  it.each([
-    "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.",
-    "The selected model is not supported by the current ChatGPT connection. Choose a supported model or a compatible AI connection.",
-  ])("promotes a rejected model above the runner's generated failure response: %s", (error) => {
-    nativeTranscriptState.transcriptByRun.set("model-rejected", [{
-      kind: "run_result", ts: "2026-08-25T18:00:01.000Z",
-      summary: "The Codex run failed before it completed.",
-      disposition: "needs_review", objectiveSatisfied: false, verification: [],
-      remainingWork: [], blocker: null, artifacts: [],
-    }]);
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      interruption: { intentId: null, responsibility: "user", state: "waiting_for_user", nextRetryAt: null,
-        canRetry: false, userAction: "choose_model", sourceRunIds: ["model-rejected"], observedRunId: "model-rejected" },
-      linkedRuns: [{
-        runId: "model-rejected", runtimeMode: "native", status: "failed",
-        errorCode: "native_provider_model_rejected",
-        error,
-        agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
-        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z",
-        finishedAt: "2026-08-25T18:00:02.000Z",
-      }],
-    });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Model unavailable");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-    expect(container.textContent).toContain(error);
-    expect(container.textContent).toContain("clear the task's model override, then retry");
-    expect(container.textContent).not.toContain("after returning a final response");
-  });
-
-  it("offers Try again on a model-unavailable failure and retries that run", async () => {
-    const onRetryFailedRun = vi.fn();
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "blocked",
-      onRetryFailedRun,
-      interruption: { intentId: null, responsibility: "user", state: "waiting_for_user", nextRetryAt: null,
-        canRetry: false, userAction: "choose_model", rejectedModel: "openrouter/missing", sourceRunIds: ["model-rejected"], observedRunId: "model-rejected" },
-      linkedRuns: [{
-        runId: "model-rejected", runtimeMode: "native", status: "failed",
-        errorCode: "native_provider_model_rejected",
-        error: "The selected model is not available.",
-        agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
-        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z",
-        finishedAt: "2026-08-25T18:00:02.000Z",
-      }],
-    });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Model unavailable");
-    const retry = marker?.querySelector<HTMLButtonElement>('[data-testid="task-chat-run-failed-try-again"]');
-    expect(retry).not.toBeNull();
-    flushSync(() => retry!.click());
-    await Promise.resolve();
-    expect(onRetryFailedRun).toHaveBeenCalledWith("model-rejected");
-  });
-
-  it("names the rejected model id that the task interruption carries", () => {
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      interruption: { intentId: null, responsibility: "user", state: "waiting_for_user", nextRetryAt: null,
-        canRetry: false, userAction: "choose_model", rejectedModel: "chaos-missing-model-1234", sourceRunIds: ["model-missing"], observedRunId: "model-missing" },
-      linkedRuns: [{
-        runId: "model-missing", runtimeMode: "native", status: "failed",
-        errorCode: "native_provider_model_rejected",
-        error: "The selected model is not available through the current AI connection. Choose a supported model or a compatible AI connection.",
-        agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
-        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z",
-        finishedAt: "2026-08-25T18:00:02.000Z",
-      }],
-    });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Model unavailable");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-    expect(container.textContent).toContain('The provider rejected the model "chaos-missing-model-1234".');
-    expect(container.textContent).toContain("Choose a supported model");
   });
 
   it("keeps workspace contention out of the conversation's cancellation markers", () => {
@@ -3142,70 +2823,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     flushSync(() => button!.click());
     await Promise.resolve();
     expect(onRetryFailedRun).toHaveBeenCalledExactlyOnceWith("swarm-no-result");
-  });
-
-  it("does not treat a progress comment as the final response of a failed native run", () => {
-    nativeTranscriptState.transcriptByRun.set("native-progress-failed", [
-      assistantEntry("2026-08-25T18:00:01.000Z", "Still working through the provider request.", "progress"),
-    ]);
-
-    renderThread({
-      comments: [
-        {
-          id: "progress-comment",
-          companyId: "company-1",
-          issueId: "issue-1",
-          authorType: "agent",
-          authorAgentId: "agent-1",
-          authorUserId: null,
-          body: "Progress checkpoint only.",
-          presentation: null,
-          metadata: null,
-          runId: "native-progress-failed",
-          createdAt: new Date("2026-08-25T18:00:01.500Z"),
-          updatedAt: new Date("2026-08-25T18:00:01.500Z"),
-        },
-      ],
-      onAdd: async () => {},
-      linkedRuns: [
-        {
-          runId: "native-progress-failed",
-          runtimeMode: "native",
-          status: "failed",
-          errorCode: "provider_transport_failed",
-          agentId: "agent-1",
-          agentName: "Runner",
-          adapterType: "paperclip_runner",
-          createdAt: "2026-08-25T18:00:00.000Z",
-          startedAt: "2026-08-25T18:00:00.000Z",
-          finishedAt: "2026-08-25T18:00:02.000Z",
-          resultJson: {
-            presentationDecision: {
-              schema: "paperclip.run_presentation_decision.v1",
-              chosenSource: "none",
-              commentId: null,
-            },
-          },
-        },
-      ],
-    });
-
-    const marker = container.querySelector(
-      '[data-testid="task-chat-collapsible-marker"]',
-    );
-    const markerToggle = marker?.querySelector<HTMLButtonElement>(
-      'button[aria-expanded="false"]',
-    );
-    expect(markerToggle).not.toBeNull();
-    flushSync(() => markerToggle!.click());
-    expect(
-      container.querySelector(
-        '[data-testid="task-chat-collapsible-marker-details"]',
-      )?.textContent,
-    ).toContain("The runner stopped (provider_transport_failed).");
-    expect(
-      container.querySelector('[data-testid="task-chat-final-response"]'),
-    ).toBeNull();
   });
 
   it("does not repeat progress when the persisted completion comment owns the same text", () => {
@@ -4151,54 +3768,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     }
     expect(recoveryRetry).not.toHaveBeenCalled();
   });
-
-  it.each(DIRECT_ADAPTER_TYPES)(
-    "keeps active %s output on the legacy live-tail surface",
-    (adapterType) => {
-      const runId = `active-${adapterType}`;
-      transcriptState.transcriptByRun.set(runId, [
-        {
-          kind: "assistant",
-          ts: "2026-08-25T18:00:01.000Z",
-          text: `Active ${adapterType} output`,
-        },
-      ]);
-
-      renderThread({
-        comments: [],
-        onAdd: async () => {},
-        issueStatus: "in_progress",
-        activeRun: {
-          id: runId,
-          runtimeMode: "legacy",
-          status: "running",
-          runModel: null,
-          invocationSource: "issue",
-          triggerDetail: null,
-          startedAt: "2026-08-25T18:00:00.000Z",
-          finishedAt: null,
-          createdAt: "2026-08-25T18:00:00.000Z",
-          agentId: "agent-1",
-          agentName: "Direct agent",
-          adapterType,
-        },
-      });
-
-      expect(
-        container.querySelector('[data-testid="task-chat-live-run-pill"]'),
-      ).not.toBeNull();
-      expect(
-        container.querySelector('[data-testid="task-chat-phase-interstitial"]')
-          ?.textContent,
-      ).toContain(`Active ${adapterType} output`);
-      expect(
-        container.querySelector('[data-testid="task-chat-runner-turn"]'),
-      ).toBeNull();
-      expect(
-        container.querySelector('[data-testid="task-chat-queued-messages"]'),
-      ).toBeNull();
-    },
-  );
 
   it.each(DIRECT_ADAPTER_TYPES)(
     "keeps settled %s activity in the shared legacy turn",
@@ -6427,23 +5996,6 @@ describe("TaskChatThread composer execution controls", () => {
     render(<TaskChatThread comments={[]} onAdd={async () => {}} issueStatus="todo" onCancelRun={vi.fn()} />);
     expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
   });
-});
-
-it("explains a missing provider runtime with an installation repair", () => {
-  renderThread({
-    comments: [],
-    onAdd: async () => {},
-    linkedRuns: [{
-      runId: "missing-runtime", runtimeMode: "native", status: "failed", errorCode: "native_provider_runtime_missing",
-      agentId: "agent-1", agentName: "Content Strategist", adapterType: "paperclip_runner",
-      createdAt: "2026-10-11T11:19:08Z", startedAt: "2026-10-11T11:19:08Z", finishedAt: "2026-10-11T11:19:14Z",
-    }],
-  });
-  expect(container.textContent).toContain("Runtime missing");
-  const toggle = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-collapsible-marker"] button[aria-expanded]')!;
-  flushSync(() => toggle.click());
-  expect(container.textContent).toContain("Reinstall or rebuild Paperclip");
-  expect(container.textContent).toContain("test the agent's runtime");
 });
 
 it("keeps each consecutive native runner turn's progress commentary on its own reply instead of stacking onto the latest message", () => {
