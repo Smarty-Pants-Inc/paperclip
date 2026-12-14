@@ -1,5 +1,6 @@
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { protocolEnumValues } from "../vendor/paperclip-runner/index.js";
 
 export const MIN_SECRET_OUTPUT_VALUE_LENGTH = 8;
 const MIN_RESUMED_SUFFIX_LENGTH = 4;
@@ -41,6 +42,61 @@ function resumedSuffixLength(text: string, candidates: readonly string[]): numbe
   return longest;
 }
 
+/** Content-bearing references can repeat free text, so protected text is masked in them. */
+const CONTENT_REF_KEY = /^(?:ref|refs)$|(?:Ref|Refs)$/;
+/** A single identifier token, the shape of a discriminator value. */
+const IDENTIFIER_TOKEN = /^[A-Za-z][A-Za-z0-9_]*$/;
+/**
+ * The exact paths where the native port, result normalization and blocker routing read a value
+ * that no schema declares, as `field → parent keys`. A single identifier token at one of these paths
+ * keeps its value. The same field name elsewhere (a tool execution's `name`) is free text and is masked.
+ * - `payload.category`: a provider notice category (paperclip-control-plane-port, provider.notice.recorded).
+ * - `details[].name`: that notice's detail names (paperclip-control-plane-port, returnedCommentIds).
+ * - `attentionRequests[].requestedCapability`: a legacy attention-request kind (result normalization).
+ * - `owner.name`: a blocker owner, resolved to a member for routing (native blocker owner resolution).
+ */
+const DISCRIMINATOR_PATHS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["category", new Set(["payload"])],
+  ["name", new Set(["details", "owner"])],
+  ["requestedCapability", new Set(["attentionRequests"])],
+]);
+
+/**
+ * Protected text is masked as whole values only: prose is never split into lines, so ordinary
+ * lines are not masks. A form that is protocol vocabulary (a schema enum or const) is never a mask.
+ */
+export function protectedOutputForms(texts: readonly string[]): string[] {
+  const forms = new Set<string>();
+  for (const text of texts) {
+    for (const form of [text, text.trim()]) {
+      const trimmed = form.trim();
+      if (trimmed.length < MIN_SECRET_OUTPUT_VALUE_LENGTH || protocolEnumValues.has(trimmed)) continue;
+      forms.add(form);
+      forms.add(JSON.stringify(form).slice(1, -1));
+    }
+  }
+  return [...forms].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Free text and content references only. Typed protocol fields keep their values, and so does any
+ * string that is exactly protocol vocabulary (a schema enum or const, such as a blocker scope) or a
+ * single identifier token at one of the discriminator paths above.
+ */
+function redactProtectedValues<T>(input: T, values: readonly string[], key?: string, parentKey?: string): T {
+  if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key) && !CONTENT_REF_KEY.test(key))) return input;
+  if (typeof input === "string") {
+    const discriminator = protocolEnumValues.has(input)
+      || (key !== undefined && parentKey !== undefined && DISCRIMINATOR_PATHS.get(key)?.has(parentKey) === true && IDENTIFIER_TOKEN.test(input));
+    return (discriminator ? input : replaceValues(input, values)) as T;
+  }
+  // Array entries keep the array's own key and parent, so `details[].name` sees parent `details`.
+  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key, parentKey)) as T;
+  if (!input || typeof input !== "object" || input instanceof Date) return input;
+  return Object.fromEntries(Object.entries(input).map(([entryKey, entry]) =>
+    [entryKey, redactProtectedValues(entry, values, entryKey, key)])) as T;
+}
+
 function redactOutputSecretValues<T>(input: T, values: readonly string[], key?: string): T {
   if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key))) return input;
   if (typeof input === "string") return replaceValues(input, values) as T;
@@ -61,6 +117,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
   ])].sort((a, b) => b.length - a.length) : [];
   const secretSources: string[] = [];
   const secretValues: string[] = [];
+  const protectedValues: string[] = [];
   const pending = new Map<string, string>();
   const seenStreams = new Set<string>();
   const maskedPending = new Map<string, number>();
@@ -71,18 +128,31 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     values,
     secretSources,
     secretValues,
+    protectedValues,
     addSecretValues(secrets: readonly string[]) {
       secretSources.splice(0, secretSources.length, ...new Set([...secretSources, ...secrets.filter(Boolean)]));
       secretValues.splice(0, secretValues.length, ...secretOutputForms(secretSources));
     },
+    /**
+     * Text the run received that readers of its task must not see. Memory only: never
+     * `secretSources`, which run preparation persists. Masked in free text, output streams and
+     * content references (`ref`, `*Ref`); typed protocol fields keep their values.
+     */
+    addProtectedValues(texts: readonly string[]) {
+      const added = protectedOutputForms(texts).filter((form) => !protectedValues.includes(form));
+      if (added.length === 0) return;
+      protectedValues.push(...added);
+      protectedValues.sort((a, b) => b.length - a.length);
+    },
     redact<T>(value: T, key?: string): T {
-      return redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key);
+      return redactProtectedValues(
+        redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key), protectedValues, key);
     },
     // Hold only a suffix that could begin a secret. Separate buffers prevent
     // interleaved stdout/stderr from defeating matching across output chunks.
     chunk(stream: string, chunk: string): string {
       const text = (pending.get(stream) ?? "") + chunk;
-      const candidates = [...values, ...secretValues].sort((a, b) => b.length - a.length);
+      const candidates = [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
       const resumes = options.maskResumedSuffixes === true && !seenStreams.has(stream);
       const resumed = Math.max(resumes ? resumedSuffixLength(text, candidates) : 0, maskedPending.get(stream) ?? 0);
       if (resumes && resumed === 0 && text.length > 0 && text.length < MIN_RESUMED_SUFFIX_LENGTH
