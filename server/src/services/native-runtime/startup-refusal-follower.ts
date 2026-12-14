@@ -80,3 +80,23 @@ export async function recordStartupRefusalBeforeProviderTurn(tx: Pick<Db, "selec
 export function refusedAtStartupWithoutProviderTurn(run: Pick<Run, "runnerProfileJson">): boolean {
   return readFailedBeforeProviderTurnRecord(run.runnerProfileJson)?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE;
 }
+
+/**
+ * Hands the exact host-synced workspace descriptor of a run with that proof on at its saved version, as
+ * settleUnchangedNativeWorkspace does for a run stopped before its Runner attached: nothing ran in the sandbox,
+ * so it is no longer a pending export source and is torn down or reused normally. Only that failed run, its
+ * unchanged prepared descriptor and the recorded proof qualify; the caller holds the run lock.
+ */
+export async function settleStartupRefusedNativeWorkspace(tx: Pick<Db, "update">, run: Run): Promise<Run | null> {
+  const descriptor = object(run.runnerProfileJson).nativeWorkspaceSync;
+  if (!refusedAtStartupWithoutProviderTurn(run) || object(descriptor).state !== "prepared") return null;
+  const [settled] = await tx.update(heartbeatRuns).set({
+    runnerProfileJson: sql`(${heartbeatRuns.runnerProfileJson} - 'nativeWorkspaceSync')
+      || jsonb_build_object('nativeWorkspaceSyncReleasedUnchanged', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync')`,
+  }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "failed"),
+    sql`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync' = ${JSON.stringify(descriptor)}::jsonb`,
+    sql`coalesce(${heartbeatRuns.runnerProfileJson}->'remoteWorkspace', 'null'::jsonb) = 'null'::jsonb`,
+    sql`${heartbeatRuns.runnerProfileJson}#>>'{failedBeforeProviderTurn,technicalCause}' = ${STARTUP_REFUSED_SESSION_CAUSE}`,
+  )).returning();
+  return settled ?? null;
+}

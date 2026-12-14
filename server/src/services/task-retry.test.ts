@@ -174,7 +174,14 @@ describe("durable task Retry admission", () => {
     const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     const holds = (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, input.issueId)))
       .filter(action => action.evidence.runId === run.id);
-    return { issue, run: after, holds };
+    const [sandboxLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    const { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } =
+      await import("./native-runtime/native-workspace-finalization-state.js");
+    // Whether the sandbox still holds files to export: cleanup, sweeps and orphan settlement skip it while true,
+    // and a next run cannot take the same allocation over while it is a pending source.
+    const exportPending = await nativeWorkspaceExportPendingForLease(db, sandboxLease!);
+    const blocksNextRun = await nativeWorkspaceExportPendingForResource(db, sandboxLease!, randomUUID());
+    return { issue, run: after, holds, exportPending, blocksNextRun };
   }
   it("#23884: offers the model Retry after a Pi startup refusal of the task's model override that the Runner's journal proves ran no provider turn", async () => {
     const { issue, run, holds } = await seedRefusedPiStartup({ providerTurn: false });
@@ -190,7 +197,10 @@ describe("durable task Retry admission", () => {
       canRetryWithModel: true, userAction: "choose_model", observedRunId: run.id });
   });
   it("#23884 control: a refused run that opened a provider session and ran a turn still keeps its files and gets no model Retry", async () => {
-    const { issue, run, holds } = await seedRefusedPiStartup({ providerTurn: true });
+    const { issue, run, holds, exportPending, blocksNextRun } = await seedRefusedPiStartup({ providerTurn: true });
+    expect(run.runnerProfileJson?.nativeWorkspaceSync).toMatchObject({ state: "prepared" });
+    expect(exportPending).toBe(true);
+    expect(blocksNextRun).toBe(true);
     expect(run.resultJson?.workspaceRestoreFailure).toBe("restore_failed");
     expect(run.runnerProfileJson?.failedBeforeProviderTurn).toBeUndefined();
     expect(holds).toHaveLength(1);

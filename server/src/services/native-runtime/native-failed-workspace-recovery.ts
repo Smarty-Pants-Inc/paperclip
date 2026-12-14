@@ -22,7 +22,7 @@ import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js"
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
 import { isSupersededWorkspaceExport, markSupersededWorkspaceExportHold } from "./native-superseded-workspace-export.js";
 import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js";
-import { recordStartupRefusalBeforeProviderTurn, refusedAtStartupWithoutProviderTurn } from "./startup-refusal-follower.js";
+import { recordStartupRefusalBeforeProviderTurn, settleStartupRefusedNativeWorkspace } from "./startup-refusal-follower.js";
 
 const reusableLeasePolicies = ["reuse_by_environment", "reuse_by_execution_workspace"];
 
@@ -159,10 +159,11 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
         workspaceId: currentReference.workspaceId, runId: run.id })) return;
     // A host-synced workspace whose run the provider refused before any session opened
-    // is still the host's saved version: nothing ran there, so nothing is held (#23884).
-    // A run that opened a session or ran a turn carries no such proof and is kept below.
+    // is still the host's saved version: nothing ran there, so its descriptor is settled
+    // with the run and nothing is held (#23884). A run that opened a session or ran a
+    // turn carries no such proof and is kept below.
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
-      && run.runnerProfileJson?.nativeWorkspaceSync != null && refusedAtStartupWithoutProviderTurn(run)) return;
+      && run.runnerProfileJson?.nativeWorkspaceSync != null && await settleStartupRefusedNativeWorkspace(tx, run)) return;
     // A stopped reusable sandbox is retained only with its exact stop receipt
     // while the workspace is still bound to this writer. Otherwise record nothing.
     if (!exhaustedAcceptedCopyback && source.status !== "active" && reusableLeasePolicies.includes(source.leasePolicy) && (!hasConfirmedSandboxStopAndRetain(source)
