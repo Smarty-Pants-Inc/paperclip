@@ -3666,6 +3666,13 @@ impl CodexCommandExecutor {
     }
 
     fn ensure_provider(&mut self) -> Result<&mut CodexProvider, DurableRunnerError> {
+        self.ensure_provider_inner(false)
+    }
+
+    fn ensure_provider_inner(
+        &mut self,
+        commit_open_without_goal_probe: bool,
+    ) -> Result<&mut CodexProvider, DurableRunnerError> {
         self.restore_provider_if_needed()?;
         if self
             .state
@@ -3755,9 +3762,30 @@ impl CodexCommandExecutor {
                     state.provider_process_generation = process_generation;
                     state.thread_id = Some(provider.thread_id().to_owned());
                     state.provider_session_id = provider.provider_session_id().map(str::to_owned);
-                    state.lifecycle = "session_open".to_owned();
                     state.settled_provider_turn_ids = settled_provider_turn_ids;
                     state.settled_provider_turn_filter = settled_provider_turn_filter;
+                    if commit_open_without_goal_probe {
+                        let active_turn = provider.active_provider_turn_id().map(str::to_owned);
+                        state.active_provider_turn_id = active_turn.clone();
+                        state.receipt_limit_diagnostic_emitted = false;
+                        state.receipt_limit_interrupt_pending = false;
+                        state.receipt_limit_interrupt_accepted = false;
+                        state.receipt_limit_interrupt_attempts = 0;
+                        state.receipt_limit_interrupt_deadline_unix_ms = None;
+                        state.lifecycle = if active_turn.is_some() {
+                            "turn_active".to_owned()
+                        } else {
+                            "session_open".to_owned()
+                        };
+                        state.goal_capability = Some(SessionGoalCapability::unavailable(
+                            "unsupported",
+                            "provider_goals_unavailable",
+                        ));
+                        state.goal = None;
+                        state.goal_revision = state.goal_revision.saturating_add(1);
+                    } else {
+                        state.lifecycle = "session_open".to_owned();
+                    }
                 }
                 self.commit_startup_admission()
             })();
@@ -3853,7 +3881,16 @@ impl CodexCommandExecutor {
 
     /// Returns the calls a closed turn left pending that this attachment
     /// settled as expired.
+    #[cfg(test)]
     fn attach_run(&mut self, payload: &Value) -> Result<Vec<ToolResult>, DurableRunnerError> {
+        self.attach_run_with_persistence(payload, true)
+    }
+
+    fn attach_run_with_persistence(
+        &mut self,
+        payload: &Value,
+        persist_cold_prepared: bool,
+    ) -> Result<Vec<ToolResult>, DurableRunnerError> {
         self.retain_completed_accounting_tail()?;
         let mut next_state = self
             .state
@@ -4049,6 +4086,7 @@ impl CodexCommandExecutor {
         next_state.active_provider_result_disposition = None;
         next_state.clear_terminal_tool_rejection();
         next_state.last_agent_message = None;
+        let had_live_provider = self.provider.is_some();
         let mut attachment_accounting = Vec::new();
         let retention = if let Some(provider) = self.provider.as_mut() {
             if runtime_launch_changed || upgraded_skill_config {
@@ -4119,7 +4157,17 @@ impl CodexCommandExecutor {
             // with the rotated tool/completion authority.
             "prepared".to_owned()
         };
-        self.persist_state(&next_state)?;
+        // When run.attach immediately enters open_session() on a cold resume
+        // (no live provider shut down, no expired tool calls), begin_startup()
+        // persists this rebound state together with the pre-spawn intent fence
+        // before any process starts.
+        if persist_cold_prepared
+            || had_live_provider
+            || retained_provider
+            || !expired_tool_calls.is_empty()
+        {
+            self.persist_state(&next_state)?;
+        }
         self.state = Some(next_state);
         self.awaiting_new_run_attach = false;
         Ok(expired_tool_calls)
@@ -4144,6 +4192,7 @@ impl CodexCommandExecutor {
         let goals_unsupported = self.state.as_ref().is_some_and(|state| {
             matches!(state.config.provider.as_str(), "cursor_cloud" | "pi_rpc")
         });
+        let committed_in_startup_admission = self.provider.is_none() && goals_unsupported;
         let (
             thread_id,
             provider_session_id,
@@ -4152,7 +4201,7 @@ impl CodexCommandExecutor {
             goal_probe,
             observed_model,
         ) = {
-            let provider = self.ensure_provider()?;
+            let provider = self.ensure_provider_inner(committed_in_startup_admission)?;
             (
                 provider.thread_id().to_owned(),
                 provider.provider_session_id().map(str::to_owned),
@@ -4208,22 +4257,24 @@ impl CodexCommandExecutor {
                 .state
                 .as_mut()
                 .expect("Codex state exists after provider start");
-            state.thread_id = Some(thread_id.clone());
-            state.provider_session_id = provider_session_id.clone();
-            state.active_provider_turn_id = active_provider_turn_id.clone();
-            state.receipt_limit_diagnostic_emitted = false;
-            state.receipt_limit_interrupt_pending = false;
-            state.receipt_limit_interrupt_accepted = false;
-            state.receipt_limit_interrupt_attempts = 0;
-            state.receipt_limit_interrupt_deadline_unix_ms = None;
-            state.lifecycle = if active_provider_turn_id.is_some() {
-                "turn_active".to_owned()
-            } else {
-                "session_open".to_owned()
-            };
-            state.goal_capability = Some(goal_capability.clone());
-            state.goal = goal.clone();
-            state.goal_revision = state.goal_revision.saturating_add(1);
+            if !committed_in_startup_admission {
+                state.thread_id = Some(thread_id.clone());
+                state.provider_session_id = provider_session_id.clone();
+                state.active_provider_turn_id = active_provider_turn_id.clone();
+                state.receipt_limit_diagnostic_emitted = false;
+                state.receipt_limit_interrupt_pending = false;
+                state.receipt_limit_interrupt_accepted = false;
+                state.receipt_limit_interrupt_attempts = 0;
+                state.receipt_limit_interrupt_deadline_unix_ms = None;
+                state.lifecycle = if active_provider_turn_id.is_some() {
+                    "turn_active".to_owned()
+                } else {
+                    "session_open".to_owned()
+                };
+                state.goal_capability = Some(goal_capability.clone());
+                state.goal = goal.clone();
+                state.goal_revision = state.goal_revision.saturating_add(1);
+            }
             (
                 state.config.provider.clone(),
                 state.config.driver.clone(),
@@ -4232,7 +4283,9 @@ impl CodexCommandExecutor {
                 state.goal_revision,
             )
         };
-        self.save_state()?;
+        if !committed_in_startup_admission {
+            self.save_state()?;
+        }
         Ok(CommandExecution {
             result: json!({
                 "status": if resumed { "resumed" } else { "started" },
@@ -6555,7 +6608,7 @@ impl CommandExecutor for CodexCommandExecutor {
                             self.prepare(&command.payload)?;
                             Vec::new()
                         } else {
-                            self.attach_run(&command.payload)?
+                            self.attach_run_with_persistence(&command.payload, false)?
                         };
                     let mut execution = self.open_session()?;
                     if !expired.is_empty() {
@@ -7943,6 +7996,119 @@ done
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cold_pi_rpc_run_attach_persists_only_the_four_startup_fences() {
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-pi-attach-saves-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let node = std::process::Command::new("which")
+            .arg("node")
+            .output()
+            .unwrap();
+        assert!(node.status.success());
+        let source = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
+        let node = directory.join("node");
+        fs::copy(source, &node).unwrap();
+        let proxy = directory.join("proxy.cjs");
+        fs::write(
+            &proxy,
+            format!(
+                r#"const rl = require('node:readline').createInterface({{input:process.stdin}});
+rl.on('line', line => {{
+  const m = JSON.parse(line);
+  if (m.id === undefined) return;
+  if (m.method === 'initialize') console.log(JSON.stringify({{id:m.id,result:{{user:{{sessionId:'pi'}}}}}}));
+  else if (m.method === 'thread/start' || m.method === 'thread/resume') console.log(JSON.stringify({{id:m.id,result:{{thread:{{id:'pi-thread-saves',sessionId:'pi-thread-saves',cwd:{cwd:?}}},model:'openai/fixture'}}}}));
+  else if (m.method === 'thread/read') console.log(JSON.stringify({{id:m.id,result:{{thread:{{id:'pi-thread-saves',cwd:{cwd:?},turns:[]}}}}}}));
+  else console.log(JSON.stringify({{id:m.id,error:{{code:-32601,message:'Unsupported'}}}}));
+}});
+"#,
+                cwd = directory.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let config: CodexProviderConfig = serde_json::from_value(json!({
+            "provider":"pi_rpc", "driver":"pi_rpc", "providerVersion":"pi-rpc-v1",
+            "command":node, "args":[proxy], "cwd":directory, "model":"openai/fixture",
+        }))
+        .unwrap();
+        let command = |id: &str, seq: u64, kind: &str, payload: Value| Command {
+            schema: "paperclip.prp.command.v1".to_owned(),
+            command_id: id.to_owned(),
+            controller_seq: seq,
+            command_type: kind.to_owned(),
+            issued_at: "2026-12-14T00:00:00.000Z".to_owned(),
+            deadline_at: None,
+            precondition: None,
+            payload,
+        };
+        let mut first = CodexCommandExecutor::new(&directory);
+        first.event_identity = Some(ProviderEventIdentity {
+            runner_instance_id: "runner-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            normalized_session_id: "session-1".to_owned(),
+            turn_id: "turn-1".to_owned(),
+            item_id: "item-1".to_owned(),
+        });
+        first
+            .execute(&command(
+                "prepare",
+                1,
+                "run.prepare",
+                json!({"provider": config}),
+            ))
+            .unwrap();
+        first
+            .execute(&command("open", 2, "session.open", json!({})))
+            .unwrap();
+        first
+            .execute(&command("stop", 3, "turn.stop", json!({})))
+            .unwrap();
+        drop(first);
+
+        let mut resumed = CodexCommandExecutor::new(&directory);
+        resumed.event_identity = Some(ProviderEventIdentity {
+            runner_instance_id: "runner-2".to_owned(),
+            run_id: "run-2".to_owned(),
+            normalized_session_id: "session-1".to_owned(),
+            turn_id: "turn-2".to_owned(),
+            item_id: "item-2".to_owned(),
+        });
+        let before = resumed.persist_count.get();
+        let attached = resumed
+            .execute(&command(
+                "attach",
+                1,
+                "run.attach",
+                json!({"provider": config}),
+            ))
+            .unwrap();
+        let saves = resumed.persist_count.get() - before;
+        // 4 startup custody fences: Intent, SpawnStarting, Spawned, Admission+Goal
+        // (down from 6: no intermediate cold attach_run save, no duplicate open_session save).
+        assert_eq!(saves, 4, "cold pi_rpc run.attach should persist 4 fences");
+        assert_eq!(attached.result["status"], "resumed");
+        assert_eq!(attached.result["driverSessionId"], "pi-thread-saves");
+        assert_eq!(attached.result["activeProviderTurnId"], Value::Null);
+        let reloaded: CodexProviderState = serde_json::from_slice(
+            &fs::read(directory.join(CODEX_PROVIDER_STATE_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reloaded.lifecycle, "session_open");
+        assert!(reloaded.startup_attempt.is_none());
+        assert_eq!(
+            reloaded
+                .goal_capability
+                .as_ref()
+                .and_then(|c| c.reason_code.as_deref()),
+            Some("provider_goals_unavailable")
+        );
+        drop(resumed);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
