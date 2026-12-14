@@ -926,7 +926,7 @@ describe("Stop-held question answers", () => {
     // Create the subtree pause hold (matching routes/issue-tree-control.ts), mark treeHoldTurnStop, and run the split-mode routed Stop path.
     const pausedAt = new Date();
     const [hold] = await db.insert(issueTreeHolds).values({ companyId, rootIssueId: issueId, mode: "pause", status: "active",
-      createdByActorType: "user", createdByActorId: userId, createdAt: pausedAt, updatedAt: pausedAt }).returning();
+      createdByActorType: "user", createdByUserId: userId, createdAt: pausedAt, updatedAt: pausedAt }).returning();
     await db.insert(issueTreeHoldMembers).values({ holdId: hold.id, companyId, issueId, issueTitle: "Question", issueStatus: "in_progress", activeRunId: runId, skipped: false });
     await issueTreeControlService(db).cancelUnclaimedWakeupsForTree(companyId, issueId, "Cancelled by subtree pause hold");
     const [marked] = await db.update(runs).set({
@@ -1062,9 +1062,9 @@ describe("Stop-held question answers", () => {
     const continuation = await buildExecutionContinuation({ db, companyId, issueId, agentId, runId: unrelatedRunId,
       context: { issueId }, summary: null, exposeLowTrustRaw: false });
     expect(JSON.stringify(continuation.humanResponses)).toContain(word);
-    let openingResponses: Record<"bootstrap" | "resume", Record<string, string>> | null = null;
+    const captured: { responses: Record<"bootstrap" | "resume", Record<string, string>> | null } = { responses: null };
     const executionInput = buildNativeExecutionInput({
-      onOpeningHumanResponses: (_prompt, responses) => { openingResponses = responses; },
+      onOpeningHumanResponses: (_prompt, responses) => { captured.responses = responses; },
       companyId, runId: unrelatedRunId, agentId,
       issue: { id: issueId, identifier: `${word}-1`, title: "Question", description: null, workMode: "standard" },
       taskPrompt: "# Question",
@@ -1075,11 +1075,11 @@ describe("Stop-held question answers", () => {
         contract: { revision: "1", objective: "Question", criteria: [{ id: "objective", requirement: "Respond" }] } },
       runtimeContext: nativeRuntimeContextFixture(),
     });
-    expect(openingResponses?.bootstrap[card.id]).toBeTruthy();
+    expect(captured.responses?.bootstrap[card.id]).toBeTruthy();
     await db.update(runs).set({
       status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(),
       contextSnapshot: { issueId, executionContinuation: continuation },
-      runnerProfileJson: { nativeExecutionInput: executionInput, nativeOpeningHumanResponses: openingResponses },
+      runnerProfileJson: { nativeExecutionInput: executionInput, nativeOpeningHumanResponses: captured.responses },
     }).where(eq(runs.id, unrelatedRunId));
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: unrelatedRunId, phase: "running", attempt: 1 });
     // Runner submits either the fresh bootstrap (carrying the answer) or a compact resume (without it), and the provider accepts.
