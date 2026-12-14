@@ -5,7 +5,7 @@ import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordina
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
 import { githubResponseExecution } from "./response-execution.js";
-import { readGitHubResponseRuns, runWokeForComment, type GitHubResponseRunRead } from "./response-run-state.js";
+import { readGitHubResponseRuns, runRevisitsRequest, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubResponseReconstructionIntervalMs, type GitHubResponseSweepScope as Scope } from "./response-sweep-scope.js";
 import { HttpError } from "../../../errors.js";
 export const GITHUB_TERMINAL_RESPONSE_DECISION_VERSION = "v3";
@@ -87,11 +87,8 @@ export function registerGitHubTerminalResponseWork(
           and ${latestIssueRun.createdAt} > (${chatActions.result}->>'versionAt')::timestamptz
           -- The parked run version is saved at millisecond precision.
           and date_trunc('milliseconds', ${latestIssueRun.createdAt}::timestamptz) > coalesce((${chatActions.result}->>'revisitParkedAt')::timestamptz, '-infinity'::timestamptz)
-          and exists (select 1 from ${chatMessageLinks} sl join ${heartbeatRuns} q on q.id = ${latestIssueRun.id}
-              and q.company_id = ${chatActions.companyId}
-            where sl.company_id = ${chatActions.companyId} and sl.endpoint_id = ${chatActions.endpointId}
-              and sl.delivery_id = ${chatActions.deliveryId} and sl.direction = 'inbound'
-              and ${runWokeForComment(sql`q`, sql`sl.comment_id`)})))`,
+          and exists (select 1 from ${heartbeatRuns} q where q.id = ${latestIssueRun.id} and q.company_id = ${chatActions.companyId}
+            and ${runRevisitsRequest(sql`q`, { companyId: sql`${chatActions.companyId}`, endpointId: sql`${chatActions.endpointId}`, deliveryId: sql`${chatActions.deliveryId}`, issueId: sql`${chatConversations.issueId}` })})))`,
         sql`(${issues.status} = 'blocked' or ${latestIssueRun.status} in ('succeeded', 'failed', 'interrupted', 'timed_out', 'cancelled'))`,
         broad(scope) && !actionId ? sql`${chatActions.result}->>'terminalWaitKey' is distinct from ${waitKey}` : undefined,
         scope ? eq(chatActions.companyId, scope.companyId) : undefined,
