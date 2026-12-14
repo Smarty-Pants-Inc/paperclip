@@ -539,6 +539,7 @@ import {
   buildExecutionWorkspaceAdapterConfig,
   parseIssueAssigneeAdapterOverrides,
   gateProjectExecutionWorkspacePolicy,
+  issueExecutionWorkspaceModeForPersistedWorkspace,
   parseIssueExecutionWorkspaceSettings,
   resolveExecutionWorkspaceMode,
   selectEnvironmentExecutionWorkspaceSettings,
@@ -925,7 +926,7 @@ export function resolveHeartbeatSchedulingSuppression(
  * for another reason: the entry then keeps no stamp and the next message takes the full path. */
 async function expectedIssueAfterOwnWrites(db: Db, input: {
   companyId: string; issueId: string; prepared: Partial<Record<PreparedIssueKey, unknown>>;
-  ownWorkspaceId: string | null; ownResponsibleUserId: string | null;
+  ownWorkspaceId: string | null; ownWorkspaceMode: string | null; ownResponsibleUserId: string | null;
 }): Promise<{ values: Partial<Record<PreparedIssueKey, unknown>>; ownWrites: boolean } | null> {
   const [after] = await db.select({
     assigneeAdapterOverrides: issues.assigneeAdapterOverrides, executionWorkspaceSettings: issues.executionWorkspaceSettings,
@@ -939,16 +940,19 @@ async function expectedIssueAfterOwnWrites(db: Db, input: {
   if (!after) return null;
   const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
   const prepared = input.prepared;
-  // This run's first workspace binding writes the id, and with it the preference and the settings' mode only.
+  // This run's first workspace binding writes the id and, with it, exactly the preference "reuse_existing"
+  // and the settings' mode derived from the bound workspace (workspace-preparation.ts bindIssueToPersisted...).
   const ownBinding = (prepared.executionWorkspaceId ?? null) === null && input.ownWorkspaceId !== null
     && after.executionWorkspaceId === input.ownWorkspaceId;
+  const ownMode = issueExecutionWorkspaceModeForPersistedWorkspace(input.ownWorkspaceMode) ?? "agent_default";
   const values: Partial<Record<PreparedIssueKey, unknown>> = { ...prepared };
   let ownWrites = false;
   for (const key of Object.keys(after) as Array<keyof typeof after>) {
     if (!Object.hasOwn(prepared, key) || same(prepared[key], after[key])) continue;
-    const settingsModeOnly = key === "executionWorkspaceSettings" && same(
+    const settingsModeOnly = key === "executionWorkspaceSettings" && parseObject(after[key]).mode === ownMode && same(
       { ...parseObject(prepared[key]), mode: null }, { ...parseObject(after[key]), mode: null });
-    const own = ownBinding && (key === "executionWorkspaceId" || key === "executionWorkspacePreference" || settingsModeOnly)
+    const own = ownBinding && (key === "executionWorkspaceId"
+        || (key === "executionWorkspacePreference" && after[key] === "reuse_existing") || settingsModeOnly)
       || (key === "responsibleUserId" && (prepared[key] ?? null) === null && input.ownResponsibleUserId !== null
         && after[key] === input.ownResponsibleUserId);
     if (!own) return null;
@@ -4097,11 +4101,12 @@ export function heartbeatService(
         // issue column still holds those values, the saved task session names this run (its own publication),
         // and every other part equals the admission read.
         const fencedIssueId = liveIssueId, fenceAdmission = admissionStamp, fencePrepared = preparedIssue;
-        const ownWorkspaceId = persistedExecutionWorkspace?.id ?? null, ownResponsibleUserId = responsibleUserId;
+        const ownWorkspaceId = persistedExecutionWorkspace?.id ?? null, ownWorkspaceMode = persistedExecutionWorkspace?.mode ?? null;
+        const ownResponsibleUserId = responsibleUserId;
         const liveReply = fencedIssueId && fenceAdmission !== null && fencePrepared ? {
           resolveConfigurationStamp: async () => {
             const expected = await expectedIssueAfterOwnWrites(db, { companyId: run.companyId, issueId: fencedIssueId,
-              prepared: fencePrepared, ownWorkspaceId, ownResponsibleUserId });
+              prepared: fencePrepared, ownWorkspaceId, ownWorkspaceMode, ownResponsibleUserId });
             if (!expected) return null;
             const fence = await readNativeConfigurationStamp(db, { companyId: run.companyId, agentId: run.agentId,
               issueId: fencedIssueId, preparedIssue: expected.values, priorRunId: run.id });
