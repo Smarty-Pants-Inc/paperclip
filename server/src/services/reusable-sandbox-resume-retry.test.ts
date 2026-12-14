@@ -56,6 +56,21 @@ describe("transientSandboxResumeFailure", () => {
   });
 });
 
+describe("a refusal that names when the provider starts sandboxes again", () => {
+  const named = (fields: Record<string, unknown>, untilMs = Date.now() + 46_000) =>
+    pluginRefusal(withFields("start not sent [start_held]", { ...fields, unavailableUntil: new Date(untilMs).toISOString() }));
+  it.each(["first_acquisition", "known_host"] as const)("is transient with no status (%s)", scope => {
+    expect(transientSandboxResumeFailure(named({ code: "start_held" }), scope)).toBe(true);
+  });
+  it("is transient with a retryable status and not with a definite one", () => {
+    expect(transientSandboxResumeFailure(named({ statusCode: 429 }))).toBe(true);
+    expect(transientSandboxResumeFailure(named({ statusCode: 403 }))).toBe(false);
+  });
+  it("is not transient by a time already past", () => {
+    expect(transientSandboxResumeFailure(named({ code: "start_held" }, Date.now() - 1_000))).toBe(false);
+  });
+});
+
 describe("retryTransientResumeCall", () => {
   it("gives the first call no cap and every retry the remaining budget", async () => {
     const gateway = pluginRefusal(withFields("gateway", { statusCode: 502 }));
@@ -75,6 +90,40 @@ describe("retryTransientResumeCall", () => {
     const call = vi.fn(async () => { throw deadline; });
     await expect(retryTransientResumeCall({ budgetMs: 10_000, scope: "known_host", call, sleep: async () => undefined })).rejects.toBe(deadline);
     expect(call).toHaveBeenCalledOnce();
+  });
+
+  it("does not repeat a refusal before the time it names, and repeats it then", async () => {
+    let now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const held = pluginRefusal(withFields("held [start_held]", { unavailableUntil: new Date(now + 46_000).toISOString() }));
+      const sleeps: number[] = [];
+      const call = vi.fn(async () => { if (call.mock.calls.length === 1) throw held; return "resumed"; });
+      await expect(retryTransientResumeCall({ budgetMs: 90_000, scope: "known_host", call, sleep: async ms => { sleeps.push(ms); now += ms; } }))
+        .resolves.toBe("resumed");
+      expect(sleeps).toEqual([46_000]);
+      expect(call).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([
+    ["a start held back without sending", {}],
+    ["the provider's own 429", { statusCode: 429 }],
+  ])("ends at once, keeping the refusal, when the time named by %s is past the budget", async (_name, fields) => {
+    let now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const held = pluginRefusal(withFields("held", { ...fields, unavailableUntil: new Date(now + 46_000).toISOString() }));
+      const call = vi.fn(async () => { throw held; });
+      const sleep = vi.fn(async (ms: number) => { now += ms; });
+      await expect(retryTransientResumeCall({ budgetMs: 44_000, scope: "known_host", call, sleep })).rejects.toBe(held);
+      expect(call).toHaveBeenCalledOnce();
+      expect(sleep).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("stops once the next wait would pass the budget", async () => {

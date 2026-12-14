@@ -1264,6 +1264,42 @@ describe("live remote runner lease reattachment", () => {
     await expect(environmentRunOrchestrator({} as never, { environmentRuntime: runtime }).acquireForRun(input)).rejects.toBe(refusal);
     expect(resumeRunLease).toHaveBeenCalledOnce();
   });
+  // A provider that named when it starts sandboxes again, with no status: a
+  // start its plugin held back without sending.
+  const heldStart = (untilMs: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+    message: "start not sent: the provider holds its starts until a named time",
+    data: environmentResumeErrorData(Object.assign(new Error("held"), { code: "start_held",
+      unavailableUntil: new Date(untilMs).toISOString() })) });
+  it("waits for a provider-named start time during reattachment and resumes the original allocation", async () => {
+    const savedLease = originalLease();
+    mockGetLease.mockResolvedValue(savedLease);
+    const until = Date.now() + 400;
+    const calledAt: number[] = [];
+    const resumeRunLease = vi.fn(async () => {
+      calledAt.push(Date.now());
+      if (calledAt.length === 1) throw heldStart(until);
+      return { providerLeaseId: "original-sandbox", metadata: { remoteCwd: "/remote/workspace" } };
+    });
+    const runtime = makeMockRuntime({ resumeRunLease });
+    const result = await environmentRunOrchestrator({} as never, { environmentRuntime: runtime }).acquireForRun(input);
+    expect(resumeRunLease).toHaveBeenCalledTimes(2);
+    // Not repeated before the named time.
+    expect(calledAt[1]).toBeGreaterThanOrEqual(until);
+    expect(result.lease).toMatchObject({ id: savedLease.id, providerLeaseId: "original-sandbox" });
+    expect(result.sandboxLeaseAcquisition).toEqual({ outcome: "resumed", providerLeaseId: "original-sandbox" });
+    expect(runtime.acquireRunLease).not.toHaveBeenCalled();
+  });
+  it("ends a reattachment at once, with the refusal and its time, when the named start time is past the budget", async () => {
+    const refusal = heldStart(Date.now() + 46_000);
+    const resumeRunLease = vi.fn(async () => { throw refusal; });
+    const runtime = makeMockRuntime({ resumeRunLease });
+    const startedAt = Date.now();
+    await expect(environmentRunOrchestrator({} as never, { environmentRuntime: runtime, reattachResumeRetryBudgetMs: 44_000 })
+      .acquireForRun(input)).rejects.toBe(refusal);
+    expect(resumeRunLease).toHaveBeenCalledOnce();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(runtime.acquireRunLease).not.toHaveBeenCalled();
+  });
   it("stops retrying a gateway refusal once the reattachment budget is spent", async () => {
     const gateway = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "bad gateway",
       data: environmentResumeErrorData(Object.assign(new Error("gateway"), { statusCode: 503 })) });

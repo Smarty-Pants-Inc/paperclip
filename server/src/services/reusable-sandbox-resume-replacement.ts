@@ -6,6 +6,7 @@ import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
@@ -79,6 +80,11 @@ export function transientSandboxResumeFailure(error: unknown, scope: Environment
   if (isPluginRpcDeadline(error)) return true;
   if (sandboxStateTransitionFailure(error)) return true;
   if (typeof candidate.code === "string" && isRetryableEnvironmentErrorCode(candidate.code.toUpperCase(), scope)) return true;
+  // The provider named when it starts sandboxes again, with a retryable status
+  // or none (for example a start it held back without sending): the same
+  // sandbox can start then, so the refusal is transient, as for lease
+  // acquisition. A definite status (401, 403, 404) keeps its classification.
+  if (readProviderUnavailableWindow(error)) return true;
   const message = error instanceof Error ? error.message : String(error);
   return /\b(rate limit(ed)?|connection reset|socket hang up|service unavailable)\b/i.test(message);
 }
@@ -93,7 +99,9 @@ export function resumeFailureTimedOut(error: unknown): boolean {
  * Resume the exact lease, repeating transient refusals. The first attempt keeps
  * the provider's configured start deadline. When it ran out that deadline, the
  * failure is final. Otherwise `budgetMs`, counted from the first failure, bounds
- * every later wait and call.
+ * every later wait and call. A refusal that names when the provider starts
+ * sandboxes again is not repeated before that time; when that time is past the
+ * budget it is final at once and keeps the time for the caller.
  */
 export async function retryTransientResumeCall<T>(input: {
   budgetMs: number;
@@ -110,7 +118,8 @@ export async function retryTransientResumeCall<T>(input: {
     } catch (error) {
       if (!transientSandboxResumeFailure(error, input.scope) || (deadline === null && isPluginRpcDeadline(error))) throw error;
       deadline ??= Date.now() + input.budgetMs;
-      const waitMs = jitteredResumeRetryDelayMs(baseDelayMs);
+      const named = readProviderUnavailableWindow(error);
+      const waitMs = Math.max(jitteredResumeRetryDelayMs(baseDelayMs), named ? Date.parse(named.unavailableUntil) - Date.now() : 0);
       if (Date.now() + waitMs >= deadline) throw error;
       await sleep(waitMs);
       baseDelayMs = nextResumeRetryBaseDelayMs(baseDelayMs);
