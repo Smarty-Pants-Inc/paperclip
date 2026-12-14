@@ -43,12 +43,25 @@ const RECOVERABLE_FAILURE_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
  * redirected stderr (`runnerd.process-stderr.log`). Each argument is a candidate
  * diagnostics directory, most specific first; the first that holds either file
  * is the one read. Read-only; missing or unsafe files print nothing.
+ *
+ * Ours: a Runner that died on a full disk may have been unable
+ * to write either file, so its exit evidence named nothing. The script then also
+ * reads the free space beside the first existing directory, and only when it is
+ * (nearly) gone prints a `runnerd.free-space` section in the words the disk-full
+ * classification reads ("No space left on device"). Free space alone prints nothing.
  */
 export const REMOTE_RUNNER_EXIT_EVIDENCE_SCRIPT =
-  'for directory in "$@"; do test -d "$directory" && test ! -L "$directory" || continue; found=""; ' +
+  'first=""; for directory in "$@"; do test -d "$directory" && test ! -L "$directory" || continue; ' +
+  'test -n "$first" || first=$directory; found=""; ' +
   'for name in runnerd.stderr.log runnerd.process-stderr.log; do file="$directory/$name"; ' +
   'if test -f "$file" && test ! -L "$file"; then found=1; printf "== %s\\n" "$name"; tail -c 2048 -- "$file"; printf "\\n"; fi; done; ' +
-  'test -z "$found" || exit 0; done; exit 0';
+  'test -z "$found" || break; done; test -n "$first" || exit 0; ' +
+  'free_kib=$(df -Pk -- "$first" 2>/dev/null | awk \'NR == 2 { print $4 }\'); ' +
+  'free_inodes=$(df -Pi -- "$first" 2>/dev/null | awk \'NR == 2 { print $(NF - 2) }\'); ' +
+  'case "$free_kib" in ""|*[!0-9]*) free_kib="";; esac; ' +
+  'if { test -n "$free_kib" && test "$free_kib" -lt 1024; } || test "$free_inodes" = 0; then ' +
+  'printf "== runnerd.free-space\\nNo space left on device: %s KiB and %s inodes free beside the runner state\\n" ' +
+  '"${free_kib:-unknown}" "${free_inodes:-unknown}"; fi; exit 0';
 
 /** The durable reason an exited Runner recorded, redacted and bounded for a run event. */
 export function describeExitedRemoteRunnerReason(state: Record<string, unknown> | null, redact: (text: string) => string):
