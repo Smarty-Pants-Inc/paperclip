@@ -3622,7 +3622,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         reviewReturnAdmissionTerminal("runtime_unsupported", "The registered writer is not on the native runtime");
       reviewReturnReceipt = { id: reviewReturnRequest.wakeupRequestId, requestedAt: reviewReturnRequest.requestedAt };
       opts = { ...opts, allowRunCoalescing: false,
-        issueStateGuard: { assigneeAgentId: agentId, statuses: REVIEW_RETURN_TASK_STATUSES,
+        // Blocked passes only the return's own admission gate: a block its own
+        // last attempt's failure owns, which the settlement below releases.
+        issueStateGuard: { assigneeAgentId: agentId, statuses: [...REVIEW_RETURN_TASK_STATUSES, "blocked"],
           statusVersion: reviewReturnRequest.expectedIssueStatusVersion } };
     }
     let caseReceipt: { id: string; requestedAt: Date } | undefined;
