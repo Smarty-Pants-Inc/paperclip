@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations,
+  type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -247,6 +248,29 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         requestedByActorType: "user", requestedByActorId: comment.authorUserId, payload,
         idempotencyKey: `person-stop-postpress:${run.id}:${comment.id}` }).returning({ id: agentWakeupRequests.id });
       readmitted[comment.id] = wake.id;
+    }
+    // A person's answer to the agent's question that Pi hands back unread: the steer's acknowledgement spent the
+    // answer's fallback wake (`question-response:<id>`), so nothing else would act on it. Restore that wake once.
+    const pausedWait = deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
+      { status: "paused", reason: "paused" });
+    const acknowledged = asRecord(current.resultJson?.queuedSteeringAcknowledgements) ?? {};
+    for (const id of ids.map(id => id.toLowerCase()).filter(id => !comments.some(comment => comment.id === id) && !readmitted[id])) {
+      const ack = asRecord(acknowledged[id]);
+      if (ack?.status !== "acknowledged" || typeof ack.queueId !== "string" || !isUuidLike(ack.queueId)) continue;
+      const [spent] = await tx.select({ wake: agentWakeupRequests }).from(agentWakeupRequests).innerJoin(issueThreadInteractions, and(
+        eq(issueThreadInteractions.id, id), eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
+        eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"))).where(and(
+        eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        eq(agentWakeupRequests.idempotencyKey, `question-response:${id}`), eq(agentWakeupRequests.status, "cancelled"),
+        isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).for("update", { of: agentWakeupRequests });
+      if (!spent) continue;
+      const reservations = { ...(asRecord(spent.wake.payload?.queuedSteeringReservations) ?? {}) };
+      delete reservations[id];
+      // Like a returned comment: after a Stop it waits for the task's next run; after a Pause, for the Resume.
+      await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: new Date(),
+        payload: { ...spent.wake.payload, queuedSteeringReservations: reservations, ...(paused ? { executionWait: pausedWait } : {}) } })
+        .where(and(eq(agentWakeupRequests.id, spent.wake.id), eq(agentWakeupRequests.status, "cancelled")));
+      readmitted[id] = spent.wake.id;
     }
     if (paused) {
       // One saved message per person, in the order Pi handed them back: the page shows them together as
