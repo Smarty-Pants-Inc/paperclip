@@ -54,13 +54,12 @@ function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: R
   const active = nativeRunnerRegistrationTrace.getStore();
   const retained = active !== undefined && active.runId === identity?.runId && active.runId !== input.binding.runId;
   const trace = retained ? active.trace : input.trace;
-  return {
-    attachesHeldRunner: retained,
+  return { attachesHeldRunner: retained,
     measure<T>(name: string, work: () => Promise<T>, options: { parentName?: string } = {}) {
       return trace ? trace.measure(name, work, { ...options, deferRunLog: retained && deferredRegistrationRows.has(name) }) : work();
     },
     record(span: Parameters<NativeRunTrace["record"]>[0]) {
-      return trace?.record(span, { deferRunLog: retained && deferredRegistrationRows.has(span.name) });
+      return trace?.record(span, { deferRunLog: retained && (deferredRegistrationRows.has(span.name) || span.name.startsWith("runner.attach.")) });
     },
   };
 }
@@ -124,6 +123,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
   return {
     ...input.process,
     // A held Runner attaching a later run requests its endpoint now; registration awaits it before run.attach.
+    recordAttachTiming: (runId, spans) => { const timed = registrationTiming(input, { runId } as RunnerIdentity); for (const span of spans) void timed.record(span); },
     onRunAttachmentStart: runId => {
       const timing = registrationTiming(input, { runId } as RunnerIdentity);
       if (!timing.attachesHeldRunner || !input.runnerIngressAuthorized || input.target.kind !== "remote"
