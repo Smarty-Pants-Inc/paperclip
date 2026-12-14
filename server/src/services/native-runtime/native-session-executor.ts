@@ -21988,6 +21988,8 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveExternalRunnerState,
             runnerProcessLauncher: remoteProcessLauncher,
             adoptExistingRunner: adoptedProcess,
+            // #24487 part (1): the gone predecessor is relaunched only to be suspended and saved.
+            withdrawOwedRunnerClose: exitedIdlePredecessor !== null,
           },
           target,
           controllerPersistence: input.controllerPersistence ? nativeRunnerCheckpointPersistence(
