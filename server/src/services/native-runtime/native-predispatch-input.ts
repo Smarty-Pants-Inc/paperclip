@@ -211,7 +211,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
         .map(([id]) => id),
       ...inheritedIds,
     ])].filter(id => !answered.has(id));
-    const [wake] = row.run.wakeupRequestId ? await tx.select({ payload: agentWakeupRequests.payload })
+    const [wake] = row.run.wakeupRequestId ? await tx.select({ payload: agentWakeupRequests.payload, requestedAt: agentWakeupRequests.requestedAt })
       .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
         eq(agentWakeupRequests.id, row.run.wakeupRequestId))) : [];
     ids = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), contextSnapshot.wakeCommentId,
@@ -270,6 +270,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
           : { preDispatchInputOnly: true }),
         preDispatchSourceRunId: scope.id }, ids),
       requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
+      // A Pause's handback stands for the stopped run's own request, so it keeps that request's
+      // place in dispatch order: a message sent while the run was starting still comes after it.
+      ...(pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
       idempotencyKey: `continuous-unanswered:${scope.id}` });
   });
 }

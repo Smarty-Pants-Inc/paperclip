@@ -246,7 +246,7 @@ describe("one current-run status surface", () => {
 
   it("leaves finished-run headers and their frozen duration intact", () => {
     act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatStatusContext.Provider value={null}><TaskChatSessionLogContext.Provider value={null}>
-      <TaskChatRunnerTurn runId="past" agentName="Assistant" items={[{ ...writing, streaming: false }]} status="succeeded" startedAtMs={start} finishedAtMs={start + 21_000} />
+      <TaskChatRunnerTurn runId="past" agentName="Assistant" items={[{ ...writing, streaming: false, completedAtMs: start + 21_000 }]} status="succeeded" startedAtMs={start} finishedAtMs={start + 21_000} />
     </TaskChatSessionLogContext.Provider></TaskChatStatusContext.Provider></ThemeProvider></MemoryRouter>));
     expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 21s");
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();

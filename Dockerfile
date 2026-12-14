@@ -429,7 +429,9 @@ RUN if [ -f /opt/paperclip-runner/provider-pack/provider-pack.json ]; then \
 # Prepare and check the provider pack without waiting for the app build or
 # unpacking the app dependencies into the production stage first.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
-COPY --chown=node:node --exclude=node_modules --from=build /app /app
+# Link the app too, so BuildKit need not unpack cached dependencies to copy it.
+# A linked copy cannot look up node in the destination's passwd and group files.
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --from=build /app /app
 ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack
 
 # Declare per-build metadata after the stable RUN layers. Docker includes

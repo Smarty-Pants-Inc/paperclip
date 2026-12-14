@@ -21,6 +21,8 @@ const CODES_THAT_KEEP_THEIR_MEANING: ReadonlySet<string> = new Set([
   "native_provider_side_effect_pending",
   "native_provider_startup_rejected",
   "native_event_replay_conflict",
+  // Ours (T11c): a refused stale or missing checkpoint keeps its own stop.
+  "native_checkpoint_resume_refused",
   "native_session_cleanup_quarantined",
   "native_governed_wait_settlement_pending",
   "native_predecessor_retirement_unproven",

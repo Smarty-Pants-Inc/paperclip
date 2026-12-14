@@ -109,6 +109,38 @@ export function unsettledControllerCommands(commands: readonly Record<string, un
   });
 }
 
+/** The journal without a close that no Runner has answered yet: a trailing runner.drain and/or
+ * runner.suspend, each pending with no result, queued in order after the session's other commands.
+ * The controller queues them when it closes a warm session whose sandbox stopped under it, and that
+ * Runner cannot receive them until the sandbox runs again. Only that Runner can act on them, and only
+ * under proof: adoption proves the process alive and of the same generation, then withdraws the
+ * undelivered suspend before reattaching (withdrawUndeliveredTerminalCommands); a gone Runner is
+ * relaunched only after the exited-idle proof, then suspended and saved. Anything else in the
+ * journal, or any other shape of these commands, is returned unchanged. */
+export function withoutOwedRunnerClose(control: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(control.commands)) return control;
+  const commands = control.commands.map(record);
+  let start = commands.length;
+  while (start > 0) {
+    const command = commands[start - 1]!;
+    if (command.status !== "pending" || command.result != null
+      || (command.type !== "runner.drain" && command.type !== "runner.suspend")) break;
+    start -= 1;
+  }
+  const owed = commands.slice(start);
+  if (owed.length === 0 || start === 0) return control;
+  if (owed.filter(command => command.type === "runner.drain").length > 1
+    || owed.filter(command => command.type === "runner.suspend").length > 1) return control;
+  const before = Number(commands[start - 1]!.controllerSeq);
+  const lastCompletedTurnStart = Math.max(-1, ...commands
+    .filter(command => command.type === "turn.start" && command.status === "completed")
+    .map(command => Number(command.controllerSeq)));
+  if (!Number.isSafeInteger(before) || lastCompletedTurnStart < 0
+    || owed.some((command, index) => Number(command.controllerSeq) !== before + index + 1
+      || Number(command.controllerSeq) <= lastCompletedTurnStart)) return control;
+  return { ...control, commands: commands.slice(0, start) };
+}
+
 export function isSettledRemoteWarmControlState(control: Record<string, unknown>, identity: Record<string, unknown>,
   allowCompletedPiConversation = false): boolean {
   const commands = control.commands;
@@ -246,7 +278,14 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   const control = input.readControlState();
   // A finalized Pi conversation has a server terminal but may lack a Runner terminal.
   const completedPiConversation = previous.provider?.kind === "pi_rpc" && previous.provider.conversationMode === true;
-  if (!isSettledRemoteWarmControlState(control, identity, completedPiConversation)) return deny("journal_unsettled");
+  // A close the stopped sandbox never received is owed by the Runner, not unsettled work: the adoption
+  // or exited-idle proof below decides who completes it.
+  const settledControl = withoutOwedRunnerClose(control);
+  if (!isSettledRemoteWarmControlState(settledControl, identity, completedPiConversation)) {
+    return deny("journal_unsettled");
+  }
+  // The owed close is completed before any turn: the Runner is suspended and saved, then resumed.
+  const owedClose = settledControl !== control;
   const assertPriorStopped = async () => {
     const persistedRecovery = readNativeControllerRecovery(prior.run.runnerProfileJson?.nativeControllerRecovery,
       prior.run.runnerProfileJson?.sessionCheckpoint);
@@ -268,7 +307,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     return deny("prior_lease_mismatch");
   }
   return {
-    identity, checkpoint, previousExecution: previous, reuseProcess: input.canReuseProcess(previous),
+    identity, checkpoint, previousExecution: previous, reuseProcess: !owedClose && input.canReuseProcess(previous),
     portableSourceTaskId: input.portableSourceTaskId,
     remote: { providerLeaseId, remoteCwd: target.remoteCwd },
     revalidate: async leaseOwner => {

@@ -2,10 +2,16 @@
 
 ## Current profile identity
 
-Pi runs as **profile 37** on `pi-acp` 0.0.33 and
-`@earendil-works/pi-coding-agent` 1.7.0. Its `commandDigest` attests the
-upstream release: the package versions, the Node version and the complete
-distribution closure for each qualified platform. The closure includes the
+Pi runs as **profile 37** on `pi-acp` 0.0.33 with the source build
+`1.10.0-snapshot.50c8fb1c0bd2`. This unreleased snapshot is commit
+`50c8fb1c0bd216cc29052a6ef12db3efd4ff7e61`: upstream Pi `a7a798eb`
+(beyond the 1.10.0 tag) plus three changes on our fork. It is not the npm
+1.10.0 release. The archives retain their upstream package versions, but
+the `@earendil-works/pi-coding-agent` archive has a different
+SHA-512 checksum (`fz8SNyE6…` here, `9300XHCA…` on npm). The qualification
+ID identifies the snapshot. Its `commandDigest` attests the snapshot label,
+wrapper version, Node version and complete distribution closure for each
+qualified platform. The closure includes the
 patched wrapper, the runtime helper and the Paperclip extension, so a change to
 those files changes the closure pins and the digest. Other Paperclip source does
 not. Every ACPX harness binds the shared ACPX layer the same way: saved inputs must
@@ -13,6 +19,20 @@ match the current ACPX version, and the provider pack's `contractDigest` binds
 the Runner's ACPX patch with the other Runner contracts. Launch and recovery admission require the exact current profile
 and digest. Saved inputs with an earlier profile version still decode, so
 recovery can refuse them.
+
+The [source manifest](../../packages/paperclip-runner/scripts/pi-distribution/source.json)
+identifies the source tree and the eight archives in the coding agent's dependency
+closure. The other three source packages are not installation inputs. Both the
+provider pack build and the host setup tool verify the consumer lock's SHA-256
+against the manifest, stage only the selected archives, check their integrity
+against the manifest and lock, run `npm ci` and verify the
+installed closure. The published version alone does not identify these bytes.
+Pi pins minimatch 11.0.9 directly. No override is needed.
+
+For a source change, verify the archive set and consumer lock together, update
+all platform closure pins and run `pnpm --filter @paperclipai/paperclip-runner generate:acpx-profiles`.
+A session saved with the 1.7.0 digest, including an interrupted turn, is retained
+but refused as `provider_state_incompatible`. Use a fresh Pi session.
 
 ## Profile chronology
 

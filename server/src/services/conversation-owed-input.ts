@@ -12,7 +12,9 @@ function committedDeliveryOwner() {
       where w.company_id = issues.company_id and w.agent_id = issues.assignee_agent_id
         and w.payload->>'issueId' = issues.id::text
         and w.status in ('queued', 'deferred_issue_execution')
-        and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)
+        and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+        -- A completion report carries no person input and its reply answers none (chat-completion-delivery.ts).
+        and not (w.requested_by_actor_type = 'system' and coalesce(w.payload ? 'chatCompletionDeliveryIds', false)))
     or exists (select 1 from heartbeat_runs r
       where r.company_id = issues.company_id and r.agent_id = issues.assignee_agent_id
         and coalesce(r.native_issue_id::text, r.issue_id::text, r.context_snapshot->>'issueId') = issues.id::text
@@ -36,6 +38,38 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
   const [row] = await db.select({ owned: committedDeliveryOwner() }).from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
   return row?.owned === true;
+}
+
+/** Whether answer_run's own receipts name the comment `id` as input it received: its wake or carried messages, a
+ * first-turn claim, an acknowledged steer or input continued from its session. With null, whether they name any
+ * input. A reply answers a person's input only from a run that received it: an earlier turn still answering its own
+ * question does not answer a message queued behind it. A run that records no input answers only a message it could
+ * have read: one saved before a person asked for that run (personRequestedAfter). */
+function runReceived(id: ReturnType<typeof sql> | null) {
+  const names = (value: ReturnType<typeof sql>) => id
+    ? sql`(case when jsonb_typeof(${value}) = 'array' then ${value} ? ${id} else false end)`
+    : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
+  const context = sql`answer_run.context_snapshot`, result = sql`answer_run.result_json`;
+  const steered = id
+    ? sql`coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)`
+    : sql`coalesce(jsonb_typeof(${result}->'queuedSteeringAcknowledgements') = 'object'
+        and ${result}->'queuedSteeringAcknowledgements' <> '{}'::jsonb, false)`;
+  return sql`(${id ? sql`coalesce(${context}->>'wakeCommentId' = ${id}, false)` : sql`${context}->>'wakeCommentId' is not null`}
+    or ${names(sql`${context}->'wakeCommentIds'`)} or ${names(sql`${context}->'carriedQuestionCommentIds'`)}
+    or (coalesce(${context}#>>'{firstTurnQueuedInput,runId}' = answer_run.id::text, false)
+      and ${names(sql`${context}#>'{firstTurnQueuedInput,commentIds}'`)})
+    or ${steered}
+    or (coalesce(${result}#>>'{continuedSessionInput,runId}' = answer_run.id::text
+      and ${result}#>>'{continuedSessionInput,sessionId}' = answer_run.native_session_id::text, false)
+      and ${names(sql`${result}#>'{continuedSessionInput,commentIds}'`)}))`;
+}
+
+/** answer_run was started by a person's own wake (not a system or automatic one, such as a completion report) that
+ * was requested once the person's input was saved. */
+function personRequestedAfter() {
+  return sql`exists (select 1 from agent_wakeup_requests asked
+    where asked.company_id = answer_run.company_id and asked.id = answer_run.wakeup_request_id
+      and asked.requested_by_actor_type = 'user' and asked.created_at >= person.created_at)`;
 }
 
 /** Read saved person input, not attempted delivery. New-session boundaries,
@@ -76,8 +110,10 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                 and answer_run.result_json->'continuousReplies' <> '{}'::jsonb then
               exists (select 1 from jsonb_each(answer_run.result_json->'continuousReplies') receipt
                 where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
-              else (not coalesce(answer_run.result_json ? 'presentationDecision', false)
-                or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text) end)
+              else ((not coalesce(answer_run.result_json ? 'presentationDecision', false)
+                or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text)
+                and (answer_run.id is null or ${runReceived(sql`person.id::text`)}
+                  or (not ${runReceived(null)} and ${personRequestedAfter()}))) end)
             ${only ? sql`and not coalesce(answer_run.status = 'failed'
               and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
               and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text

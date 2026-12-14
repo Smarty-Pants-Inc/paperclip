@@ -1600,6 +1600,17 @@ impl Drop for SupervisedProcess {
 
 #[cfg(unix)]
 fn signal_process_group(process_group_id: u32, signal: &str) {
+    // `kill -- -1` signals every process of this user and `kill -- -0` our own
+    // group, as does our own group id. Refuse them; never signal more broadly.
+    let own_group = rustix::process::getpgrp().as_raw_nonzero().get();
+    if process_group_id <= 1
+        || i32::try_from(process_group_id).map_or(true, |group| group == own_group)
+    {
+        eprintln!(
+            "paperclip-runnerd: refused process-group signal: site=process_supervisor:signal_process_group target={process_group_id} ownGroup={own_group}"
+        );
+        return;
+    }
     let _ = Command::new("kill")
         .args([
             format!("-{signal}"),

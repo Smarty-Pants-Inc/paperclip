@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
   companies,
   createDb,
+  environments,
   executionWorkspaces,
   heartbeatRuns,
   instanceSettings,
@@ -22,6 +26,9 @@ import { instanceSettingsService } from "../services/instance-settings.ts";
 import { issueService } from "../services/issues.ts";
 import { executionWorkspaceService } from "../services/execution-workspaces.ts";
 import { buildIndependentTaskWorkspaceSettings } from "../services/task-workspace-lineage.ts";
+import { reserveRemoteWorkspace } from "../services/remote-workspaces.ts";
+import { createStorageService } from "../storage/service.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -413,6 +420,65 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
         companyId: fixture.companyId, issueId: fixture.parentIssueId, runId,
       })).toBe(false);
       expect((await readIssue(fixture.parentIssueId)).executionWorkspaceId).toBe(fixture.parentWorkspaceId);
+    });
+
+    it("keeps a task in its project's shared remote workspace that its requester also uses, wake after wake", async () => {
+      // A monitor task that depth placement put beside its requester,
+      // both in a project configured for one shared folder.
+      const fixture = await seedOldReleaseChild();
+      const rootId = randomUUID(), environmentId = randomUUID();
+      const objects = await mkdtemp(path.join(os.tmpdir(), "paperclip-shared-workspace-"));
+      vi.stubEnv("DATABASE_URL", tempDb!.connectionString);
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
+      try {
+        const storage = { ...createStorageService(createLocalDiskStorageProvider(objects)), provider: "s3" as const };
+        await db.insert(environments).values({ id: environmentId, name: `Sandbox ${environmentId}`, driver: "sandbox", config: {} });
+        await db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, fixture.agentId));
+        await db.insert(issues).values({ id: rootId, companyId: fixture.companyId, projectId: fixture.projectId,
+          title: "Root", status: "in_progress", priority: "medium" });
+        const shared = { executionWorkspaceId: null, executionWorkspacePreference: null, executionWorkspaceSettings: { mode: "shared_workspace" } };
+        await db.update(issues).set({ ...shared, parentId: rootId }).where(eq(issues.id, fixture.parentIssueId));
+        await db.update(issues).set({ ...shared, parentId: rootId, privacyParentIssueId: fixture.parentIssueId })
+          .where(eq(issues.id, fixture.childIssueId));
+        // Preparation of each run: the shared folder for the project workspace.
+        const reserve = (issueId: string, runId: string, existingWorkspaceId: string | null) => reserveRemoteWorkspace({
+          db, storage, companyId: fixture.companyId, issueId, runId, agentId: fixture.agentId, environmentId,
+          projectId: fixture.projectId, projectWorkspaceId: fixture.projectWorkspaceId, existingWorkspaceId,
+          source: { kind: "empty" }, mode: "shared_workspace" });
+        const run = async (issueId: string) => {
+          const id = randomUUID();
+          await db.insert(heartbeatRuns).values({ id, companyId: fixture.companyId, agentId: fixture.agentId, nativeIssueId: issueId,
+            runtimeMode: "native", status: "running", invocationSource: "automation", triggerDetail: "system", startedAt: new Date() });
+          return id;
+        };
+        const finish = (id: string) => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+          .where(eq(heartbeatRuns.id, id));
+        const requesterRunId = await run(fixture.parentIssueId);
+        const workspace = await reserve(fixture.parentIssueId, requesterRunId, null);
+        await finish(requesterRunId);
+        const firstRunId = await run(fixture.childIssueId);
+        expect((await reserve(fixture.childIssueId, firstRunId, null)).id).toBe(workspace.id);
+        await finish(firstRunId);
+        const bound = await readIssue(fixture.childIssueId);
+        expect(bound.executionWorkspaceId).toBe(workspace.id);
+
+        for (let wake = 0; wake < 2; wake++) {
+          const runId = await run(fixture.childIssueId);
+          expect(await executionWorkspaceService(db).releaseAncestorWorkspaceBindingAtAdmission({
+            companyId: fixture.companyId, issueId: fixture.childIssueId, runId,
+          })).toBe(false);
+          expect((await reserve(fixture.childIssueId, runId, (await readIssue(fixture.childIssueId)).executionWorkspaceId)).id)
+            .toBe(workspace.id);
+          await finish(runId);
+        }
+        expect(await readIssue(fixture.childIssueId)).toMatchObject({
+          executionWorkspaceId: workspace.id, workspaceBindingRevision: bound.workspaceBindingRevision,
+        });
+        expect((await readIssue(fixture.parentIssueId)).executionWorkspaceId).toBe(workspace.id);
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(objects, { recursive: true, force: true });
+      }
     });
   });
 });
