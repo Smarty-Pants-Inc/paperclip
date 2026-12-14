@@ -713,11 +713,19 @@ export const retryWorkspaceExportSchema = z.object({
   repairNote: z.string().trim().min(20).max(12000),
 }).strict();
 
+export const taskRetryModelCorrectionSchema = z.object({
+  model: z.string().min(1).max(200).regex(/^[^/\s]+(?:\/\S+)?$/),
+  effort: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).nullable(),
+}).strict();
+export type TaskRetryModelCorrection = z.infer<typeof taskRetryModelCorrectionSchema>;
+
 export const taskRetrySchema = z.object({
   idempotencyKey: z.string().guid(),
   observedRunId: z.string().guid().nullable(),
   retryAction: z.literal("move_forward").optional(),
-}).strict();
+  modelCorrection: taskRetryModelCorrectionSchema.optional(),
+}).strict().refine(input => !input.modelCorrection || (input.observedRunId !== null && !input.retryAction),
+  "A model correction must name a failed run and cannot move the task forward.");
 
 export const recoverWorkspaceSchema = z.object({
   actionId: z.string().guid(),

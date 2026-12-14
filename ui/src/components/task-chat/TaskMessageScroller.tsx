@@ -76,6 +76,36 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   const touchStartY = useRef<number | null>(null);
   const requestingHistory = useRef(false);
   const upwardIntent = useRef(false);
+  // Reader input (an upward wheel or key, focus moving inside the thread, touch
+  // with its momentum, a scrollbar or pointer drag or page) is the only thing
+  // that may move a pinned reader off the latest message. Our own follow-up
+  // scrolls never end it: a smooth key or wheel scroll can start after one.
+  // It ends when the input did not scroll, or when the reader's own scroll
+  // comes to rest at the bottom.
+  const readerScrolling = useRef(false);
+  const readerMoved = useRef(false);
+  const readerGesture = useRef<number | "touch" | null>(null);
+  const scrollEvents = useRef(0);
+  const releasePointer = useRef<(() => void) | null>(null);
+  const startReaderInput = useCallback(() => {
+    readerScrolling.current = true;
+    readerMoved.current = false;
+  }, []);
+  const endReaderInput = useCallback(() => {
+    readerScrolling.current = false;
+    readerMoved.current = false;
+  }, []);
+  // After a gesture or focus move: if nothing scrolled by the next frame, the
+  // input did not scroll; if the thread is resting at the bottom, the reader is
+  // back. Momentum or a smooth scroll in flight keeps the input until it ends.
+  const settleReaderInputNextFrame = useCallback(() => {
+    const events = scrollEvents.current;
+    requestAnimationFrame(() => {
+      if (readerGesture.current !== null || !readerScrolling.current) return;
+      if (!readerMoved.current) endReaderInput();
+      else if (scrollEvents.current === events && pinnedRef.current) endReaderInput();
+    });
+  }, [endReaderInput]);
   const requestEarlierHistory = useCallback(() => {
     upwardIntent.current = false;
     if (!initialPositionApplied.current || !navigation.ready || !scrollingHistory?.hasMore
@@ -216,8 +246,20 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     const scrollingUp = top < previousScrollTop.current;
     previousScrollTop.current = top;
     readerBottom.current = top + ref.current.clientHeight;
+    scrollEvents.current += 1;
+    // Our own follow-up scrolls are recorded before their event (moved is false).
+    if (moved && readerScrolling.current) readerMoved.current = true;
     if (previousScrollHeight.current > 0 && pinnedRef.current && !scrollingUp && !upwardIntent.current &&
       ref.current.scrollHeight > previousScrollHeight.current) {
+      reconcileContent();
+      hidePill();
+      return;
+    }
+    // The browser also scrolls up when it clamps the offset because the thread
+    // was briefly shorter while layout was read. That is not the reader leaving
+    // the latest message: stay pinned and follow the bottom again.
+    if (scrollingUp && pinnedRef.current && !easingRef.current && !readerScrolling.current && readerGesture.current === null) {
+      followViewportResize();
       reconcileContent();
       hidePill();
       return;
@@ -247,6 +289,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     }
     pinnedRef.current = pinned;
     if (pinned) upwardIntent.current = false;
+    if (pinned && moved && !scrollingUp && readerGesture.current === null) endReaderInput();
     rememberAnchor(moved);
     if (pinned) hidePill();
     else showPill();
@@ -259,12 +302,14 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     showScrollbarWhileScrolling,
     requestEarlierHistory,
     reconcileContent,
+    endReaderInput,
     navigation.ready,
   ]);
 
   const handleJumpToLatest = useCallback(() => {
     pendingHashTarget.current = null;
     upwardIntent.current = false;
+    endReaderInput();
     const el = ref.current;
     if (!el) return;
     if (isPinned(0)) {
@@ -283,7 +328,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       pinnedRef.current = true;
       hidePill();
     }
-  }, [isPinned, hidePill]);
+  }, [isPinned, hidePill, endReaderInput]);
 
   // A user gesture during the smooth glide cancels the re-follow: stop
   // treating scroll events as easing and consider the user unpinned.
@@ -308,7 +353,20 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (scrollbarIdleTimerRef.current !== null) {
       window.clearTimeout(scrollbarIdleTimerRef.current);
     }
+    releasePointer.current?.();
   }, []);
+
+  // A scroll sequence that the reader started has ended (momentum, a smooth
+  // key or wheel scroll, a released drag). Resting at the bottom ends the input.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const onScrollEnd = () => {
+      if (readerGesture.current === null && readerScrolling.current && readerMoved.current && pinnedRef.current) endReaderInput();
+    };
+    el.addEventListener("scrollend", onScrollEnd);
+    return () => el.removeEventListener("scrollend", onScrollEnd);
+  }, [endReaderInput]);
 
   useLayoutEffect(() => {
     if (!navigation.ready) return;
@@ -365,15 +423,55 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       <div
         ref={ref}
         onScroll={handleScroll}
-        onPointerDown={() => { pendingHashTarget.current = null; }}
+        onPointerDown={event => {
+          pendingHashTarget.current = null;
+          // Touch has its own start and end below (panning cancels the pointer).
+          if (event.pointerType === "touch") return;
+          // A scrollbar drag or page can end outside this element.
+          releasePointer.current?.();
+          startReaderInput();
+          const pointerId = event.pointerId;
+          readerGesture.current = pointerId;
+          const release = () => {
+            window.removeEventListener("pointerup", end);
+            window.removeEventListener("pointercancel", end);
+            window.removeEventListener("blur", release);
+            if (readerGesture.current === pointerId) readerGesture.current = null;
+            releasePointer.current = null;
+          };
+          const end = (up: PointerEvent) => {
+            if (up.pointerId !== pointerId) return;
+            release();
+            settleReaderInputNextFrame();
+          };
+          window.addEventListener("pointerup", end);
+          window.addEventListener("pointercancel", end);
+          window.addEventListener("blur", release);
+          releasePointer.current = release;
+        }}
+        // Keyboard focus moving to an earlier message scrolls it into view.
+        onFocus={event => {
+          if (event.target === ref.current || readerGesture.current !== null) return;
+          startReaderInput();
+          settleReaderInputNextFrame();
+        }}
         tabIndex={scrollingHistory ? 0 : undefined}
         role={scrollingHistory ? "region" : undefined}
         aria-label={scrollingHistory ? "Conversation messages" : undefined}
         onKeyDown={event => {
-          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(event.key)) pendingHashTarget.current = null;
+          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+            pendingHashTarget.current = null;
+            if (["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey)) startReaderInput();
+            else endReaderInput();
+          }
           if (["ArrowUp", "PageUp", "Home"].includes(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
         }}
-        onTouchStart={event => { pendingHashTarget.current = null; touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null; }}
+        onTouchStart={event => {
+          pendingHashTarget.current = null;
+          startReaderInput();
+          readerGesture.current = "touch";
+          touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null;
+        }}
         onTouchMove={event => {
           const start = touchStartY.current;
           if (start !== null && event.touches.length === 1 && event.touches[0]!.clientY > start + 16
@@ -382,10 +480,23 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
             requestEarlierHistory();
           }
         }}
-        onTouchEnd={() => { touchStartY.current = null; }}
+        // Momentum after the finger lifts is still the reader's scroll.
+        onTouchEnd={event => {
+          touchStartY.current = null;
+          if (event.touches.length) return;
+          readerGesture.current = null;
+          settleReaderInputNextFrame();
+        }}
+        onTouchCancel={event => {
+          if (event.touches.length) return;
+          readerGesture.current = null;
+          settleReaderInputNextFrame();
+        }}
         onWheel={event => {
           pendingHashTarget.current = null;
           upwardIntent.current = event.deltaY < 0;
+          if (event.deltaY < 0) startReaderInput();
+          else if (event.deltaY > 0) endReaderInput();
           if (event.deltaY < 0 && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
         }}
         // Keep the viewport tied to the flex-sized wrapper vertically —
