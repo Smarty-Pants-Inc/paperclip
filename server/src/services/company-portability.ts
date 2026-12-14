@@ -5833,13 +5833,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           const requestHire = options?.interactionTransaction
             ? (...args: Parameters<ReturnType<typeof createAgentLifecycle>["requestHire"]>) => requestAgentHireInTransaction(db, options.interactionPublications ?? [], ...args)
             : (...args: Parameters<ReturnType<typeof createAgentLifecycle>["requestHire"]>) => agentsLifecycle().requestHire(...args);
-          let created = await requestHire(targetCompany.id, {
-            ...patch,
-            runner: agentRunner(patch.adapterType),
-            ...automationPausePatch,
-            status: pauseAutomations ? "paused" : "idle",
-          }, { createdByUserId: actorUserId, createdByAgentId: actorAgentId, createdByAgentCompanyId: actorAgentCompanyId ?? undefined,
-            ...(isModelPolicyConfigured() ? { importAgentKey: manifestAgent.slug } : {}) });
+          let created = await requestHire(targetCompany.id, { ...patch, runner: agentRunner(patch.adapterType), ...automationPausePatch,
+            status: pauseAutomations ? "paused" : "idle" }, { createdByUserId: actorUserId, createdByAgentId: actorAgentId,
+            createdByAgentCompanyId: actorAgentCompanyId ?? undefined, ...(isModelPolicyConfigured() ? { importAgentKey: manifestAgent.slug } : {}) });
           created = await applyImportedCeoHiringDenial(targetCompany.id, created, manifestAgent.permissions) ?? created;
           await access.ensureMembership(targetCompany.id, "agent", created.id, "member", "active");
           await access.setPrincipalPermission(

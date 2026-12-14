@@ -103,8 +103,7 @@ export interface CreateAgentOptions {
   runnerResolved?: boolean;
   /** A server provisioning path supplied stock defaults, not a submitted model or reasoning choice. */
   systemModelDefaults?: boolean;
-  /** A company import's package agent slug; the model policy matches it as the one exception subject `import:SLUG`. */
-  importAgentKey?: string;
+  importAgentKey?: string; // A company import's package agent slug: the model policy subject `import:SLUG`.
   responsibleUserId?: string | null;
   createdByUserId?: string | null;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };

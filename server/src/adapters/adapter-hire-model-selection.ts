@@ -34,17 +34,10 @@ function effortKeys(adapterType: string, config: Record<string, unknown>, claude
 
 /** Check the model ID and the reasoning field this adapter actually reads. Do not turn a bare ID into a
  * provider-qualified one: only the pinned table can enroll the exact ID the adapter will use. */
-export function assertAdapterHireModelPolicy(
-  role: string,
-  adapterType: string,
-  adapterConfig: Record<string, unknown>,
-  agentId?: string | null,
-  packageKey?: string,
-): void {
+export function assertAdapterHireModelPolicy(role: string, adapterType: string, adapterConfig: Record<string, unknown>,
+  agentId?: string | null, packageKey?: string): void {
   const config = adapterType === "paperclip_runner" ? normalizeLegacyRunnerProvider(adapterConfig) : adapterConfig;
-  if (adapterType === "paperclip_runner" && config.provider === "pi_rpc") {
-    return assertPiHireModelPolicy(role, config, agentId, packageKey);
-  }
+  if (adapterType === "paperclip_runner" && config.provider === "pi_rpc") return assertPiHireModelPolicy(role, config, agentId, packageKey);
   const claudeAcp = adapterType === "claude_local" && resolveClaudeExecutionEngine(config).engine === "acp";
   const keys = effortKeys(adapterType, config, claudeAcp);
   // Opaque integrations without a model or reasoning choice are outside this policy. A named model with no
