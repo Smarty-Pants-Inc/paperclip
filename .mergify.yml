@@ -3,7 +3,7 @@
 #
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
 # labelled v2-review also needs the Paperclip Review check to pass. The one exception is the ordinary
-# fix-line rule below: there a labelled PR that changes only allowlisted files may land on the Paperclip
+# fix-line rule below: there a labelled PR that changes only allowlisted docs pages may land on the Paperclip
 # Review check while `review` has not failed. A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 queue_rules:
@@ -98,10 +98,11 @@ queue_rules:
       - check-success = deterministic-check
       # Every landing here needs the review gate's final verdict on its exact head, not just no failure
       # (one PR merged 6 minutes before its verdict), plus the Paperclip Review check when labelled
-      # v2-review. The one exception: a labelled PR whose every file is in the allowlist below
-      # (documentation, Storybook stories, top-level Markdown) may land on the Paperclip Review check
-      # while `review` has not failed. Solo and revert PRs never take that path. The allowlist grows only
-      # by reviewed evidence; a list of sensitive paths would keep missing new ones.
+      # v2-review. The one exception: a labelled PR whose every file is a Markdown page under docs/
+      # may land on the Paperclip Review check while `review` has not failed. Pages that code, tests,
+      # tools or agent skills read or follow are excluded (docs/api, docs/deploy, docs/companies,
+      # docs/guides/agent-developer, docs/cloud-harness-*). Solo and revert PRs never take that path.
+      # The allowlist grows only by reviewed evidence; a list of sensitive paths would keep missing new ones.
       - or:
           - and:
               - -label = v2-review
@@ -114,7 +115,7 @@ queue_rules:
               - label = v2-review
               - -label = solo
               - -label = revert
-              - '-files ~= ^(?!(docs?/|ui/storybook/|[^/]+\.md$))'
+              - '-files ~= ^(?!docs/(?!(api|deploy|companies|guides/agent-developer)/|cloud-harness-).*\.md$)'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     merge_conditions: []
