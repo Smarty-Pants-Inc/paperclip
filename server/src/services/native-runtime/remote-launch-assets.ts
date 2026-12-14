@@ -79,6 +79,9 @@ async function missingRuntimeBundles(runner: CommandManagedRuntimeRunner, assets
 
 type LaunchAssetsInput = {
   scope?: "launch" | "recovery";
+  /** The target was created for this run and nothing has staged a bundle yet:
+   * every bundle is sent without the on-box presence probe (#22134). */
+  bundlesAbsent?: boolean;
   root: string;
   transport: "ssh" | "sandbox";
   runner: CommandManagedRuntimeRunner;
@@ -220,7 +223,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       const assets = sources.map((bundle, index) => ({ sourcePath: bundle.rootPath,
         targetPath: targets[index]!.rootPath, mode: 0o555 }));
       if (input.stageRuntimeBundle && !input.runner.syncIn) {
-        const bundlesToStage = await missingRuntimeBundles(input.runner, assets);
+        const bundlesToStage = input.bundlesAbsent ? assets : await missingRuntimeBundles(input.runner, assets);
         const stage = async () => {
           if (bundlesToStage.length > 1 && input.stageRuntimeBundles) await input.stageRuntimeBundles(bundlesToStage);
           else for (const bundle of bundlesToStage) await input.stageRuntimeBundle!(bundle);
@@ -233,7 +236,8 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         // Sync-in targets (a sandbox provider's own file road) skip the same
         // verified bundles; only the missing ones are synced as before. A check
         // that cannot run there (no node on the box) sends every bundle, as before.
-        const bundlesToStage = await missingRuntimeBundles(input.runner, assets, false).catch(() => assets);
+        const bundlesToStage = input.bundlesAbsent ? assets
+          : await missingRuntimeBundles(input.runner, assets, false).catch(() => assets);
         const stage = async () => { for (const { sourcePath, targetPath, mode } of bundlesToStage) await input.stageDirectory({ sourcePath, targetPath, mode }); };
         if (input.trace) {
           await input.trace.measure("stage.asset.runtime_context.bundles", stage,
