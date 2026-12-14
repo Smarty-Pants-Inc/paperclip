@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import {
   expect, test,
-  OPEN_STATES, api, assessment, bootStack, finding, githubLog, githubLogMark, heldReads, holdReadOnlyReads, isReadOnlyRequest, isReturnMint, releaseReads, returnRows, reviewCase, saveConfiguration, setReturn, until,
+  OPEN_STATES, api, assessment, bootStack, finding, githubLog, githubLogMark, heldReads, holdReadOnlyReads, isReadOnlyRequest, isReturnMint, publicFingerprint, releaseReads, returnRows, reviewCase, saveConfiguration, setReturn, until,
   writerActivity, type Case, type Stack,
 } from "./harness";
 
@@ -22,12 +22,20 @@ test.describe("A9: opt-in and authority changes end open returns", () => {
   test.beforeAll(async () => { stack = await bootStack("a9"); });
 
   test("opt-in off: no row, and the public bytes are the control's", async () => {
+    const assess = (h: string) => assessment(h, { score: 2, findings: [finding("o1")] });
+    // Control: the same assessment with the opt-in on. Its PR is unregistered, so its return ends without waking anyone.
+    await setReturn(stack, true);
+    const control = await reviewCase(stack, { label: "a9 on control", register: false, assess });
+    await until("the control's return ends", async () => (await returnRows(stack, control.reviewId))[0]?.result?.final === true, 120_000);
+    const controlBytes = await publicFingerprint(control);
+
     await setReturn(stack, false);
-    const c = await reviewCase(stack, { label: "a9 off", assess: (h) => assessment(h, { score: 2, findings: [finding("o1")] }) });
+    const c = await reviewCase(stack, { label: "a9 off", assess });
     expect(await returnRows(stack, c.reviewId)).toHaveLength(0);
     const activity = await writerActivity(stack, c);
     expect(activity.wakes).toHaveLength(0);
     expect(activity.runs).toHaveLength(0);
+    expect(await publicFingerprint(c), "public check and comments are the opt-in-on control's").toBe(controlBytes);
   });
 
   const changes: { name: string; apply: (s: Stack) => Promise<void> }[] = [
