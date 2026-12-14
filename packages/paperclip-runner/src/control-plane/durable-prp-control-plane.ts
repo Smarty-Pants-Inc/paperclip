@@ -3428,14 +3428,16 @@ export class DurablePrpControlPlane {
       this.#stagedTargetCheckpointPublished = null;
     }
     this.#store.save();
-    void this.flushCheckpoint().catch(() => undefined);
+    let sent = false;
     if (deliverImmediately) {
       for (const connection of this.#connections) {
         if (connection.secureChannel !== null) {
-          this.#sendNextCommand(connection);
+          sent = this.#sendNextCommand(connection) || sent;
         }
       }
     }
+    // A sent frame already waits for the checkpoint write that carries this command (#sendJson).
+    if (!sent) void this.flushCheckpoint().catch(() => undefined);
     return command;
   }
 
@@ -4540,15 +4542,16 @@ export class DurablePrpControlPlane {
     };
   }
 
-  #sendNextCommand(connection: AuthorityConnection): void {
+  /** Sends the next pending command; true when a command frame was queued for the wire. */
+  #sendNextCommand(connection: AuthorityConnection): boolean {
     if (
       connection.terminalLifecycleCommandId !== null ||
       connection.replayOnly ||
       this.#store.state.warmTransition
     )
-      return;
+      return false;
     const [command] = this.#nextPendingCommand();
-    if (command === undefined || connection.deliveredAtAttach.has(command.commandId)) return;
+    if (command === undefined || connection.deliveredAtAttach.has(command.commandId)) return false;
     if (this.#isTerminalLifecycleCommand(command)) {
       connection.terminalLifecycleCommandId = command.commandId;
     }
@@ -4563,6 +4566,7 @@ export class DurablePrpControlPlane {
         this.#wireCommand(command),
       ),
     );
+    return true;
   }
 
   #commandResult(
@@ -5041,7 +5045,10 @@ export class DurablePrpControlPlane {
     }
     if (!isCurrentOwner()) return;
     this.#eventCommittedAt = Date.now();
-    if (!critical && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
+    // While a run.attach waits on the previous run's outbox, its critical events (not tool inputs) share
+    // one checkpoint write and one ACK at the end of the burst. Nothing is acknowledged before it is durable.
+    const batched = !critical || (!isSemanticInput && this.#store.state.commands.some(entry => entry.status === "pending" && entry.type === "run.attach"));
+    if (batched && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
       connection.unacknowledgedEvents += 1;
       return;
     }
