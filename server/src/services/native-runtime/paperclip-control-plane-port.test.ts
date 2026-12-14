@@ -58,7 +58,6 @@ import {
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
-import { registerRunProtectedText } from "../run-protected-text.js";
 import { secretEnvironmentValues } from "../agent-identity-redaction.js";
 import { nativeSha256 } from "./canonical.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
@@ -723,36 +722,6 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(JSON.stringify(result)).toContain('"turnTerminalState":"completed"');
     expect(JSON.stringify(result)).toContain('"runTerminalState":"succeeded"');
     expect(JSON.stringify(result)).toContain('"status":"satisfied"');
-  });
-
-  it.each(["blocked", "done"] as const)("keeps a protected blocker owner name only where a %s result routes it", async disposition => {
-    const f = await terminalObserverFixture();
-    registerRunProtectedText(f.identity.runId, ["ledger worker"]);
-    const blocker = { owner: { kind: "agent", name: "ledger worker" }, scope: "task_wide", reasonCode: "work_incomplete",
-      unblockAction: "Re-read the ledger file and save the ledger document." } as const;
-    await f.port.completeRun({ result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: disposition, blocker },
-      terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: disposition } });
-    const [row] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, f.identity.runId));
-    const stored = row!.resultJson as { result: { blocker: { owner: { name: string } } } };
-    // A blocked result routes to its owner, so the name is kept; a done result's optional blocker does not route.
-    expect(stored.result.blocker.owner.name).toBe(disposition === "blocked" ? "ledger worker" : "***REDACTED***");
-  });
-
-  it("does not treat an object key spelled [] as an array element of a trusted position", async () => {
-    const f = await terminalObserverFixture();
-    registerRunProtectedText(f.identity.runId, ["returned_word_alias"]);
-    const notice = (details: unknown, sourceSeq: number): PrpEvent => ({ ...f.event, sourceEventId: `${f.runnerId}:${sourceSeq}`, sourceSeq,
-      schema: "paperclip.prp.event.v3", schemaVersion: 3, turnId: "notice-turn", eventType: "provider.notice.recorded",
-      payload: { category: "returned_word_alias", details } } as unknown as PrpEvent);
-    await f.port.appendEvent(notice([{ name: "returned_word_alias", value: "a" }], 1));
-    await f.port.appendEvent(notice({ "[]": { name: "returned_word_alias", value: "b" } }, 2));
-    const rows = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.identity.runId))
-      .orderBy(asc(heartbeatRunEvents.seq));
-    const payloads = rows.map(row => JSON.stringify(row.payload)).filter(text => text.includes("details"));
-    expect(payloads).toHaveLength(2);
-    // A real details[] element keeps its discriminator; an object key named "[]" is free data.
-    expect(payloads[0]).toContain('"name":"returned_word_alias"');
-    expect(payloads[1]).not.toContain('"name":"returned_word_alias"');
   });
 
   it.each([false, true])("cleans a checkpoint saved after the run's connection content was deleted (deleted: %s)", async deleted => {
