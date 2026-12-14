@@ -2082,8 +2082,12 @@ fn preserve_bounded_display_content(
         let mut preserved = sanitize_bounded_display_value(original);
         fit_redacted_display_to_length_bounds(event_type, &mut preserved);
         if !has_bounded_rich_display_shape(event_type, &preserved) {
-            let error =
-                DurableRunnerError::invalid("redacted display activity exceeds its schema bounds");
+            let error = DurableRunnerError::invalid(format!(
+                "redacted display activity exceeds its schema bounds: {}",
+                crate::acpx_event_payload::describe_bounded_display_failure(
+                    event_type, original, &preserved,
+                )
+            ));
             return Err(
                 if crate::acpx_event_payload::is_rich_display_activity(event_type) {
                     error.with_classification(DISPLAY_ACTIVITY_REFUSED)

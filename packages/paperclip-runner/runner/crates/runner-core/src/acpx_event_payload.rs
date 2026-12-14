@@ -419,6 +419,64 @@ pub(crate) fn has_bounded_rich_display_shape(event_type: &str, payload: &Value) 
         })
 }
 
+pub(crate) fn describe_bounded_display_failure(
+    event_type: &str,
+    original: &Value,
+    redacted: &Value,
+) -> String {
+    fn class(value: Option<&Value>) -> String {
+        match value {
+            None => "absent".to_owned(),
+            Some(Value::Null) => "null".to_owned(),
+            Some(Value::Bool(_)) => "boolean".to_owned(),
+            Some(Value::Number(number)) if number.is_i64() || number.is_u64() => {
+                "integer".to_owned()
+            }
+            Some(Value::Number(_)) => "number".to_owned(),
+            Some(Value::String(text)) if text == "[REDACTED]" => "[REDACTED]".to_owned(),
+            Some(Value::String(text)) if text.contains("[REDACTED]") => {
+                format!("string len {} with [REDACTED]", text.chars().count())
+            }
+            Some(Value::String(text)) => format!("string len {}", text.chars().count()),
+            Some(Value::Array(values)) => format!("array len {}", values.len()),
+            Some(Value::Object(_)) => "object".to_owned(),
+        }
+    }
+    let mut failures = Vec::new();
+    let bytes = serde_json::to_vec(redacted).map_or(usize::MAX, |bytes| bytes.len());
+    if bytes > MAX_EVENT_PAYLOAD_BYTES {
+        failures.push(format!("/ bytes: {bytes} > {MAX_EVENT_PAYLOAD_BYTES}"));
+    }
+    let validator = if matches!(
+        event_type,
+        "workspace.change.updated" | "workspace.diff.recorded"
+    ) {
+        workspace_diff_validator()
+    } else {
+        rich_event_schema(event_type).and_then(|schema| {
+            rich_event_validators()
+                .ok()
+                .and_then(|validators| validators.get(schema))
+        })
+    };
+    if let Some(validator) = validator {
+        for error in validator.iter_errors(redacted).take(8) {
+            let pointer = error.instance_path().as_str().to_owned();
+            failures.push(format!(
+                "{} {}: {} -> {}",
+                if pointer.is_empty() { "/" } else { &pointer },
+                error.kind().keyword(),
+                class(original.pointer(&pointer)),
+                class(redacted.pointer(&pointer)),
+            ));
+        }
+    }
+    if failures.is_empty() {
+        failures.push("schema unavailable".to_owned());
+    }
+    format!("{event_type} {}", failures.join("; "))
+}
+
 fn rich_display_length_overflows(event_type: &str, payload: &Value) -> Vec<(String, usize)> {
     let Some(schema) = rich_event_schema(event_type) else {
         return Vec::new();
