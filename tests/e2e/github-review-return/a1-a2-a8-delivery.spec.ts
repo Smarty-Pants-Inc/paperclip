@@ -142,6 +142,27 @@ test("A4: a failure after the attempt's wake id is saved, before admission: one 
   expect(admitted[0].idempotency_key).toBe(`github-review-return:${row.id}:2`);
 });
 
+test("A13: a return run that fails after its seal, before turn.start, is re-admitted by the ledger only, then delivered once", async () => {
+  test.skip(!runnerWriterConfigured(), "needs a native writer with a real model (HARNESS_GATEWAY_*)");
+  const stack = await stackOnce();
+  armFailure("review_return.seal.after_receipt_before_turn_start");
+  const c = await nativeCase(stack, { writer: "model", assess: (head) => assessment(head, { score: 1, findings: [finding("a13-div")] }) });
+  const row = await until("ended", async () => { const r = (await returnRows(stack, c.reviewId))[0]; return END(r) && r; }, 900_000, 2_000);
+  expect(row.result.state).toBe("delivered_full");
+  expect(Number(row.result.failedRuns)).toBe(1);
+  const receipts = await stack.db`select idempotency_key, run_id from agent_wakeup_requests where company_id=${stack.companyId}
+    and idempotency_key like ${`github-review-return:${row.id}:%`} and run_id is not null order by created_at`;
+  expect(receipts).toHaveLength(2);
+  // No generic retry of a return run: the ledger owns successor work.
+  const retries = await stack.db`select id from heartbeat_runs where company_id=${stack.companyId}
+    and retry_of_run_id in ${stack.db(receipts.map((r: any) => r.run_id))}`;
+  expect(retries).toHaveLength(0);
+  // Only the delivering run's receipt counts; the failed attempt's turn never started.
+  const [failed] = await stack.db`select id from heartbeat_run_events where run_id=${receipts[0].run_id}
+    and event_type in ('turn.accepted','turn.started') limit 1`;
+  expect(failed).toBeUndefined();
+});
+
 for (const status of ["in_progress", "in_review"] as const) {
   test(`A1: a complete failure reaches an idle writer (${status}): one return run, sealed receipt, accepted turn, delivered_full`, async () => {
     test.skip(!runnerWriterConfigured(), "needs a native writer with a real model (HARNESS_GATEWAY_*)");
