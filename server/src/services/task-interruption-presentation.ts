@@ -434,9 +434,12 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       return { ...base, state: "working", canRetry: true, retryAction: "move_forward" };
     return { ...base, state: "working", canRetry: false };
   }
+  // The hourly back-off paces only Paperclip's own attempts: the person keeps
+  // Retry, which starts a run now, beside the countdown to the next attempt.
   if (input.freshContinuation?.state === "scheduled" && input.freshContinuation.nextCheckAt > now
       && !(input.question && input.freshContinuation.backoff))
-    return { ...base, state: "retry_scheduled", nextRetryAt: new Date(input.freshContinuation.nextCheckAt).toISOString(), canRetry: false,
+    return { ...base, state: "retry_scheduled", nextRetryAt: new Date(input.freshContinuation.nextCheckAt).toISOString(),
+      canRetry: input.freshContinuation.backoff === true,
       ...(input.freshContinuation.backoff ? { retryScheduledReason: "hourly_backoff" } : {}) };
   if (input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
       && now - Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)

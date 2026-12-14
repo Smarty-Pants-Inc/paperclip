@@ -641,12 +641,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
   }
 
-  // (c) Bounded per task: the restart lane's hourly cap, then back off.
-  const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
-  if (attempts.length >= FRESH_CONTINUATIONS_PER_HOUR) {
-    return { kind: "backoff", retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
-  }
-
   // Saved user input (a message or a Retry the person pressed) continues the
   // task through normal admission once nothing blocks it; a second, automatic
   // continuation would run after it.
@@ -663,6 +657,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (!commentIds.length || (await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds)).length) {
       savedInput = wake;
       break;
+    }
+  }
+
+  // (c) Bounded per task: the restart lane's hourly cap, then back off. The cap
+  // paces Paperclip's own attempts; a person's saved message or Retry is the
+  // person's request and continues now.
+  if (!savedInput) {
+    const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
+    if (attempts.length >= FRESH_CONTINUATIONS_PER_HOUR) {
+      return { kind: "backoff", retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
     }
   }
   let delivery: "recorded" | "caller_owns" | "saved_input" = input.delivery === "caller_owns" ? "caller_owns"
@@ -896,6 +900,20 @@ export async function expediteFreshContinuationChecks(tx: Db, input: { companyId
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${input.runId}`),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'`,
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`));
+}
+
+/** A person's saved message or Retry is not paced by the hourly back-off: bring
+ * the task's backed-off continuation check forward to now. */
+export async function expediteBackoffChecksForPersonInput(tx: Db, input: { companyId: string; issueId: string },
+  now = new Date()) {
+  const expedited = await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+    '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    eq(issueRecoveryActions.status, "active"),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'`,
+    sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`))
+    .returning({ id: issueRecoveryActions.id });
+  if (expedited.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
 }
 
 /** Not yet checked, or due for another check. */
