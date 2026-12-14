@@ -80,7 +80,10 @@ function mergeStoppedDraft(draftKey: string, body: string, existing: string[], o
 }
 
 function saveIncludedComments(draftKey: string, body: string, ids = includedComments.get(draftKey) ?? [], typed = typedBelow.get(draftKey) ?? "") {
-  draftStorage(draftKey).setItem(includedKey(draftKey), JSON.stringify({ body, ids, typed }));
+  // Keep the typed text only while it still ends a draft with returns: never a discarded or sent copy.
+  if (!ids.length || !body.endsWith(typed)) typed = "";
+  typedBelow.set(draftKey, typed);
+  draftStorage(draftKey).setItem(includedKey(draftKey), JSON.stringify(typed ? { body, ids, typed } : { body, ids }));
 }
 
 /** Only an explicit discard or a confirmed send can release these IDs. */
@@ -135,7 +138,6 @@ export function restoreStoppedCommentDrafts(
     draftStorage(draftKey).setItem(draftKey, next);
     saveIncludedComments(draftKey, next, ids, typed);
     includedComments.set(draftKey, ids);
-    typedBelow.set(draftKey, typed);
     return { body: next, commentIds: comments.map((comment) => comment.id) };
   } catch {
     // No acknowledgment on ANY storage failure. The source stays in the thread.
