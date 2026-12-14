@@ -7,8 +7,31 @@ export interface ThreadScrollAnchor {
 }
 
 // IDs are opaque and need not be safe CSS selectors.
-function heldRow(rows: readonly HTMLElement[], held: ThreadScrollAnchor) {
-  return rows.find((candidate) => candidate.dataset.threadAnchor === held.id);
+function rowsWithId(scope: Element, id: string) {
+  return [...scope.querySelectorAll<HTMLElement>("[data-thread-anchor]")]
+    .filter((candidate) => candidate.dataset.threadAnchor === id);
+}
+
+/**
+ * Finds each held row inside the row found for the one that contains it, so
+ * two rows that share an ID in different turns are not confused. A row found
+ * only elsewhere in the thread is used only when its ID is unique there.
+ */
+function resolveHeldRows(root: Element, anchor: ThreadScrollAnchor | null) {
+  const chain: ThreadScrollAnchor[] = [];
+  for (let held = anchor; held; held = held.outer ?? null) chain.unshift(held);
+  const found = new Map<ThreadScrollAnchor, HTMLElement>();
+  let scope: Element | null = root;
+  for (const held of chain) {
+    let row: HTMLElement | undefined = scope ? rowsWithId(scope, held.id)[0] : undefined;
+    if (!row && scope !== root) {
+      const elsewhere = rowsWithId(root, held.id);
+      if (elsewhere.length === 1) row = elsewhere[0];
+    }
+    if (row) found.set(held, row);
+    scope = row ?? null;
+  }
+  return found;
 }
 
 function firstVisibleRow(scope: Element, viewportTop: number, viewportBottom: number) {
@@ -41,9 +64,9 @@ export function readThreadScrollAnchor(root: Element, viewportTop: number, viewp
 
 /** Offset of the held row, or of the nearest row containing it that is still drawn. */
 export function findThreadScrollAnchorDelta(root: Element, anchor: ThreadScrollAnchor | null, viewportTop: number): number | null {
-  const rows = [...root.querySelectorAll<HTMLElement>("[data-thread-anchor]")];
+  const found = resolveHeldRows(root, anchor);
   for (let held = anchor; held; held = held.outer ?? null) {
-    const row = heldRow(rows, held);
+    const row = found.get(held);
     if (row) return row.getBoundingClientRect().top - viewportTop - held.top;
   }
   return null;
@@ -52,11 +75,7 @@ export function findThreadScrollAnchorDelta(root: Element, anchor: ThreadScrollA
 /** After compensating, record where every held row now sits, so a later fallback starts from here. */
 export function refreshThreadScrollAnchor(root: Element, anchor: ThreadScrollAnchor | null, viewportTop: number) {
   if (!anchor?.outer) return;
-  const rows = [...root.querySelectorAll<HTMLElement>("[data-thread-anchor]")];
-  for (let held: ThreadScrollAnchor | undefined = anchor; held; held = held.outer) {
-    const row = heldRow(rows, held);
-    if (row) held.top = row.getBoundingClientRect().top - viewportTop;
-  }
+  for (const [held, row] of resolveHeldRows(root, anchor)) held.top = row.getBoundingClientRect().top - viewportTop;
 }
 
 export function threadScrollAnchorDelta(root: Element, anchor: ThreadScrollAnchor | null, viewportTop: number): number {
