@@ -222,7 +222,7 @@ async function findQueuedCommentWake(
 }
 
 type AutomaticSteeringRun = Pick<IssueQueueRun, "id" | "agentId" | "status" | "runtimeMode" | "contextSnapshot" | "runnerProfileJson" | "resultJson"
-  | "runnerInstanceId" | "nativeSessionId">;
+  | "runnerInstanceId" | "nativeSessionId" | "createdAt">;
 type AutomaticSteeringIssue = Pick<IssueRow, "id" | "companyId" | "assigneeAgentId" | "executionRunId" | "status"> &
   Partial<Pick<IssueRow, "conversationAgentId">>;
 
@@ -328,17 +328,11 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
   return (branch && witness != null) || opening.at.getTime() < Date.parse(answer.resolvedAt) ? answer.resolvedByUserId : null;
 }
 
-/** A message saved while a pause was in force. It runs as its own run once the pause lifts. */
-function pauseSavedWait(wake: typeof agentWakeupRequests.$inferSelect) {
+/** A message saved while a pause was in force. */
+function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
   const wait = parseObject(wake.payload?.executionWait);
-  return wait.savedAtPauseStop === true || wait.trigger === "pause_lifted" ? wait : null;
+  return wait.savedAtPauseStop === true || wait.trigger === "pause_lifted";
 }
-
-/** The pause-lifted pass will send it (heartbeat/queue.ts, resumeDeferredExecutionReceipts: its selection). */
-const pauseLiftSends = (wake: typeof agentWakeupRequests.$inferSelect, wait: Record<string, unknown>) =>
-  wake.runId === null && wake.requestedByActorType === "user" && !wake.idempotencyKey?.startsWith("chat-inbound:") &&
-  ["pause_lifted", "reconciler_backstop"].includes(String(wait.trigger)) &&
-  (["company.inactive", "agent.not_invokable", "wake_lost"].includes(String(wait.reason)) || wait.savedAtPauseStop === true);
 
 export async function findAutomaticSteeringHead(
   executor: IssueQueueDb,
@@ -368,14 +362,6 @@ export async function findAutomaticSteeringHead(
     }
     const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id));
     if (!ids.length) continue;
-    // A message saved at a Pause is never steered into the turn that answers the message the Pause
-    // stopped: one reply would then count for both. It runs on its own after that turn. While the
-    // pause-lifted pass will send it, later messages wait behind it instead of passing it.
-    const pauseWait = pauseSavedWait(wake);
-    if (pauseWait) {
-      if (pauseLiftSends(wake, pauseWait)) return null;
-      continue;
-    }
     const comments = await executor.select().from(issueComments).where(and(
       eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
       inArray(issueComments.id, ids), isNull(issueComments.deletedAt),
@@ -383,6 +369,16 @@ export async function findAutomaticSteeringHead(
     const byId = new Map(comments.map(comment => [comment.id, comment]));
     const ordered = ids.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
     if (ordered.some(comment => isConversationReset(comment.body))) return null;
+    // A message saved at a Pause, or in a chat any message already saved when this run was created, is not
+    // steered into it: after a Resume that run answers the message the Pause stopped, and one reply would
+    // count for both. The creation times hold where a later write or recovery drops the Pause's marks.
+    // The message runs on its own after this run; while a person's wake will (the release drain takes
+    // every deferred wake but parked input), nothing behind it is steered either.
+    if (pauseSaved(wake) || (issue.conversationAgentId && ordered.some(comment =>
+      isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "") && comment.createdAt < activeRun.createdAt))) {
+      if (wake.requestedByActorType === "user" && wake.payload?.preDispatchInputOnly !== true) return null;
+      continue;
+    }
     if (!isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) continue;
     if (ordered.some(comment => comment.chatDeliveryIntent?.state === "pending" &&
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
