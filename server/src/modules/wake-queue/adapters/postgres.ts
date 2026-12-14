@@ -315,6 +315,13 @@ async function insertIssueRun(tx: Db, seed: typeof heartbeatRuns.$inferInsert, c
   }
   if (issueId && run.wakeupRequestId && readNonEmptyString(contextSnapshot?.wakeReason) === "issue_tree_resumed") {
     const interruptedRunId = readNonEmptyString(contextSnapshot?.interruptedRunId);
+    const holdId = readNonEmptyString(contextSnapshot?.holdId);
+    const reservedIds = [...(Array.isArray(run.contextSnapshot?.stopHeldAnswerIds)
+      ? (run.contextSnapshot.stopHeldAnswerIds as string[]) : [])];
+    if (interruptedRunId && isUuidLike(interruptedRunId) && holdId && isUuidLike(holdId)) {
+      const inherited = await answerCustody.inherit(tx, { companyId, issueId, agentId, runId: run.id }, interruptedRunId, { pauseHoldId: holdId });
+      if (inherited?.length) for (const answerId of inherited) if (!reservedIds.includes(answerId)) reservedIds.push(answerId);
+    }
     const carriedIds = queuedCommentIdsFromRunContext(contextSnapshot);
     if (interruptedRunId && isUuidLike(interruptedRunId) && carriedIds.length) {
       const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId, commentIds: carriedIds });
@@ -325,17 +332,15 @@ async function insertIssueRun(tx: Db, seed: typeof heartbeatRuns.$inferInsert, c
             inArray(issueComments.id, undelivered), isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId),
             sql`${issueComments.authorUserId} is not null`))
           .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
-        const reservedIds = [...(Array.isArray(run.contextSnapshot?.stopHeldAnswerIds)
-          ? (run.contextSnapshot.stopHeldAnswerIds as string[]) : [])];
         for (const comment of carriedComments) {
           if (!comment.authorUserId) continue;
           const ids = await answerCustody.reserve(tx, { companyId, issueId, agentId, runId: run.id },
             comment.authorUserId, run.wakeupRequestId, comment.id, undefined, { treeResumeFromRunId: interruptedRunId });
           if (ids?.length) for (const answerId of ids) if (!reservedIds.includes(answerId)) reservedIds.push(answerId);
         }
-        if (reservedIds.length) run.contextSnapshot = { ...run.contextSnapshot, stopHeldAnswerIds: reservedIds };
       }
     }
+    if (reservedIds.length) run.contextSnapshot = { ...run.contextSnapshot, stopHeldAnswerIds: reservedIds };
   }
   return run;
 }

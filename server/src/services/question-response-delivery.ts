@@ -15,6 +15,8 @@ import {
   issueQuestionResponseDeliveries,
   issues,
   issueThreadInteractions,
+  issueTreeHoldMembers,
+  issueTreeHolds,
 } from "@paperclipai/db";
 import {
   isUuidLike,
@@ -666,11 +668,40 @@ async function projectRun(tx: Store, target: Target, rows: DeliveryRow[]) {
   return ids;
 }
 
+async function pausedBeforeProviderStartup(
+  tx: Pick<Store, "select">,
+  companyId: string,
+  run: { id: string; errorCode?: string | null; resultJson?: Record<string, unknown> | null },
+  holdId?: string,
+): Promise<boolean> {
+  if (holdId && !isUuidLike(holdId)) return false;
+  const suppressedHoldId = run.errorCode === "issue_paused"
+    ? compactLine(record(record(run.resultJson).treeHoldSuppression).holdId)
+    : null;
+  if (suppressedHoldId && isUuidLike(suppressedHoldId) && (!holdId || suppressedHoldId === holdId)) {
+    const [suppressed] = await tx.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
+      eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.id, suppressedHoldId), eq(issueTreeHolds.mode, "pause"),
+    )).limit(1);
+    if (suppressed) return true;
+  }
+  const [member] = await tx.select({ holdId: issueTreeHoldMembers.holdId }).from(issueTreeHoldMembers)
+    .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
+    .where(and(
+      eq(issueTreeHoldMembers.companyId, companyId),
+      eq(issueTreeHoldMembers.activeRunId, run.id),
+      eq(issueTreeHoldMembers.skipped, false),
+      eq(issueTreeHolds.companyId, companyId),
+      eq(issueTreeHolds.mode, "pause"),
+      holdId ? eq(issueTreeHolds.id, holdId) : undefined,
+    )).limit(1);
+  return Boolean(member);
+}
+
 // A terminal write may precede scheduling a successor. Keep the predecessor
 // and authorization only for a provably unsealed failure; a Stop or ambiguous
 // hand-off always requires a new click. The projection stays held throughout.
 async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id" | "status" | "resultJson" | "contextSnapshot"> &
-    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "usageJson">>) {
+    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "usageJson" | "errorCode">>) {
   // Legacy adapters have no PRP turn id. Require both their actual prompt
   // record and metered input. Hand-off, process launch and success alone are
   // not evidence. Adapters omitting either fact leave the answer visible.
@@ -696,7 +727,10 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
       eq(delivery.status, "reserved"), isNull(delivery.heldAt)));
   }
   const dispatched = Boolean(run.resultJson?.firstTurnDispatchCommitted || receipt.runId === run.id);
-  const canInherit = (run.status !== "cancelled" || preProviderDeferral(run.resultJson)) && !run.resultJson?.personStop && !dispatched;
+  const pausedBeforeDispatch = run.status === "cancelled" && !run.resultJson?.personStop && !dispatched
+    && await pausedBeforeProviderStartup(tx, run.companyId, run);
+  const canInherit = (run.status !== "cancelled" || preProviderDeferral(run.resultJson) || pausedBeforeDispatch)
+    && !run.resultJson?.personStop && !dispatched;
   const rows = await tx.update(delivery).set({ status: "held", attemptCount: nextGeneration, updatedAt: new Date(),
     authorizingReceiptId: canInherit ? sql`case when ${delivery.deliveryMode} <> 'steered' then ${delivery.authorizingReceiptId} end` : null,
     targetTurnId: null, heldAt: sql`case when ${treePause} then coalesce(${delivery.heldAt}, now())
@@ -775,14 +809,17 @@ function preProviderDeferral(result: Record<string, unknown> | null | undefined)
     record(cancellation.initiator).type === "system";
 }
 
-async function inherit(tx: Store, target: Target, predecessorId: string) {
-  const [prior] = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
-    sealedRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}#>>'{firstTurnQueuedInput,runId}'` })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, target.companyId),
-      eq(heartbeatRuns.id, predecessorId), eq(heartbeatRuns.agentId, target.agentId))).for("update");
-  if (!prior || (prior.status === "cancelled" && !preProviderDeferral(prior.resultJson)) || prior.resultJson?.personStop ||
-      prior.resultJson?.firstTurnDispatchCommitted ||
-      prior.sealedRunId === prior.id) return;
+async function inherit(tx: Store, target: Target, predecessorId: string, options: { pauseHoldId?: string } = {}) {
+  const [prior] = await tx.select({
+    id: heartbeatRuns.id, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
+    errorCode: heartbeatRuns.errorCode,
+    sealedRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}#>>'{firstTurnQueuedInput,runId}'`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, target.companyId),
+    eq(heartbeatRuns.id, predecessorId), eq(heartbeatRuns.agentId, target.agentId))).for("update");
+  if (!prior || prior.resultJson?.personStop || prior.resultJson?.firstTurnDispatchCommitted || prior.sealedRunId === prior.id) return;
+  if (prior.status === "cancelled" && !preProviderDeferral(prior.resultJson)) {
+    if (!options.pauseHoldId || !await pausedBeforeProviderStartup(tx, target.companyId, prior, options.pauseHoldId)) return;
+  }
   const rows = await tx.update(delivery).set({ targetRunId: target.runId, status: "reserved", attemptCount: nextGeneration, updatedAt: new Date() })
     .where(and(scoped(target), owed, inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
       eq(delivery.targetRunId, predecessorId), eq(delivery.deliveryMode, "coalesced"),

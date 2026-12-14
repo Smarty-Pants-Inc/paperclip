@@ -1070,6 +1070,94 @@ describe("Stop-held question answers", () => {
     }
   });
 
+  it.each([
+    { word: "IRONWOOD", stage: "queued" as const, resumePath: "tree_resume_service" as const },
+    { word: "MULBERRY", stage: "preparing" as const, resumePath: "tree_resume_service" as const },
+    { word: "POPLAR", stage: "queued" as const, resumePath: "release_route_wake_agents" as const },
+  ])("a Task Pause before provider startup preserves a Send's held-answer authorization through Resume ($stage, $resumePath)", async ({ word, stage, resumePath }) => {
+    const [{ default: express }, { default: request }, { issueTreeControlRoutes }, { errorHandler }, { resumePauseInterruptedWork }, { pauseResumeWakeKey }] = await Promise.all([
+      import("express"),
+      import("supertest"),
+      import("../routes/issue-tree-control.js"),
+      import("../middleware/index.js"),
+      import("../services/issue-tree-resume.js"),
+      import("../services/issue-tree-resume.js"),
+    ]);
+    const f = await stopped(word);
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.agentId));
+    const sentRun = await f.send();
+    await db.update(issues).set({ executionRunId: sentRun.id, executionLockedAt: new Date() }).where(eq(issues.id, f.issueId));
+    if (stage === "preparing") {
+      await db.update(runs).set({ status: "running", runtimeMode: "legacy", executionStage: "preparing", startedAt: new Date() })
+        .where(eq(runs.id, sentRun.id));
+    }
+    expect(await f.delivery()).toMatchObject({ status: "reserved", deliveryMode: "coalesced", targetRunId: sentRun.id });
+    // Create the subtree pause hold naming sentRun as activeRunId, then cancel sentRun before provider startup (as routes/issue-tree-control.ts:191-212 does when stopTaskPauseTurn returns false).
+    const pausedAt = new Date();
+    const [hold] = await db.insert(issueTreeHolds).values({
+      companyId: f.companyId, rootIssueId: f.issueId, mode: "pause", status: "active",
+      createdByActorType: "user", createdByUserId: f.userId, createdAt: pausedAt, updatedAt: pausedAt,
+    }).returning();
+    await db.insert(issueTreeHoldMembers).values({
+      holdId: hold.id, companyId: f.companyId, issueId: f.issueId, issueTitle: "Question", issueStatus: "in_progress",
+      activeRunId: sentRun.id, skipped: false,
+    });
+    const cancelled = await heartbeatService(db).cancelRun(sentRun.id, "Cancelled by a user's subtree pause", {
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId },
+    });
+    expect(cancelled?.status).toBe("cancelled");
+    if (stage === "preparing" && cancelled) {
+      const { settleCancelledLegacyPreparation } = await import("../services/legacy-execution-recovery.js");
+      await settleCancelledLegacyPreparation(db, { run: cancelled, providerDispatchStarted: false });
+    }
+    expect((await f.delivery()).status).toBe("held");
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    // Keep the agent's single concurrency slot busy on another task so Resume admits a queued run without spawning a process.
+    await db.insert(runs).values({
+      companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+      status: "running", startedAt: new Date(), contextSnapshot: { wakeReason: "test_busy_slot" },
+    });
+    let resumedRunId: string | undefined;
+    if (resumePath === "tree_resume_service") {
+      await db.update(issueTreeHolds).set({
+        status: "released", releasedAt: new Date(), updatedAt: new Date(),
+        releasedByActorType: "user", releasedByUserId: f.userId,
+      }).where(eq(issueTreeHolds.id, hold.id));
+      await resumePauseInterruptedWork(db, {
+        companyId: f.companyId, issueIds: [f.issueId], rootIssueId: f.issueId,
+        actor: { actorType: "user", actorId: f.userId },
+        wakeup: heartbeatService(db).wakeup,
+      });
+      const [resumeWake] = await db.select().from(wakes).where(and(eq(wakes.companyId, f.companyId),
+        eq(wakes.idempotencyKey, pauseResumeWakeKey(sentRun.id))));
+      resumedRunId = resumeWake?.runId ?? undefined;
+    } else {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        (req as unknown as { actor: unknown }).actor = {
+          type: "board", userId: f.userId, companyIds: [f.companyId], source: "session",
+          memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false,
+        };
+        next();
+      });
+      app.use("/api", issueTreeControlRoutes(db));
+      app.use(errorHandler);
+      const res = await request(app).post(`/api/issues/${f.issueId}/tree-holds/${hold.id}/release`).send({ metadata: { wakeAgents: true } });
+      expect(res.status).toBe(200);
+      const [admitted] = await db.select().from(runs).where(and(
+        eq(runs.companyId, f.companyId), eq(runs.issueId, f.issueId), eq(runs.status, "queued"),
+      ));
+      resumedRunId = admitted?.id;
+    }
+    expect(resumedRunId).toBeTruthy();
+    const [resumedRun] = await db.select().from(runs).where(eq(runs.id, resumedRunId!));
+    expect(resumedRun.contextSnapshot?.stopHeldAnswerIds).toEqual([f.interactionId]);
+    expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: resumedRun.id });
+    const opening = await f.start(resumedRun.id);
+    expect(opening?.match(new RegExp(word, "g"))).toHaveLength(1);
+  });
+
   it("an answer deferred behind an unrelated queued run is not delivered to it, and a Stop holds it", async () => {
     const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
     const companyId = id(), issueId = id(), agentId = id(), userId = id(), queuedRunId = id();
