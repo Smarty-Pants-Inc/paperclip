@@ -4339,6 +4339,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #freshRecoveryThreadRead: {
     threadId: string;
     turns: Array<Record<string, unknown>>;
+    highestSourceSeq: number;
   } | null = null;
   /** The Runner event an exact reattach resumed at, with what the transcript holds of it. */
   #appliedFrontierDelivery: CodexRunnerDelivery | null = null;
@@ -4845,11 +4846,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (
         method === "thread/turns/list" &&
         this.#freshRecoveryThreadRead !== null &&
-        this.#freshRecoveryThreadRead.threadId === this.#threadId
+        this.#freshRecoveryThreadRead.threadId === this.#threadId &&
+        (this.#core?.store.state.committedEvents.at(-1)?.sourceSeq ?? 0) ===
+          this.#freshRecoveryThreadRead.highestSourceSeq
       ) {
         turns = this.#freshRecoveryThreadRead.turns;
         this.#freshRecoveryThreadRead = null;
       } else {
+        this.#freshRecoveryThreadRead = null;
         const snapshot = await this.request("thread/read", { threadId: this.#threadId, includeTurns: false });
         turns = record(snapshot.thread).turns as Array<Record<string, unknown>>;
       }
@@ -4992,10 +4996,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         && snapshot.cwd.length > 0 && snapshot.cwd !== prepared.cwd) {
         throw new Error("runner_prepared_launch_working_directory_mismatch");
       }
-      if (resumedJustNow) {
+      if (usedAttachSnapshot) {
         this.#freshRecoveryThreadRead = {
           threadId: this.#threadId,
           turns: structuredClone(recoveredTurns),
+          highestSourceSeq: this.#core?.store.state.committedEvents.at(-1)?.sourceSeq ?? 0,
         };
       } else {
         this.#freshRecoveryThreadRead = null;
@@ -9238,6 +9243,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const fromDeferredQueue = deferredEvent !== undefined;
       if (!fromDeferredQueue && event.sourceSeq > this.#eventSourceSeq + 1) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, Math.min(event.sourceSeq - 1, core.recoveredSourceSeq));
+      }
+      if (
+        event.eventType === "turn.started" ||
+        event.eventType === "turn.completed" ||
+        event.eventType === "turn.failed" ||
+        event.eventType === "turn.cancelled" ||
+        event.eventType === "turn.interrupted" ||
+        event.eventType === "run.terminal"
+      ) {
+        this.#freshRecoveryThreadRead = null;
       }
       if (!fromDeferredQueue && event.sourceSeq !== this.#eventSourceSeq + 1) {
         throw new Error(

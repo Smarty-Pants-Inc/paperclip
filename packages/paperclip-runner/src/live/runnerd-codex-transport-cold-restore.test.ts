@@ -199,6 +199,35 @@ it("cold resume reuses fresh run.attach snapshot across thread/read and thread/t
       "run.attach",
       "session.snapshot",
     ]);
+
+    // Same-run recovery (no fresh run.attach; usedAttachSnapshot === false) must retain
+    // both live session.snapshot probes across thread/read and thread/turns/list.
+    await resumed.transport.close();
+    const sameRunAckPhases: string[] = [];
+    const sameRun = createCapabilityRunnerdCodexTransport({
+      ...options,
+      prpIdentity: { ...identity, runId: "run-2", turnId: "turn-2", itemId: "item-2" },
+      resumeProviderSession: { driverSessionId: thread.id, providerSessionId: thread.sessionId },
+      measureOperation: async (phase, work) => {
+        if (phase === "runner.transport.command_ack") sameRunAckPhases.push(phase);
+        return work();
+      },
+    });
+    resumed = sameRun;
+    const sameRunRead = await sameRun.transport.request("thread/read", { threadId: thread.id, includeTurns: false });
+    expect(sameRunRead.thread).toMatchObject({ id: thread.id, sessionId: thread.sessionId });
+    const sameRunTurns = await sameRun.transport.request("thread/turns/list", {
+      threadId: thread.id,
+      sortDirection: "asc",
+      itemsView: "notLoaded",
+    });
+    expect(sameRunTurns).toEqual({ data: [], nextCursor: null });
+    const sameRunControl = JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8"));
+    const snapshotCommands = (sameRunControl.commands as Array<{ type: string }>).filter(
+      command => command.type === "session.snapshot",
+    );
+    // 1 from the earlier explicit thread/read + 2 live recovery probes (thread/read and thread/turns/list).
+    expect(snapshotCommands).toHaveLength(3);
   } finally {
     await Promise.allSettled([first.transport.close(), resumed?.transport.close()]);
     await rm(root, { recursive: true, force: true });
