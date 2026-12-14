@@ -21497,6 +21497,12 @@ async function createRunnerdBackendWithinSessionClaim(
         }
       : undefined;
 
+  // A new lease's first launch is staged while the driver acquires the ingress
+  // endpoint, and that launch takes the same stage. Recovery paths stay serial.
+  let prestagedLaunch: Promise<void> | null = null, firstLaunchTaken = false;
+  const prestageFirstLaunch = () => firstLaunchTaken || prestagedLaunch || sandboxLeaseAcquisition?.outcome !== "created"
+    || input.restartRecovery || input.remoteWarmRecovery || input.retainedWarmAttachment || adoptedProcess
+    || relaunchesSettledRemoteRunner || exitedIdlePredecessor ? undefined : prestagedLaunch = ensureRemoteRunner("launch");
   const remoteProcessLauncher =
     remoteTarget && remoteCommandRunner && remoteBinary && remoteStateDirectory
       ? createRemoteRunnerProcessLauncher({
@@ -21513,6 +21519,10 @@ async function createRunnerdBackendWithinSessionClaim(
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
           ensureArtifact: spec => {
             const sourceRun = spec.nativeRunner && spec.nativeRunner.identity.runId !== input.execution.binding.runId;
+            const staged = firstLaunchTaken || sourceRun ? null : prestagedLaunch;
+            firstLaunchTaken = true;
+            prestagedLaunch = null;
+            if (staged) return staged;
             const isolatedCodex = input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured");
             return ensureRemoteRunner(sourceRun ? isolatedCodex ? "recovery" : "none" : "launch");
@@ -22175,6 +22185,7 @@ async function createRunnerdBackendWithinSessionClaim(
           runnerPublicUrl: input.runnerPublicUrl,
           runnerCaBundlePath: input.runnerCaBundlePath,
           prepareRemote: prepareRemoteRunner,
+          prestage: prestageFirstLaunch,
           processStarted: remoteRunnerProcessSpawned,
           checkpoint: checkpointRemoteRunner,
           trace: input.trace,

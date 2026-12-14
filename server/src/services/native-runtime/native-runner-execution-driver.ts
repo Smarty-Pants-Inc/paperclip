@@ -30,6 +30,8 @@ export interface NativeRunnerExecutionDriverInput {
   runnerCaBundlePath?: string | null;
   /** Validate and stage environment resources before process dispatch. */
   prepareRemote?: (mode: "listen_ws" | "dial_wss") => Promise<void>;
+  /** Start a cold first launch's staging; undefined when not eligible. It runs during endpoint acquisition. */
+  prestage?: () => Promise<void> | undefined;
   mapCaBundle?: (sourcePath: string) => string | Promise<string>;
   processStarted?: Promise<void>;
   processIdentityReady?: Promise<void>;
@@ -211,7 +213,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             target: input.target,
             runnerIngressAuthorized: input.runnerIngressAuthorized === true,
           });
-          let transport: PaperclipRunnerTransport;
+          let transport: PaperclipRunnerTransport, staging: Promise<void> | undefined;
           if (requiredMode === "dial_wss") {
             // Validate eligibility before staging any artifact.
             transport = await timing.measure(
@@ -230,7 +232,12 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             // The endpoint is acquired after staging and before run.attach; a warm attach requested it at its start.
             const runId = attachmentIdentity?.runId ?? input.binding.runId;
             const early = prefetched?.runId === runId ? prefetched.transport : undefined; prefetched = undefined;
-            transport = await (early ?? acquireIngress(timing, runId));
+            // A cold first launch stages meanwhile. No Runner spawns before the endpoint is known, and a failed
+            // acquisition waits for that stage, so a retry never stages beside it.
+            staging = early ? undefined : input.prestage?.();
+            void staging?.catch(() => undefined);
+            transport = await (early ?? acquireIngress(timing, runId))
+              .catch(async (error: unknown) => { await staging?.catch(() => undefined); throw error; });
           }
 
           const selectedAtMs = Date.now();
@@ -357,6 +364,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             checkpoint: input.checkpoint,
             quiesce: () => { outbound?.quiesce(); },
             release: async () => {
+              await staging?.catch(() => undefined); // A stopped start never leaves a stage writing.
               if (outbound) await outbound.close();
               else await transport.ingress.close();
             },
