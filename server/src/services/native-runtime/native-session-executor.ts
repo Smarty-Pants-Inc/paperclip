@@ -22541,7 +22541,11 @@ export function createRemoteNativeArtifactPreparation(input: {
             );
             input.assertStartupActive?.();
             if (controllerArtifactAvailable &&
-                !await matchesControllerRunnerArtifact(preinstalledRunner)) {
+                !await measureNativeRunnerSpan(
+                  input.trace,
+                  "runner.artifact.match_controller",
+                  () => matchesControllerRunnerArtifact(preinstalledRunner),
+                )) {
               throw new Error("runner_remote_preinstalled_artifact_mismatch");
             }
             await measureNativeRunnerSpan(
@@ -22560,7 +22564,7 @@ export function createRemoteNativeArtifactPreparation(input: {
           }
         }
       }
-      if (!runnerArtifactPrepared) {
+      if (!runnerArtifactPrepared) await measureNativeRunnerSpan(input.trace, "runner.artifact.stage", async () => {
         input.assertStartupActive?.();
         const sourceBinary = controllerRunnerBinary;
         if (!existsSync(sourceBinary)) {
@@ -22610,7 +22614,7 @@ export function createRemoteNativeArtifactPreparation(input: {
           targetPath: remoteBinary,
           mode: 0o700,
         });
-      }
+      });
       await measureNativeRunnerSpan(input.trace, "runner.artifact.verify", () =>
         verifyRemoteRunner(requiredMode, undefined, true),
       );
