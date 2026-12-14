@@ -22,10 +22,14 @@ function firstVisibleRow(scope: Element, viewportTop: number, viewportBottom: nu
 export function readThreadScrollAnchor(root: Element, viewportTop: number, viewportBottom: number): ThreadScrollAnchor | null {
   // A running reply is one row that grows inside. Hold the innermost row at
   // the reading position, so growth above it inside the same reply is seen.
+  // Go into a child row only when it starts at or above the viewport top: when
+  // the row's own content (a header or a closed disclosure) is read first,
+  // that row stays the anchor and its own content does not move.
   let anchor = null as ThreadScrollAnchor | null;
   let scope: Element = root;
   for (let visible = firstVisibleRow(scope, viewportTop, viewportBottom); visible;
     visible = firstVisibleRow(scope, viewportTop, viewportBottom)) {
+    if (anchor && visible.rect.top > viewportTop) break;
     const id = visible.row.dataset.threadAnchor!;
     if (id !== anchor?.id) {
       anchor = { id, top: visible.rect.top - viewportTop, ...(anchor ? { outer: anchor } : {}) };
