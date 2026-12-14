@@ -1029,10 +1029,11 @@ export function TaskChatComposer({
     if (stacked) row.style.minHeight = minHeight;
   }, [phoneRowElement]);
   // The text's line cap follows the visible height left for the composer, so
-  // Stop and Send stay above the keyboard where there is room. It never goes
-  // below one full line of the text as drawn (its line height, padding and
-  // borders at the current text size), nor below the editor wrapper's own
-  // minimum, which a smaller cap could not free; beyond that the text scrolls.
+  // Stop and Send stay above the keyboard where there is room. The cap is a
+  // whole number of the text's drawn lines (line height, plus padding and
+  // borders at the current text size): never below one line, nor below the
+  // editor wrapper's own minimum, which a smaller cap could not free; beyond
+  // that the text scrolls.
   const fitPhoneHeight = useCallback(() => {
     const row = phoneRowElement;
     const surface = row?.closest<HTMLElement>('[data-composer-layout="phone-row"]');
@@ -1048,10 +1049,14 @@ export function TaskChatComposer({
     const px = (value: string) => Number.parseFloat(value) || 0;
     const style = getComputedStyle(editor);
     const line = px(style.lineHeight) || px(style.fontSize) * 1.5;
-    const oneLine = line + px(style.paddingTop) + px(style.paddingBottom) + px(style.borderTopWidth) + px(style.borderBottomWidth);
+    const chrome = px(style.paddingTop) + px(style.paddingBottom) + px(style.borderTopWidth) + px(style.borderBottomWidth);
     const wrapper = editor.parentElement?.closest<HTMLElement>(".mdxeditor-root-contenteditable");
-    const floor = Math.ceil(Math.max(oneLine, wrapper ? px(getComputedStyle(wrapper).minHeight) : 0));
-    const value = `${Math.max(floor, room)}px`;
+    const wrapperMin = wrapper ? px(getComputedStyle(wrapper).minHeight) : 0;
+    // Whole lines only: the scrollport snaps to lines (onScrollEndCapture), so
+    // a part line would let the snap undo the caret scroll below and cut the
+    // caret's line.
+    const lines = Math.max(1, Math.ceil((wrapperMin - chrome) / line - 0.01), Math.floor((room - chrome) / line + 0.01));
+    const value = `${Math.ceil(chrome + lines * line)}px`;
     if (surface.style.getPropertyValue("--tc-phone-row-editor-room") === value) return;
     surface.style.setProperty("--tc-phone-row-editor-room", value);
     // A new cap does not scroll the text: keep the caret inside it.

@@ -2444,6 +2444,12 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 /* own-add: the add group and the controls cannot share a line, so the add
    group stays beside the text (which keeps its readable minimum) and the
    controls take the next line, filled from the end. */
+/* Beside the text the add group keeps a 4px gap at most (the usual gap grows
+   with the text size), so own-add fits a narrow row before the controls
+   would take a third line that a one-line text box cannot give back. */
+[data-composer-layout="phone-row"] .task-chat-composer-row[data-input-line="own-add"] {
+  column-gap: min(var(--spacing), var(--sz-4px));
+}
 [data-composer-layout="phone-row"] .task-chat-composer-row[data-input-line="own-add"] > .task-chat-phone-controls {
   flex: 1 1 100%;
   min-width: min-content;
