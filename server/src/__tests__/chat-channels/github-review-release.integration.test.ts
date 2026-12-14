@@ -424,13 +424,20 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
       expect(f.github.runs.filter(run => run.name === "review/handoff")).toHaveLength(1);
     });
 
-    it("treats GitHub 408 and 429 as not sent: the write is sent again and nothing is withdrawn", async () => {
+    it("treats GitHub 408 and 429 as not sent: the send waits for its backoff and nothing is withdrawn", async () => {
       const f = await releaseFixture({ readyMarks: false });
       f.github.fail((method, url, body) => body?.name === "review/released",
         () => Response.json({ message: "secondary rate limit" }, { status: 429 }));
       f.github.fail((method, url) => method === "POST" && url.endsWith("/labels"),
         () => Response.json({ message: "request timeout" }, { status: 408 }));
       await f.publishPass();
+      // Publishing stages two wakes of the PR. Neither sends a write again before its backoff ends.
+      const notSentWrites = async () => (await f.intents()).map(intent => [intent.kind, intent.state]);
+      await f.drain();
+      expect(await notSentWrites()).toEqual([["release_run", "not_sent"]]);
+      await f.elapse();
+      await f.drain();
+      expect(await notSentWrites()).toEqual([["release_run", "not_sent"], ["release_run", "landed"], ["labels_add", "not_sent"]]);
       await f.settle(6);
       expect((await f.live()).map(row => [row.state, row.blocking])).toEqual([["standing", 0]]);
       expect((await f.intents()).map(intent => [intent.kind, intent.state])).toEqual([

@@ -688,8 +688,10 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     input: { kind: string; target: string; headSha: string; readBefore?: Record<string, unknown> },
     call: () => Promise<T>, verify: (body: T) => boolean | "rejected"): Promise<Step> {
     if ((await client.currentAuthorityRevision()) !== client.authorityRevision) return { kind: "again", code: "authority_changed" };
-    // A write GitHub did not take is sent again later, a bounded number of times.
-    const [{ notSent }] = await db.select({ notSent: sql<number>`count(*)::int` }).from(chatGitHubReleaseIntents).where(and(
+    // A write GitHub did not take is sent again later, a bounded number of times. Each
+    // not-sent attempt keeps its backoff, so another wake of the PR does not send it early.
+    const [{ notSent, waitUntil }] = await db.select({ notSent: sql<number>`count(*)::int`,
+      waitUntil: sql<string | null>`max(${chatGitHubReleaseIntents.nextReadAt})` }).from(chatGitHubReleaseIntents).where(and(
       eq(chatGitHubReleaseIntents.endpointId, scope.endpointId), eq(chatGitHubReleaseIntents.repositoryId, scope.repositoryId),
       eq(chatGitHubReleaseIntents.pullNumber, generation?.pullNumber ?? scope.pullNumber),
       eq(chatGitHubReleaseIntents.kind, input.kind), eq(chatGitHubReleaseIntents.target, input.target),
@@ -700,6 +702,8 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
         code: "release_effect_not_sent", releaseId: generation?.id, detail: { kind: input.kind, target: input.target } });
       return { kind: "done", code: "effect_not_sent_exhausted", detail: { kind: input.kind } };
     }
+    if (waitUntil && Date.parse(waitUntil) > Date.now())
+      return { kind: "again", code: "intent_not_sent_waiting", dueAt: new Date(waitUntil), detail: { kind: input.kind } };
     const intent = await lease.commit(async tx => {
       if (generation) {
         const [current] = await tx.select({ version: chatGitHubReleases.version }).from(chatGitHubReleases)
@@ -729,9 +733,11 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
 
   async function finishIntent(scope: ReleaseScope, lease: Lease, intent: Intent, generation: Release | null,
     outcome: Outcome, detail: Record<string, unknown>, notSentBefore = 0): Promise<Step> {
+    // An unknown write is read again after its backoff; a not-sent write is sent again after its own.
+    const nextReadAt = outcome === "unknown" ? backoff(0) : outcome === "not_sent" ? notSentBackoff(notSentBefore) : null;
     await lease.commit(async tx => {
       await tx.update(chatGitHubReleaseIntents).set({ state: outcome, outcome: detail,
-        nextReadAt: outcome === "unknown" ? backoff(0) : null, updatedAt: new Date() })
+        nextReadAt, updatedAt: new Date() })
         .where(eq(chatGitHubReleaseIntents.id, intent.id));
       const [current] = generation ? await tx.select().from(chatGitHubReleases).where(eq(chatGitHubReleases.id, generation.id)) : [];
       if (outcome === "rejected") {
@@ -753,9 +759,9 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
           .where(eq(chatGitHubReleases.id, current.id));
       }
     });
-    if (outcome === "unknown") return { kind: "again", code: "intent_unknown", dueAt: backoff(0), detail: { kind: intent.kind } };
+    if (outcome === "unknown") return { kind: "again", code: "intent_unknown", dueAt: nextReadAt!, detail: { kind: intent.kind } };
     if (outcome === "not_sent")
-      return { kind: "again", code: "intent_not_sent", dueAt: notSentBackoff(notSentBefore), detail: { kind: intent.kind, ...detail } };
+      return { kind: "again", code: "intent_not_sent", dueAt: nextReadAt!, detail: { kind: intent.kind, ...detail } };
     return { kind: "again", code: `intent_${outcome}`, detail: { kind: intent.kind } };
   }
 
