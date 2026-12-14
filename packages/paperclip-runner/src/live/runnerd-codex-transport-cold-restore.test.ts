@@ -137,3 +137,70 @@ it.each(["local", "external"] as const)("names a resume that finds no saved %s R
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("cold resume reuses fresh run.attach snapshot across thread/read and thread/turns/list without extra session.snapshot commands", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-cold-resume-no-extra-snapshots-"));
+  const identity = {
+    runnerInstanceId: "cold-snap-runner",
+    environmentLeaseId: "cold-snap-lease",
+    runId: "run-1",
+    normalizedSessionId: "cold-snap-session",
+    turnId: "turn-1",
+    itemId: "item-1",
+  };
+  const options = {
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(root),
+    stateDirectory: root,
+    lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
+    runnerReconnectGraceMs: 2_000,
+  };
+  const first = createCapabilityRunnerdCodexTransport({ ...options, prpIdentity: identity });
+  let resumed: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+  try {
+    const opened = await first.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] });
+    const thread = opened.thread as { id: string; sessionId: string };
+    await first.transport.close();
+
+    const ackPhases: string[] = [];
+    resumed = createCapabilityRunnerdCodexTransport({
+      ...options,
+      prpIdentity: { ...identity, runId: "run-2", turnId: "turn-2", itemId: "item-2" },
+      resumeProviderSession: { driverSessionId: thread.id, providerSessionId: thread.sessionId },
+      measureOperation: async (phase, work) => {
+        if (phase === "runner.transport.command_ack") ackPhases.push(phase);
+        return work();
+      },
+    });
+    const read = await resumed.transport.request("thread/read", { threadId: thread.id, includeTurns: false });
+    expect(read.thread).toMatchObject({ id: thread.id, sessionId: thread.sessionId, turns: [] });
+    const turns = await resumed.transport.request("thread/turns/list", {
+      threadId: thread.id,
+      sortDirection: "asc",
+      itemsView: "notLoaded",
+    });
+    expect(turns).toEqual({ data: [], nextCursor: null });
+    const resumedThread = await resumed.transport.request("thread/resume", { threadId: thread.id });
+    expect(resumedThread.thread).toMatchObject({ id: thread.id, sessionId: thread.sessionId });
+
+    // Only the single run.attach command_ack ran during recovery; zero post-attach session.snapshot commands.
+    expect(ackPhases).toHaveLength(1);
+    const control = JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8"));
+    const commandTypes = (control.commands as Array<{ type: string }>).map(command => command.type);
+    expect(commandTypes).toEqual(["run.attach"]);
+
+    // A later explicit thread/read still queries live session.snapshot (single-use recovery cache is spent).
+    const laterRead = await resumed.transport.request("thread/read", { threadId: thread.id, includeTurns: false });
+    expect(laterRead.thread).toMatchObject({ id: thread.id, sessionId: thread.sessionId });
+    expect(ackPhases).toHaveLength(2);
+    const controlAfter = JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8"));
+    expect((controlAfter.commands as Array<{ type: string }>).map(command => command.type)).toEqual([
+      "run.attach",
+      "session.snapshot",
+    ]);
+  } finally {
+    await Promise.allSettled([first.transport.close(), resumed?.transport.close()]);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
