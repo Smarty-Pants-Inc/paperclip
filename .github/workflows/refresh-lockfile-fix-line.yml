@@ -10,7 +10,7 @@ name: Refresh Lockfile (fix-line, one upstream update)
 # pnpm resolves the root lock starting from upstream's own pnpm-lock.yaml at the cutoff (a reviewed
 # blob read as data), so it keeps the versions upstream locked wherever they satisfy the ranges. pnpm
 # writes the lock; the seed is never committed as is.
-# A reviewed cleanup PR deletes this file and its script and test.
+# A reviewed cleanup PR deletes this file and its script.
 #
 # GITHUB_TOKEN events do not start other workflows, so opening the PR does not run
 # pr.yml. A maintainer starts the PR-trusted policy by adding the upstream-merge
@@ -29,7 +29,7 @@ concurrency:
 env:
   # The protected fix-line commit this file must land on, and the only paths that landing may change.
   TRANSITION_BEFORE: e34eadad6032585d8e82fb76f874a20d8ce7b796
-  TRANSITION_PATHS: .github/scripts/fix-line-upstream-inputs.mjs .github/scripts/tests/lockfile-refresh-fix-line.test.mjs .github/workflows/refresh-lockfile-fix-line.yml
+  TRANSITION_PATHS: .github/scripts/fix-line-upstream-inputs.mjs .github/workflows/refresh-lockfile-fix-line.yml
   UPSTREAM_REPOSITORY: https://github.com/paperclipai/paperclip.git
   UPSTREAM_CUTOFF: 04fbf451366dd7558edfd3a478d1218ec2d328da
   UPSTREAM_MERGE_BASE: cab3913ebb12620ea2bda4615e604c095d59a779
