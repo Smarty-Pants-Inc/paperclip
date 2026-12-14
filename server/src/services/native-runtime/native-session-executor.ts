@@ -1204,7 +1204,8 @@ export function markWarmNativeSessionsStale(scope: { companyId: string; agentId?
 
 /** The conversation's open session when this process holds it idle, current and unclaimed, and its
  * configuration stamp equals the one read at this message's admission; otherwise null.
- * Only a hint for the live branch: the executor's own warm-entry claim remains the authority. */
+ * Only a hint for the live branch: the executor's own warm-entry claim remains the authority.
+ * `sessionId` is the warm scope key, not the normalized session id: never bind a run to it. */
 export type LiveWarmNativeSession = { sessionId: string; priorRunId: string; environmentId: string | null;
   leaseId: string | null; providerLeaseId: string | null; remoteCwd: string | null };
 export function liveWarmNativeSession(scope: { companyId: string; agentId: string; issueId: string }, configurationStamp: string):
@@ -1218,7 +1219,12 @@ export function liveWarmNativeSession(scope: { companyId: string; agentId: strin
     if (entry.busy || entry.released || entry.stale !== undefined || entry.controllerDetachedForRestart
       || entry.closeOnReleaseReason !== undefined || entry.retirementUnproven || entry.forbidUnsettledStop
       || entry.preparingRunId !== undefined || entry.idleTimer === null || entry.checkpointInFlight !== undefined
-      || closingWarmNativeSessions.has(sessionId) || executingRunnerdSessionScopes.has(sessionId)) return null;
+      || closingWarmNativeSessions.has(sessionId) || executingRunnerdSessionScopes.has(sessionId)
+      // A replacement with another session key reserves the owner scope and the physical ingress
+      // before it retires this entry: such an entry is not unclaimed.
+      || executingNativeOwnerScopes.has(entry.ownerScope)
+      || (entry.ingressOwner !== undefined
+        && executingNativeIngressAllocations.has(nativeWarmIngressAllocation(entry.ingressOwner.ingress)))) return null;
     live = { sessionId, priorRunId: entry.runId, environmentId: entry.environmentId, leaseId: entry.leaseId ?? null,
       providerLeaseId: entry.providerLeaseId ?? null, remoteCwd: entry.remoteCwd ?? null };
   }
