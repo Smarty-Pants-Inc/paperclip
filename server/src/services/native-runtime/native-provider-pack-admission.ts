@@ -3,8 +3,23 @@ import { createHash } from "node:crypto";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { canonicalProviderPackJson, type ProviderPackIdentity } from "./remote-provider-pack-verification.js";
+import { piRpcOnlyPackPayload } from "./provider-pack-compatibility.js";
 import { assertNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
 import { isTransientLockContention, postgresErrorCode } from "../transient-lock-contention.js";
+
+// Pi-only packs have no OpenCode proxy. Keep their proof distinct from the
+// existing receipt used for OpenCode recovery, image re-pinning and cache reclaim.
+const digest = /^sha256:[a-f0-9]{64}$/;
+const stockSchema = "paperclip.native-provider-pack-admission.v1";
+const piSchema = "paperclip.native-pi-provider-pack-admission.v1";
+type ProxyProof = { schema: typeof stockSchema; opencodeProxySha256: string }
+  | { schema: typeof piSchema; piProxySha256: string };
+
+function proxyProof(schema: unknown, hash: unknown): ProxyProof | null {
+  if (typeof hash !== "string" || !digest.test(hash)) return null;
+  if (schema === piSchema) return { schema, piProxySha256: hash };
+  return schema === stockSchema ? { schema, opencodeProxySha256: hash } : null;
+}
 
 type Selection = {
   admittedRunId: string;
@@ -14,12 +29,11 @@ type Selection = {
   runnerInstanceId: string;
   environmentLeaseId: string;
   providerPackDigest: string;
-  opencodeProxySha256: string;
+  proxy: ProxyProof;
   sourceRevision: string;
 };
 
-export type NativeProviderPackAdmission = Omit<Selection, "admittedRunId" | "environmentLeaseId"> & {
-  schema: "paperclip.native-provider-pack-admission.v1";
+export type NativeProviderPackAdmission = Omit<Selection, "admittedRunId" | "environmentLeaseId" | "proxy"> & ProxyProof & {
   stage: "session_admitted";
   authority: "core_verified_selection";
   runId: string;
@@ -28,7 +42,6 @@ export type NativeProviderPackAdmission = Omit<Selection, "admittedRunId" | "env
 };
 
 const admitted = new WeakMap<NativeSession, Readonly<Selection>>();
-const digest = /^sha256:[a-f0-9]{64}$/;
 type NativeRunIdentity = ReturnType<NativeSession["identity"]>;
 
 export type NativeProviderPackAdmissionRefusal = "session_identity_unavailable" | "session_identity_differs"
@@ -94,17 +107,20 @@ export function rememberAdmittedNativeProviderPack(session: NativeSession, input
   if (typeof session.identity !== "function") return unavailable();
   const actual = session.identity();
   if (canonicalProviderPackJson(actual) !== canonicalProviderPackJson(input.identity)) return unavailable();
-  const proxy = input.manifest.payload.artifacts.opencodeProxy?.sha256;
-  const revision = input.manifest.payload.runnerSourceRevision;
+  const { payload } = input.manifest;
+  const proxy = !Object.hasOwn(payload.artifacts, "opencodeProxy") && payload.pi_rpc && piRpcOnlyPackPayload(payload)
+    ? proxyProof(piSchema, payload.artifacts.piProxy?.sha256)
+    : proxyProof(stockSchema, payload.artifacts.opencodeProxy?.sha256);
+  const revision = payload.runnerSourceRevision;
   if (!digest.test(input.manifest.digest)
     || input.manifest.digest !== `sha256:${createHash("sha256").update(canonicalProviderPackJson(input.manifest.payload)).digest("hex")}`
-    || !digest.test(proxy ?? "") || !/^[a-f0-9]{40}$/.test(revision)
+    || !proxy || !/^[a-f0-9]{40}$/.test(revision)
     || !input.runnerInstanceId || !input.environmentLeaseId) return unavailable();
   const selected: Selection = {
     admittedRunId: actual.runId,
     companyId: actual.companyId, agentId: actual.agentId, sessionId: actual.sessionId,
     runnerInstanceId: input.runnerInstanceId, environmentLeaseId: input.environmentLeaseId,
-    providerPackDigest: input.manifest.digest, opencodeProxySha256: proxy!, sourceRevision: revision,
+    providerPackDigest: input.manifest.digest, proxy, sourceRevision: revision,
   };
   return rememberSelection(session, selected);
 }
@@ -139,19 +155,21 @@ export async function rememberRecoveredNativeProviderPack(db: Db, session: Nativ
   const receipt = value as Record<string, unknown>;
   if (receipt.runnerInstanceId !== input.runnerInstanceId) return refuse("runner_instance_differs");
   if (receipt.runnerEnvironmentLeaseId !== input.environmentLeaseId) return refuse("environment_lease_differs");
+  const proxyKey = receipt.schema === piSchema ? "piProxySha256" : "opencodeProxySha256";
+  const proxy = proxyProof(receipt.schema, receipt[proxyKey]);
   const keys = new Set(["schema", "stage", "authority", "companyId", "agentId", "runId", "sessionId", "runnerInstanceId",
-    "runnerEnvironmentLeaseId", "providerPackDigest", "opencodeProxySha256", "sourceRevision", "inheritedFromRunId"]);
-  if (Object.keys(receipt).some(key => !keys.has(key)) || receipt.schema !== "paperclip.native-provider-pack-admission.v1"
+    "runnerEnvironmentLeaseId", "providerPackDigest", proxyKey, "sourceRevision", "inheritedFromRunId"]);
+  if (Object.keys(receipt).some(key => !keys.has(key)) || !proxy
     || receipt.stage !== "session_admitted" || receipt.authority !== "core_verified_selection"
     || receipt.runId !== input.sourceRunId || receipt.companyId !== input.identity.companyId || receipt.agentId !== input.identity.agentId
     || receipt.sessionId !== input.identity.sessionId || receipt.runnerInstanceId !== input.runnerInstanceId
     || receipt.runnerEnvironmentLeaseId !== input.environmentLeaseId || !digest.test(String(receipt.providerPackDigest))
-    || !digest.test(String(receipt.opencodeProxySha256)) || !/^[a-f0-9]{40}$/.test(String(receipt.sourceRevision))
+    || !/^[a-f0-9]{40}$/.test(String(receipt.sourceRevision))
     || (receipt.inheritedFromRunId !== undefined && (typeof receipt.inheritedFromRunId !== "string" || !receipt.inheritedFromRunId))) return refuse("receipt_invalid");
   return rememberSelection(session, { admittedRunId: String(receipt.inheritedFromRunId ?? receipt.runId),
     companyId: input.identity.companyId, agentId: input.identity.agentId, sessionId: input.identity.sessionId,
     runnerInstanceId: input.runnerInstanceId, environmentLeaseId: input.environmentLeaseId,
-    providerPackDigest: String(receipt.providerPackDigest), opencodeProxySha256: String(receipt.opencodeProxySha256),
+    providerPackDigest: String(receipt.providerPackDigest), proxy,
     sourceRevision: String(receipt.sourceRevision) });
 }
 
@@ -161,8 +179,8 @@ export function admittedNativeProviderPack(session: NativeSession, identity: Nat
   const actual = session.identity();
   if (canonicalProviderPackJson(actual) !== canonicalProviderPackJson(identity)
     || actual.companyId !== selected.companyId || actual.agentId !== selected.agentId || actual.sessionId !== selected.sessionId) return null;
-  const { admittedRunId, environmentLeaseId, ...identityFields } = selected;
-  return { schema: "paperclip.native-provider-pack-admission.v1", stage: "session_admitted",
+  const { admittedRunId, environmentLeaseId, proxy, ...identityFields } = selected;
+  return { ...proxy, stage: "session_admitted",
     authority: "core_verified_selection", ...identityFields, runId: actual.runId, runnerEnvironmentLeaseId: environmentLeaseId,
     ...(admittedRunId === actual.runId ? {} : { inheritedFromRunId: admittedRunId }) };
 }
