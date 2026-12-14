@@ -5486,7 +5486,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
     // An idle, unstaged return goes straight to run.attach: runnerd refuses an unsettled session before it
     // changes anything, and that refusal falls back to the readiness wait below. A staged attach keeps the wait.
-    const direct = this.#quietWarmReturn() && !inspectStagedRunAttachment(core.store.state)
+    const direct = ["codex", "pi_rpc"].includes(this.options.provider ?? "codex") // the backend whose refusal is typed
+      && this.#quietWarmReturn() && !inspectStagedRunAttachment(core.store.state)
       && !((this.options.provider ?? "codex") === "codex" && !this.options.prepareLaunch && this.options.onStagedRunAttachment);
     if (direct) await this.#awaitWarmRunnerConnection(Date.now() + this.#warmReconnectGraceMs());
     else await this.#awaitWarmRunAttachmentReady();
@@ -5615,11 +5616,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       try {
         await attach(commandId);
       } catch (error) {
-        // Only a refusal for an unsettled session, with no side effect pending, is retried after the wait.
-        const refused = record(record((error as RunnerCommandFailure).runnerCommandResult).result);
-        if (!direct || typeof refused.message !== "string" || !refused.message.includes("run.attach requires a settled")
-          || refused.classification !== undefined) throw error;
-        this.#diagnostic(`warm attachment refused before readiness: ${refused.message}`);
+        // Only runnerd's typed refusal of this exact attempt, made before it changed anything, is retried after the wait.
+        const failed = record((error as RunnerCommandFailure).runnerCommandResult), refused = record(failed.result);
+        if (!direct || failed.commandId !== commandId || failed.status !== "failed" || refused.code !== "command_execution_failed"
+          || refused.classification !== "run_attach_unsettled" || refused.providerFailure !== undefined
+          || refused.sidecarRejection !== undefined) throw error;
+        this.#diagnostic(`warm attachment refused before readiness: ${String(refused.message)}`);
         await this.#awaitWarmRunAttachmentReady();
         this.#assertStartupOpen();
         await attach(commandId = `${commandId}_settled`);
