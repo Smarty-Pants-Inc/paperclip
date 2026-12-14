@@ -468,6 +468,11 @@ async function project(tx: Store, row: DeliveryRow, agentId: string | null) {
     triggerDetail: "system", reason: "issue_commented", idempotencyKey: `question-response:${row.interactionId}` });
 }
 
+/** The run's provider has not accepted a turn: an answer that run's fallback carried is not yet with the agent. */
+const notAcceptedBy = (target: Target) => sql`not exists (select 1 from ${heartbeatRunEvents}
+  where ${heartbeatRunEvents.companyId} = ${target.companyId} and ${heartbeatRunEvents.runId} = ${target.runId}
+  and ${heartbeatRunEvents.sourceEventId} is not null and ${heartbeatRunEvents.eventType} in ('turn.started', 'turn.accepted'))`;
+
 /** A late clear_queue may name a cancelled wake, or no wake (request.resolve).
  * A replay of that notice cannot revoke a newer authorization. */
 async function hold(tx: Store, target: Target, pressedAt: string, returned?: string[]) {
@@ -495,7 +500,7 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
             or(eq(delivery.sourceRunId, target.runId), sql`exists (select 1 from ${agentWakeupRequests}
               where ${agentWakeupRequests.companyId} = ${target.companyId} and ${agentWakeupRequests.agentId} = ${target.agentId}
               and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${delivery.interactionId}::text
-              and (${agentWakeupRequests.runId} = ${target.runId} or (${agentWakeupRequests.runId} is null
+              and ((${agentWakeupRequests.runId} = ${target.runId} and ${notAcceptedBy(target)}) or (${agentWakeupRequests.runId} is null
                 and ${agentWakeupRequests.status} in ('queued','deferred_issue_execution'))))`)))))
     .orderBy(delivery.id).for("update", { of: delivery });
   for (const { row, author } of rows) {

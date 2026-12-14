@@ -22,10 +22,8 @@ import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn
 import { materializeNativeProviderCapacityRetry } from "../services/native-runtime/native-provider-capacity-retry.js";
 import { invalidateNativeReplacementDiscovery, NATIVE_PRE_CLAIM_FAILURE_CODE, reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
-import { deliverNativeQuestionResponse, registerNativeQuestionCommandTarget } from "../services/native-runtime/native-question-bridge.js";
-import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { returnQueuedStopInput, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
-import { answerCustody, questionResponseDeliveryService, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
+import { answerCustody, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
 
 let database: EmbeddedPostgresTestDatabase;
 let db: Db;
@@ -364,54 +362,40 @@ describe("Stop-held question answers", () => {
     expect(await f.start((await f.send()).id)).toBeNull();
   });
 
-  it("2: the live run's own question takes the answer once, when its provider resolves the request", async () => {
-    const companyId = id(), issueId = id(), agentId = id(), userId = id(), runId = id(), turnId = id(), sourceInstanceId = id();
-    const requestId = `request-${id()}`;
-    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(companies).values({ id: companyId, name: "Resolved", issuePrefix: "RSLV", defaultResponsibleUserId: userId });
+  it.each([
+    { accepted: false, word: "SUMAC" }, { accepted: true, word: "LOCUST" },
+  ])("Stop during the run its fallback started re-holds the answer only before the provider accepts it (accepted: $accepted)", async ({ accepted, word }) => {
+    const companyId = id(), issueId = id(), agentId = id(), userId = id(), runId = id(), sourceInstanceId = id();
+    const earlier = new Date(Date.now() - 30_000);
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+    await db.insert(companies).values({ id: companyId, name: word, issuePrefix: word, defaultResponsibleUserId: userId });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
-    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "running",
-      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" } });
+    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "running", adapterType: "process" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
-    await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native", status: "running",
-      responsibleUserId: userId, startedAt: new Date(), contextSnapshot: { issueId } });
+    const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier }).returning();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "answered", sourceRunId: asking.id, resolvedByUserId: userId, resolvedAt: earlier,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: word }], summaryMarkdown: `Which word? ${word}` } }).returning();
+    await db.insert(deliveries).values({ ...questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction),
+      status: "fallback_queued", deliveryMode: "wake_fallback" });
+    // The answer's fallback wake started this run.
+    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", responsibleUserId: userId, startedAt: new Date(), contextSnapshot: { issueId, interactionId: card.id } }).returning();
+    await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented", status: "claimed", runId,
+      requestedByActorType: "user", requestedByActorId: userId, requestedAt: earlier, idempotencyKey: `question-response:${card.id}`,
+      payload: { issueId, interactionId: card.id, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered" } });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
-    // The live run's provider asks, as the native question bridge saves it.
-    const interactions = issueThreadInteractionService(db);
-    const asked = await interactions.create({ id: issueId, companyId }, {
-      kind: "ask_user_questions", idempotencyKey: `paperclip-runner-question:${runId}:${requestId}`, sourceRunId: runId,
-      resolverPolicy: "human_only", continuationPolicy: "none",
-      payload: { version: 1, runtimeRequestId: requestId, supersedeOnUserComment: false,
-        questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", required: true,
-          options: [{ id: "custom", label: "Write an answer", freeText: true }] }],
-        questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "q", header: "Word", prompt: "Which word?", required: true,
-          answerMode: "text" }] } },
-    } as never, { agentId, runId });
-    await interactions.answerQuestions({ id: issueId, companyId, status: "in_progress" }, asked.id,
-      { answers: [{ questionId: "q", optionIds: [], otherText: "TEAL" }] } as never, { userId });
-    // The Runner command boundary for this live run: the bridge queues the answer for the pending request.
-    const commands: Array<{ type: string; payload?: Record<string, unknown> }> = [];
-    const unregister = registerNativeQuestionCommandTarget({ binding: { companyId, issueId, runId, agentId },
-      queueCommand: (type, payload, commandId) => {
-        commands.push({ type, payload });
-        return { commandId: commandId ?? id(), controllerSeq: commands.length };
-      } });
-    try {
-      const outcome = await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db),
-        resolveNativeQuestion: interaction => deliverNativeQuestionResponse(db, interaction) }).deliver(asked.id);
-      expect(outcome).toMatchObject({ status: "reserved", mode: "steered", targetRunId: runId });
-    } finally { unregister(); }
-    expect(commands).toEqual([expect.objectContaining({ type: "request.resolve", payload: expect.objectContaining({ requestId }) })]);
-    const delivery = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, asked.id)))[0];
-    expect(await delivery()).toMatchObject({ status: "reserved", targetRunId: runId });
-    // The provider's resolution of that exact request settles the answer in this run.
-    const prpEvent = { turnId, payload: { requestId } };
-    await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "runtime_request.resolved", payload: { prpEvent },
-      nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: 1, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
-    expect(await delivery()).toMatchObject({ status: "delivered", targetRunId: runId, targetTurnId: turnId });
-    // Acted on once: no fallback wake, and no other run on the task.
-    expect(await db.select().from(wakes).where(eq(wakes.idempotencyKey, `question-response:${asked.id}`))).toEqual([]);
-    expect((await db.select({ id: runs.id }).from(runs).where(eq(runs.issueId, issueId))).map(run => run.id)).toEqual([runId]);
+    if (accepted) {
+      // The provider accepted the run's opening turn, which carried the answer.
+      const prpEvent = { turnId: id(), payload: {} };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "turn.accepted", payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: 1, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    }
+    await db.transaction(tx => returnQueuedStopInput(tx, { id: run.id, companyId, agentId, issueId },
+      { userId, pressedAt: new Date().toISOString() }));
+    const [delivery] = await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id));
+    expect(delivery.status).toBe(accepted ? "fallback_queued" : "held");
   });
 
   it("13: a fresh handoff does not disclose an unadopted answer", async () => {
