@@ -5,14 +5,14 @@
 // api.github.com (the shared fixture). A1 also needs a native writer with a real model through an
 // existing OpenAI-compatible gateway (HARNESS_GATEWAY_*); without one it is skipped, not faked.
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   renderPaperclipReviewReturn, type PaperclipReviewReturnFinding,
 } from "../../../packages/adapter-utils/src/server-utils.ts";
 import {
-  assessment, bootStack, expect, finding, fixture, githubLog, holdReadOnlyReads, heldReads, isReadOnlyRequest,
+  api, assessment, bootStack, expect, finding, fixture, githubLog, holdReadOnlyReads, heldReads, isReadOnlyRequest,
   releaseReads, returnRows, reviewCase, runnerWriterConfigured, setReturn, test, until, useRunnerWriter, writerActivity,
   type Stack,
 } from "./harness.ts";
@@ -31,6 +31,26 @@ async function nativeWriterWithoutModel(stack: Stack) {
     adapter_config=${stack.db.json({ provider: "pi_rpc", model: "openai/none" })},
     runtime_config=${stack.db.json({ heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } })}
     where id=${stack.writer}`;
+}
+
+/**
+ * Optional: run the model writer on an existing remote target instead of the local one (a native Pi writer
+ * needs a remote target and its provider pack). HARNESS_WRITER_ENVIRONMENT is a JSON object
+ * {"driver":"ssh","config":{host,port,username,remoteWorkspacePath,knownHosts|strictHostKeyChecking}} without
+ * key material; HARNESS_WRITER_ENVIRONMENT_KEY_FILE names a 0600 file with the SSH private key. The
+ * environment is created through the product's own route and set as the writer's default environment.
+ */
+const writerEnvironments = new Set<string>();
+async function useWriterEnvironment(stack: Stack) {
+  const spec = process.env.HARNESS_WRITER_ENVIRONMENT;
+  if (!spec || writerEnvironments.has(stack.companyId)) return;
+  const parsed = JSON.parse(spec) as { driver: string; config: Record<string, unknown> };
+  const keyFile = process.env.HARNESS_WRITER_ENVIRONMENT_KEY_FILE;
+  const config = keyFile ? { ...parsed.config, privateKey: readFileSync(keyFile, "utf8") } : parsed.config;
+  const environment = await api<{ id: string }>(`/companies/${stack.companyId}/environments`,
+    { name: "Writer remote target", driver: parsed.driver, config });
+  await api(`/agents/${stack.writer}`, { defaultEnvironmentId: environment.id }, "PATCH");
+  writerEnvironments.add(stack.companyId);
 }
 
 type SharedHarness = {
@@ -56,7 +76,7 @@ async function nativeCase(stack: Stack, o: { assess: (head: string) => ReturnTyp
     and status in ('queued','running')`).length === 0);
   const busy = o.busyWriter ? await lib.holdWriterRun(stack.shared, { companyId: stack.companyId, writer: stack.writer, tw }) : null;
   if (busy) stack.heldRuns.add(busy.runId);
-  if (o.writer === "model") await useRunnerWriter(stack); else await nativeWriterWithoutModel(stack);
+  if (o.writer === "model") { await useRunnerWriter(stack); await useWriterEnvironment(stack); } else await nativeWriterWithoutModel(stack);
   const baseline = new Date();
   const requestMark = (await githubLog(0)).at(-1)?.seq ?? 0;
   const published = await lib.submitFailingReview(stack.shared, {
