@@ -102,8 +102,9 @@ queue_rules:
       # may land on the Paperclip Review check while `review` has not failed. Excluded: pages that runtime
       # code, tools or agent skills load or follow as instructions (docs/api, docs/deploy, docs/companies,
       # docs/guides/agent-developer, docs/cloud-harness-*) and any AGENTS.md, SKILL.md or CLAUDE.md. CI
-      # still reads eligible pages (CLI-guidance tests, map links, the docs site), and its checks still
-      # apply. Solo and revert PRs never take that path.
+      # still reads eligible pages: the PR workflow's Typecheck job runs the CLI guidance test on them,
+      # so this path also requires that job to pass (a skipped or missing job holds the PR). Solo and
+      # revert PRs never take that path.
       # The allowlist grows only by reviewed evidence; a list of sensitive paths would keep missing new ones.
       - or:
           - and:
@@ -118,6 +119,7 @@ queue_rules:
               - -label = solo
               - -label = revert
               - '#files >= 1'
+              - check-success = ci / Typecheck + Release Registry
               - '-files ~= ^(?!docs/(?!(api|deploy|companies|guides/agent-developer)/|cloud-harness-)(?!(.*/)?(AGENTS|SKILL|CLAUDE)\.md$).*\.md$)'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
