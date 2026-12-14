@@ -2597,8 +2597,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // commentsToTaskChatItems skips deleted comments — mirror its filter so the
     // two lists stay index-aligned.
     const FAST_RESPONSE_ORDER_OFFSET = 0.0005;
-    const commentOrderKey = (sequence?: number) =>
-      1 + Math.min(sequence ?? 0, 999) / 1000;
     const deletedCommentIds = new Set(
       projectedComments
         .filter((comment) => Boolean(comment.deletedAt))
@@ -2607,20 +2605,34 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const visibleComments = projectedComments.filter(
       (comment) => !comment.deletedAt,
     );
+    // One placement rule for a comment, used by its own entry and by its fast-response receipt, so the
+    // receipt always sits directly after its message (#26328). Person input keeps send order (J87).
+    const commentAnchor = (comment: (typeof visibleComments)[number], item: (typeof commentItems)[number] | undefined) => {
+      const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
+      const useSavedAnchor = (item?.kind === "marker" && item.variant === "session_start") ||
+        (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
+      return {
+        ms: item?.kind === "message" && isUnrecoveredFilesNotice(item)
+          ? toMs(comment.createdAt)
+          : !isInput && replyPlacementByCommentId.has(comment.id)
+          ? replyPlacementByCommentId.get(comment.id)!.atMs
+          : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
+            ? toMs(comment.conversationAnchorAt)
+            : toMs(comment.createdAt),
+        // A standalone opening reply can share its request's exact send time.
+        // Input wins that tie even when the saved reply has no sequence yet.
+        order: 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
+          replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
+      };
+    };
     const sourceAnchorByCommentId = new Map<
       string,
       { ms: number; order: number }
     >();
-    for (const comment of visibleComments) {
-      if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id))
-        continue;
-      sourceAnchorByCommentId.set(comment.id, {
-        ms: comment.conversationAnchorAt
-          ? toMs(comment.conversationAnchorAt)
-          : toMs(comment.createdAt),
-        order: commentOrderKey(comment.conversationAnchorSequence),
-      });
-    }
+    visibleComments.forEach((comment, index) => {
+      if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id)) return;
+      sourceAnchorByCommentId.set(comment.id, commentAnchor(comment, commentItems[index]));
+    });
     visibleComments.forEach((comment, index) => {
       // Run membership does not mean a turn draws this reply: a resumed run's
       // transcript may contain only its newest turn. Dedupe after assembling
@@ -2645,31 +2657,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // The generation stamp can arrive before the consuming run. Never draw that divider at send time.
       if (conversationMode && item.kind === "marker" && item.variant === "session_start" &&
         comment.authorType === "user" && !comment.conversationAnchorAt) return;
-      const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
-      const useSavedAnchor = (item.kind === "marker" && item.variant === "session_start") ||
-        (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
       const sourceAnchor =
         comment.origin === "fast_response" && comment.fastResponseSourceCommentId
           ? sourceAnchorByCommentId.get(comment.fastResponseSourceCommentId)
           : undefined;
+      const anchor = commentAnchor(comment, item);
       entries.push({
         // A fast-response receipt always renders immediately after its source comment (upstream).
         // Otherwise: steering input keeps send order. Session reads split output only.
-        ms: sourceAnchor
-          ? sourceAnchor.ms
-          : item.kind === "message" && isUnrecoveredFilesNotice(item)
-          ? toMs(comment.createdAt)
-          : !isInput && replyPlacementByCommentId.has(comment.id)
-          ? replyPlacementByCommentId.get(comment.id)!.atMs
-          : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
-            ? toMs(comment.conversationAnchorAt)
-            : toMs(comment.createdAt),
-        // A standalone opening reply can share its request's exact send time.
-        // Input wins that tie even when the saved reply has no sequence yet.
-        order: sourceAnchor
-          ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET
-          : 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
-            replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
+        ms: sourceAnchor ? sourceAnchor.ms : anchor.ms,
+        order: sourceAnchor ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET : anchor.order,
         id: comment.clientId ?? item.id,
         item,
       });

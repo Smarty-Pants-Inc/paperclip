@@ -5776,12 +5776,11 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     expect(renderedIds).toEqual([
       "comment-spell",
       "comment-spell-fr",
-      "comment-ab-reply",
       "comment-cheer",
       "comment-cheer-fr",
+      "comment-ab-reply",
       "comment-cheer-reply",
     ]);
-    expandWorkedRow(container.querySelector("#comment-ab-reply")!);
     const text = container.textContent ?? "";
     expect(text.indexOf("what's that spell??")).toBeLessThan(
       text.indexOf("Got it—I'll check what the letters spell."),
