@@ -108,8 +108,11 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   const received = Object.keys(asRecord(asRecord(run?.result)?.queuedSteeringAcknowledgements) ?? {}) // stock's first-turn receipt: sealed into its first prompt
     .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? [])
     .concat(options.lockedWakeIds ? sendingCommentIds(run?.result) : []);
+  // An answer's receipt names the delivered comment that prompted its question: that comment is not queued input,
+  // and handing it back must never cancel the answer.
+  const messageWakes = wakes.filter(wake => asRecord(wake.payload)?.mutation !== "interaction");
   // Keep UUID lock order; the stable sort retains it for equal request times.
-  const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
+  const orderedWakes = [...messageWakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
   const ids = orderedWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id));
   const eligible = new Set(ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
     .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt),
@@ -117,7 +120,7 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
       sql`${issueComments.createdAt} <= coalesce(${options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : []);
   const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
   if (!mine.length) return;
-  for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
+  for (const wake of messageWakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
     const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
     await tx.update(agentWakeupRequests).set(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
       : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }

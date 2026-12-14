@@ -2376,6 +2376,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueKeyId}`));
       for (const receipt of saved) {
+        // An answer's receipt names the delivered comment that prompted its question; delivering that comment
+        // is not delivering the answer, so only message receipts are consumed here.
+        if (parseObject(receipt.payload).mutation === "interaction") continue;
         const commentIds = queuedCommentIdsFromWakePayload(receipt.payload);
         const delivered = await deliveredQueuedCommentIds(db, { companyId: wake.companyId, issueId: issueKeyId,
           agentId: wake.agentId, commentIds: commentIds.filter(isUuidLike) });
