@@ -1,8 +1,6 @@
-// The controller half of read-only Hindsight Pages in each agent's sandbox box.
-// The Boat add-on runs one pinned program as root in the box; this module decides what it publishes and
-// whether the agent is offered it. Claim: ordinary edits are refused by file modes; a persistent discrepancy
-// that an honest root readback can see is detected against this controller's own record, which lives off the
-// box; deception by root inside the box is out of scope.
+// Controller of read-only Hindsight Pages in an agent's sandbox box: the Boat add-on's root program publishes, this decides
+// what and whether to offer. Edits are refused by file modes; a lasting discrepancy an honest root readback sees is detected
+// against the off-box record; deception by root in the box is out of scope.
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
@@ -80,15 +78,13 @@ class Guest {
   constructor(private readonly runner: PagesGuestRunner, private readonly program: HindsightPagesProgram) {}
   async call(mode: HindsightPagesMode, args: Array<string | number>, stdin?: string) {
     const started = Date.now();
-    const invocation = hindsightPagesPublisherInvocation(this.program, mode, args.map(String));
     let obj: Record<string, unknown>;
     try {
-      const result = await this.runner.execute({ ...invocation, ...(stdin === undefined ? {} : { stdin }),
-        timeoutMs: COMMAND_TIMEOUT_MS, bypassSession: true });
+      const result = await this.runner.execute({ ...hindsightPagesPublisherInvocation(this.program, mode, args.map(String)),
+        ...(stdin === undefined ? {} : { stdin }), timeoutMs: COMMAND_TIMEOUT_MS, bypassSession: true });
       obj = JSON.parse(result.stdout.trim().split("\n").pop() ?? "") as Record<string, unknown>;
       if (!obj || typeof obj !== "object") throw new Error("no_output");
-    } catch (error) {
-      // A lost or unreadable reply is never assumed to be success; the next readback settles it.
+    } catch (error) { // a lost or unreadable reply is never success; the next readback settles it
       obj = { ok: false, error: `no_reply:${error instanceof Error ? error.message.slice(0, 80) : "unknown"}` };
     }
     return { ok: obj.ok === true, obj, ms: Date.now() - started, readback: (obj.readback ?? null) as Readback | null,
@@ -132,13 +128,11 @@ function treeMismatch(rb: Readback | null, record: PagesBoxRecord, gen: Generati
 
 function offerText(gen: Generation): string {
   const stamps = [...new Set(Object.values(gen.stamps))].sort().join(", ");
-  return [
-    `Hindsight Pages (read-only): ${HINDSIGHT_PAGES_BASE}/${gen.gen}/pages, also at ~/hindsight-pages/pages.`
+  return [`Hindsight Pages (read-only): ${HINDSIGHT_PAGES_BASE}/${gen.gen}/pages, also at ~/hindsight-pages/pages.`
       + ` Generation ${gen.n}; refreshed ${stamps || "unknown"}; mental models ${gen.mentalModelIds.join(", ") || "none"}.`,
     "Before you use a page, check it with sha256sum against its line below (sha256sum -c format, relative to that"
       + " pages folder). On a mismatch, a missing file or a missing line, use your live tools for that page.",
-    ...Object.keys(gen.digests).sort().map(path => `${gen.digests[path]}  ${path}`),
-  ].join("\n");
+    ...Object.keys(gen.digests).sort().map(path => `${gen.digests[path]}  ${path}`)].join("\n");
 }
 
 export type PagesRunStartInput = {
@@ -148,11 +142,8 @@ export type PagesRunStartInput = {
   box: string; leaseId: string; agentId: string; scope: string; runId: string; now?: () => number; firstRunWaitMs?: number;
 };
 
-/**
- * Run start. Returns the text for the first turn input and the receipt. An existing generation never
- * waits on the source; a box without one waits at most `firstRunWaitMs`. Unavailable never counts as success;
- * the source-only rebuild in `background` is offered from the next run.
- */
+/** Run start: first-turn text and receipt. An existing generation never waits on the source; a box without one waits at
+ * most `firstRunWaitMs`. Unavailable never counts as success; the source-only rebuild in `background` goes out next run. */
 export async function startHindsightPagesRun(input: PagesRunStartInput): Promise<PagesRunStart> {
   const now = input.now ?? Date.now;
   const t0 = Date.now();
@@ -182,13 +173,9 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   const currentLease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
   if (currentLease8.length !== 8) return finish(null, "lease_id_unusable", record ?? undefined);
 
-  const isolate = async (rec: PagesBoxRecord, why: string) => {
-    rec.isolated = why;
-    await input.store.save(rec).catch(() => undefined);
-  };
+  const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await input.store.save(rec).catch(() => undefined); };
 
-  // Every boundary (no record, another agent, lease or entitlement) takes a new per-box epoch by
-  // compare-and-set in the box, which kills every older publisher and wipes the tree before anything new.
+  // A boundary (no record, another agent or entitlement) takes a new per-box epoch by CAS in the box: kill, wipe, then new.
   const boundary = async (previousEpoch: number): Promise<PagesBoxRecord | string> => {
     if (record && record.unconfirmedRuns.length > 0) {
       await isolate(record, "records_unconfirmed");
@@ -216,8 +203,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   let rec = record!;
   const E = rec.epoch;
 
-  // The deciding readback: base present and on our epoch? A wiped tree or a fresh box takes the first-run path.
-  const first = await guest.call("readback", [E]);
+  const first = await guest.call("readback", [E]); // The deciding readback: base present and on our epoch? A wiped tree or a fresh box takes the first-run path.
   receipt.readback_ms = first.ms;
   if (first.ok && first.readback && first.readback.base === null) {
     const next = await boundary(0);
@@ -304,11 +290,9 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     return typeof staged === "string" ? { async: staged } : { async: "staged", pending: staged.gen };
   })().catch(error => ({ async: `failed:${reason(error)}` }));
 
-  // Existing generation: fast local checks only, never a source fetch on the start path.
-  if (rec.accepted || rec.pending) {
+  if (rec.accepted || rec.pending) { // Existing generation: fast local checks only, never a source fetch on the start path.
     const keep = [rec.pending?.gen, rec.previous].filter((g): g is string => typeof g === "string" && GEN.test(g) && g !== rec.accepted?.gen);
-    // A readback that already equals the record, with no generation outside current, previous and pending, needs no
-    // recover (one Boat command fewer); anything else, including a stale staged generation, is recovered and cleaned.
+    // No recover when the readback already equals the record with nothing extra; anything else (stale stage too) is recovered.
     const extra = Object.keys(first.readback?.tree ?? {}).some(key => !key.includes("/") && ![".epoch", ".lock", "current", rec.accepted?.gen, ...keep].includes(key));
     const exact = !rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen && !extra && !treeMismatch(first.readback, rec, rec.accepted, "selected");
     const recovered = exact ? first : await guest.call("recover", [E, first.readback?.selector_token ?? "-", rec.accepted?.gen ?? "-", ...keep.slice(0, 3)]);
@@ -334,8 +318,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     return finish(why ? null : rec.accepted, why, rec);
   }
 
-  // First run on this box for this owner: wait at most the budget, then start unavailable.
-  const token = first.readback?.selector_token ?? "-";
+  const token = first.readback?.selector_token ?? "-"; // First run on this box for this owner: wait at most the budget, then start unavailable.
   if (first.readback?.base) {
     const cleared = await guest.call("recover", [E, token, "-"]);
     if (!cleared.ok) return finish(null, `recover:${cleared.error}`, rec);
@@ -353,8 +336,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   const outcome = await Promise.race([firstRun, timedOut]);
   clearTimeout(timer);
   if (outcome === "budget") {
-    // The build goes on and is staged as pending; the next run's acceptance point offers it.
-    background = firstRun;
+    background = firstRun; // The build goes on and is staged as pending; the next run's acceptance point offers it.
     return finish(null, "first_run_budget", rec);
   }
   if (typeof outcome === "string") return finish(null, outcome, rec);
@@ -365,11 +347,8 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
 
 const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 120);
 
-/**
- * The record kept in the controller DB, on the lease row (`metadata.hindsightPages`), never on the box. A box is
- * one provider lease id in one environment, and a reused box gets a new lease row on each run: the record is the
- * newest (epoch, rev) on any row of that box, and each save goes to the run's own row.
- */
+/** The off-box record, on the lease row (`metadata.hindsightPages`). A box (one provider lease id in one environment) gets a
+ * new lease row each run: the record is the newest (epoch, rev) on any row of the box; each save goes to the run's row. */
 export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; environmentId: string; leaseId: string; box: string }): PagesBoxStore {
   const rows = (q: Pick<Db, "select"> = db) => q.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata })
     .from(environmentLeases).where(and(eq(environmentLeases.companyId, scope.companyId),
@@ -386,8 +365,7 @@ export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; env
       return { record: newest, maxEpoch: newest?.epoch ?? 0 };
     },
     async save(record) {
-      // Compare-and-set per box: a save made from a record another writer has moved on is refused, never merged.
-      await db.transaction(async tx => {
+      await db.transaction(async tx => { // Compare-and-set per box: a save made from a record another writer has moved on is refused, never merged.
         await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`hindsight-pages:${scope.environmentId}:${scope.box}`}))`);
         const newest = (await rows(tx)).map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null).sort(newestFirst)[0];
         if (newest && (newest.epoch > record.epoch || (newest.epoch === record.epoch && newest.rev !== record.rev)))
@@ -421,8 +399,7 @@ const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 
 /** The page tools this agent's assigned gateway offers; their names are the entitlement scope. */
 export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string }) {
-  // Match by connection and upstream tool name. A gateway name is "<namespace>:<slug>": the slug turns "_" into "-"
-  // and can carry a suffix (duplicate or over-long names), so it never ends in the upstream name.
+  // Match by connection + upstream name: a gateway name "<namespace>:<slug>" turns "_" into "-" and may carry a suffix.
   const byConnection = new Map<string, { tree?: string; page?: string }>(), pageLike: string[] = [];
   for (const tool of await gateway.listToolsForNamedGateway(binding)) {
     const upstream = tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1).replace(/-/g, "_"); // exact when known
@@ -500,12 +477,9 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
 
 const pagesStartsByBox = new Map<string, Promise<void>>();
 
-/**
- * Run-start entry for the native executor, started at run start and never awaited by the turn. Null when Pages do not
- * apply to this run. Otherwise finish(inTime) is called once, when the first input is sealed: the text goes in only if
- * this start was ready by then; a later offer is not this run's (the next turn's start offers it). The receipt goes out
- * then, as one controller log line and one run event; neither carries page bytes.
- */
+/** Native executor entry, started at run start and never awaited. Null when Pages do not apply. Else finish(inTime) is called
+ * once at the first-input seal: the text goes in only if ready by then (else the next turn offers it); the receipt (a log
+ * line and a run event, no page bytes) goes out then. */
 export async function prepareHindsightPagesTurnInput(input: {
   db: Db; gateway: () => GatewayLike; providerKind: string;
   target: { kind: string; transport?: string; providerKey?: string | null; environmentId?: string | null; leaseId?: string | null;
@@ -517,8 +491,7 @@ export async function prepareHindsightPagesTurnInput(input: {
   providers?: Set<string>;
   loadProgram?: () => HindsightPagesProgram | string;
 }): Promise<{ finish(inTime: boolean): string | null } | null> {
-  // Every return without Pages says why, in one controller line (no token, no page data).
-  const skip = (skipped: string, detail: Record<string, unknown> = {}) =>
+  const skip = (skipped: string, detail: Record<string, unknown> = {}) => // Every return without Pages says why, in one controller line (no token, no page data).
     (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
   const target = input.target;
   if (input.providerKind !== "pi_rpc") return skip("provider_kind", { providerKind: input.providerKind });
@@ -554,8 +527,7 @@ export async function prepareHindsightPagesTurnInput(input: {
       message: receipt.offered ? `Hindsight Pages offered: ${receipt.offered}` : `${HINDSIGHT_PAGES_UNAVAILABLE_LINE} (${receipt.unavailable})`,
       payload: fields }) ?? Promise.resolve()).then(() => true, () => false);
     if (recorded || !receipt.generation_id) return;
-    // A generation an agent may have read is disposable only once its id and digest are in that run's own
-    // record: until then the box is not reused across a boundary.
+    // A generation an agent may have read is disposable only once its id and digest are in its run's record.
     for (let attempt = 0; attempt < 3; attempt += 1) { // a background save in between makes this one retry
       const loaded = await store.load().catch(() => null);
       if (!loaded?.record || await store.save({ ...loaded.record, unconfirmedRuns: [...loaded.record.unconfirmedRuns,
