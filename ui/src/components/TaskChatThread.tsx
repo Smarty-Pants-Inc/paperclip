@@ -3896,6 +3896,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           finalResponse: finalResponse ?? null,
           savedFinalIsStopMarker,
           nativeStopMarkerId,
+          // The saved reply owns this segment's native answer (a keyed copy,
+          // a mapped reply, or a combined Board reply with a rewritten link).
+          ownedNativeFinalId: finalResponse && authoredFinals[segmentIndex] && finalResponse.id !== authoredFinals[segmentIndex]!.id
+            ? authoredFinals[segmentIndex]!.id : undefined,
           savedStopMarkerId: continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
           finalCommentAnchorId: combinedBoardCommentAnchor,
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
