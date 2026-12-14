@@ -199,6 +199,20 @@ test("A13: a return run that fails after its seal, before turn.start, is re-admi
   const ledgerRuns = new Set(receipts.map((r: any) => r.run_id));
   expect(sealedRuns.length).toBeGreaterThan(0);
   for (const sealed of sealedRuns) expect(ledgerRuns.has(sealed.id)).toBe(true);
+  // Named plainly, not hidden: any run that continues a return attempt outside the ledger (today Paperclip's own
+  // fresh continuation from saved work, retry_of_run_id = the failed attempt) is listed in the report, and each
+  // must be a non-ledger wake that sealed nothing of its own.
+  const continuations = await stack.db`select r.id, w.reason, w.idempotency_key,
+      r.context_snapshot->'reviewReturnReceipt'->>'runId' as receipt_run
+    from heartbeat_runs r left join agent_wakeup_requests w on w.id = r.wakeup_request_id
+    where r.company_id=${stack.companyId} and r.retry_of_run_id = any(${[...ledgerRuns]}::uuid[])`;
+  test.info().annotations.push({ type: "review-return continuation runs outside the ledger",
+    description: JSON.stringify(continuations.map((c: any) => ({ runId: c.id, wakeReason: c.reason, receiptNamesRun: c.receipt_run }))) });
+  for (const continuation of continuations) {
+    expect(ledgerRuns.has(continuation.id)).toBe(false);
+    expect(String(continuation.idempotency_key ?? "")).not.toMatch(/^github-review-return:/);
+    expect(continuation.receipt_run).not.toBe(continuation.id);
+  }
   // Only the delivering run's receipt counts; the failed attempt's turn never started.
   const [failed] = await stack.db`select id from heartbeat_run_events where run_id=${receipts[0].run_id}
     and event_type in ('turn.accepted','turn.started') limit 1`;
