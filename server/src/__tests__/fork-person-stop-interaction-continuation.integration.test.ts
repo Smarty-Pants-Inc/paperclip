@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: fork-only real-Postgres case kept out of the upstream recovery suites so upstream syncs merge cleanly (#26258)
 import { randomUUID as id } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
