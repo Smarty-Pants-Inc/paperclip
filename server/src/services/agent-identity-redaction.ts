@@ -44,15 +44,21 @@ function resumedSuffixLength(text: string, candidates: readonly string[]): numbe
 
 /** Content-bearing references can repeat free text, so protected text is masked in them. */
 const CONTENT_REF_KEY = /^(?:ref|refs)$|(?:Ref|Refs)$/;
+/** A single identifier token: protocol vocabulary, field names and keys look like this, prose does not. */
+const IDENTIFIER_TOKEN = /^[A-Za-z][A-Za-z0-9_]*$/;
+
 /**
  * Protected text is masked as whole values only: prose is never split into lines, so ordinary
- * lines are not masks. A value that is protocol vocabulary (a schema enum or const) is never a mask.
+ * lines are not masks. A form that is protocol vocabulary (a schema enum or const) or a single
+ * identifier token is never a mask, so no protocol value, enum or name can be rewritten; a short
+ * identifier that a run echoes is that run's own output.
  */
 export function protectedOutputForms(texts: readonly string[]): string[] {
   const forms = new Set<string>();
   for (const text of texts) {
     for (const form of [text, text.trim()]) {
-      if (form.trim().length < MIN_SECRET_OUTPUT_VALUE_LENGTH || protocolEnumValues.has(form.trim())) continue;
+      const trimmed = form.trim();
+      if (trimmed.length < MIN_SECRET_OUTPUT_VALUE_LENGTH || protocolEnumValues.has(trimmed) || IDENTIFIER_TOKEN.test(trimmed)) continue;
       forms.add(form);
       forms.add(JSON.stringify(form).slice(1, -1));
     }
