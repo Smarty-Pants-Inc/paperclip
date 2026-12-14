@@ -183,6 +183,8 @@ export async function reviewCase(stack: Stack, o: {
    * (`runtime_unsupported`) at once, so every case that must see an open row and end it before any turn uses this.
    */
   nativeWriter?: boolean;
+  /** Give the writer task the maintained review path a writer awaiting re-review holds (see `holdReviewPath`). */
+  reviewMonitor?: boolean;
 }) {
   const { db, companyId } = stack;
   const pr = nextPr++;
@@ -200,6 +202,7 @@ export async function reviewCase(stack: Stack, o: {
     if (o.nativeWriter) await until("registration settled", async () => (await db`select id from heartbeat_runs
       where company_id=${companyId} and status in ('queued','running')`).filter((r) => !stack.heldRuns.has(r.id)).length === 0);
     if (o.busyWriter) { busy = await lib!.holdWriterRun(stack.shared, { companyId, writer: stack.writer, tw }); stack.heldRuns.add(busy.runId); }
+    if (o.reviewMonitor) await holdReviewPath(tw, url);
   }
   if (o.nativeWriter) await nativeWriterWithoutModel(stack);
   if (o.runnerWriter) await useRunnerWriter(stack);
@@ -229,6 +232,19 @@ export async function settle(stack: Stack, ms = 120_000) {
       and (status in ('received','processing') or (status='failed' and result->>'retryable'='true'))`;
     return live.length === 0 && open.length === 0;
   }, ms, 500);
+}
+
+/**
+ * An in-review writer task with no maintained path (no reviewer, participant, monitor, run, wake, interaction or
+ * approval) gets one `issue_review_path_lost` recovery wake after its run ends. A writer that opened a pull request
+ * and awaits its re-review holds a one-shot issue monitor for that pending check, which is what the product's own
+ * recovery instruction asks for. This sets one through the issue route, due after any case's window.
+ */
+export async function holdReviewPath(issueId: string, prUrl: string, dueInMs = 6 * 60 * 60_000) {
+  await api(`/issues/${issueId}`, { executionPolicy: { monitor: {
+    nextCheckAt: new Date(Date.now() + dueInMs).toISOString(), scheduledBy: "board",
+    notes: `Awaiting re-review of ${prUrl}.`,
+  } } }, "PATCH");
 }
 
 // ---------------------------------------------------------------- observations
