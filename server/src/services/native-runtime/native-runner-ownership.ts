@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
 import { unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
@@ -100,14 +100,47 @@ export async function nativeManualAdmissionHoldsExecution(db: Db, scope: {
   return (await nativeManualAdmissionHeldRunIds(db, scope.companyId, [scope.runId], scope.issueId)).has(scope.runId);
 }
 
+/** A saved result whose finalization recorded an error: the committed decision
+ * carries record_finalization_error with the coordinator's cause. Nothing
+ * re-runs it (native-result-commit-work.ts reads the same shape), except the
+ * workspace copy-back retry. */
+export function recordedNativeFinalizationErrorCondition(): SQL {
+  return sql`(${nativeRunFinalizations.phase} = 'retryable_failure'
+    and ${nativeRunFinalizations.failureCode} is distinct from 'workspace_finalization_failed'
+    and exists (select 1 from status_decisions recorded_decision
+      join work_assessments recorded_assessment on recorded_assessment.id = recorded_decision.assessment_id
+        and recorded_assessment.company_id = recorded_decision.company_id
+        and recorded_assessment.issue_id = recorded_decision.issue_id
+      where recorded_decision.id = ${nativeRunFinalizations.decisionId}
+        and recorded_decision.company_id = ${nativeRunFinalizations.companyId}
+        and recorded_decision.issue_id = ${nativeRunFinalizations.issueId}
+        and recorded_decision.assessment_id = ${nativeRunFinalizations.assessmentId}
+        and recorded_assessment.run_id = ${nativeRunFinalizations.runId}
+        and recorded_assessment.result_id = ${nativeRunFinalizations.resultId}
+        and recorded_decision.decision_json->'effects' @> jsonb_build_array(jsonb_build_object(
+          'kind', 'record_finalization_error', 'cause', ${nativeRunFinalizations.failureCode}::text))))`;
+}
+
+/** The coordinator has a same-run retry that will actually run: a resume
+ * (no saved result), or the re-run of a saved result's finalization that is
+ * not a recorded finalization error, while the run still holds its task. */
+export function nativeSameRunRetryPendingCondition(): SQL {
+  return and(eq(nativeRunFinalizations.phase, "retryable_failure"), or(
+    isNull(nativeRunFinalizations.resultId),
+    and(not(recordedNativeFinalizationErrorCondition()), sql`exists (select 1 from issues retry_task
+      where retry_task.id = ${nativeRunFinalizations.issueId} and retry_task.company_id = ${nativeRunFinalizations.companyId}
+        and (retry_task.execution_run_id = ${nativeRunFinalizations.runId}
+          or retry_task.checkout_run_id = ${nativeRunFinalizations.runId}))`),
+  ))!;
+}
+
 /** A failed native run that waits for its own same-run retry still owns its
- * task. This is the test the stale-lock sweep applies before it clears a lock
- * (recovery/service.ts): a finalization in retryable_failure, with no result
- * (the run resumes) or with a saved one (its finalization is re-run). */
+ * task. The wake hold (heartbeat/queue.ts), failRun, and the lock, stranded
+ * and assigned-work sweeps apply this same test. */
 export async function nativePendingResumeHoldsExecution(db: Db, scope: { companyId: string; runId: string }): Promise<boolean> {
   const [pending] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId),
-      eq(nativeRunFinalizations.phase, "retryable_failure"))).limit(1);
+      nativeSameRunRetryPendingCondition())).limit(1);
   return Boolean(pending);
 }
 

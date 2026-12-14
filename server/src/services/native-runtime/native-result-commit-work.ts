@@ -1,5 +1,5 @@
 import { and, asc, eq, exists, gt, not, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments, workspaceOperations,
+import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations,
   type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -7,7 +7,7 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeResultCommitScope } from "../native-result-commit-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-work.js";
-import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
+import { nativeRunnerOwnershipNotHeldCondition, recordedNativeFinalizationErrorCondition } from "./native-runner-ownership.js";
 import { finalizeNativeRun, NativeFinalizationDeferredError, recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
@@ -19,18 +19,8 @@ const LIVE_HEARTBEAT_RECHECK_MS = 30_000;
 
 type Entry = { id: string; companyId: string; issueId: string; dueAt: number };
 
-function recordedFinalizationErrorCondition(db: Db): SQL {
-  return and(eq(nativeRunFinalizations.phase, "retryable_failure"),
-    sql`${nativeRunFinalizations.failureCode} is distinct from 'workspace_finalization_failed'`,
-    exists(db.select({ id: statusDecisions.id }).from(statusDecisions)
-      .innerJoin(workAssessments, and(eq(workAssessments.id, statusDecisions.assessmentId),
-        eq(workAssessments.companyId, statusDecisions.companyId), eq(workAssessments.issueId, statusDecisions.issueId)))
-      .where(and(eq(statusDecisions.id, nativeRunFinalizations.decisionId),
-        eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.issueId, nativeRunFinalizations.issueId),
-        eq(statusDecisions.assessmentId, nativeRunFinalizations.assessmentId),
-        eq(workAssessments.runId, nativeRunFinalizations.runId), eq(workAssessments.resultId, nativeRunFinalizations.resultId),
-        sql`${statusDecisions.decisionJson}->'effects' @> jsonb_build_array(jsonb_build_object(
-          'kind', 'record_finalization_error', 'cause', ${nativeRunFinalizations.failureCode}::text))`))),
+function recordedFinalizationErrorCondition(_db: Db): SQL {
+  return and(recordedNativeFinalizationErrorCondition(),
     sql`${issues.updatedAt} <= ${nativeRunFinalizations.updatedAt}`,
     sql`not exists (select 1 from heartbeat_runs successor
       where successor.company_id = ${nativeRunFinalizations.companyId} and successor.id <> ${nativeRunFinalizations.runId}

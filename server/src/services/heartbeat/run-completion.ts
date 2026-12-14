@@ -11,6 +11,7 @@ import { PREDECESSOR_RETIREMENT_FALLBACK_KEY, readPredecessorRetirementFallback,
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fallback.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
+import { nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
@@ -1744,13 +1745,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // reached here first (e.g. after the result was accepted) must do the
     // same, or the release treats the run as terminal while its retry is
     // pending (#25238). The pending retry is a result-less resume or the
-    // re-run of a saved result's finalization; the wake hold and the lock and
-    // stranded sweeps apply the same test (nativePendingResumeHoldsExecution).
+    // re-run of a saved result's finalization; a recorded finalization error
+    // has no retry and settles below. The wake hold and the lock, stranded
+    // and assigned-work sweeps apply the same test
+    // (nativePendingResumeHoldsExecution).
     // A Stop still settles and releases below. Skipped here and done by the
     // retry: the resume's completeRun settles session and skill test; a
     // finalization retry's status commit completes the skill test on done or
     // cancelled.
-    if (!stoppedDuringFailure && failedRun?.runtimeMode === "native" && nativeCoordinator?.phase === "retryable_failure") {
+    if (!stoppedDuringFailure && failedRun?.runtimeMode === "native" && nativeCoordinator?.phase === "retryable_failure"
+      && await nativePendingResumeHoldsExecution(db, { companyId: run.companyId, runId: run.id })) {
       logger.info({ runId: run.id }, "native run keeps its task for its pending same-run retry");
       return;
     }

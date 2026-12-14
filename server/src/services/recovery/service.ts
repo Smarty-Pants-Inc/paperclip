@@ -141,6 +141,7 @@ import {
   isNativeRunnerOwnershipHeld,
   nativeManualAdmissionHoldsExecution,
   nativeRunnerOwnershipNotHeldCondition,
+  nativeSameRunRetryPendingCondition,
 } from "../native-runtime/native-runner-ownership.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { projectGitAuthorizationService } from "../project-git-authorization.js";
@@ -1391,7 +1392,8 @@ export function recoveryService(
             sql`not (coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = 'explicit_user_continuation'
               and ${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'succeeded'))`,
             // A restart recovery of a result-less run, or a same-run retry
-            // with or without a saved result (resume or finalization re-run).
+            // that will run (a resume, or a finalization re-run that is not a
+            // recorded finalization error, while the run holds the task).
             or(
               and(isNull(nativeRunFinalizations.resultId), inArray(nativeRunFinalizations.recoveryState, [
                 "awaiting_evidence",
@@ -1399,7 +1401,7 @@ export function recoveryService(
                 "resuming_session",
                 "bootstrap_incomplete",
               ])),
-              eq(nativeRunFinalizations.phase, "retryable_failure"),
+              nativeSameRunRetryPendingCondition(),
             ),
           ),
         )
@@ -7415,10 +7417,10 @@ export function recoveryService(
     // both task locks for that retry. Clearing them lets another run take the
     // task first, and then the retry can never run. Only a closed task
     // releases them here.
-    const pendingResumeLock = sql<boolean>`exists (select 1 from ${nativeRunFinalizations} pending_resume
-      where pending_resume.company_id = ${issues.companyId}
-        and pending_resume.run_id in (${issues.checkoutRunId}, ${issues.executionRunId})
-        and pending_resume.phase = 'retryable_failure')`;
+    const pendingResumeLock = sql<boolean>`exists (select 1 from ${nativeRunFinalizations}
+      where ${nativeRunFinalizations.companyId} = ${issues.companyId}
+        and ${nativeRunFinalizations.runId} in (${issues.checkoutRunId}, ${issues.executionRunId})
+        and ${nativeSameRunRetryPendingCondition()})`;
     const lockRunLive = sql<boolean>`exists (select 1 from ${heartbeatRuns} lock_run
       where lock_run.id in (${issues.checkoutRunId}, ${issues.executionRunId})
         and lock_run.status not in (${sql.join([...TERMINAL_HEARTBEAT_RUN_STATUSES].map(status => sql`${status}`), sql`, `)}))`;
@@ -7427,7 +7429,7 @@ export function recoveryService(
       .from(nativeRunFinalizations)
       .where(and(
         inArray(nativeRunFinalizations.runId, referencedRunIds),
-        eq(nativeRunFinalizations.phase, "retryable_failure"),
+        nativeSameRunRetryPendingCondition(),
       ))).map(row => row.runId));
 
     for (const issue of candidates) {
