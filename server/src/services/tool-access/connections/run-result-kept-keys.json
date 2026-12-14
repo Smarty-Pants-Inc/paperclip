@@ -81,6 +81,7 @@
     "personStop",
     "personStopHeld",
     "personStopReadmitted",
+    "pauseReturnedReadmitted",
     "pauseStop",
     "pauseTurnStop",
     "operatorInterrupted",

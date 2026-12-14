@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { processExists } from "./controller-process-identity.js";
+import { logger } from "../middleware/logger.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -544,7 +545,20 @@ export async function terminateLocalService(
   opts?: { signal?: NodeJS.Signals; forceAfterMs?: number; verifyAfterMs?: number },
 ) {
   const signal = opts?.signal ?? "SIGTERM";
-  const targetProcessGroup = process.platform !== "win32" && record.processGroupId && record.processGroupId > 0;
+  // The record is persisted state. kill(-1) signals every process of this user and kill(-0) or kill(-own) our
+  // own group, so only a group above 1 that is not ours is signalled; otherwise only the recorded pid is.
+  const ownProcessGroupId = process.platform === "win32" ? null : await readLocalServiceProcessGroupId(process.pid);
+  const groupIsSafe = (group: unknown): group is number => typeof group === "number" && Number.isSafeInteger(group)
+    && group > 1 && ownProcessGroupId !== null && group !== ownProcessGroupId;
+  if (process.platform !== "win32" && record.processGroupId != null && !groupIsSafe(record.processGroupId)) {
+    logger.warn({ site: "local-service-supervisor:terminateLocalService", processGroupId: record.processGroupId,
+      ownProcessGroupId }, "refused process-group signal");
+  }
+  const targetProcessGroup = process.platform !== "win32" && groupIsSafe(record.processGroupId);
+  if (!targetProcessGroup && !(Number.isSafeInteger(record.pid) && record.pid > 1 && record.pid !== process.pid)) {
+    logger.warn({ site: "local-service-supervisor:terminateLocalService", pid: record.pid }, "refused process signal");
+    throw new Error(`Refused to signal local service process ${String(record.pid)}`);
+  }
 
   const targetIsGone = async () => {
     const targetAlive = targetProcessGroup
