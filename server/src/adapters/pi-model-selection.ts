@@ -61,13 +61,9 @@ export function isNativePiAgent(agent: { adapterType: string; adapterConfig: unk
 }
 
 type PolicyAssignee = { id?: string; adapterType: string; adapterConfig: unknown; role?: string | null; runtimeConfig?: unknown };
-
-/** The provider of the assignee's own bound AI connection (shared, delegated or responsible user), which serves its
- * Pi runs; null for a router pool or no binding. The model policy admits only picks of that family. */
-function assigneeConnectionProvider(assignee: PolicyAssignee | null): string | null {
-  const binding = aiRuntimeConnectionBindingSchema.safeParse(parseObject(assignee?.runtimeConfig).aiConnection).data;
-  return binding && binding.mode !== "router" ? binding.provider : null;
-}
+/** The provider of the assignee's own bound AI connection, which serves its Pi runs; none for a router pool or no binding. */
+const connectionProvider = (assignee: PolicyAssignee | null) => (binding => binding?.mode === "router" ? null : binding?.provider)(
+  aiRuntimeConnectionBindingSchema.safeParse(parseObject(assignee?.runtimeConfig).aiConnection).data);
 
 /** A new native Pi agent (hire, create, approval) against the deployment's model policy, when it sets one. */
 export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>, agentId?: string | null): void {
@@ -77,12 +73,9 @@ export function assertPiHireModelPolicy(role: unknown, config: Record<string, un
     thinking: config.piRpcThinkingLevel });
 }
 
-/** The native create_task and reassign_task tools take an optional `model` and `reasoningLevel` (the same two fields
- * as hire_agent) for a native Pi assignee, and map them to the task's assignee override. Called only for a new
- * assignment, before any write, wake or stop. For a native Pi assignee under a pinned model policy both are
- * required and checked against the table (no pick is inherited); without a pin a named pair still sets the
- * override, and naming one without the other is refused. A person or another adapter takes neither field.
- * Returns the override to save, or undefined (nothing named and nothing required). */
+/** create_task/reassign_task `model` and `reasoningLevel` (as hire_agent) for a native Pi assignee, as its task override, before any
+ * write, wake or stop. Under a pinned policy both are required and checked for the assignee; without one, both or neither. A person
+ * or another adapter takes neither. Returns the override to save, or undefined (nothing named and nothing required). */
 export function nativeToolAssigneeOverrides(
   assignee: PolicyAssignee | null,
   pick: { model?: unknown; reasoningLevel?: unknown },
@@ -103,8 +96,7 @@ export function nativeToolAssigneeOverrides(
   const policy = loadModelPolicy();
   if (policy) {
     try {
-      assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, model, thinking: reasoningLevel,
-        providerFamily: assigneeConnectionProvider(assignee) });
+      assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, model, thinking: reasoningLevel, providerFamily: connectionProvider(assignee) });
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
       throw unprocessable(`${error.message} Name both model and reasoningLevel in this tool's input (company skill `
@@ -130,9 +122,8 @@ export function hasPiTaskModelChoice(overrides: unknown): boolean {
   return (typeof model === "string" && model.trim() !== "") || thinking !== undefined;
 }
 
-/** A new assignment of a native Pi agent by another agent: under a model policy the submitted override itself
- * names both the provider/model and the level (nothing is inherited from the assignee), checked against the
- * assignee's role. Other assignees and servers without a policy keep stock behavior. */
+/** A new assignment of a native Pi agent by another agent: under a model policy the submitted override names both model and
+ * level (nothing inherited), checked for the assignee. Other assignees and servers without a policy keep stock behavior. */
 export function assertAgentTaskModelPolicy(
   assignee: PolicyAssignee | null,
   overrides: unknown,
@@ -141,8 +132,7 @@ export function assertAgentTaskModelPolicy(
   if (!isNativePiAgent(assignee)) return;
   const policy = loadModelPolicy();
   if (!policy) return;
-  assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, ...readPiTaskModelChoice(overrides),
-    providerFamily: assigneeConnectionProvider(assignee) });
+  assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, ...readPiTaskModelChoice(overrides), providerFamily: connectionProvider(assignee) });
 }
 
 /** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761): an incomplete request
