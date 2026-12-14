@@ -89,13 +89,13 @@ const issueId=info.issueId??info.contextSnapshot?.issueId??null;
 console.log('[harness-agent] run',run,'issue',issueId,'wakeReason',info.contextSnapshot?.wakeReason??null,'source',info.contextSnapshot?.source??null);`;
 
 // The scripted reviewer reads <planDir>/review-plan.json at run time:
-//   { byPr: { "<n>": Plan }, default: Plan }, Plan = { score, complete, summary, rationale, findings, headSha? }
-// It finds its PR number and head from read_pull_request (falling back to the plan's headSha), calls
-// begin_review then submit_review once per task, and records <planDir>/submitted-<issueId>.json.
+//   { byPr: { "<n>": Plan }, default: Plan }, Plan = { score, complete, summary, rationale, findings, headSha?, attempt? }
+// It finds its PR number and head from read_pull_request (falling back to the plan's headSha), then calls
+// begin_review and submit_review once per (task, attempt), recording <planDir>/submitted-<issueId>-<attempt>.json.
+// Idempotency keys are per (task, attempt): the same attempt replays (the identical-retry case); a raised
+// attempt plus a new mention makes a new real review on the same reviewer task.
 const reviewerScript = planDir => `${prelude}
 const fs=await import('node:fs');
-const done=${JSON.stringify(planDir)}+'/submitted-'+issueId+'.json';
-if(fs.existsSync(done)){console.log('[harness-reviewer] later wake after submission; no tool call');process.exit(0);}
 const plans=JSON.parse(fs.readFileSync(${JSON.stringify(planDir)}+'/review-plan.json','utf8'));
 const s=await j('/api/tool-gateway/sessions',{method:'POST',body:JSON.stringify({issueId})});
 const G={'x-paperclip-tool-gateway-token':s.token,'content-type':'application/json'};
@@ -116,13 +116,18 @@ try {
   walk(pr);
 } catch(e){ console.log('[harness-reviewer] read_pull_request failed:',String(e).slice(0,300)); }
 const plan=(number!==null&&plans.byPr?.[String(number)])||plans.default;
+// One assessment per (task, plan attempt). A later wake with the same attempt is a no-op; the harness asks
+// for another real review on the same task by raising the plan's attempt before a new mention.
+const attempt=String(plan.attempt??'1');
+const done=${JSON.stringify(planDir)}+'/submitted-'+issueId+'-'+attempt+'.json';
+if(fs.existsSync(done)){console.log('[harness-reviewer] attempt',attempt,'already submitted; no tool call');process.exit(0);}
 headSha=headSha??plan.headSha;
 if(!headSha) throw Error('reviewer could not determine the PR head');
-await call(pick('begin_review'),{reviewedCommit:headSha},'begin-'+issueId);
+await call(pick('begin_review'),{reviewedCommit:headSha},'begin-'+issueId+'-'+attempt);
 const assessment={reviewedCommit:headSha,score:plan.score,complete:plan.complete,summary:plan.summary,rationale:plan.rationale,
   coverage:plan.coverage??{reviewedPaths:[${JSON.stringify(fx.FILE)}],omittedPaths:[],limitations:[]},findings:plan.findings??[]};
-const submitted=await call(pick('submit_review'),assessment,'submit-'+issueId);
-fs.writeFileSync(done,JSON.stringify({run,number,headSha,at:new Date(),submitted}).slice(0,4000));
+const submitted=await call(pick('submit_review'),assessment,'submit-'+issueId+'-'+attempt);
+fs.writeFileSync(done,JSON.stringify({run,number,headSha,attempt,at:new Date(),submitted}).slice(0,4000));
 console.log('[harness-reviewer] submitted for PR',number,headSha);`;
 // The scripted writer, when woken, records the wake and ends with a terminal disposition (its task -> done,
 // using its run's own authorization) unless writerOnWake is 'none'. Without a disposition Paperclip
@@ -265,14 +270,15 @@ export async function holdWriterRun(stack, { companyId, writer, tw }) {
 }
 
 // ---------------------------------------------------------------- review request and publication
-export async function requestReview(stack, { endpointId, publicId, webhookSecret, pr = fx.PR, planDir }) {
+export async function requestReview(stack, { endpointId, publicId, webhookSecret, pr = fx.PR, planDir, plan, attempt }) {
   const { sql, signed, until, trace } = stack;
   // The scripted reviewer reads the head from read_pull_request(metadata); the plan's headSha for this PR
   // is its fallback. Record the current head for this PR (keeping any plan already set for it).
   if (planDir) {
     const current = JSON.parse(readFileSync(planDir + '/review-plan.json', 'utf8'));
-    const prPlan = current.byPr?.[String(pr)] ?? current.default;
-    writeReviewPlan(planDir, { byPr: { ...current.byPr, [String(pr)]: { ...prPlan, headSha: fx.head(pr) } }, default: current.default });
+    const prPlan = plan ?? current.byPr?.[String(pr)] ?? current.default;
+    writeReviewPlan(planDir, { byPr: { ...current.byPr, [String(pr)]: { ...prPlan, headSha: fx.head(pr),
+      ...(attempt !== undefined ? { attempt: String(attempt) } : {}) } }, default: current.default });
   }
   const mention = fx.seedComment('issue', { pr, body: `@${fx.SLUG} please review this pull request`, user: fx.PERSON });
   const { status, delivery } = await signed(publicId, 'issue_comment', { action: 'created', issue: fx.issueOfPull(pr), comment: mention,
@@ -305,15 +311,16 @@ export async function awaitPublishedAssessment(stack, { companyId, endpointId, p
 }
 
 /** Scripted path: write a failing plan for this PR, request the review, wait for its publication. */
-export async function submitFailingReview(stack, { companyId, endpointId, publicId, webhookSecret, planDir, pr = fx.PR, plan = FAILING_PLAN, timeoutMs }) {
-  const current = JSON.parse(readFileSync(planDir + '/review-plan.json', 'utf8'));
-  writeReviewPlan(planDir, { byPr: { ...current.byPr, [String(pr)]: { ...plan, headSha: fx.head(pr) } }, default: current.default });
+/** Scripted path: plan this PR's review (attempt raises it for a further real review on the same task), request it,
+ *  and wait for its publication. submitReview is the same with any plan (success, incomplete, other findings). */
+export async function submitReview(stack, { companyId, endpointId, publicId, webhookSecret, planDir, pr = fx.PR, plan = FAILING_PLAN, attempt, timeoutMs }) {
   const after = new Date();
-  const { tr } = await requestReview(stack, { endpointId, publicId, webhookSecret, pr, planDir });
+  const { tr } = await requestReview(stack, { endpointId, publicId, webhookSecret, pr, planDir, plan, attempt });
   const published = await awaitPublishedAssessment(stack, { companyId, endpointId, pr, timeoutMs, after });
   if (published.tr !== tr) throw Error('published assessment belongs to another reviewer task');
   return published;
 }
+export const submitFailingReview = (stack, opts) => submitReview(stack, { ...opts, plan: opts.plan ?? FAILING_PLAN });
 
 // ---------------------------------------------------------------- observation
 export async function settle(stack, { companyId, endpointId, timeoutMs = 120000 }) {
