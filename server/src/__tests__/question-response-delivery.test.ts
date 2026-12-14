@@ -536,7 +536,7 @@ describeEmbeddedPostgres("question response delivery", () => {
     }).deliver(seeded.interaction.id);
 
     expect(outcome).toMatchObject({
-      status: "delivered",
+      status: "reserved",
       mode: "steered",
       targetRunId: seeded.sourceRunId,
     });
