@@ -200,8 +200,7 @@ type VerificationCommandResult = {
 export const BOAT_COMMAND_UNCONFIRMED = /^Boat command result_unconfirmed, evidence=(ran|not_recorded|unknown) \(possibly ran\)\.(?: Boat box archived\.)?$/;
 
 /** The Boat add-on's evidence when it could not confirm a command's result
- * (paperclip-integration packages/boat/src/command-outcome.ts
- * commandPossiblyRanError), or null for any other failure. The plug-in RPC
+ * (its closed "possibly ran" message), or null for any other failure. The plug-in RPC
  * carries only the message of an environmentExecute error (worker-rpc-host.ts
  * sends no error data for it), so the add-on's closed message is read here.
  * not_recorded: Boat's own command history after the timeout does not hold
