@@ -44,8 +44,8 @@ import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
 import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "../../../services/held-answer-reads.js";
-import { answerCustody } from "../../../services/question-response-delivery.js";
-import { isPersonStopHeldAnswer } from "../../../lib/person-stop-answer-hold.js";
+import { answerCustody, wakeHoldsUnsettledAnswer } from "../../../services/question-response-delivery.js";
+import { isPersonStopHeldAnswer, PERSON_STOP_ANSWER_HOLD } from "../../../lib/person-stop-answer-hold.js";
 import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, type ChatDispatchIssue } from "./chat-dispatch-group.js";
 
 type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -133,6 +133,7 @@ async function findQueuedCommentWake(
           "deferred_issue_execution",
           "queued",
         ]),
+        sql`(coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', '') <> ${PERSON_STOP_ANSWER_HOLD} or ${wakeHoldsUnsettledAnswer})`,
       ),
     )
     .orderBy(...wakeDispatchOrder);

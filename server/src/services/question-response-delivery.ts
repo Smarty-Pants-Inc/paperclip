@@ -467,14 +467,48 @@ const owed = and(inArray(delivery.status, ["held", "reserved"]), sql`${delivery.
 const scoped = (scope: Scope) => and(eq(delivery.companyId, scope.companyId), eq(delivery.issueId, scope.issueId));
 const cardScope = and(eq(delivery.companyId, issueThreadInteractions.companyId), eq(delivery.issueId, issueThreadInteractions.issueId),
   eq(delivery.interactionId, issueThreadInteractions.id));
-export const heldAndNotSettled = sql<boolean>`exists (select 1 from ${delivery} where ${cardScope} and ${owed})`;
+/** In an Agent Chat, a held answer belongs only to the conversation session that produced it.
+ * Once /new advances conversationSessionGeneration or records a boundary comment, prior-session
+ * custody cannot leak into the new conversation. */
+const inCurrentConversationGeneration = sql<boolean>`exists (
+  select 1 from issues conv_issue
+  join issue_thread_interactions conv_card
+    on conv_card.company_id = ${delivery.companyId}
+    and conv_card.issue_id = ${delivery.issueId}
+    and conv_card.id = ${delivery.interactionId}
+  where conv_issue.id = ${delivery.issueId} and conv_issue.company_id = ${delivery.companyId}
+    and (conv_issue.conversation_agent_id is null or (
+      (conv_issue.conversation_boundary_comment_id is null or exists (
+        select 1 from issue_comments conv_boundary
+        where conv_boundary.id = conv_issue.conversation_boundary_comment_id
+          and conv_boundary.company_id = conv_issue.company_id
+          and conv_card.created_at > conv_boundary.created_at
+      ))
+      and (${delivery.sourceRunId} is null or exists (
+        select 1 from heartbeat_runs conv_src
+        where conv_src.id = ${delivery.sourceRunId} and conv_src.company_id = conv_issue.company_id
+          and (conv_src.context_snapshot->>'conversationSessionGeneration' = conv_issue.conversation_session_generation::text
+            or (conv_issue.conversation_session_generation = 0 and conv_src.context_snapshot->>'conversationSessionGeneration' is null))
+      ))
+    ))
+)`;
+const targetRunInCurrentConversationGeneration = (target: Target) => sql<boolean>`exists (
+  select 1 from issues conv_target_issue
+  join heartbeat_runs conv_target_run
+    on conv_target_run.id = ${target.runId} and conv_target_run.company_id = conv_target_issue.company_id
+  where conv_target_issue.id = ${target.issueId} and conv_target_issue.company_id = ${target.companyId}
+    and (conv_target_issue.conversation_agent_id is null
+      or conv_target_run.context_snapshot->>'conversationSessionGeneration' = conv_target_issue.conversation_session_generation::text
+      or (conv_target_issue.conversation_session_generation = 0 and conv_target_run.context_snapshot->>'conversationSessionGeneration' is null))
+)`;
+export const heldAndNotSettled = sql<boolean>`exists (select 1 from ${delivery} where ${cardScope} and ${owed} and ${inCurrentConversationGeneration})`;
 export const pendingAnswerDelivery = sql<boolean>`exists (select 1 from ${delivery}
   where ${cardScope} and ${isNull(delivery.heldAt)} and ${inArray(delivery.status, ["pending", "delivering", "fallback_queued"])})`;
 /** The same test for an answer's wake (its key is the delivery's correlation id): while the answer is held and not
  * settled, that wake is the answer's saved hold. Only this custody closes it, never a run that once started from it. */
 export const wakeHoldsUnsettledAnswer = sql<boolean>`exists (select 1 from ${delivery}
   where ${delivery.correlationId} = ${agentWakeupRequests.idempotencyKey} and ${delivery.companyId} = ${agentWakeupRequests.companyId}
-  and ${delivery.issueId}::text = ${agentWakeupRequests.payload}->>'issueId' and ${owed})`;
+  and ${delivery.issueId}::text = ${agentWakeupRequests.payload}->>'issueId' and ${owed} and ${inCurrentConversationGeneration})`;
 const nextGeneration = sql`${delivery.attemptCount} + 1`;
 const projection = (row: DeliveryRow) => and(eq(agentWakeupRequests.companyId, row.companyId),
   eq(agentWakeupRequests.idempotencyKey, `question-response:${row.interactionId}`),
@@ -564,11 +598,30 @@ async function reproject(tx: Store, scope: Scope, agentId: string | null) {
 
 async function savedAnswer(tx: Pick<Store, "select">, scope: Scope, userId?: string) {
   const [row] = await tx.select({ id: delivery.id, interactionId: delivery.interactionId, userId: delivery.answeringUserId })
-    .from(delivery).where(and(scoped(scope), owed, userId ? eq(delivery.answeringUserId, userId) : undefined))
+    .from(delivery).where(and(scoped(scope), owed, inCurrentConversationGeneration,
+      userId ? eq(delivery.answeringUserId, userId) : undefined))
     .orderBy(asc(delivery.createdAt)).limit(1);
   if (!row) return null;
   return { ...row, payload: { mutation: "interaction", interactionId: row.interactionId, interactionStatus: "answered",
     interactionKind: "ask_user_questions", issueId: scope.issueId, executionWait: savedAnswerWait } };
+}
+
+/** A /new conversation session cuts off prior session history and held answers: retire every owed answer
+ * from the ended session so the fresh conversation never replays it as input or shows a stale saved banner. */
+async function resetConversation(tx: Store, scope: Scope) {
+  const now = new Date();
+  const retired = await tx.update(delivery).set({
+    status: "failed", lastErrorCode: "conversation_session_reset",
+    targetRunId: null, targetTurnId: null, authorizingReceiptId: null, acknowledgedAt: null,
+    attemptCount: nextGeneration, updatedAt: now,
+  }).where(and(scoped(scope), owed)).returning();
+  for (const row of retired) {
+    await tx.update(agentWakeupRequests).set({
+      status: "cancelled", finishedAt: now, updatedAt: now, error: "Superseded by /new conversation session",
+    }).where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${PERSON_STOP_ANSWER_HOLD}`));
+  }
+  return retired.map(row => row.interactionId);
 }
 
 /** The optional source run is part of the canonical digest. Verify it before
@@ -641,7 +694,8 @@ async function reserve(tx: Store, target: Target, userId: string, receiptId: str
   const [comment] = commentId ? await tx.select({ at: issueComments.createdAt }).from(issueComments).where(and(
     eq(issueComments.companyId, target.companyId), eq(issueComments.issueId, target.issueId), eq(issueComments.id, commentId),
     eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId),
-    sql`btrim(${issueComments.body}) <> '/new'`)) : [];
+    isNull(issueComments.conversationSessionGeneration),
+    sql`btrim(${issueComments.body}, E' \t\r\n') <> '/new'`)) : [];
   if (commentId && !comment) return;
   // Some queue fences cancel directly rather than going through run lifecycle.
   // Reconcile those durable decisions under the same task lock before a new Send.
@@ -665,6 +719,7 @@ async function reserve(tx: Store, target: Target, userId: string, receiptId: str
     authorizingReceiptId: steerTurnId ? commentId : receiptId, deliveryMode: steerTurnId ? "steered" : "coalesced",
     attemptCount: nextGeneration, updatedAt: new Date() })
     .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId),
+      inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
       lte(delivery.heldAt, comment?.at ?? receipt.requestedAt), sql`exists (select 1 from ${issues} where ${issues.id} = ${target.issueId}
         and ${issues.companyId} = ${target.companyId} and ${issues.assigneeAgentId} = ${target.agentId})`)).returning();
   if (steerTurnId) return rows.map(row => row.interactionId);
@@ -688,7 +743,8 @@ async function inherit(tx: Store, target: Target, predecessorId: string) {
       prior.resultJson?.firstTurnDispatchCommitted ||
       prior.sealedRunId === prior.id) return;
   const rows = await tx.update(delivery).set({ targetRunId: target.runId, status: "reserved", attemptCount: nextGeneration, updatedAt: new Date() })
-    .where(and(scoped(target), owed, eq(delivery.targetRunId, predecessorId), eq(delivery.deliveryMode, "coalesced"),
+    .where(and(scoped(target), owed, inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
+      eq(delivery.targetRunId, predecessorId), eq(delivery.deliveryMode, "coalesced"),
       sql`${delivery.authorizingReceiptId} is not null`)).returning();
   return projectRun(tx, target, rows);
 }
@@ -696,7 +752,8 @@ async function inherit(tx: Store, target: Target, predecessorId: string) {
 async function seal(tx: Store, target: Target, steer?: { turnId: string; commentId: string }): Promise<SealedAnswer[]> {
   const rows = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
     .innerJoin(issueThreadInteractions, cardScope).innerJoin(issues, and(eq(issues.id, delivery.issueId), eq(issues.companyId, delivery.companyId)))
-    .where(and(scoped(target), owed, eq(delivery.targetRunId, target.runId), eq(delivery.status, "reserved"),
+    .where(and(scoped(target), owed, inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
+      eq(delivery.targetRunId, target.runId), eq(delivery.status, "reserved"),
       steer ? and(eq(delivery.deliveryMode, "steered"), eq(delivery.targetTurnId, steer.turnId),
         eq(delivery.authorizingReceiptId, steer.commentId)) : eq(delivery.deliveryMode, "coalesced"),
       sql`${delivery.authorizingReceiptId} is not null`,
@@ -892,7 +949,7 @@ async function accept(tx: Store, event: Evidence) {
   } else await settleSteers(tx, event, turnId);
 }
 
-export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, detachAgent, steer, refuseSteer };
+export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, detachAgent, steer, refuseSteer, resetConversation };
 
 export function questionResponseDeliveryService(
   db: Db,

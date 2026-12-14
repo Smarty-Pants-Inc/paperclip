@@ -310,6 +310,112 @@ describe("Stop-held question answers", () => {
     expect(opening?.match(/GROVE/g)).toHaveLength(1);
   });
 
+  it("7b: /new retires a prior session's held answer and fences custody by conversation generation", async () => {
+    const { prepareConversationTurn } = await import("../services/agent-conversations.js");
+    const f = await stopped("CHESTNUT", { chat: true });
+    expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
+    // The person starts a fresh conversation session with /new.
+    const [resetComment] = await db.insert(issueComments).values({
+      companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.userId, body: "/new",
+      createdAt: new Date(Date.now() - 10_000),
+    }).returning();
+    const [resetWake] = await db.insert(wakes).values({
+      companyId: f.companyId, agentId: f.agentId, source: "issue", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: f.userId, payload: { issueId: f.issueId, commentId: resetComment.id },
+    }).returning();
+    const resetRun = await db.transaction(async tx => {
+      await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");
+      const store = createFreshIssueRunStore(tx, f.companyId);
+      const admitted = await store.insertQueuedRun({
+        agentId: f.agentId, scopeKind: "issue", issueId: f.issueId, invocationSource: "issue", triggerDetail: "comment",
+        responsibleUserId: f.userId, wakeupRequestId: resetWake.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+        contextSnapshot: { issueId: f.issueId, wakeCommentId: resetComment.id, conversationSessionGeneration: 0 },
+      }, { userId: f.userId, commentId: resetComment.id });
+      await store.bindReceipts({ wakeId: resetWake.id, runId: admitted.id });
+      return admitted;
+    });
+    const prepared = await prepareConversationTurn(db, resetRun);
+    expect(prepared.reset).toBe(true);
+    await db.update(runs).set({ status: "succeeded", finishedAt: new Date(), contextSnapshot: prepared.context }).where(eq(runs.id, resetRun.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    // Old held answer is retired and no longer shown as a saved hold in the new conversation.
+    expect(await f.delivery()).toMatchObject({ status: "failed", lastErrorCode: "conversation_session_reset", targetRunId: null });
+    expect((await f.queue()).executionWait).toBeUndefined();
+    // A plain Send in the new generation never replays the old session's held answer.
+    const sendInCurrentGeneration = async (body: string) => db.transaction(async tx => {
+      const [issue] = await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");
+      const [comment] = await tx.insert(issueComments).values({
+        companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.userId, body,
+      }).returning();
+      const [wake] = await tx.insert(wakes).values({
+        companyId: f.companyId, agentId: f.agentId, source: "issue", reason: "issue_commented", status: "queued",
+        requestedByActorType: "user", requestedByActorId: f.userId, payload: { issueId: f.issueId, commentId: comment.id },
+      }).returning();
+      const store = createFreshIssueRunStore(tx, f.companyId);
+      const admitted = await store.insertQueuedRun({
+        agentId: f.agentId, scopeKind: "issue", issueId: f.issueId, invocationSource: "issue", triggerDetail: "comment",
+        responsibleUserId: f.userId, wakeupRequestId: wake.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+        contextSnapshot: { issueId: f.issueId, wakeCommentId: comment.id, conversationSessionGeneration: issue.conversationSessionGeneration },
+      }, { userId: f.userId, commentId: comment.id });
+      await store.bindReceipts({ wakeId: wake.id, runId: admitted.id });
+      return admitted;
+    });
+    const afterReset = await sendInCurrentGeneration("Start fresh");
+    expect(afterReset.contextSnapshot?.stopHeldAnswerIds).toBeUndefined();
+    expect((await f.start(afterReset.id)) ?? "").not.toContain("CHESTNUT");
+    await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, afterReset.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    // Control: a new question asked and held AFTER /new still delivers once in the new session.
+    const [gen1Source] = await db.insert(runs).values({
+      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, status: "succeeded",
+      contextSnapshot: { issueId: f.issueId, conversationSessionGeneration: 1 },
+    }).returning();
+    const afterBoundary = new Date(resetComment.createdAt.getTime() + 1_000);
+    const [gen1Card] = await db.insert(issueThreadInteractions).values({
+      companyId: f.companyId, issueId: f.issueId, createdByAgentId: f.agentId, kind: "ask_user_questions", status: "answered",
+      sourceRunId: gen1Source.id, resolvedByUserId: f.userId, createdAt: afterBoundary, resolvedAt: afterBoundary,
+      payload: { version: 1, questions: [{ id: "q", prompt: "New session word?", selectionMode: "single", options: [] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: "HEMLOCK" }], summaryMarkdown: "New session word? HEMLOCK" },
+    }).returning();
+    const [gen1StopRun] = await db.insert(runs).values({
+      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, runtimeMode: "native", nativeIssueId: f.issueId,
+      status: "cancelled", contextSnapshot: { issueId: f.issueId, conversationSessionGeneration: 1 },
+      resultJson: { personStop: { userId: f.userId, requestedAt: new Date(afterBoundary.getTime() + 1_000).toISOString() } },
+    }).returning();
+    await db.insert(deliveries).values({
+      ...questionResponseDeliveryValues(gen1Card as unknown as AskUserQuestionsInteraction),
+      status: "reserved", deliveryMode: "steered", targetRunId: gen1StopRun.id,
+    });
+    await settleProviderReturnedStopInput(db, gen1StopRun, [gen1Card.id]);
+    const gen1Send = await sendInCurrentGeneration("Continue new session");
+    const gen1Opening = await f.start(gen1Send.id);
+    expect(gen1Opening).toContain("New session word?");
+    expect(gen1Opening?.match(/HEMLOCK/g)).toHaveLength(1);
+    // Defense-in-depth control: even if generation advances directly without resetConversation, reserve() refuses prior-generation holds.
+    const f2 = await stopped("SASSAFRAS", { chat: true });
+    await db.update(issues).set({ conversationSessionGeneration: 1 }).where(eq(issues.id, f2.issueId));
+    expect((await f2.queue()).executionWait).toBeUndefined();
+    const gen1Run2 = await db.transaction(async tx => {
+      const [comment] = await tx.insert(issueComments).values({
+        companyId: f2.companyId, issueId: f2.issueId, authorType: "user", authorUserId: f2.userId, body: "Fresh topic",
+      }).returning();
+      const [wake] = await tx.insert(wakes).values({
+        companyId: f2.companyId, agentId: f2.agentId, source: "issue", reason: "issue_commented", status: "queued",
+        requestedByActorType: "user", requestedByActorId: f2.userId, payload: { issueId: f2.issueId, commentId: comment.id },
+      }).returning();
+      const store = createFreshIssueRunStore(tx, f2.companyId);
+      const admitted = await store.insertQueuedRun({
+        agentId: f2.agentId, scopeKind: "issue", issueId: f2.issueId, invocationSource: "issue", triggerDetail: "comment",
+        responsibleUserId: f2.userId, wakeupRequestId: wake.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+        contextSnapshot: { issueId: f2.issueId, wakeCommentId: comment.id, conversationSessionGeneration: 1 },
+      }, { userId: f2.userId, commentId: comment.id });
+      await store.bindReceipts({ wakeId: wake.id, runId: admitted.id });
+      return admitted;
+    });
+    expect(gen1Run2.contextSnapshot?.stopHeldAnswerIds).toBeUndefined();
+    expect((await f2.start(gen1Run2.id)) ?? "").not.toContain("SASSAFRAS");
+  });
+
   it("10: an answer follows the task through a person to another agent", async () => {
     const f = await stopped("JUNIPER");
     const next = id();
