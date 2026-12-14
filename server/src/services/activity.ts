@@ -260,6 +260,21 @@ export function activityService(db: Db) {
             'commentId', ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}',
             'sourceEventId', ${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}'
           ) end,
+        -- Progress comments this run posted with report_progress, checked against
+        -- the comments the run wrote. A comment reused as the run's answer is
+        -- not listed.
+        'progressCommentIds', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'semanticToolReceipts') = 'object' then (
+          select jsonb_agg(progress.id::text order by progress.id)
+          from ${issueComments} progress
+          where progress.created_by_run_id = ${heartbeatRuns.id}
+            and progress.company_id = ${heartbeatRuns.companyId}
+            and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}'
+            and exists (
+              select 1 from jsonb_each(${heartbeatRuns.resultJson} -> 'semanticToolReceipts') receipt
+              where receipt.value ->> 'operationId' = 'report_progress'
+                and receipt.value #>> '{result,commentId}' = progress.id::text
+            )
+        ) end,
         'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'operator'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,initiator,type}' = 'user'

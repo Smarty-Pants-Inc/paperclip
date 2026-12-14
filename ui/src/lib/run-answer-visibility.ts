@@ -20,10 +20,14 @@ export function presentationDecisionCommentId(
 export function semanticProgressCommentIds(value: unknown): Set<string> {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return new Set();
+  const ids = new Set<string>();
+  // The issue run summary carries only the checked progress comment ids.
+  const projected = (value as Record<string, unknown>).progressCommentIds;
+  if (Array.isArray(projected))
+    for (const id of projected) if (typeof id === "string" && id) ids.add(id);
   const receipts = (value as Record<string, unknown>).semanticToolReceipts;
   if (!receipts || typeof receipts !== "object" || Array.isArray(receipts))
-    return new Set();
-  const ids = new Set<string>();
+    return ids;
   for (const receipt of Object.values(receipts)) {
     if (!receipt || typeof receipt !== "object" || Array.isArray(receipt))
       continue;
