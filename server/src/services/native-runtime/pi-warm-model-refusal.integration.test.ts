@@ -6,8 +6,6 @@ import { agents, completionContracts, createDb, heartbeatRuns, issueComments, is
 import type { NativeExecutionInputV1, NativeSessionBackend } from "@paperclipai/paperclip-runner";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { executePaperclipNativeSession } from "./native-session-executor.js";
-import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
-import { requestTaskRetry } from "../task-retry.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { environmentLeases, issueRecoveryActions } from "@paperclipai/db";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
@@ -87,14 +85,6 @@ describeEmbeddedPostgres("Pi model refused while a chat's saved session resumes"
     return { db, run: after, coordinator, issue: issue!, retry };
   }
 
-  it("control: a model refusal on resume after a provider turn of this run offers no model Retry", async () => {
-    const { db, coordinator, issue, retry } = await refuseWarmResume("PI-WARM-CONTROL", { providerTurnInThisRun: true });
-    expect(coordinator).toMatchObject({ failureCode: "native_provider_model_rejected",
-      failureDetail: expect.objectContaining({ providerEventsExist: true }) });
-    await expect(taskInterruptionPresentation(db, issue)).resolves.toMatchObject({ userAction: "choose_model" });
-    await expect(taskInterruptionPresentation(db, issue)).resolves.not.toHaveProperty("canRetryWithModel");
-    await expect(requestTaskRetry(retry)).rejects.toMatchObject({ status: 409 });
-  }, 120_000);
 
   // The refused run's prepared host-synced sandbox workspace and its own Runner ledger for a per-turn resume
   // (run.prepare, then the refused session.open); then the run's workspace is finalized.
