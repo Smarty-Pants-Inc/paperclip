@@ -5720,6 +5720,9 @@ export function recoveryService(
             agentId,
             acceptedInteractionResolvedAt,
           );
+          // A person's Stop of the run this would retry is the person's move (seam 0260), also on an in_review
+          // task, whose earlier check reads only a review participant's run.
+          if (isOperatorCancelledRun(latestPostResolutionRun, agentId)) { result.operatorCancelExempted += 1; continue; }
           if (
             classifyContinuationFailure(latestPostResolutionRun).kind ===
             "deliberate_wait_without_target"

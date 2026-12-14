@@ -1,0 +1,76 @@
+import { randomUUID as id } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import {
+  agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs, issues, issueThreadInteractions, type Db,
+} from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { heartbeatService } from "../services/heartbeat.js";
+
+let database: EmbeddedPostgresTestDatabase;
+let db: Db;
+beforeAll(async () => {
+  database = await startEmbeddedPostgresTestDatabase("person-stop-continuation-");
+  db = createDb(database.connectionString);
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+afterAll(async () => {
+  await db?.$client.end({ timeout: 5 });
+  await database?.cleanup();
+});
+
+/** A person answered the agent's question well over the recovery grace ago. A later run R1 of the task took the answer
+ * (without its context naming the card) and ended; `stopped` gives R1 the mark a person's Stop of its turn leaves. The
+ * recovery sweep then decides whether the answered card still needs an automatic continuation. */
+async function afterAnsweredQuestion(input: { status: "in_progress" | "in_review"; stopped: boolean; contextNamesCard: boolean }) {
+  const companyId = id(), issueId = id(), agentId = id(), userId = id(), r1 = id();
+  const resolvedAt = new Date(Date.now() - 10 * 60_000), started = new Date(Date.now() - 5 * 60_000), ended = new Date(Date.now() - 60_000);
+  await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: resolvedAt, updatedAt: resolvedAt });
+  await db.insert(companies).values({ id: companyId, name: "Stop", issuePrefix: `S${companyId.slice(0, 5).toUpperCase()}`,
+    defaultResponsibleUserId: userId, requireBoardApprovalForNewAgents: false });
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Pi", role: "engineer", status: "idle", adapterType: "process",
+    runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+  // The agent's one run slot is busy, so a continuation the sweep makes stays queued instead of executing.
+  await db.insert(runs).values({ companyId, agentId, invocationSource: "automation", triggerDetail: "system", status: "running",
+    startedAt: new Date(), contextSnapshot: { wakeReason: "busy_slot" } });
+  // An in_review task with no review stage, as a governed response wait leaves it.
+  await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: input.status, assigneeAgentId: agentId, responsibleUserId: userId });
+  const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId,
+    kind: "ask_user_questions", status: "answered", continuationPolicy: "wake_assignee", resolvedByUserId: userId, resolvedAt, updatedAt: resolvedAt,
+    payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
+    result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: "WILLOW" }] } }).returning();
+  // The mark of a Stop whose interrupt the provider acknowledged (no press still settling).
+  const personStop = { userId, requestedAt: ended.toISOString(),
+    interrupt: { companyId, turnId: id(), attemptId: id(), state: "acknowledged", settledAt: ended.toISOString() } };
+  await db.insert(runs).values({ id: r1, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded",
+    invocationSource: "issue", triggerDetail: "comment", createdAt: started, startedAt: started, finishedAt: ended, responsibleUserId: userId,
+    contextSnapshot: { issueId, ...(input.contextNamesCard ? { interactionId: card.id } : { wakeCommentId: id() }) },
+    resultJson: input.stopped ? { personStop } : {} });
+  const result = await heartbeatService(db).reconcileStrandedAssignedIssues({ issueId });
+  const continuations = (await db.select().from(runs).where(eq(runs.companyId, companyId)))
+    .filter(run => (run.contextSnapshot as Record<string, unknown> | null)?.source === "issue.interaction_continuation_recovery")
+    .map(run => ({ retryOfR1: run.retryOfRunId === r1 }));
+  return { requeued: result.continuationRequeued, exempted: result.operatorCancelExempted, continuations };
+}
+
+describe("an answered question after a person's Stop", () => {
+  it("in_review with no review stage: the Stop of the run that took the answer gets no automatic continuation", async () => {
+    expect(await afterAnsweredQuestion({ status: "in_review", stopped: true, contextNamesCard: false }))
+      .toEqual({ requeued: 0, exempted: 1, continuations: [] });
+  });
+
+  it("in_progress: the same Stop gets no automatic continuation", async () => {
+    expect(await afterAnsweredQuestion({ status: "in_progress", stopped: true, contextNamesCard: false }))
+      .toEqual({ requeued: 0, exempted: 1, continuations: [] });
+  });
+
+  it("in_review: a stopped run whose context names the card already consumed it", async () => {
+    expect(await afterAnsweredQuestion({ status: "in_review", stopped: true, contextNamesCard: true }))
+      .toEqual({ requeued: 0, exempted: 0, continuations: [] });
+  });
+
+  it("in_review without a Stop: an answer no run consumed still gets its continuation", async () => {
+    expect(await afterAnsweredQuestion({ status: "in_review", stopped: false, contextNamesCard: false }))
+      .toEqual({ requeued: 1, exempted: 0, continuations: [{ retryOfR1: true }] });
+  });
+});
