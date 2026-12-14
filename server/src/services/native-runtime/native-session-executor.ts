@@ -8723,11 +8723,12 @@ async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: Nati
 
 /** The controller checkpoint and Runner lifecycle have separate authorities.
  * Rehydrate a missing suspension receipt before choosing live warm adoption.
+ * Return the ready Runner's identity for this admission only; never cache readiness.
  * Exported for the provider-boundary regression only. */
 export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   db: Db; execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
-}, root: string): Promise<void> {
+}, root: string): Promise<DurableRecoveryIdentity | undefined> {
   const target = input.runnerExecutionTarget;
   const prior = readRunnerdDurableIdentity(root);
   // PRP and lifecycle evidence have different owners. A failed remote read can
@@ -8779,7 +8780,10 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,
   // controller-fencing and physical-process checks. Only suspension is cached.
-  if (!movedAllocation && !stoppedFollowerOwner && input.execution.session.lifecyclePolicy.mode === "warm" && state.lifecycle !== "suspended") return;
+  if (!movedAllocation && !stoppedFollowerOwner && input.execution.session.lifecyclePolicy.mode === "warm" && state.lifecycle !== "suspended") {
+    return !target.runnerTask && state.schema === RUNNERD_STATE_SCHEMA && state.lifecycle === "ready"
+      ? releasedDurableIdentity(state) : undefined;
+  }
   if (state.lifecycle !== "suspended" || !Array.isArray(state.outbox) || state.outbox.length !== 0
     || (state.pendingTerminalDelivery != null && !isUndeliveredSuspendReceipt(state, root))
     || state.pendingProviderCleanup != null || state.warmTransition != null) {
@@ -8874,7 +8878,7 @@ async function restoreWarmRunnerdController(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   restartRecovery?: NativeRestartRecoveryClaim;
   ignoreWarmOwner?: boolean;
-}): Promise<void> {
+}): Promise<DurableRecoveryIdentity | undefined> {
   if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
@@ -8892,8 +8896,7 @@ async function restoreWarmRunnerdController(input: {
       if (retiredContinuityBreak) {
         await restoreDurableHarnessForExecution(input.db, input.execution, root);
       }
-      await restoreRemoteSuspendedRunnerCheckpoint(input, root);
-      return;
+      return restoreRemoteSuspendedRunnerCheckpoint(input, root);
     }
   }
   if (!durableIdentityMatchesSession(reference, input.execution)) return;
@@ -8924,7 +8927,7 @@ async function restoreWarmRunnerdController(input: {
     // A legacy file-backed root still follows its existing prior-owner checks.
     if (!restored && !identity) throw new Error("native_runner_checkpoint_missing");
   }
-  if (!retainedRunId) await restoreRemoteSuspendedRunnerCheckpoint(input, root);
+  if (!retainedRunId) return restoreRemoteSuspendedRunnerCheckpoint(input, root);
 }
 
 async function restoreNativeControllerProjections(
@@ -12694,10 +12697,10 @@ async function executePaperclipNativeSessionAttempt(
       });
     }
   }
-  if (input.useRunnerd) await timeController("warm_restore", () => restoreWarmRunnerdController(
+  const readyRunner = input.useRunnerd ? await timeController("warm_restore", () => restoreWarmRunnerdController(
     replayPortablePreparation
       ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
-      : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
+      : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded })) : undefined;
   // Snapshots and warm checkpoints use the identity redactor; it masks protected text too.
   const identityRedactor = attachRunOutputRedactor(input.execution.binding.runId,
     createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY));
@@ -12914,7 +12917,12 @@ async function executePaperclipNativeSessionAttempt(
       });
     if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId &&
         !resumedOtherSandbox &&
-        await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended") {
+        await runnerdAuthorityLifecycleWithVerifiedBackup({
+          db: input.db, root, identity, execution: input.execution,
+          // stageWarmCustodyBackup marks only the copy suspended. It cannot veto inspection
+          // of the exact Runner just read as ready on the resumed sandbox.
+          allowVerifiedBackup: !readyRunner || REMOTE_RUNNER_IDENTITY_FIELDS.some(field => readyRunner[field] !== identity[field]),
+        }) !== "suspended") {
       remoteWarmRecovery = await inspectRemoteWarmSessionRecovery({
         db: input.db, execution: input.execution, target: input.runnerExecutionTarget, identity,
         portableSourceTaskId: portableSource?.taskId,
