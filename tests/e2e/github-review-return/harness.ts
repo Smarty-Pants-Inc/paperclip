@@ -47,6 +47,8 @@ type Lib = {
   seedCompanyAndAgents(s: Shared, o: Record<string, unknown>): Promise<{ companyId: string; reviewer: string; writer: string; planDir: string }>;
   configureGitHubEndpoint(s: Shared, o: Record<string, unknown>): Promise<{ endpointId: string; publicId: string; webhookSecret: string }>;
   seedWriterTask(s: Shared, o: Record<string, unknown>): Promise<{ tw: string; registeringRun: string; workProductId: string; prUrl: string; pr: number; registration: string }>;
+  seedGitRepo(s: Shared, o: { pr: number; dir?: string }): Promise<{ dir: string; baseSha: string; headSha: string; branch: string }>;
+  seedProject(s: Shared, o: { companyId: string; cwd: string; name?: string }): Promise<{ projectId: string; workspaceId: string }>;
   holdWriterRun(s: Shared, o: Record<string, unknown>): Promise<{ runId: string; release(): Promise<void> }>;
   submitFailingReview(s: Shared, o: Record<string, unknown>): Promise<{
     assessmentActionId: string; reviewId: string; tr: string; headSha: string; conclusion: string }>;
@@ -185,16 +187,21 @@ export async function reviewCase(stack: Stack, o: {
   nativeWriter?: boolean;
   /** Give the writer task the maintained review path a writer awaiting re-review holds (see `holdReviewPath`). */
   reviewMonitor?: boolean;
+  /** A real git repository for the PR, and the writer task in a project whose primary workspace is it (see `seedWriterRepo`). */
+  writerRepo?: boolean;
 }) {
   const { db, companyId } = stack;
   const pr = nextPr++;
-  const head = createHash("sha1").update(`grr-head-${pr}`).digest("hex");
-  fx().setPull({ number: pr, headSha: head, state: "open", title: `Fixture change ${pr}` });
+  // With a repository, its real head and base are the PR's (seedGitRepo sets them on the fixture); never overwrite them.
+  const repo = o.writerRepo ? await seedWriterRepo(stack, pr) : null;
+  const head = repo?.headSha ?? createHash("sha1").update(`grr-head-${pr}`).digest("hex");
+  if (!repo) fx().setPull({ number: pr, headSha: head, state: "open", title: `Fixture change ${pr}` });
   const url = fx().prUrl(pr);
   let tw: string | null = null;
   let busy: { runId: string; release(): Promise<void> } | null = null;
   if (o.register !== false) {
-    const w = await lib!.seedWriterTask(stack.shared, { companyId, writer: stack.writer, pr, identifier: `GRR-${pr}` });
+    const w = await lib!.seedWriterTask(stack.shared, { companyId, writer: stack.writer, pr, identifier: `GRR-${pr}`,
+      ...(repo ? { projectId: repo.projectId } : {}) });
     tw = w.tw;
     // The shared seed registers the PR through the real create route as the writer's own signed run.
     // A native writer is set only after that run has settled, as the delivery spec does, so no recovery of the
@@ -216,7 +223,7 @@ export async function reviewCase(stack: Stack, o: {
     companyId, endpointId: stack.endpointId, publicId: stack.publicId, webhookSecret: stack.webhookSecret, planDir: stack.planDir, pr,
     plan: assessmentToSubmit, timeoutMs: 240_000,
   });
-  const c = { pr, url, head, tw, busy, tr: published.tr, reviewId: published.reviewId, assessmentActionId: published.assessmentActionId,
+  const c = { pr, url, head, repo, tw, busy, tr: published.tr, reviewId: published.reviewId, assessmentActionId: published.assessmentActionId,
     conclusion: published.conclusion, baseline, requestMark, assessment: assessmentToSubmit };
   if (o.settle !== false) await settle(stack);
   return c;
@@ -232,6 +239,19 @@ export async function settle(stack: Stack, ms = 120_000) {
       and (status in ('received','processing') or (status='failed' and result->>'retryable'='true'))`;
     return live.length === 0 && open.length === 0;
   }, ms, 500);
+}
+
+/**
+ * A real git repository for PR `pr` and a project whose primary workspace is a local path to it. The repository has
+ * `main` (the base) and `fix-<pr>` (one commit adding the seeded line), checked out; the fixture PR's head and base are
+ * its real shas. With no execution-workspace policy the writer's run executes in that working tree, so the writer can
+ * verify the head locally and commit its correction there. Pass `projectId` to the writer task's seed.
+ */
+export async function seedWriterRepo(stack: Pick<Stack, "shared" | "companyId">, pr: number) {
+  await ensureShared();
+  const repo = await lib!.seedGitRepo(stack.shared, { pr });
+  const project = await lib!.seedProject(stack.shared, { companyId: stack.companyId, cwd: repo.dir, name: `Fixture project ${pr}` });
+  return { ...repo, ...project };
 }
 
 /**

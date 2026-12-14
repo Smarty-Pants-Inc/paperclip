@@ -23,7 +23,7 @@
 //   POST /__fixture/script           {rules:[Rule]} -> {ids:[...]}; one-shot overrides, first match wins
 //   POST /__fixture/release          {id} release a held rule's waiting request(s) and stop it holding
 //   POST /__fixture/reset            drop all pending rules (state and log stay)
-//   POST /__fixture/pr               {number?=7, headSha?, state?, title?, files?} create or change a PR
+//   POST /__fixture/pr               {number?=7, headSha?, baseSha?, state?, title?, files?} create or change a PR
 //   POST /__fixture/comment          {kind:'issue'|'review', pr?=7, ...comment fields} seed a person comment
 // Rule: { method?, path?, pathRegex?, tokenReadOnly?, bodyPermissions?, tokenPermissions?, times=1, status?, body?, delayMs?, hold?, grant? }
 //   bodyPermissions: match only a request whose JSON body.permissions equals this object exactly (e.g. one mint).
@@ -97,7 +97,7 @@ export const pull = (n = PR) => { const x = prOf(n); return {
   id: 5550000 + x.number, number: x.number, state: x.state, draft: false, locked: false, title: x.title, body: 'Fixture pull request.',
   html_url: prUrl(x.number), url: `https://api.github.com/repos/${REPO.full_name}/pulls/${x.number}`, user: AUTHOR, labels: [],
   head: { sha: x.head, ref: `fix-${x.number}`, label: `fixture-org:fix-${x.number}`, repo: REPO, user: OWNER },
-  base: { sha: BASE, ref: 'main', label: 'fixture-org:main', repo: REPO, user: OWNER },
+  base: { sha: x.base ?? BASE, ref: 'main', label: 'fixture-org:main', repo: REPO, user: OWNER },
   merged: false, mergeable: true, created_at: now(), updated_at: now(), author_association: 'MEMBER',
 }; };
 export const issueOfPull = (n = PR) => { const p = pull(n); return { id: 6660000 + p.number, number: p.number, title: p.title, body: p.body, state: p.state, user: AUTHOR,
@@ -106,7 +106,7 @@ const files = (n = PR) => { const x = prOf(n); return x.files ?? [{ sha: sha1('b
   blob_url: `https://github.com/${REPO.full_name}/blob/${x.head}/${FILE}`, raw_url: `https://github.com/${REPO.full_name}/raw/${x.head}/${FILE}` }]; };
 
 /** Create or change a PR. Defaults to PR 7; a new number needs headSha. */
-export function setPull({ number = PR, headSha, state: prState, title, files: fileList } = {}) {
+export function setPull({ number = PR, headSha, baseSha, state: prState, title, files: fileList } = {}) {
   number = Number(number);
   if (!Number.isSafeInteger(number) || number < 1) throw Error('number must be a positive integer');
   if (headSha !== undefined && !/^[0-9a-f]{40}$/.test(headSha)) throw Error('headSha must be 40 hex');
@@ -117,7 +117,8 @@ export function setPull({ number = PR, headSha, state: prState, title, files: fi
   if (prState !== undefined) x.state = prState;
   if (title !== undefined) x.title = String(title);
   if (fileList !== undefined) x.files = Array.isArray(fileList) ? fileList : null;
-  return { number: x.number, head: x.head, state: x.state, url: prUrl(x.number) };
+  if (baseSha !== undefined) { if (!/^[0-9a-f]{40}$/.test(baseSha)) throw Error('baseSha must be 40 hex'); x.base = baseSha; }
+  return { number: x.number, head: x.head, base: x.base ?? BASE, state: x.state, url: prUrl(x.number) };
 }
 export function seedComment(kind, fields) {
   const id = fields.id ?? nextId();

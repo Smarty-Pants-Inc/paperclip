@@ -23,7 +23,8 @@
 // HARNESS_REVIEWER_ADAPTER_CONFIG=<json>]; the host must already run Paperclip's native Runner).
 
 import { createHash, createHmac, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import * as fx from './github-fixture.mjs';
@@ -216,6 +217,46 @@ export async function configureGitHubEndpoint(stack, { companyId, reviewer, name
     resourceIds: resources.map(r => r.id), providerAccountId: ep.provider_account_id };
 }
 
+// ---------------------------------------------------------------- real git repo and project workspace
+const FIXTURE_GIT_ENV = { GIT_AUTHOR_NAME: 'Fixture Writer', GIT_AUTHOR_EMAIL: 'writer@fixture.invalid', GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z',
+  GIT_COMMITTER_NAME: 'Fixture Writer', GIT_COMMITTER_EMAIL: 'writer@fixture.invalid', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z' };
+/** A real local git repo for one PR: main = base commit (src/app.js without the change), branch fix-<pr> =
+ *  one commit adding line 2, exactly the fixture's PATCH. The fix-<pr> branch is checked out. The fixture's PR
+ *  head/base become these real shas. Identity and dates are fixed per command (no git config is written);
+ *  shas are reproducible unless a commit hook on the host rewrites the message. */
+export async function seedGitRepo(stack, { pr = fx.PR, dir = `${stack.home}/repos/pr-${pr}` } = {}) {
+  const git = (...args) => execFileSync('git', ['-c', 'commit.gpgsign=false', ...args],
+    { cwd: dir, env: { ...process.env, ...FIXTURE_GIT_ENV }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  if (existsSync(dir)) throw Error(`seedGitRepo: ${dir} already exists`);
+  mkdirSync(`${dir}/src`, { recursive: true });
+  git('init', '-q', '-b', 'main');
+  writeFileSync(`${dir}/src/app.js`, 'const a = 1;\nmodule.exports = a;\n');
+  git('add', 'src/app.js');
+  git('commit', '-q', '-m', 'Fixture base');
+  const baseSha = git('rev-parse', 'HEAD');
+  git('checkout', '-q', '-b', `fix-${pr}`);
+  writeFileSync(`${dir}/src/app.js`, 'const a = 1;\nconst b = a / 0;\nmodule.exports = a;\n');
+  git('add', 'src/app.js');
+  git('commit', '-q', '-m', `Fixture change for PR ${pr}`);
+  const headSha = git('rev-parse', 'HEAD');
+  const diff = git('diff', '--unified=3', baseSha, headSha, '--', 'src/app.js');
+  if (!diff.includes(fx.PATCH.split('\n')[0])) throw Error('seedGitRepo: diff does not match the fixture PATCH hunk');
+  fx.setPull({ number: pr, headSha, baseSha });
+  stack.trace('seeded', { what: 'git repo', pr, dir, baseSha, headSha, branch: `fix-${pr}` });
+  return { dir, baseSha, headSha, branch: `fix-${pr}` };
+}
+
+/** A project whose primary workspace is a local path (e.g. seedGitRepo's dir), via the real create route. */
+export async function seedProject(stack, { companyId, cwd, name = 'Fixture project' }) {
+  const { api, sql, trace } = stack;
+  const project = await api(`/companies/${companyId}/projects`, { name, status: 'in_progress',
+    workspace: { name: 'Fixture repo', sourceType: 'local_path', cwd, isPrimary: true } });
+  const [workspace] = await sql`select id, cwd, is_primary from project_workspaces where project_id=${project.id} and is_primary order by created_at limit 1`;
+  if (!workspace || workspace.cwd !== cwd) throw Error('seedProject: primary local_path workspace not created');
+  trace('seeded', { what: 'project', projectId: project.id, workspaceId: workspace.id, cwd });
+  return { projectId: project.id, workspaceId: workspace.id };
+}
+
 // ---------------------------------------------------------------- writer task + registered PR
 // registration:
 //   'signed' (default): the writer registers the PR through the real create route
@@ -226,13 +267,13 @@ export async function configureGitHubEndpoint(stack, { companyId, reviewer, name
 // status defaults to 'in_review' (the writer opened the PR and awaits review): an eligible owner status that
 // Paperclip's legacy disposition repair skips, so the finished registering run causes no repair wake on T_w.
 export async function seedWriterTask(stack, { companyId, writer, pr = fx.PR, identifier = `WRT-${pr}`, status = 'in_review',
-  registration = 'signed' }) {
+  registration = 'signed', projectId = null }) {
   const { api, sql, trace } = stack;
   if (!['signed', 'legacyUnsigned'].includes(registration)) throw Error('registration must be signed|legacyUnsigned');
   if (!fx.head(pr)) fx.setPull({ number: pr, headSha: sha1(`head-${pr}-1`) });
   const url = fx.prUrl(pr);
-  const [tw] = await sql`insert into issues (company_id,title,identifier,status,assignee_agent_id)
-    values (${companyId},${'Writer task for PR ' + pr},${identifier},${status},${writer}) returning id`;
+  const [tw] = await sql`insert into issues (company_id,project_id,title,identifier,status,assignee_agent_id)
+    values (${companyId},${projectId},${'Writer task for PR ' + pr},${identifier},${status},${writer}) returning id`;
   let run, productId;
   if (registration === 'signed') {
     [run] = await sql`insert into heartbeat_runs (company_id,agent_id,issue_id,scope_kind,status,started_at,context_snapshot)
@@ -355,6 +396,10 @@ export async function snapshot(stack, { companyId, endpointId }, label = 'snapsh
   return s;
 }
 
-/** Paperclip's own recovery wakes/runs (disposition repair, watchdogs) are reported separately, never hidden. */
-export const isIndependentRecovery = x => /disposition_repair|recovery|watchdog|stranded/i.test(`${x.reason ?? x.wake_reason ?? ''} ${x.source ?? ''}`);
+/** Paperclip's own recovery wakes/runs are reported separately, never hidden. Named reasons seen on the writer task:
+ *  issue_disposition_repair (legacy disposition repair of a todo|in_progress task) and issue_review_path_lost
+ *  (an in_review task with no live review path, e.g. right after a comment); plus recovery/watchdog/stranded sources. */
+export const RECOVERY_REASONS = Object.freeze(['issue_disposition_repair', 'issue_review_path_lost']);
+export const isIndependentRecovery = x => RECOVERY_REASONS.includes(x.reason ?? x.wake_reason)
+  || /disposition_repair|review_path_lost|recovery|watchdog|stranded/i.test(`${x.reason ?? x.wake_reason ?? ''} ${x.source ?? ''} ${x.idempotency_key ?? ''}`);
 export { nowIso };
