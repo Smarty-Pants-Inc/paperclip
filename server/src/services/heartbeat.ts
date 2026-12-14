@@ -433,6 +433,12 @@ import {
 } from "./native-runtime/index.js";
 
 import { nativeChatWorkspaceCwd } from "./native-runtime/native-chat-workspace.js";
+import { liveWarmNativeSessionCandidate } from "./native-runtime/native-session-executor.js";
+import {
+  changedNativeConfigurationStampParts,
+  readNativeConfigurationStamp,
+  type PreparedIssueKey,
+} from "./native-runtime/warm-configuration-stamp.js";
 import {
   configuredEnvironmentProjection,
   configuredSecretEnvironment,
@@ -2322,6 +2328,36 @@ export function heartbeatService(
     let readFailureReportSecrets: () => string[] = () => [];
     let identityRedactor = createAgentIdentityRedactor();
 
+    // Live reply (#22134): this run's configuration stamp, read before any configuration read so a
+    // change during preparation is never recorded as the state it prepared under. When this process holds
+    // the conversation's open session, the same read gates its lease and prior run and decides the live path.
+    const liveIssueId = runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery ? null
+      : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+    const liveCandidate = liveIssueId
+      ? liveWarmNativeSessionCandidate({ companyId: run.companyId, agentId: run.agentId, issueId: liveIssueId }) : null;
+    const readStamp = (gated: boolean) => liveIssueId ? readNativeConfigurationStamp(db, {
+      companyId: run.companyId, agentId: run.agentId, issueId: liveIssueId,
+      ...(gated && liveCandidate?.leaseId ? { leaseId: liveCandidate.leaseId, priorRunId: liveCandidate.priorRunId } : {}),
+    }).catch((err) => {
+      logger.warn({ err, runId: run.id }, "live reply configuration stamp read failed; full path");
+      return null;
+    }) : Promise.resolve(null);
+    let admissionStamp = await readStamp(liveCandidate !== null);
+    const liveWarm = liveCandidate && admissionStamp !== null && admissionStamp === liveCandidate.configurationStamp
+      ? liveCandidate : null;
+    if (liveCandidate && !liveWarm) {
+      // A failed live gate (lease or prior run) must not cost this full-path run its own stamp.
+      if (admissionStamp === null) admissionStamp = await readStamp(false);
+      logger.info({ runId: run.id, issueId: liveIssueId, priorRunId: liveCandidate.priorRunId,
+        changed: admissionStamp === null ? "gate" : changedNativeConfigurationStampParts(liveCandidate.configurationStamp, admissionStamp) },
+      "live reply: full path");
+    } else if (liveWarm) {
+      logger.info({ runId: run.id, issueId: liveIssueId, priorRunId: liveWarm.priorRunId, leaseId: liveWarm.leaseId },
+        "live reply: open session is live");
+    }
+    // The issue values this preparation resolved, as read (before model correction or normalization).
+    let preparedIssue: Partial<Record<PreparedIssueKey, unknown>> | undefined;
+
     try {
       const loadedAgent = await timePreparation("agent_read", () => getAgent(run.agentId));
       if (!loadedAgent) {
@@ -2662,6 +2698,25 @@ export function heartbeatService(
         context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
       }
       const wakeCommentId = deriveCommentId(context, null);
+      // The configuration fence compares these raw values; issueContext is read for the last time above.
+      if (issueContext) preparedIssue = {
+        assigneeAdapterOverrides: issueContext.assigneeAdapterOverrides ?? null,
+        executionWorkspaceSettings: issueContext.executionWorkspaceSettings,
+        executionPolicy: issueContext.executionPolicy,
+        executionWorkspacePreference: issueContext.executionWorkspacePreference,
+        executionWorkspaceId: issueContext.executionWorkspaceId,
+        projectId: issueContext.projectId,
+        projectWorkspaceId: issueContext.projectWorkspaceId,
+        assigneeAgentId: issueContext.assigneeAgentId,
+        conversationAgentId: issueContext.conversationAgentId,
+        conversationUserId: issueContext.conversationUserId,
+        conversationSessionGeneration: issueContext.conversationSessionGeneration,
+        responsibleUserId: issueContext.responsibleUserId,
+        workMode: issueContext.workMode,
+        originKind: issueContext.originKind,
+        originId: issueContext.originId,
+        originRunId: issueContext.originRunId,
+      };
       const modelCorrection = issueId && context.wakeReason === "task_retry"
         ? await timePreparation("issue_context", () => readRunPiChatModelCorrection(db, { run, issueId }))
         : null;
@@ -2692,6 +2747,7 @@ export function heartbeatService(
       const externalProvider = heartbeatExternalProvider({ run, agent }) ?? providerApiPlacement?.provider;
       const [taskWorkspaceIntentRow] = issueId && !externalProvider ? await timePreparation("workspace_context", () => db.select({ intent: issues.workspaceSelection }).from(issues)
         .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)))) : [];
+      if (preparedIssue && taskWorkspaceIntentRow) preparedIssue.workspaceSelection = taskWorkspaceIntentRow.intent;
       const contextProjectId = readNonEmptyString(context.projectId);
       const executionWorkspaceId = issueContext?.executionWorkspaceId;
       const boundSourceWorkspace = !externalProvider && executionWorkspaceId
@@ -3166,6 +3222,11 @@ export function heartbeatService(
       let preparedSession = await prepareSession();
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
+        // The live session's retained lease (S1): acquisition hands it over instead of re-proving the box.
+        ...(liveWarm?.leaseId && liveWarm.providerLeaseId && liveWarm.environmentId ? { liveWarmLease: {
+          leaseId: liveWarm.leaseId, providerLeaseId: liveWarm.providerLeaseId, environmentId: liveWarm.environmentId,
+          remoteCwd: liveWarm.remoteCwd, priorRunId: liveWarm.priorRunId,
+        } } : {}),
         task: {
           issueRef,
           issueId,
@@ -3986,8 +4047,18 @@ export function heartbeatService(
           if (!(await pending.probed)) await timePreparation("github_launchers", pending.restage);
           githubLaunchersPending = undefined;
         }
+        // STAMP-2 fence: re-read after preparation, kept only when it equals the admission read AND the
+        // issue values this preparation resolved; the executor records it on the warm entry it registers.
+        const fencedIssueId = liveIssueId, fenceAdmission = admissionStamp, fencePrepared = preparedIssue;
+        const liveReply = fencedIssueId && fenceAdmission !== null && fencePrepared ? {
+          resolveConfigurationStamp: async () => {
+            const fence = await readNativeConfigurationStamp(db, { companyId: run.companyId, agentId: run.agentId,
+              issueId: fencedIssueId, preparedIssue: fencePrepared });
+            return fence !== null && fence === fenceAdmission ? fence : null;
+          },
+        } : undefined;
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {
-          run, agent, options,
+          run, agent, options, liveReply,
           task: {
             issueRef,
             issueContext,
