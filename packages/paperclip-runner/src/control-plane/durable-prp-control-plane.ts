@@ -3826,6 +3826,8 @@ export class DurablePrpControlPlane {
         connection.lease = this.#activatePreparedTransition(prepared, connection.lease);
         connection.identity = structuredClone(prepared.receipt.newIdentity);
         connection.activationReceipt = structuredClone(prepared.receipt);
+        // A fresh authority on this connection, as after a reconnect: nothing delivered at attach, no lifecycle fence.
+        connection.deliveredAtAttach.clear(); connection.terminalLifecycleCommandId = null;
       }
       const transition = this.#store.state.warmTransition;
       const receipt = connection.activationReceipt;
