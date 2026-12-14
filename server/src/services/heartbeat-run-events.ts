@@ -1,4 +1,3 @@
-import { answerCustody } from "./question-response-delivery.js";
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { readNativeEventEvidenceOutcome } from "./native-runtime/evidence-classifier.js";
@@ -179,7 +178,9 @@ async function withAnswerEvidence(db: Db, inputs: readonly AppendHeartbeatRunEve
   return db.transaction(async tx => {
     const receipts = await append(tx as unknown as Db);
     for (const [index, receipt] of receipts.entries()) {
-      if (carriesAnswerEvidence(inputs[index]!)) await answerCustody.accept(tx, receipt.row);
+      // Loaded on use: the custody owner's module graph imports this module back (through the native runtime),
+      // and a load-time import here leaves its constants uninitialized for whichever side loads first.
+      if (carriesAnswerEvidence(inputs[index]!)) await (await import("./question-response-delivery.js")).answerCustody.accept(tx, receipt.row);
     }
     return receipts;
   });
