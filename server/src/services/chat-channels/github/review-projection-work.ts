@@ -32,8 +32,9 @@ function supersededByNewerReview() {
   )`;
 }
 
+// Only a webhook review row carries its delivery's UUID; manual and retry rows (run:<run>:<head>) never match here.
 function cancelledAsStaleHead() {
-  return sql`(
+  return sql`(${chatGitHubReviews.deliveryId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' and (
     select action.id from ${chatActions} action
     where action.company_id = ${chatGitHubReviews.companyId}
       and action.endpoint_id = ${chatGitHubReviews.endpointId}
@@ -48,14 +49,13 @@ function cancelledAsStaleHead() {
           and delivery.endpoint_id = ${chatGitHubReviews.endpointId}
       )
     limit 1
-  ) is not null`;
+  ) is not null)`;
 }
 
 function pendingProjection() {
   return and(
     sql`${chatGitHubReviews.state} in ('queued', 'running')`,
     isNull(chatGitHubReviews.assessment),
-    sql`${chatGitHubReviews.deliveryId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
     or(cancelledAsStaleHead(), supersededByNewerReview()),
   );
 }
