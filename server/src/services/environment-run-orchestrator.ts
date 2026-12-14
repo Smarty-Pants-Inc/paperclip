@@ -52,6 +52,7 @@ import {
   buildEnvironmentLeaseContext,
   type EnvironmentRuntimeLeaseRecord,
   type EnvironmentRuntimeService,
+  type LiveRetainedLease,
   type PredecessorStopArbitration,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
@@ -321,6 +322,7 @@ export function environmentRunOrchestrator(
     warmRunnerIdleTimeoutMs?: number;
     runnerReconnectGraceMs?: number;
     predecessorStopArbitration?: PredecessorStopArbitration;
+    liveRetainedLease?: LiveRetainedLease;
   }): Promise<EnvironmentRuntimeLeaseRecord> {
     try {
       // Restart-chaos EP1 only; disarmed (always in production) this is one null check.
@@ -519,6 +521,8 @@ export function environmentRunOrchestrator(
     replacementWorkspaceCreation?: string;
     /** Set after `arbitratePredecessorStop`: its result is final, and the settling wait shares its deadline. */
     predecessorStopArbitration?: PredecessorStopArbitration;
+    /** The conversation's live warm Runner holds this retained lease's sandbox (ordinary acquisition only). */
+    liveRetainedLease?: LiveRetainedLease;
   }): Promise<EnvironmentAcquisitionResult> {
     // Step 1: Resolve environment
     const { selectedEnvironment, environment, lifecycleDefaultContext } = await resolveRunEnvironment(input);
@@ -571,7 +575,8 @@ export function environmentRunOrchestrator(
       adapterType: input.adapterType ?? null,
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
-      ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
+      ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration }
+        : input.liveRetainedLease ? { liveRetainedLease: input.liveRetainedLease } : {}),
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;
     let sandboxLeaseAcquisition: SandboxLeaseAcquisition | undefined;
