@@ -26,6 +26,7 @@ process.env.PAPERCLIP_TELEMETRY_ENABLED ??= "false";
 
 export default defineConfig({
   testDir: import.meta.dirname,
+  globalSetup: path.resolve(import.meta.dirname, "global-setup.ts"),
   testMatch: "*.spec.ts",
   timeout: 15 * 60_000,
   expect: { timeout: 10_000 },

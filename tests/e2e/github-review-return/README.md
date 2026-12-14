@@ -9,7 +9,8 @@ Round and sha of both shared files are in `fixtures/FIXTURE-SHA.txt`; they are b
 No real GitHub App, key or installation token exists anywhere in these specs.
 
 `harness.ts` is a thin Playwright wrapper over the shared harness. `playwright.config.ts` starts each worker with the
-fixture and the server's TypeScript loader preloaded (`NODE_OPTIONS`), one worker, no web server.
+fixture and the server's TypeScript loader preloaded (`NODE_OPTIONS`), one worker, no web server. `global-setup.ts` builds the
+workspace packages the server imports (plugin SDK, shared, runner types) when their output is missing.
 
 ```sh
 npx playwright test --config tests/e2e/github-review-return/playwright.config.ts            # all specs
