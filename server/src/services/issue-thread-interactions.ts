@@ -34,6 +34,7 @@ import {
   asc,
   desc,
   eq,
+  getTableColumns,
   gte,
   inArray,
   isNotNull,
@@ -184,7 +185,7 @@ import {
   readAcceptedPlanConfirmationTarget,
   runWorkspaceIsFinalized,
 } from "./issues.js";
-import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { heldAndNotSettled, questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
 import {
   cancelPendingIssueInteractionChatPublications,
@@ -204,6 +205,9 @@ import {
   type GitHubPullRequestReference,
   type PullRequestMergeState,
 } from "./github-pull-request-merge.js";
+
+/** What an agent reads for an answer the person's Stop held, until it arrives (the prompt says the same). */
+const HELD_ANSWER_PLACEHOLDER = "Answered; arrives with the person’s next message.";
 
 export { extractGitHubPullRequestReferences } from "./github-pull-request-merge.js";
 export type { GitHubPullRequestReference } from "./github-pull-request-merge.js";
@@ -4898,10 +4902,13 @@ export function issueThreadInteractionService(
     listForIssue: async (
       issueId: string,
       known?: { status: string; companyId: string; executionWorkspaceId: string | null },
+      /** An agent's read: an answer the person's Stop held is withheld until it is settled, as in its prompt. */
+      options: { withholdHeldAnswers?: boolean } = {},
     ) => {
       const [rows, issue] = await Promise.all([
         db
-          .select()
+          .select({ ...getTableColumns(issueThreadInteractions),
+            withheld: options.withholdHeldAnswers ? heldAndNotSettled : sql<boolean>`false` })
           .from(issueThreadInteractions)
           .where(eq(issueThreadInteractions.issueId, issueId))
           .orderBy(
@@ -4919,9 +4926,13 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
+      const withheld = new Set(rows.filter(row => row.withheld).map(row => row.id));
       const interactions = rows
+        .map(({ withheld: _withheld, ...row }) => row)
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
-        .map((row) => hydrateInteractionForIssue(row, issue));
+        .map((row) => hydrateInteractionForIssue(row, issue))
+        .map((interaction) => withheld.has(interaction.id) ? { ...interaction, summary: HELD_ANSWER_PLACEHOLDER,
+          result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } as unknown as typeof interaction : interaction);
       return withAcceptanceReadiness(interactions, issue);
     },
 

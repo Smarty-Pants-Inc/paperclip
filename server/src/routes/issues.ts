@@ -19531,8 +19531,10 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const interactions =
-      await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+    // An agent's read withholds an answer the person's Stop held, as its prompt does; a person reads their answer.
+    const interactions = req.actor.type === "agent"
+      ? await issueThreadInteractionService(db).listForIssue(issue.id, issue, { withholdHeldAnswers: true })
+      : await issueThreadInteractionService(db).listForIssue(issue.id, issue);
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       const { agentId, runId } = req.actor;
       // A close without finish must not retire an answer the response never delivered.

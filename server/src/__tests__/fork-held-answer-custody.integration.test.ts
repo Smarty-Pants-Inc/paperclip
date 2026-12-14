@@ -545,6 +545,19 @@ describe("Stop-held question answers", () => {
     expect(JSON.stringify(bootstrap.interactionOutcomes)).toContain("Answered; arrives");
   });
 
+  it("an agent's read of the task's cards withholds a held answer; the person's own read keeps it", async () => {
+    const f = await stopped("PLUM");
+    // A card as the UI creates it: the read hydrates it against the question schema.
+    await db.update(issueThreadInteractions).set({ payload: { version: 1, questions: [{ id: "q", prompt: "Which word?",
+      selectionMode: "single", options: [{ id: "word", label: "A word", freeText: true }] }] } })
+      .where(eq(issueThreadInteractions.id, f.interactionId));
+    const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
+    const agentRead = await issueThreadInteractionService(db).listForIssue(f.issueId, undefined, { withholdHeldAnswers: true });
+    expect(JSON.stringify(agentRead)).not.toContain("PLUM");
+    expect(JSON.stringify(agentRead)).toContain("Answered; arrives");
+    expect(JSON.stringify(await issueThreadInteractionService(db).listForIssue(f.issueId))).toContain("PLUM");
+  });
+
   it("15: Stop holds a queued answer even before steering acknowledgement", async () => {
     const f = await stopped("OPAL", { unsteered: true });
     expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
