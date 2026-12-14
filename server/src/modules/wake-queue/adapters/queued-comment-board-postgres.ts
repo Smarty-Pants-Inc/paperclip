@@ -346,6 +346,9 @@ export async function findAutomaticSteeringHead(
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
     if (steerAnswers && isInteractionWake(wake)) {
+      // An Agent Chat's card response goes as the next turn, and later input waits behind it: in one process,
+      // admission already closes the chat's held turn for it (closeConversationResetHold).
+      if (issue.conversationAgentId) return null;
       const id = queuedInteractionId(wake.payload);
       if (id && !claimed.has(id)) {
         const disposition = await automaticAnswerDisposition(executor, issue, activeRun, wake, id);
