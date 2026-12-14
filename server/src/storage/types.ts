@@ -34,6 +34,12 @@ export interface GetObjectInput {
     start: number;
     end: number;
   };
+  /**
+   * Read exactly this object version. The provider sends it on the first
+   * request and on every resumed range, and returns the version it served; a
+   * provider without object versions refuses the read.
+   */
+  versionId?: string;
 }
 
 export interface DeleteObjectInput {
@@ -49,6 +55,8 @@ export interface GetObjectResult {
   contentLength?: number;
   etag?: string;
   lastModified?: Date;
+  /** The object version the store served, when it reports one. */
+  versionId?: string;
 }
 
 export interface HeadObjectResult {
@@ -122,7 +130,7 @@ export interface StorageService {
   provider: StorageProviderId;
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
-  getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal">): Promise<GetObjectResult>;
+  getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
   headObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "signal">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
