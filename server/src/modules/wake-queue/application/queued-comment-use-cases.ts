@@ -4,6 +4,7 @@ import {
   decideQueuedCommentReorder,
 } from "../domain/policy.js";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../domain/values.js";
+import { ownWorkRunContextFromWakePayload } from "../../../lib/queued-comment-context.js";
 import type {
   QueuedCommentActivityPublication,
   QueuedCommentActor,
@@ -376,7 +377,9 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         }
 
         const remainingIds = locked.queue.entries.map((candidate) => candidate.comment.id).filter((id) => id !== input.commentId);
-        const queueBecomesEmpty = remainingIds.length === 0;
+        // A wake with work of its own (an assignment) keeps it and its run; only its messages go.
+        const ownWork = remainingIds.length === 0 ? ownWorkRunContextFromWakePayload(locked.wake.payload) : null;
+        const queueBecomesEmpty = remainingIds.length === 0 && !ownWork;
 
         let cancelledRun: { id: string } | null = null;
         let nextWake = locked.wake;
@@ -417,7 +420,8 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
             updatedAt: input.now,
           });
           nextQueueRun = await updateQueueRunCommentIdsGuarded(tx, {
-            queueRun: locked.queueRun,
+            queueRun: locked.queueRun && ownWork
+              ? { ...locked.queueRun, contextSnapshot: { ...locked.queueRun.contextSnapshot, ...ownWork } } : locked.queueRun,
             ids: remainingIds,
             updatedAt: input.now,
           });
