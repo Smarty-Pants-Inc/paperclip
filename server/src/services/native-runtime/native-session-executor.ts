@@ -22,6 +22,7 @@ import { nativePostResultFailureCategory, nativePostResultFailureEventCodes, typ
 import { logger } from "../../middleware/logger.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
+import { restoredHarnessClaim, restoredHarnessMarker, type RestoredHarnessClaim } from "./native-restored-harness-marker.js";
 import { nativeBackupTipLease } from "./native-backup-tip-lease.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
@@ -20159,8 +20160,10 @@ async function createRunnerdBackendWithinSessionClaim(
   let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
-  // Set once a provider session of this invocation opened or resumed: see persistRemoteRunnerCheckpoint.
+  // Set once a provider session of this invocation opened or resumed, and what a failover restore copied in: a save of
+  // that harness unchanged is marked with the restored backup's manifest (native-restored-harness-marker.ts).
   let providerSessionOpened = false;
+  let restoredHarness: RestoredHarnessClaim | undefined;
   // Set when this invocation's authority rotation moved the live Runner state
   // into its epoch archive. Later host preparation validates that snapshot
   // instead of requiring, or re-staging, the retired live state.
@@ -20886,6 +20889,10 @@ async function createRunnerdBackendWithinSessionClaim(
     // to this invocation or to a later invocation of the same retry run.
     await recordHarnessBackupStampForCurrentLease(backup);
     harnessStateRestored = true;
+    // Unreadable means no marker later, so the history binding stays strict for this save.
+    restoredHarness = await restoredHarnessClaim({ backupRoot: backup.root, normalizedSessionId: nativeSessionKey(input.execution),
+      manifestSha256: nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json"))),
+      providerSessionIdentity: backup.manifest.providerSessionIdentity }).catch(() => undefined);
     await measureNativeRunnerSpan(
       input.trace,
       "harness_state.failover_restore",
@@ -21290,11 +21297,6 @@ async function createRunnerdBackendWithinSessionClaim(
     )
       return false;
     if (warm && !warm.isIdle()) return false;
-    // A harness restored from a failover backup whose provider never
-    // opened in this invocation is still exactly that backup. Saving it again would only re-own the same state to this
-    // failed run and supersede the predecessor's backup, which later continuations can no longer bind to (a provider
-    // that refused its resume on a fresh box then fails every retry). Keep the predecessor's backup current instead.
-    if (harnessStateRestored && !providerSessionOpened && !warm) return false;
     const inspectCheckpointState = () => inspectRemoteHarnessState("live", warm ? "idle_ready" : "suspended");
     const durableStorage = warm ? null : durableNativeHarnessStorage();
     const currentAuthority = sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch;
@@ -21455,9 +21457,16 @@ async function createRunnerdBackendWithinSessionClaim(
                     sourceProviderLeaseId: manifest.sourceProviderLeaseId, completedAt: manifest.completedAt, providerArtifacts });
                 }
                 if (durableStorage && backupOwner) {
+                  // A failed start on a restored harness still saves it (its Runner already acknowledged a reconciled
+                  // event); unchanged, the save names the backup it came from.
+                  const restoredFromManifestSha256 = harnessStateRestored ? await restoredHarnessMarker({
+                    restored: restoredHarness, providerSessionOpened, savedRoot: pendingRoot,
+                    savedProviderSessionIdentity: manifest.providerSessionIdentity,
+                    normalizedSessionId: nativeSessionKey(input.execution) }).catch(() => undefined) : undefined;
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
-                    transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
+                    transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
+                    ...(restoredFromManifestSha256 ? { restoredFromManifestSha256 } : {}) });
                 }
                 // Without durable storage the local publication below is the
                 // save; its result is uncertain once it starts, so keep the
